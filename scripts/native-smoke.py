@@ -492,7 +492,15 @@ def exercise(args, root, report):
             final = wait_for(lambda: next((item for item in run.state()["export_jobs"]
                                            if item["id"] == job_id and item["state"] in ("completed", "failed")), None),
                              10, tool + " tracked completion")
-            require(final["state"] == "completed" and final["completed"] == 2, "Tracked export failed: %r" % final)
+            if tool == "export_picks":
+                # Local picks carry the decision sidecars Shadowroom writes next
+                # to them (docs/LIBRARY.md); export copies adjacent sidecars too.
+                copied = [p for p in destination.iterdir() if not p.name.startswith("shadowroom-picks-manifest")]
+                media = [p for p in copied if p.suffix.lower() != ".xmp"]
+                require(final["state"] == "completed" and len(media) == 2 and final["completed"] == len(copied),
+                        "Tracked export failed: %r, copied %r" % (final, sorted(p.name for p in copied)))
+            else:
+                require(final["state"] == "completed" and final["completed"] == 2, "Tracked export failed: %r" % final)
         for photo_id in [a, b]:
             source = pathlib.Path(client.call("photo_get", {"id": photo_id})["photo"]["path"])
             require(digest(root / "export_picks" / source.name) == expected[str(source)]["sha256"], "Export bytes differ")
@@ -572,7 +580,12 @@ def exercise(args, root, report):
         for source, wanted in expected.items():
             require(digest(pathlib.Path(source)) == wanted["sha256"], "An original changed across restart/close")
             require(pathlib.Path(source).stat().st_mtime_ns == wanted["mtime_ns"], "An original modification time changed across restart/close")
-        require(len(list(fixtures.iterdir())) == 6, "Export wrote unexpected files beside originals")
+        # Beside the originals, only the decision sidecars Shadowroom keeps for
+        # local photos (IMG.bmp -> IMG.xmp, docs/LIBRARY.md) may appear.
+        stems = {pathlib.Path(source).stem for source in expected}
+        extra = [p.name for p in fixtures.iterdir() if str(p) not in expected]
+        require(len(expected) == 6 and all(name.endswith(".xmp") and name[:-4] in stems for name in extra),
+                "Export wrote unexpected files beside originals: %r" % sorted(extra))
         report["result"] = "PASS"
     finally:
         for run in reversed(active):
