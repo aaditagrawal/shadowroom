@@ -996,6 +996,38 @@ impl ImportUi {
     pub fn active(&self) -> bool {
         self.progress.phase.is_active()
     }
+    fn acknowledge_control(&mut self, progress: Progress) {
+        // Terminal phases come from the job's own Progress event.
+        let same_job = self.progress.job_id.is_empty()
+            || progress.job_id.is_empty()
+            || self.progress.job_id == progress.job_id;
+        if self.active() && progress.phase.is_active() && same_job {
+            if progress.job_id.is_empty() {
+                self.progress.phase = progress.phase;
+            } else {
+                self.progress = progress;
+            }
+        }
+    }
+    fn update_progress(&mut self, mut progress: Progress) {
+        if progress.job_id.is_empty() {
+            self.progress.phase = progress.phase;
+            return;
+        }
+        // A startup pause can be acknowledged before the copier assigns a job
+        // ID. Match that first report by source, then use the assigned ID.
+        let same_job = if self.progress.job_id.is_empty() {
+            progress.source.is_some() && self.progress.source == progress.source
+        } else {
+            self.progress.job_id == progress.job_id
+        };
+        if (self.progress.phase == Phase::Paused && same_job && progress.phase.is_transferring())
+            || (progress.source_missing && !progress.phase.is_terminal())
+        {
+            progress.phase = Phase::Paused;
+        }
+        self.progress = progress;
+    }
     /// The running job reads the source this view shows (not another card
     /// scanned while it copies).
     pub fn job_here(&self) -> bool {
@@ -1618,40 +1650,13 @@ impl Workspace {
                     }
                 }
             }
-            Event::Control(progress) => {
-                // A pause/resume acknowledgement that arrives after the job ended (or
-                // for another job) must not resurrect it; terminal phases come from
-                // the job's own Progress event.
-                let same_job = self.import_ui.progress.job_id.is_empty()
-                    || progress.job_id.is_empty()
-                    || self.import_ui.progress.job_id == progress.job_id;
-                if self.import_ui.active() && progress.phase.is_active() && same_job {
-                    if progress.job_id.is_empty() {
-                        self.import_ui.progress.phase = progress.phase;
-                    } else {
-                        self.import_ui.progress = progress;
-                    }
-                }
-            }
-            Event::Progress(mut progress) => {
+            Event::Control(progress) => self.import_ui.acknowledge_control(progress),
+            Event::Progress(progress) => {
                 let was_completed = self.import_ui.progress.phase == Phase::Completed
                     && self.import_ui.progress.job_id == progress.job_id;
                 let was_active = self.import_ui.active();
                 let was_missing = self.import_ui.progress.source_missing;
-                if progress.job_id.is_empty() {
-                    self.import_ui.progress.phase = progress.phase;
-                } else {
-                    if self.import_ui.progress.phase == Phase::Paused
-                        && self.import_ui.progress.job_id == progress.job_id
-                        && progress.phase.is_transferring()
-                    {
-                        progress.phase = Phase::Paused;
-                    }
-                    if progress.source_missing && !progress.phase.is_terminal() {
-                        progress.phase = Phase::Paused;
-                    }
-                    self.import_ui.progress = progress;
-                }
+                self.import_ui.update_progress(progress);
                 // A new job (the next queued card) owns the copier now.
                 if self.import_ui.active() {
                     self.import_ui.done_source = None;
@@ -6137,6 +6142,53 @@ mod responsive_tests {
     use super::{
         GridPick, IMPORT_RESIZE_HANDLE, ImportLayout, ImportUi, ingest, selection_icon, space, ui,
     };
+
+    #[test]
+    fn startup_pause_survives_first_copy_progress() {
+        use super::{Phase, Progress};
+        let mut state = ImportUi::new(&shadowroom::settings::Settings::default());
+        state.progress = Progress {
+            source: Some("/card".into()),
+            phase: Phase::Queued,
+            ..Progress::default()
+        };
+        state.acknowledge_control(Progress {
+            phase: Phase::Paused,
+            ..state.progress.clone()
+        });
+
+        let copying = Progress {
+            job_id: "first-job".into(),
+            phase: Phase::Copying,
+            total: 3,
+            ..state.progress.clone()
+        };
+        state.update_progress(copying.clone());
+        assert_eq!(state.progress.phase, Phase::Paused);
+        assert_eq!(state.progress.job_id, copying.job_id);
+        assert_eq!(state.progress.total, 3);
+
+        state.acknowledge_control(copying.clone());
+        assert_eq!(state.progress.phase, Phase::Copying);
+
+        state.acknowledge_control(Progress {
+            phase: Phase::Paused,
+            ..copying.clone()
+        });
+        state.update_progress(Progress {
+            phase: Phase::Cancelled,
+            ..copying.clone()
+        });
+        assert_eq!(state.progress.phase, Phase::Cancelled);
+
+        state.progress = Progress {
+            source: Some("/other-card".into()),
+            phase: Phase::Paused,
+            ..Progress::default()
+        };
+        state.update_progress(copying);
+        assert_eq!(state.progress.phase, Phase::Copying);
+    }
 
     fn import_fixture() -> ImportUi {
         let temp = tempfile::tempdir().unwrap();
