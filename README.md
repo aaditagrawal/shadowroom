@@ -8,7 +8,7 @@ your decisions into the next editor.
 
 ![Shadowroom reviewing a lakeside photograph, with histogram, five-star rating, pick flag, and filmstrip](docs/images/review.png)
 
-**Early release · 0.1.7 · Apache-2.0**
+**Early release · 0.2.0 · Apache-2.0**
 
 [Get started](#get-started) · [Performance](#performance) · [Documentation](docs/README.md) · [Contributing](CONTRIBUTING.md)
 
@@ -16,15 +16,19 @@ your decisions into the next editor.
 
 - **Review at your pace.** Grid, loupe, pinned comparison, and Survey views;
   keyboard decisions, optional automatic advance, stars, and color labels.
+  On-device closed-eye detection can flag, and optionally reject, blinks.
 - **Keep a shoot together.** Pair RAW+JPEG/HEIF companions and group nearby frames
   by time or visual similarity. Burst grouping refines as previews arrive.
-- **Import with a plan.** Preview names and folders, copy to a library and backup
-  destinations, verify copies, and resume interrupted work.
+- **Import with a plan.** Browse a card by day and session, show only new photos,
+  preview names and folders, send videos to their own folder, copy to a library
+  and backup destinations, verify copies, and resume interrupted work.
 - **Delete deliberately.** Confirm the photo/file counts and source locations
   before moving files to OS Trash. Optional in-app Trash leaves files in place;
   exact-duplicate scans return matches for review.
-- **Take your decisions onward.** Copy picks with their companions or export XMP
-  sidecars to a separate destination. Existing destination files are preserved.
+- **Take your decisions onward.** Decisions are saved to XMP sidecars beside your
+  photos, and your folders stay the source of truth. Copy picks with their
+  companions or export XMP sidecars to a separate destination. Existing
+  destination files are preserved.
 - **Make it yours.** Resizable sidebars, three bundled fonts, light/dark themes,
   and Zed theme imports. Explore preferences, then Apply or Cancel your changes.
   Control the desktop through MCP or review remote sources with the SSH agent.
@@ -49,7 +53,7 @@ your decisions into the next editor.
 
 ## Get started
 
-[Download v0.1.7](https://github.com/aaditagrawal/shadowroom/releases/tag/v0.1.7)
+[Download v0.2.0](https://github.com/aaditagrawal/shadowroom/releases/tag/v0.2.0)
 for the Linux x86_64 AppImage/archive, macOS arm64 archive, Fedora 44 RPM, and source release.
 The portable Linux AppImage and archive target glibc 2.28 or newer and include
 the documented RAW/HEIF codecs; a desktop session and Vulkan driver remain
