@@ -56,6 +56,9 @@ pub struct RemotePublish<'a> {
     pub staged_rows: Option<usize>,
 }
 
+mod library;
+pub use library::{ScanCleanup, SidecarSync};
+
 /// Minimal read-set for an incremental scan; avoids deserializing every Photo.
 pub(crate) struct IndexedFile {
     pub modified_at: i64,
@@ -77,6 +80,7 @@ pub struct PhotoRevision {
 pub struct Catalog {
     pub(crate) connection: Arc<Mutex<Connection>>,
     pub(crate) ingest_lock: Arc<Mutex<()>>,
+    pub(crate) library: Arc<library::LibraryState>,
     path: PathBuf,
 }
 impl Catalog {
@@ -154,9 +158,14 @@ impl Catalog {
             connection.execute_batch("ALTER TABLE remote_cursors ADD COLUMN history TEXT;")?;
         }
         connection.execute_batch("CREATE TABLE IF NOT EXISTS exact_hashes(path TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,sample TEXT NOT NULL,full_hash TEXT);")?;
+        // Finds the record a photo continues after its folder was renamed
+        // outside Shadowroom (folders::renamed_record).
+        connection.execute_batch("CREATE INDEX IF NOT EXISTS photos_moved ON photos(size_bytes,modified_at) WHERE source_device IS NULL;")?;
         crate::ingest::store::migrate(&connection)?;
+        library::migrate(&connection)?;
         Ok(Self {
             ingest_lock: Arc::new(Mutex::new(())),
+            library: Arc::default(),
             connection: Arc::new(Mutex::new(connection)),
             path: path.to_path_buf(),
         })
@@ -252,6 +261,7 @@ impl Catalog {
         Ok(ExportPlan {
             photos,
             destination: destination.to_path_buf(),
+            video_destination: None,
             picks,
             source_roots,
         })
@@ -308,8 +318,9 @@ impl Catalog {
             .connection
             .lock()
             .map_err(|_| anyhow::anyhow!("Catalog lock poisoned"))?;
-        let mut stmt = conn
-            .prepare_cached("SELECT id,data,rating,flag,label,trashed FROM photos ORDER BY id")?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT id,data,rating,flag,label,trashed FROM photos WHERE offline=0 ORDER BY id",
+        )?;
         let mut rows = stmt.query([])?;
         let mut photos = Vec::new();
         while let Some(row) = rows.next()? {
@@ -329,7 +340,7 @@ impl Catalog {
             .lock()
             .map_err(|_| anyhow::anyhow!("Catalog lock poisoned"))?;
         let mut stmt = conn.prepare_cached(
-            "SELECT id,data,rating,flag,label,trashed,data_rev FROM photos ORDER BY id",
+            "SELECT id,data,rating,flag,label,trashed,data_rev FROM photos WHERE offline=0 ORDER BY id",
         )?;
         let mut rows = stmt.query([])?;
         let mut result = Vec::new();
@@ -456,17 +467,22 @@ impl Catalog {
         self.update(id, "label", label.as_str())
     }
     fn update(&self, id: i64, column: &str, value: &str) -> Result<()> {
-        let conn = self
+        let _sidecars = self.sidecar_guard()?;
+        let mut conn = self
             .connection
             .lock()
             .map_err(|_| anyhow::anyhow!("Catalog lock poisoned"))?;
-        if conn.execute(
+        let tx = conn.transaction()?;
+        if tx.execute(
             &format!("UPDATE photos SET {column}=?1 WHERE id=?2"),
             params![value, id],
         )? == 0
         {
             bail!("Photo {id} does not exist");
         }
+        // Sidecar mirroring is best effort and shares this commit.
+        let _ = self.mirror_decisions(&tx, &[id]);
+        tx.commit()?;
         Ok(())
     }
     /// Metadata batches preserve all user decisions when a source changes.
@@ -491,13 +507,9 @@ impl Catalog {
             ordered.sort_by(|a, b| a.path.cmp(&b.path));
             for photo in ordered {
                 let path = photo.path.to_string_lossy();
-                let source_id: Option<i64> = if photo.companion_path.is_some() {
-                    existing
-                        .query_row([path.as_ref()], |r| r.get(0))
-                        .optional()?
-                } else {
-                    None
-                };
+                let source_id: Option<i64> = existing
+                    .query_row([path.as_ref()], |r| r.get(0))
+                    .optional()?;
                 let mut metadata = std::borrow::Cow::Borrowed(photo);
                 let mut promotion = None;
                 if let Some(companion) = &photo.companion_path {
@@ -523,6 +535,15 @@ impl Catalog {
                     } else if source_id.is_none() {
                         promotion = companion_id;
                     }
+                }
+                // A folder renamed outside Shadowroom: continue the photo's
+                // record (ID and decisions) at its new path.
+                if promotion.is_none()
+                    && source_id.is_none()
+                    && let Some((id, old)) = crate::folders::renamed_record(&tx, photo)?
+                {
+                    crate::folders::follow_path(&tx, &old, &photo.path)?;
+                    promotion = Some(id);
                 }
                 let data = serde_json::to_string(metadata.as_ref())?;
                 if let Some(id) = promotion {
@@ -782,6 +803,9 @@ impl Catalog {
         if decisions.iter().any(|d| d.rating > 5) {
             bail!("Rating must be between 0 and 5");
         }
+        // Held across the commit and the sidecar writes, so a library scan
+        // cannot apply an older sidecar over this decision in between.
+        let _sidecars = self.sidecar_guard()?;
         let mut conn = self
             .connection
             .lock()
@@ -804,6 +828,11 @@ impl Catalog {
                 }
             }
         }
+        // Mirror to XMP sidecars inside the same commit (one fsync per save).
+        // Best effort: read-only media and foreign sidecars keep the decision
+        // in the catalog only.
+        let ids: Vec<_> = decisions.iter().map(|d| d.id).collect();
+        let _ = self.mirror_decisions(&tx, &ids);
         tx.commit()?;
         Ok(())
     }
@@ -882,6 +911,8 @@ fn photo_from_row(row: &rusqlite::Row<'_>) -> Result<Photo> {
 pub struct ExportPlan {
     photos: Vec<Photo>,
     destination: PathBuf,
+    /// Where picked videos go instead of `destination` ("Videos go to").
+    video_destination: Option<PathBuf>,
     picks: bool,
     source_roots: Vec<PathBuf>,
 }
@@ -904,19 +935,40 @@ impl std::fmt::Display for ExportFailure {
 }
 impl std::error::Error for ExportFailure {}
 impl ExportPlan {
+    /// Sends picked videos to `folder` ("Videos go to"): empty keeps them with
+    /// the photos, a relative folder is a subfolder of the export folder, an
+    /// absolute one (`~/Videos/…`) a folder of its own. XMP exports ignore it.
+    pub fn with_video_folder(mut self, folder: &str) -> Result<Self> {
+        let route =
+            crate::videos::resolve(folder, &self.destination, crate::videos::home().as_deref())?;
+        self.video_destination =
+            (route != crate::videos::VideoRoute::WithPhotos).then(|| route.root(&self.destination));
+        Ok(self)
+    }
+    /// The folder picked videos go to, when it is not the export folder.
+    pub fn video_destination(&self) -> Option<&Path> {
+        self.video_destination.as_deref()
+    }
+    /// The picked videos' folder, only when this export copies any.
+    fn videos_to(&self) -> Option<&Path> {
+        self.video_destination
+            .as_deref()
+            .filter(|_| self.picks && self.photos.iter().any(|p| crate::videos::is_video(&p.path)))
+    }
     pub fn execute(self) -> Result<usize> {
         for photo in &self.photos {
             photo.require_local("Export and XMP writing")?;
         }
-        let destination = &self.destination;
-        validate_destination(&self.photos, destination)?;
-        let resolved = resolved_path(destination)?;
-        if self
-            .source_roots
-            .iter()
-            .any(|root| resolved.starts_with(root))
-        {
-            bail!("Export destination must be outside imported source roots");
+        for destination in std::iter::once(self.destination.as_path()).chain(self.videos_to()) {
+            validate_destination(&self.photos, destination)?;
+            let resolved = resolved_path(destination)?;
+            if self
+                .source_roots
+                .iter()
+                .any(|root| resolved.starts_with(root))
+            {
+                bail!("Export destination must be outside imported source roots");
+            }
         }
         if self.picks {
             self.copy_picks()
@@ -1003,8 +1055,17 @@ impl ExportPlan {
             groups: Vec::new(),
         };
         let mut sidecars = SidecarCache::default();
+        let videos = self.videos_to();
+        if let Some(videos) = videos {
+            fs::create_dir_all(videos)?;
+        }
         for p in &self.photos {
-            let group = copy_group(p, destination, &mut sidecars);
+            // The same reservation, verification and no-overwrite rules apply
+            // in the video folder; the one manifest lists every destination.
+            let target = videos
+                .filter(|_| crate::videos::is_video(&p.path))
+                .unwrap_or(destination);
+            let group = copy_group(p, target, &mut sidecars);
             if group.status == GroupStatus::Verified {
                 report.completed_groups += 1;
                 report.completed_files += group.files.len();
@@ -2015,6 +2076,8 @@ mod tests {
         fs::write(source.join("broken.nef"), b"raw").unwrap();
         fs::write(destination.join("untouched.txt"), b"keep").unwrap();
         let catalog = Catalog::open(&dir.path().join("catalog")).unwrap();
+        // Counts below exclude Shadowroom's own decision sidecars.
+        catalog.set_sidecar_read_only(vec![source.clone()]);
         catalog
             .upsert_photos(&[
                 Photo {
@@ -2312,6 +2375,8 @@ mod tests {
     fn export_snapshot_and_duplicate_sidecar_mapping() {
         let dir = tempfile::tempdir().unwrap();
         let c = Catalog::open(&dir.path().join("db")).unwrap();
+        // Counts below exclude Shadowroom's own decision sidecars.
+        c.set_sidecar_read_only(vec![dir.path().to_path_buf()]);
         for folder in ["first", "second"] {
             fs::create_dir(dir.path().join(folder)).unwrap();
             let path = dir.path().join(folder).join("same.jpg");

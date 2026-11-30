@@ -53,9 +53,21 @@ pub struct Settings {
     /// the window is in the background.
     pub ingest_notify: bool,
     pub ingest_include_videos: bool,
+    /// "Videos go to" on import: empty keeps videos with the photos; a
+    /// relative folder (`Videos/`) is a subfolder of the library and each
+    /// backup; an absolute one (`~/Videos/Shadowroom`) is a folder of its own.
+    pub ingest_video_folder: String,
+    /// The same choice for "Export N picks…", relative to the export folder.
+    pub export_video_folder: String,
     /// Volume identity → allow / deny. No mount paths are used as identity.
     pub ingest_volumes: BTreeMap<String, String>,
     pub ingest_presets: BTreeMap<String, (String, String)>,
+    /// Closed-eye detection sensitivity: `low`, `medium` or `high`.
+    pub eyes_sensitivity: String,
+    /// Auto-reject closed eyes only when the burst holds a better frame.
+    pub eyes_require_better_frame: bool,
+    /// Analyze new photos for closed eyes in the background without asking.
+    pub eyes_auto_detect: bool,
     /// Preserve settings from newer versions when writing known preferences.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -106,8 +118,13 @@ impl Default for Settings {
             eject_after_ingest: false,
             ingest_notify: true,
             ingest_include_videos: true,
+            ingest_video_folder: String::new(),
+            export_video_folder: String::new(),
             ingest_volumes: BTreeMap::new(),
             ingest_presets: BTreeMap::new(),
+            eyes_sensitivity: "medium".into(),
+            eyes_require_better_frame: true,
+            eyes_auto_detect: false,
             extra: BTreeMap::new(),
         }
     }
@@ -181,6 +198,9 @@ impl Settings {
             self.ingest_collision = "suffix".into();
         }
         self.ingest_job_codes.truncate(20);
+        self.eyes_sensitivity = crate::eyes::Sensitivity::parse(&self.eyes_sensitivity)
+            .as_str()
+            .into();
     }
 
     pub fn remote_cache_bytes(&self) -> u64 {

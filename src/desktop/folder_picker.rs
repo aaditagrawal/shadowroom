@@ -22,6 +22,10 @@ impl Purpose {
             } => "Export picks",
             Self::Workspace { .. } => "Export XMP sidecars",
             Self::Ingest(0) => "Choose photo library",
+            Self::Ingest(super::ingest_ui::VIDEO_FIELD) => "Choose folder for imported videos",
+            Self::Ingest(super::ingest_ui::EXPORT_VIDEO_FIELD) => {
+                "Choose folder for exported videos"
+            }
             Self::Ingest(_) => "Choose backup destination",
             Self::Theme(_) => "Import Zed Theme",
         }

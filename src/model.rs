@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Flag {
@@ -111,6 +111,8 @@ pub fn remote_root_scope(device: &str, root: &str) -> String {
     )
 }
 
+pub const FOLDER_TREE_SCOPE: &str = "folder-tree:";
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Photo {
@@ -184,6 +186,16 @@ impl Photo {
         }
     }
     pub fn matches_scope(&self, scope: &str) -> bool {
+        if let Some(folder) = scope.strip_prefix(FOLDER_TREE_SCOPE) {
+            return match self.remote_source() {
+                Some(source) => folder.split_once('/').is_some_and(|(root, parent)| {
+                    source.root_scope() == root && Path::new(&self.folder).starts_with(parent)
+                }),
+                None => {
+                    Path::new(folder).is_absolute() && Path::new(&self.folder).starts_with(folder)
+                }
+            };
+        }
         self.remote_source()
             .is_some_and(|s| s.root_scope() == scope)
             || self.folder_key() == scope

@@ -275,6 +275,29 @@ fn grouping_and_folder_scopes_separate_hosts_and_roots() {
     assert!(photos[0].matches_scope(&photos[0].remote_source().unwrap().root_scope()));
     assert!(!photos[2].matches_scope(&photos[0].remote_source().unwrap().root_scope()));
 }
+
+#[test]
+fn recursive_folder_scopes_respect_components_and_remote_identity() {
+    let mut photo = remote_photo("A", "root", 1);
+    photo.folder = "Trips/2026/June".into();
+    let root = photo.remote_source().unwrap().root_scope();
+    assert!(photo.matches_scope(&format!("folder-tree:{root}/Trips/2026")));
+    assert!(!photo.matches_scope(&format!("{root}/Trips/2026")));
+    assert!(!photo.matches_scope(&format!("folder-tree:{root}/Trip")));
+
+    let mut other_drive = remote_photo("A", "other", 2);
+    other_drive.folder = photo.folder.clone();
+    assert!(!other_drive.matches_scope(&format!("folder-tree:{root}/Trips")));
+
+    let local = Photo {
+        folder: "/Photos/Trips/June".into(),
+        ..Photo::default()
+    };
+    assert!(local.matches_scope("folder-tree:/Photos/Trips"));
+    assert!(!local.matches_scope("folder-tree:/Photos/Trip"));
+    assert!(!local.matches_scope("/Photos/Trips"));
+}
+
 fn wait_preview(
     pipeline: &MediaPipeline,
     photo: &Photo,
@@ -627,6 +650,18 @@ fn catalog_actor_local_child_host_lifecycle_sync_tombstones_and_offline_decision
         .unwrap();
     let connected = wait_host(&events, |h| h.state() == HostState::Connected);
     let root_id = connected.roots[0].id.clone();
+    let unavailable = dir.path().join("unavailable");
+    fs::rename(&root, &unavailable).unwrap();
+    commands
+        .send(IoCommand::Remote(RemoteCommand::Index {
+            host: "test-host".into(),
+            root: root_id.clone(),
+        }))
+        .unwrap();
+    let failed = wait_host(&events, |h| h.root_errors.contains_key(&root_id));
+    assert_eq!(failed.state(), HostState::Connected);
+    assert!(!failed.revisions.contains_key(&root_id));
+    fs::rename(&unavailable, &root).unwrap();
     commands
         .send(IoCommand::Remote(RemoteCommand::Index {
             host: "test-host".into(),
@@ -637,6 +672,28 @@ fn catalog_actor_local_child_host_lifecycle_sync_tombstones_and_offline_decision
         h.state() == HostState::Connected && h.revisions.contains_key(&root_id)
     });
     assert!(indexed.revisions[&root_id] > 0);
+    assert!(!indexed.root_errors.contains_key(&root_id));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let permissions = fs::metadata(&root).unwrap().permissions();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(&root).is_err() {
+            commands
+                .send(IoCommand::Remote(RemoteCommand::Index {
+                    host: "test-host".into(),
+                    root: root_id.clone(),
+                }))
+                .unwrap();
+            let blocked = wait_host(&events, |h| h.root_errors.contains_key(&root_id));
+            fs::set_permissions(&root, permissions).unwrap();
+            assert_eq!(blocked.state(), HostState::Connected);
+            assert_eq!(blocked.revisions[&root_id], indexed.revisions[&root_id]);
+            assert!(blocked.root_errors[&root_id].contains("index_permission_denied"));
+        } else {
+            fs::set_permissions(&root, permissions).unwrap();
+        }
+    }
     let mut view = Vec::new();
     let photo = wait_photos(&photos, &mut view, |p| p.len() == 1).remove(0);
     assert!(photo.is_remote());

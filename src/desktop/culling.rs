@@ -612,6 +612,7 @@ impl Workspace {
                 clear: Cmd::BurstsOnly,
             });
         }
+        out.extend(self.eyes_constraint());
         out
     }
 
@@ -664,6 +665,14 @@ impl Workspace {
                         this.execute(clear.clone(), window, cx)
                     })),
             )
+            // The folder chip renames and opens the folder menu (`folder_actions.rs`).
+            .map(|chip| {
+                if constraint.id == "chip-scope" {
+                    self.scope_chip_actions(chip, cx)
+                } else {
+                    chip
+                }
+            })
             .into_any_element()
     }
 
@@ -674,6 +683,7 @@ impl Workspace {
         self.duplicates_only = false;
         self.label_filter = None;
         self.bursts_only = false;
+        self.eyes.only = false;
         self.reference_focus = false;
         self.filter = Filter::All;
         self.min_rating = 0;
@@ -754,7 +764,77 @@ impl Workspace {
                 f => collection_label(f).to_lowercase(),
             }
         };
-        let (title, body): (String, String) = if library_empty {
+        let remote_drive = self
+            .scope
+            .as_deref()
+            .and_then(|scope| {
+                self.remote_hosts.iter().find_map(|(id, host)| {
+                    let hello = host.hello.as_ref()?;
+                    let root = host.roots.iter().find(|root| {
+                        shadowroom::model::remote_root_scope(&hello.device_id, &root.id) == scope
+                    })?;
+                    Some((id, host, root))
+                })
+            })
+            .filter(|_| {
+                self.filter == Filter::All
+                    && counts.all == 0
+                    && self.min_rating == 0
+                    && !self.duplicates_only
+                    && self.label_filter.is_none()
+                    && !self.bursts_only
+            });
+        let mut remote_action = None;
+        let mut trash_link = false;
+        let (title, body): (String, String) = if let Some((id, host, root)) = remote_drive {
+            let label = format!("{} / {}", host.config.display_name, root.label);
+            match host.state() {
+                HostState::Connected => {
+                    let error = host.root_errors.get(&root.id);
+                    remote_action = Some((
+                        if error.is_some() {
+                            "Retry index"
+                        } else {
+                            "Index drive"
+                        },
+                        Cmd::RemoteAction(id.clone(), "index".into(), Some(root.id.clone())),
+                    ));
+                    match error {
+                        Some(error) => (format!("Couldn’t index {label}"), error.clone()),
+                        None => (
+                            format!("No indexed photos in {label}"),
+                            "Index this drive to browse its folders and photos.".into(),
+                        ),
+                    }
+                }
+                HostState::Indexing => (
+                    format!("{} is indexing", host.config.display_name),
+                    "Photos appear after this drive’s catalog syncs.".into(),
+                ),
+                HostState::Connecting => (
+                    format!("Connecting to {}", host.config.display_name),
+                    "Drive access is being checked.".into(),
+                ),
+                HostState::Offline | HostState::Error => {
+                    remote_action = Some((
+                        "Connect",
+                        Cmd::RemoteAction(id.clone(), "connect".into(), None),
+                    ));
+                    (
+                        format!("{} is unavailable", host.config.display_name),
+                        host.error()
+                            .unwrap_or("Connect to the host to access this drive.")
+                            .into(),
+                    )
+                }
+            }
+        } else if library_empty && !self.remote_hosts.is_empty() {
+            (
+                "Open a folder or choose a network drive".into(),
+                "Choose a drive under Network in the sidebar, then index it to browse its photos."
+                    .into(),
+            )
+        } else if library_empty {
             (
                 "Insert a card or open a folder".into(),
                 // One line per verb, at a readable measure (R4-catalog-03).
@@ -763,9 +843,13 @@ impl Workspace {
         } else if self.duplicates_only {
             let (title, body, _) = copy::duplicates_empty(self.duplicate_scan.as_ref(), &scope);
             (title, body)
+        } else if self.eyes.only {
+            self.eyes_empty(&scope)
         } else if self.filter == Filter::Trash && self.settings.trash_mode == "system" {
             // Deleting goes to the system Trash in this mode: this view only
             // holds photos trashed in-app earlier, so say where the rest went.
+            // The setting it names is one click away.
+            trash_link = true;
             (
                 "Nothing in Shadowroom's Trash".into(),
                 format!(
@@ -820,7 +904,26 @@ impl Workspace {
             .flex_wrap()
             .justify_center()
             .gap(px(space::SM));
-        if library_empty {
+        if trash_link {
+            actions = actions.child(self.action_button(
+                "empty-trash-setting",
+                "Trash Destination…",
+                Cmd::RevealPreference("trash_mode"),
+                ButtonKind::Secondary,
+                false,
+                cx,
+            ));
+        }
+        if let Some((label, command)) = remote_action {
+            actions = actions.child(self.action_button(
+                "empty-network-action",
+                label,
+                command,
+                ButtonKind::Primary,
+                false,
+                cx,
+            ));
+        } else if library_empty && remote_drive.is_none() {
             actions = actions
                 .child(
                     self.action_button(

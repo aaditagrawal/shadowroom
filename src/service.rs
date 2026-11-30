@@ -61,6 +61,22 @@ pub enum IoCommand {
     Decisions(Vec<PhotoDecision>),
     /// A frozen, explicitly confirmed local filesystem deletion plan.
     DeleteFiles(crate::deletion::DeletionPlan),
+    /// Freeze these photos' files for the Rename dialog, off the actor
+    /// thread; answered by [`IoEvent::RenamePrepared`] with `token`.
+    PrepareRename {
+        token: u64,
+        ids: Vec<i64>,
+        library_root: PathBuf,
+    },
+    /// A confirmed batch rename (or its Undo); answered by [`IoEvent::FilesRenamed`].
+    RenameFiles(crate::rename::RenamePlan),
+    /// Rename a local folder on disk; the catalog follows (`folders.rs`).
+    /// `request` is echoed in [`IoEvent::FolderRenamed`].
+    RenameFolder {
+        request: u64,
+        from: PathBuf,
+        name: String,
+    },
     Hash(i64, u64),
     Settings(Settings),
     Export(PathBuf, bool, Vec<i64>),
@@ -71,6 +87,9 @@ pub enum IoCommand {
         ids: Vec<i64>,
     },
     Refresh,
+    /// Rescan the library folder and folders opened in place against disk
+    /// (sent when the window regains focus; throttled by the actor).
+    Reconcile,
     Regroup,
     /// FIFO durability barrier without stopping indexing, exports or the actor.
     Flush(Sender<()>),
@@ -98,6 +117,17 @@ pub enum IoEvent {
     SaveFailed(String),
     /// Terminal filesystem result, including partial failures and reconciliation.
     FilesDeleted(crate::deletion::DeletionReport),
+    RenamePrepared {
+        token: u64,
+        result: std::result::Result<Arc<crate::rename::RenameSources>, String>,
+    },
+    /// Terminal rename result: moves in effect and catalog reconciliation.
+    FilesRenamed(crate::rename::RenameReport),
+    /// Terminal result of one [`IoCommand::RenameFolder`].
+    FolderRenamed {
+        request: u64,
+        result: std::result::Result<crate::folders::FolderRename, String>,
+    },
     /// Exact normalized snapshot successfully persisted by the preferences writer.
     PreferencesSaved(Settings),
     /// Pending preferences remain queued for retry; this never acknowledges durability.
@@ -130,6 +160,8 @@ impl JobState {
 }
 
 const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(1);
+/// Minimum spacing of full library reconciliations (launch, focus, drives).
+const RECONCILE_INTERVAL: Duration = Duration::from_secs(3);
 const SETTINGS_DEBOUNCE: Duration = Duration::from_millis(750);
 const HASH_DEBOUNCE: Duration = Duration::from_millis(300);
 const HASH_BATCH: usize = 32;
@@ -144,6 +176,9 @@ type PreferenceWriter = Arc<dyn Fn(&Settings) -> Result<()> + Send + Sync>;
 /// UI. Consume each with `try_lock().ok().and_then(|mut slot| slot.take())` once
 /// per poll. Drain save acknowledgements first; defer photos while UI decisions
 /// remain pending so an older snapshot cannot undo an optimistic local decision.
+///
+/// Folders indexed in place are reconciled with disk; the configured library
+/// folder is reconciled too only by [`start_desktop_io`].
 pub fn start_io(
     data: PathBuf,
     initial: Settings,
@@ -158,12 +193,41 @@ pub fn start_io(
     )
 }
 
+/// [`start_io`] for the desktop app: the library folder
+/// (`Settings::ingest_library_root`) is also scanned on launch, on focus and
+/// when it changes, so whatever it holds on disk is the library.
+pub fn start_desktop_io(
+    data: PathBuf,
+    initial: Settings,
+    import: Option<PathBuf>,
+) -> (Sender<IoCommand>, Receiver<IoEvent>, PhotoSlot, GroupSlot) {
+    spawn_catalog(
+        data,
+        initial,
+        import,
+        Arc::new(ExportPlan::execute),
+        Arc::new(Settings::save_default),
+        true,
+    )
+}
+
 fn start_io_with_exporter(
     data: PathBuf,
     initial: Settings,
     import: Option<PathBuf>,
     exporter: Exporter,
     preferences: PreferenceWriter,
+) -> (Sender<IoCommand>, Receiver<IoEvent>, PhotoSlot, GroupSlot) {
+    spawn_catalog(data, initial, import, exporter, preferences, false)
+}
+
+fn spawn_catalog(
+    data: PathBuf,
+    initial: Settings,
+    import: Option<PathBuf>,
+    exporter: Exporter,
+    preferences: PreferenceWriter,
+    library: bool,
 ) -> (Sender<IoCommand>, Receiver<IoEvent>, PhotoSlot, GroupSlot) {
     let (commands, incoming) = bounded(COMMAND_CAPACITY);
     // Only reliable lightweight acknowledgements/errors can exceed the telemetry
@@ -186,6 +250,7 @@ fn start_io_with_exporter(
                 group_output,
                 exporter,
                 preferences,
+                library,
             )
         })
         .expect("Start catalog worker");
@@ -209,6 +274,7 @@ fn run_catalog(
     groups: GroupSlot,
     exporter: Exporter,
     preferences_writer: PreferenceWriter,
+    reconcile_library: bool,
 ) {
     let catalog = match Catalog::open(&data.join("catalog.sqlite3")) {
         Ok(catalog) => catalog,
@@ -341,6 +407,15 @@ fn run_catalog(
     let mut shutdown = Vec::<Sender<()>>::new();
     let mut active_exports = 0usize;
     let mut duplicate_job: Option<DuplicateJob> = None;
+    // Disk is the source of truth: reconcile the library on launch, on focus
+    // and when the watcher reports changes. These background scans are quiet
+    // (no status or busy indication) and give way to user-requested work.
+    let mut watcher = crate::library::Watcher::new();
+    let mut library_roots: Vec<PathBuf> = Vec::new();
+    let mut reconcile_requested = true;
+    let mut reconcile_at: Option<Instant> = None;
+    let mut reconcile_queue = VecDeque::<PathBuf>::new();
+    let mut job_quiet = false;
 
     'actor: loop {
         if remote_changes.try_recv().is_ok() {
@@ -392,6 +467,25 @@ fn run_catalog(
                 command => command,
             };
             let card_scan = matches!(&command, IoCommand::IngestScanCard(_));
+            if job_quiet
+                && matches!(
+                    &command,
+                    IoCommand::DeleteFiles(_)
+                        | IoCommand::RenameFolder { .. }
+                        | IoCommand::RenameFiles(_)
+                )
+            {
+                // A background reconcile never blocks a file operation: stop
+                // it now and rescan once the operation has finished.
+                if let Some(index) = job.take() {
+                    index.cancel();
+                    let _ = index.join();
+                }
+                job_quiet = false;
+                refresh_needed = true;
+                reconcile_requested = true;
+                reconcile_at = None;
+            }
             match command {
                 IoCommand::ConnectRemote(_)
                 | IoCommand::DisconnectRemote(_)
@@ -607,6 +701,135 @@ fn run_catalog(
                     }
                     reliable(&events, IoEvent::FilesDeleted(report));
                 }
+                IoCommand::PrepareRename {
+                    token,
+                    ids,
+                    library_root,
+                } => {
+                    // EXIF and folder reads stay off the actor; the plan is
+                    // revalidated against disk when it executes.
+                    let (catalog, sender) = (catalog.clone(), events.clone());
+                    let spawned = thread::Builder::new()
+                        .name("shadowroom-rename-prepare".into())
+                        .spawn(move || {
+                            let result = (|| -> Result<crate::rename::RenameSources> {
+                                let photos = catalog.rename_candidates(&ids)?;
+                                anyhow::ensure!(
+                                    photos.len() == ids.len(),
+                                    "Some selected photos are no longer in the catalog"
+                                );
+                                let mut roots = catalog.source_roots()?;
+                                roots.push(library_root);
+                                crate::rename::prepare(&photos, &roots)
+                            })();
+                            reliable(
+                                &sender,
+                                IoEvent::RenamePrepared {
+                                    token,
+                                    result: result.map(Arc::new).map_err(|e| format!("{e:#}")),
+                                },
+                            );
+                        });
+                    if let Err(error) = spawned {
+                        reliable(
+                            &events,
+                            IoEvent::RenamePrepared {
+                                token,
+                                result: Err(format!("Start rename preparation: {error}")),
+                            },
+                        );
+                    }
+                }
+                IoCommand::RenameFiles(plan) => {
+                    let ready = (|| -> Result<()> {
+                        anyhow::ensure!(shutdown.is_empty(), "The app is closing");
+                        anyhow::ensure!(
+                            job.is_none() && roots.is_empty(),
+                            "Wait for folder indexing before renaming files"
+                        );
+                        anyhow::ensure!(
+                            !ingest.is_busy(),
+                            "Wait for import work (including paused imports) before renaming files"
+                        );
+                        anyhow::ensure!(
+                            active_exports == 0,
+                            "Wait for exports before renaming files"
+                        );
+                        anyhow::ensure!(
+                            duplicate_job.is_none(),
+                            "Wait for duplicate scanning before renaming files"
+                        );
+                        flush_hashes(&catalog, &mut pending_hashes)?;
+                        catalog
+                            .flush()
+                            .context("Save catalog before renaming files")?;
+                        Ok(())
+                    })();
+                    let mut report = match ready {
+                        Ok(()) => plan.execute(),
+                        Err(error) => crate::rename::RenameReport {
+                            undo: plan.undo,
+                            error: Some(format!("No files were renamed: {error:#}")),
+                            ..Default::default()
+                        },
+                    };
+                    if !report.completed.is_empty() {
+                        if let Err(error) = catalog.relocate_files(&report.catalog_moves()) {
+                            report.catalog_error = Some(format!(
+                                "Files were renamed, but the catalog could not follow: {error:#}. Refresh the folder before continuing."
+                            ));
+                        }
+                        // A pre-rename snapshot must not bring back old names.
+                        if let Some(delta) = take(&photos) {
+                            snapshots.withdraw(&delta);
+                        }
+                        refresh_needed = true;
+                        last_snapshot = Instant::now() - SNAPSHOT_INTERVAL;
+                    }
+                    reliable(&events, IoEvent::FilesRenamed(report));
+                }
+                IoCommand::RenameFolder {
+                    request,
+                    from,
+                    name,
+                } => {
+                    let result = (|| -> Result<crate::folders::FolderRename> {
+                        anyhow::ensure!(shutdown.is_empty(), "The app is closing");
+                        anyhow::ensure!(
+                            job.is_none() && roots.is_empty(),
+                            "Wait for folder indexing before renaming folders"
+                        );
+                        anyhow::ensure!(
+                            !ingest.is_busy(),
+                            "Wait for import work (including paused imports) before renaming folders"
+                        );
+                        anyhow::ensure!(
+                            active_exports == 0,
+                            "Wait for exports before renaming folders"
+                        );
+                        anyhow::ensure!(
+                            duplicate_job.is_none(),
+                            "Wait for duplicate scanning before renaming folders"
+                        );
+                        flush_hashes(&catalog, &mut pending_hashes)?;
+                        catalog.rename_folder(&from, &name)
+                    })();
+                    if result.as_ref().is_ok_and(|renamed| renamed.photos > 0) {
+                        // A queued pre-rename snapshot must not move photos back.
+                        if let Some(delta) = take(&photos) {
+                            snapshots.withdraw(&delta);
+                        }
+                        refresh_needed = true;
+                        last_snapshot = Instant::now() - SNAPSHOT_INTERVAL;
+                    }
+                    reliable(
+                        &events,
+                        IoEvent::FolderRenamed {
+                            request,
+                            result: result.map_err(|error| format!("{error:#}")),
+                        },
+                    );
+                }
                 IoCommand::Hash(id, hash) => {
                     if pending_hashes.is_empty() {
                         hashes_at = Instant::now();
@@ -618,6 +841,9 @@ fn run_catalog(
                     next.normalize();
                     if next.auto_discover_drives && !settings.auto_discover_drives {
                         seen_drives.clear();
+                    }
+                    if next.ingest_library_root != settings.ingest_library_root {
+                        reconcile_requested = true;
                     }
                     if grouping_key(&next) != grouping_key(&settings) {
                         grouping.configure(options(&next));
@@ -643,6 +869,7 @@ fn run_catalog(
                         destination,
                         picks,
                         ids,
+                        &settings.export_video_folder,
                         shutdown.is_empty(),
                     ) {
                         active_exports += 1;
@@ -662,6 +889,7 @@ fn run_catalog(
                         destination,
                         picks,
                         ids,
+                        &settings.export_video_folder,
                         shutdown.is_empty(),
                     ) {
                         active_exports += 1;
@@ -671,6 +899,7 @@ fn run_catalog(
                     refresh_needed = true;
                     last_snapshot = Instant::now() - SNAPSHOT_INTERVAL;
                 }
+                IoCommand::Reconcile => reconcile_requested = true,
                 IoCommand::Regroup => grouping.configure(options(&settings)),
                 IoCommand::Flush(ack) => {
                     let hash_result = flush_hashes(&catalog, &mut pending_hashes);
@@ -697,6 +926,7 @@ fn run_catalog(
                         Ok(()) => {
                             shutdown.push(ack);
                             roots.clear();
+                            reconcile_queue.clear();
                             if let Some(job) = &duplicate_job {
                                 job.cancel();
                             }
@@ -771,6 +1001,18 @@ fn run_catalog(
         }
 
         if let Some(drives) = take(&drive_slot) {
+            // Camera cards and other removable media get no sidecar writes.
+            catalog.set_sidecar_read_only(
+                drives
+                    .iter()
+                    .filter(|drive| drive.removable)
+                    .map(|drive| drive.path.clone())
+                    .collect(),
+            );
+            if published_drives.as_ref() != Some(&drives) {
+                // A drive came or went: its folders appear or hide.
+                reconcile_requested = true;
+            }
             let mounted: HashSet<_> = drives.iter().map(|drive| &drive.path).collect();
             seen_drives.retain(|path| mounted.contains(path));
             for drive in &drives {
@@ -839,6 +1081,28 @@ fn run_catalog(
                 let Ok(event) = index.try_recv() else {
                     break;
                 };
+                if job_quiet {
+                    // Background reconciliation reports only through the
+                    // published library; per-file warnings would repeat on
+                    // every focus change.
+                    match event {
+                        IndexEvent::Progress(progress) => {
+                            index_dirty |= progress.indexed > indexed_seen;
+                            indexed_seen = progress.indexed;
+                        }
+                        IndexEvent::Finished(progress) | IndexEvent::Cancelled(progress) => {
+                            index_dirty |= progress.indexed > indexed_seen
+                                || progress.removed > 0
+                                || progress.synced > 0;
+                            indexed_seen = progress.indexed;
+                            terminal_progress = true;
+                            finished = true;
+                        }
+                        IndexEvent::Failed { .. } => finished = true,
+                        IndexEvent::Started(_) | IndexEvent::Error { .. } => {}
+                    }
+                    continue;
+                }
                 match event {
                     IndexEvent::Started(path) => {
                         status = Some(format!("Indexing {}", path.display()));
@@ -857,7 +1121,9 @@ fn run_catalog(
                         indexed_seen = progress.indexed;
                     }
                     IndexEvent::Finished(progress) | IndexEvent::Cancelled(progress) => {
-                        index_dirty |= progress.indexed > indexed_seen;
+                        index_dirty |= progress.indexed > indexed_seen
+                            || progress.removed > 0
+                            || progress.synced > 0;
                         indexed_seen = progress.indexed;
                         terminal_progress = true;
                         status = Some(index_summary(&progress));
@@ -868,6 +1134,11 @@ fn run_catalog(
                             &events,
                             IoEvent::Error(format!("{}: {message}", path.display())),
                         );
+                    }
+                    IndexEvent::Failed { message, .. } => {
+                        status = Some("Indexing failed".into());
+                        reliable(&events, IoEvent::Error(message));
+                        finished = true;
                     }
                 }
             }
@@ -897,7 +1168,9 @@ fn run_catalog(
             last_snapshot = Instant::now();
             index_dirty = false;
             refresh_needed = false;
-            busy = Some(false);
+            if !std::mem::take(&mut job_quiet) {
+                busy = Some(false);
+            }
         } else if (index_dirty || refresh_needed) && last_snapshot.elapsed() >= SNAPSHOT_INTERVAL {
             publish_with_hashes(
                 &mut snapshots,
@@ -921,6 +1194,74 @@ fn run_catalog(
                     IndexOptions::default(),
                 ));
                 busy = Some(true);
+            }
+        }
+        // Import jobs index their own output, so reconciliation waits for them.
+        if job.is_none() && roots.is_empty() && shutdown.is_empty() && !ingest.is_busy() {
+            if reconcile_requested
+                && reconcile_at.is_none_or(|at| at.elapsed() >= RECONCILE_INTERVAL)
+            {
+                reconcile_requested = false;
+                reconcile_at = Some(Instant::now());
+                let library = if reconcile_library {
+                    settings.ingest_library_root.clone()
+                } else {
+                    PathBuf::new()
+                };
+                match crate::library::roots(&catalog, &library) {
+                    Ok(found) => {
+                        let mut present = Vec::new();
+                        for root in found {
+                            let changed = match crate::library::presence(&root) {
+                                crate::library::Presence::Present => {
+                                    if !reconcile_queue.contains(&root) {
+                                        reconcile_queue.push_back(root.clone());
+                                    }
+                                    present.push(root.clone());
+                                    Ok(0)
+                                }
+                                crate::library::Presence::Gone => {
+                                    catalog.forget_deleted_folder(&root)
+                                }
+                                crate::library::Presence::Unavailable => {
+                                    catalog.set_offline(&root, true)
+                                }
+                            };
+                            match changed {
+                                Ok(0) => {}
+                                Ok(_) => refresh_needed = true,
+                                Err(error) => telemetry(
+                                    &events,
+                                    IoEvent::Error(format!(
+                                        "Reconcile {}: {error:#}",
+                                        root.display()
+                                    )),
+                                ),
+                            }
+                        }
+                        watcher.watch(&present);
+                        library_roots = present;
+                    }
+                    Err(error) => telemetry(
+                        &events,
+                        IoEvent::Error(format!("Library folders: {error:#}")),
+                    ),
+                }
+            }
+            for root in watcher.take_settled(&library_roots) {
+                if !reconcile_queue.contains(&root) {
+                    reconcile_queue.push_back(root);
+                }
+            }
+            if let Some(root) = reconcile_queue.pop_front() {
+                indexed_seen = 0;
+                terminal_progress = false;
+                job_quiet = true;
+                job = Some(Indexer::start(
+                    catalog.clone(),
+                    root,
+                    IndexOptions::default(),
+                ));
             }
         }
         // Replace pending telemetry rather than accumulating progress messages.
@@ -1067,6 +1408,7 @@ fn queue_export(
     destination: PathBuf,
     picks: bool,
     ids: Vec<i64>,
+    video_folder: &str,
     accepting: bool,
 ) -> bool {
     let failure = if !accepting {
@@ -1074,7 +1416,10 @@ fn queue_export(
     } else if exports.is_full() {
         Some("Export queue is full; wait for the running export before starting another.".into())
     } else {
-        match catalog.prepare_export(&destination, picks, &ids) {
+        match catalog
+            .prepare_export(&destination, picks, &ids)
+            .and_then(|plan| plan.with_video_folder(video_folder))
+        {
             Ok(plan) => {
                 // Emit queued before dispatch so a fast worker cannot report
                 // running/completed ahead of its queued transition.
@@ -1382,6 +1727,68 @@ mod tests {
         assert_eq!(report.completed_file_count(), 1);
         assert!(!path.exists());
         assert!(catalog.photos().unwrap().is_empty());
+        shutdown(&commands);
+    }
+    #[test]
+    fn folder_rename_keeps_decisions_and_publishes_the_new_paths() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let folder = root.join("2026-11-27");
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("fixture.jpg");
+        std::fs::write(&path, b"disposable fixture").unwrap();
+        let catalog = Catalog::open(&root.join("catalog.sqlite3")).unwrap();
+        catalog
+            .upsert_photos(&[Photo {
+                path: path.clone(),
+                folder: folder.to_string_lossy().into(),
+                ..Default::default()
+            }])
+            .unwrap();
+        let id = catalog.photos().unwrap()[0].id;
+        let (commands, events, photo_slot, _) = start_io(root.clone(), Settings::default(), None);
+        commands
+            .send(IoCommand::Decisions(vec![decision(id, 4)]))
+            .unwrap();
+        commands
+            .send(IoCommand::RenameFolder {
+                request: 7,
+                from: folder.clone(),
+                name: "2026-11-27_Thanksgiving".into(),
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let renamed = loop {
+            let event = events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            if let IoEvent::FolderRenamed { request, result } = event {
+                assert_eq!(request, 7);
+                break result.unwrap();
+            }
+        };
+        let new = root.join("2026-11-27_Thanksgiving");
+        assert_eq!((renamed.to.as_path(), renamed.photos), (new.as_path(), 1));
+        assert!(new.join("fixture.jpg").is_file() && !folder.exists());
+        let photo = &catalog.photos().unwrap()[0];
+        assert_eq!((photo.id, photo.rating), (id, 4));
+        assert_eq!(photo.path, new.join("fixture.jpg"));
+        // The UI receives the moved row under the same ID.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let published = photo_slot.lock().unwrap().as_ref().and_then(|delta| {
+                delta
+                    .upserts
+                    .iter()
+                    .find(|p| p.id == id && p.path == new.join("fixture.jpg"))
+                    .cloned()
+            });
+            if published.is_some() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "renamed row was never published");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         shutdown(&commands);
     }
     #[test]
@@ -2197,6 +2604,8 @@ mod tests {
         std::fs::write(source.join("good.jpg"), b"good").unwrap();
         std::fs::write(source.join("missing.nef"), b"raw").unwrap();
         let catalog = Catalog::open(&dir.path().join("catalog.sqlite3")).unwrap();
+        // File counts below exclude Shadowroom's own decision sidecars.
+        catalog.set_sidecar_read_only(vec![source.clone()]);
         catalog
             .upsert_photos(&[
                 Photo {

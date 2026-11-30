@@ -32,6 +32,9 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 kamadak-exif = "0.6"
 directories = "6"
 walkdir = "2"
+# Library-folder watcher (inotify / FSEvents) so edits made outside the app
+# reconcile without a manual refresh.
+notify = "8"
 blake3 = "1"
 crossbeam-channel = "0.5"
 chrono = { version = "0.4", features = ["serde"] }

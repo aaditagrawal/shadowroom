@@ -314,6 +314,9 @@ pub(super) const FILM_HEIGHT: f32 = 64.;
 // ring is drawn inside the image, so every cell has the same outer box.
 pub(super) const FILM_GAP: f32 = space::SM;
 pub(super) const FILM_CELL_BUDGET: f32 = FILM_WIDTH + FILM_GAP;
+/// The neutral selection plate's reach past a filmstrip frame: half the gap,
+/// so neighbouring selected frames join into one band.
+pub(super) const FILM_PLATE: f32 = FILM_GAP / 2.;
 
 pub(super) const GRID_GAP: f32 = space::MD;
 /// Catalog thumbnail sizes S / M / L: (minimum cell width, image height).

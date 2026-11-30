@@ -89,6 +89,11 @@ pub struct IngestOptions {
     pub day_start_hour: u8,
     pub collision: String,
     pub include_videos: bool,
+    /// "Videos go to": empty keeps videos with the photos; a relative folder
+    /// (`Videos/`) is a subfolder of the library and of each backup; an
+    /// absolute one (`~/Videos/Shadowroom`) is a folder of its own. The
+    /// subfolder and filename templates apply beneath it either way.
+    pub video_folder: String,
     /// all | picks | except_rejects | rated. Catalog decisions are snapshotted by the worker.
     pub selection: String,
     pub min_rating: u8,
@@ -112,6 +117,7 @@ impl IngestOptions {
             day_start_hour: settings.ingest_day_start_hour,
             collision: settings.ingest_collision.clone(),
             include_videos: settings.ingest_include_videos,
+            video_folder: settings.ingest_video_folder.clone(),
             selection: "all".into(),
             min_rating: 1,
             selected_ids: None,
@@ -140,7 +146,16 @@ impl IngestOptions {
             "At most 16 backup destinations"
         );
         ensure!(self.job_code.len() <= 256, "Job code is too long");
+        self.video_route()?;
         Ok(())
+    }
+    /// Where this import's videos go, resolved against the library folder.
+    pub fn video_route(&self) -> Result<crate::videos::VideoRoute> {
+        crate::videos::resolve(
+            &self.video_folder,
+            &self.library_root,
+            crate::videos::home().as_deref(),
+        )
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -167,6 +182,9 @@ pub struct IngestPlan {
     pub bytes: u64,
     pub files: usize,
     pub example: Option<PathBuf>,
+    /// Where the first video goes, when videos go to a folder of their own.
+    #[serde(default)]
+    pub video_example: Option<PathBuf>,
     pub timeline: Vec<TimeGroup>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -199,6 +217,90 @@ pub fn timeline(scan: &Scan, gap_minutes: u32) -> Vec<TimeGroup> {
     }
     groups
 }
+
+/// One capture day of the Import timeline: its sessions in time order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimelineDay {
+    /// `YYYY-MM-DD`, as in [`TimeGroup::day`].
+    pub day: String,
+    pub sessions: Vec<TimelineSession>,
+}
+
+impl TimelineDay {
+    /// Photos shown under this day (the sum of its sessions).
+    pub fn total(&self) -> usize {
+        self.sessions.iter().map(|s| s.ids.len()).sum()
+    }
+    pub fn ids(&self) -> impl Iterator<Item = usize> + '_ {
+        self.sessions.iter().flat_map(|s| s.ids.iter().copied())
+    }
+}
+
+/// A run of photos with no gap longer than the Gap setting, within one day.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimelineSession {
+    pub start: chrono::NaiveDateTime,
+    pub end: chrono::NaiveDateTime,
+    pub ids: Vec<usize>,
+}
+
+impl TimelineSession {
+    /// `09:45–10:30`, or a single `09:45` when the session spans one minute.
+    pub fn range_label(&self) -> String {
+        let start = self.start.format("%H:%M").to_string();
+        let end = self.end.format("%H:%M").to_string();
+        if start == end {
+            start
+        } else {
+            format!("{start}–{end}")
+        }
+    }
+}
+
+/// Folds gap-split [`TimeGroup`]s into a day → session hierarchy.
+///
+/// `time_of` gives an id's wall-clock capture time, or `None` when the active
+/// filter hides it: hidden ids drop out of every count and time range, and a
+/// session or day left empty disappears. Days keep first-seen order (groups
+/// arrive in time order), and a day split across non-adjacent groups still
+/// gets one header.
+pub fn timeline_days(
+    groups: &[TimeGroup],
+    mut time_of: impl FnMut(usize) -> Option<chrono::NaiveDateTime>,
+) -> Vec<TimelineDay> {
+    let mut days: Vec<TimelineDay> = Vec::new();
+    let mut by_day: HashMap<&str, usize> = HashMap::new();
+    for group in groups {
+        let mut session: Option<TimelineSession> = None;
+        for &id in &group.ids {
+            let Some(time) = time_of(id) else { continue };
+            match &mut session {
+                Some(s) => {
+                    s.start = s.start.min(time);
+                    s.end = s.end.max(time);
+                    s.ids.push(id);
+                }
+                None => {
+                    session = Some(TimelineSession {
+                        start: time,
+                        end: time,
+                        ids: vec![id],
+                    });
+                }
+            }
+        }
+        let Some(session) = session else { continue };
+        let index = *by_day.entry(group.day.as_str()).or_insert_with(|| {
+            days.push(TimelineDay {
+                day: group.day.clone(),
+                sessions: Vec::new(),
+            });
+            days.len() - 1
+        });
+        days[index].sessions.push(session);
+    }
+    days
+}
 /// Pure: does not inspect destinations, read media, or mutate sequence state.
 pub fn plan(
     scan: &Scan,
@@ -206,6 +308,7 @@ pub fn plan(
     mut sequences: SequenceState,
 ) -> Result<IngestPlan> {
     options.validate()?;
+    let route = options.video_route()?;
     let initial = sequences.clone();
     let selected: Option<HashSet<_>> = options
         .selected_ids
@@ -251,16 +354,15 @@ pub fn plan(
         // protects pairs and sidecars even when the chosen template omits sequences.
         let original = planned.files.clone();
         let mut suffix = 0;
-        while planned
-            .files
-            .iter()
-            .any(|f| paths.contains(&f.relative.to_string_lossy().to_lowercase()))
-        {
+        // Videos in a folder of their own share no names with the library.
+        let separate = group.kind == "video" && route.separate_root().is_some();
+        let key = |f: &PlannedFile| (separate, f.relative.to_string_lossy().to_lowercase());
+        while planned.files.iter().any(|f| paths.contains(&key(f))) {
             suffix += 1;
             planned.files = suffixed(&original, group, suffix);
         }
         for file in &planned.files {
-            paths.insert(file.relative.to_string_lossy().to_lowercase());
+            paths.insert(key(file));
         }
         sequences.stored += 1;
         *sequences.days.entry(planned.day.clone()).or_default() += 1;
@@ -276,10 +378,18 @@ pub fn plan(
         files += planned.files.len();
         groups.push(planned);
     }
-    let example = groups
-        .first()
-        .and_then(|g| g.files.first())
-        .map(|f| options.library_root.join(&f.relative));
+    // Each example is a full destination path, under the root it is written to.
+    let first = |video: bool| {
+        groups
+            .iter()
+            .find(|g| (g.group.kind == "video") == video)
+            .and_then(|g| g.files.first())
+            .map(|f| video_root(&route, &options.library_root, video).join(&f.relative))
+    };
+    let video_example = (route != crate::videos::VideoRoute::WithPhotos)
+        .then(|| first(true))
+        .flatten();
+    let example = first(false).or_else(|| first(true));
     Ok(IngestPlan {
         source: scan.source.clone(),
         options,
@@ -290,8 +400,36 @@ pub fn plan(
         bytes,
         files,
         example,
+        video_example,
         timeline: timeline(scan, 60),
     })
+}
+/// The library-side root a group is written under: a folder of their own for
+/// videos when one is set, else the library (whose subfolder, if any, is
+/// already part of the planned relative path, so backups mirror it).
+fn video_root(route: &crate::videos::VideoRoute, library: &Path, video: bool) -> PathBuf {
+    match route.separate_root() {
+        Some(folder) if video => folder.to_path_buf(),
+        _ => library.to_path_buf(),
+    }
+}
+impl IngestPlan {
+    /// Bytes of the planned videos (the share a separate video folder needs).
+    pub fn video_bytes(&self) -> u64 {
+        self.groups
+            .iter()
+            .filter(|g| g.group.kind == "video")
+            .map(|g| g.group.bytes())
+            .fold(0, u64::saturating_add)
+    }
+    /// The absolute folder videos go to instead of the library, when set.
+    pub fn video_folder(&self) -> Option<PathBuf> {
+        self.options
+            .video_route()
+            .ok()?
+            .separate_root()
+            .map(Path::to_path_buf)
+    }
 }
 fn name_group(
     group: &IngestGroup,
@@ -307,7 +445,12 @@ fn name_group(
         session,
         letter,
     };
-    let folder = context.expand(&options.folder_template, true)?;
+    let mut folder = context.expand(&options.folder_template, true)?;
+    if group.kind == "video"
+        && let crate::videos::VideoRoute::Subfolder(sub) = options.video_route()?
+    {
+        folder = sub.join(folder);
+    }
     let stem = context.expand(&options.file_template, false)?;
     let mut used = HashSet::new();
     let mut files = Vec::new();
@@ -385,11 +528,7 @@ fn extension(path: &Path) -> String {
         .to_ascii_lowercase()
 }
 pub fn is_video(path: &Path) -> bool {
-    [
-        "mp4", "mov", "m4v", "mts", "m2ts", "avi", "mxf", "mkv", "braw", "crm", "3gp", "insv",
-        "lrv",
-    ]
-    .contains(&extension(path).as_str())
+    crate::videos::is_video(path)
 }
 fn is_sidecar(path: &Path) -> bool {
     ["xmp", "aae", "thm", "wav", "mp3", "log", "lrv"].contains(&extension(path).as_str())
@@ -468,6 +607,8 @@ fn scan_internal(
             continue;
         }
         let mut entries = Vec::new();
+        // Clips whose extension says nothing, recognised by their MIME type.
+        let mut sniffed = HashSet::new();
         let children = match fs::read_dir(directory.path()) {
             Ok(children) => children,
             Err(error) => {
@@ -491,9 +632,19 @@ fn scan_internal(
                 || path
                     .file_name()
                     .is_some_and(|n| n.to_string_lossy().starts_with('.'))
-                || !(indexer::is_photo(&path) || is_video(&path) || is_sidecar(&path))
             {
                 continue;
+            }
+            if !(indexer::is_photo(&path) || is_video(&path) || is_sidecar(&path)) {
+                // Only files large enough to be footage are opened, so the
+                // small catalog files cameras write beside clips cost nothing.
+                if entry.metadata().is_ok_and(|m| m.len() >= 64 * 1024)
+                    && crate::videos::sniff_path(&path).is_some_and(crate::videos::is_video_mime)
+                {
+                    sniffed.insert(path.clone());
+                } else {
+                    continue;
+                }
             }
             match entry.metadata() {
                 Ok(metadata) if metadata.len() > 0 => {
@@ -522,7 +673,9 @@ fn scan_internal(
         // LRV is a sidecar when a same-stem main video exists, standalone video otherwise.
         let video_stems: HashSet<_> = entries
             .iter()
-            .filter(|f| is_video(&f.path) && extension(&f.path) != "lrv")
+            .filter(|f| {
+                (is_video(&f.path) || sniffed.contains(&f.path)) && extension(&f.path) != "lrv"
+            })
             .map(|f| {
                 f.path
                     .file_stem()
@@ -596,7 +749,7 @@ fn scan_internal(
                 for file in &attached {
                     claimed.insert(file.path.clone());
                 }
-                let video = is_video(&primary.path);
+                let video = is_video(&primary.path) || sniffed.contains(&primary.path);
                 let mut photo = Photo {
                     path: primary.path.clone(),
                     filename: primary
@@ -1018,6 +1171,9 @@ pub struct Progress {
     pub errors: Vec<String>,
     pub manifest: Option<PathBuf>,
     pub library_root: Option<PathBuf>,
+    /// Common parent of the destinations committed by this job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_folder: Option<PathBuf>,
     /// The scanned source this job reads (a card's mount root or a folder), so
     /// a view showing another card never mistakes this job's events for its own.
     #[serde(default)]

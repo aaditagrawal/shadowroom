@@ -31,6 +31,7 @@ enum ImageAction {
     Reject,
     Reset,
     Reveal,
+    Rename,
     Trash,
     PermanentDelete,
     /// Chip rows; reached with their digit keys, not Up/Down.
@@ -68,6 +69,7 @@ pub(super) fn image_action_labels() -> Vec<&'static str> {
         A::Reject,
         A::Reset,
         A::Reveal,
+        A::Rename,
         A::Trash,
         A::PermanentDelete,
         A::Rating(0),
@@ -89,6 +91,7 @@ impl ImageAction {
             Self::Reject => "Reject",
             Self::Reset => copy::RESET_DECISION,
             Self::Reveal => reveal_label(),
+            Self::Rename => copy::RENAME_PHOTOS,
             Self::Trash => copy::MOVE_TO_TRASH,
             Self::PermanentDelete => copy::DELETE_PERMANENTLY,
             Self::Rating(_) => "Rating",
@@ -99,6 +102,7 @@ impl ImageAction {
     fn icon(self) -> &'static str {
         match self {
             Self::Reveal => "folder-opened",
+            Self::Rename => "files",
             Self::Review => "loupe",
             Self::Survey => "group",
             Self::Compare => "compare",
@@ -122,6 +126,7 @@ impl ImageAction {
             Self::Reject => "X",
             Self::Reset => "R",
             Self::Reveal => "",
+            Self::Rename => "⇧F2",
             Self::Trash => "Delete",
             Self::PermanentDelete => "⇧Delete",
             Self::Rating(_) => "0–5",
@@ -133,6 +138,7 @@ impl ImageAction {
     fn for_key(key: &str, shift: bool) -> Option<Self> {
         Some(match key {
             "delete" | "backspace" if shift => Self::PermanentDelete,
+            "f2" if shift => Self::Rename,
             _ if shift => return None,
             "s" => Self::Survey,
             "c" => Self::Compare,
@@ -334,6 +340,7 @@ impl Workspace {
             | ImageAction::Reset
             | ImageAction::Trash
             | ImageAction::PermanentDelete
+            | ImageAction::Rename
             | ImageAction::Rating(_)
             | ImageAction::Label(_)
                 if !self.target_context_photo(menu.photo_id) =>
@@ -345,6 +352,7 @@ impl Workspace {
             ImageAction::Reset => self.execute(Cmd::ResetDecision, window, cx),
             ImageAction::Trash => self.execute(Cmd::Trash(true), window, cx),
             ImageAction::PermanentDelete => self.execute(Cmd::PermanentDelete, window, cx),
+            ImageAction::Rename => self.execute(Cmd::Rename, window, cx),
             ImageAction::Rating(stars) => self.execute(Cmd::Rating(stars), window, cx),
             ImageAction::Label(label) => self.execute(Cmd::Label(label), window, cx),
         }
@@ -398,6 +406,7 @@ impl Workspace {
                 MenuRow::Action(A::Reset),
                 MenuRow::Separator,
                 MenuRow::Action(A::Reveal),
+                MenuRow::Action(A::Rename),
                 MenuRow::Separator,
                 MenuRow::Action(A::Trash),
                 MenuRow::Action(A::PermanentDelete),

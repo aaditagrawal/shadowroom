@@ -17,6 +17,20 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Debug)]
+pub(crate) struct RemoteRequestError {
+    pub code: String,
+    message: String,
+}
+
+impl std::fmt::Display for RemoteRequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for RemoteRequestError {}
+
 #[derive(Clone, Debug)]
 pub enum ConnectionSpec {
     Ssh {
@@ -533,7 +547,11 @@ impl PendingRequest {
         }
         if let Response::Error { code, message } = &frame.header.message {
             if frame.header.done {
-                bail!("{code}: {message}");
+                return Err(RemoteRequestError {
+                    code: code.clone(),
+                    message: message.clone(),
+                }
+                .into());
             }
         }
         Ok(frame)

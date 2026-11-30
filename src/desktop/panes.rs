@@ -31,7 +31,16 @@ impl Pane {
 #[derive(Clone)]
 pub(super) enum LibraryTarget {
     Command(Cmd),
-    Folder(String),
+    Source {
+        action: SourceAction,
+        disclosure: Option<(String, bool)>,
+    },
+}
+
+#[derive(Clone)]
+pub(super) enum SourceAction {
+    Browse(String),
+    Host(String),
 }
 
 impl Workspace {
@@ -73,10 +82,11 @@ impl Workspace {
             let targets = self.library_targets();
             let active = targets.iter().position(|(_, _, active)| *active);
             self.library_cursor = active.unwrap_or(0).min(targets.len().saturating_sub(1));
+            self.reveal_source_cursor();
         }
         self.announce(
             match self.pane {
-                Pane::Library => "Library focused · ↑↓ to move, Return to open, Esc to return",
+                Pane::Library => "Library focused · ↑↓ move, ←→ collapse or expand, Return opens",
                 Pane::Canvas => "Photos focused",
                 Pane::Inspector => "Inspector focused · ←→ switch Review / Info, Esc to return",
             },
@@ -116,11 +126,32 @@ impl Workspace {
                     "down" => self.library_cursor = (self.library_cursor + 1).min(last),
                     "home" | "pageup" => self.library_cursor = 0,
                     "end" | "pagedown" => self.library_cursor = last,
+                    "left" | "right" => {
+                        if let Some((
+                            _,
+                            LibraryTarget::Source {
+                                disclosure: Some((scope, open)),
+                                ..
+                            },
+                            _,
+                        )) = targets.get(self.library_cursor)
+                            && (*open != (key == "right"))
+                        {
+                            self.toggle_folder(scope);
+                        }
+                    }
                     "enter" | "space" => {
                         if let Some((_, target, _)) = targets.into_iter().nth(self.library_cursor) {
                             match target {
                                 LibraryTarget::Command(cmd) => self.execute(cmd, window, cx),
-                                LibraryTarget::Folder(path) => self.show_folder(path),
+                                LibraryTarget::Source { action, .. } => match action {
+                                    SourceAction::Browse(scope) => {
+                                        self.open_catalog_folder(scope, cx)
+                                    }
+                                    SourceAction::Host(host) => {
+                                        self.open_network_host(&host, window, cx)
+                                    }
+                                },
                             }
                         }
                     }
@@ -128,6 +159,9 @@ impl Workspace {
                         self.pane = Pane::Canvas;
                     }
                     _ => return false,
+                }
+                if matches!(key, "up" | "down" | "home" | "end" | "pageup" | "pagedown") {
+                    self.reveal_source_cursor();
                 }
                 self.pane_ring = true;
                 cx.notify();
@@ -151,7 +185,7 @@ impl Workspace {
     /// (row element id, what Return does, whether the row is current).
     pub(super) fn library_targets(&self) -> Vec<(ElementId, LibraryTarget, bool)> {
         let counts = self.scope_counts.as_ref().unwrap_or(&self.counts);
-        let mut targets = Vec::new();
+        let mut targets = self.folder_targets();
         for (n, filter) in [
             Filter::All,
             Filter::Picks,
@@ -191,6 +225,13 @@ impl Workspace {
                 self.bursts_only,
             ));
         }
+        if !self.photos.is_empty() {
+            targets.push((
+                "smart-eyes".into(),
+                LibraryTarget::Command(Cmd::Eyes(super::eyes_ui::EyeCmd::ToggleFilter)),
+                self.eyes.only,
+            ));
+        }
         for (n, label) in [
             ColorLabel::Red,
             ColorLabel::Yellow,
@@ -210,17 +251,84 @@ impl Workspace {
                 false,
             ));
         }
-        for (n, (path, _)) in self.folders.iter().enumerate() {
-            if path.starts_with("remote-root:") {
-                continue;
-            }
-            targets.push((
-                ElementId::from(("folder", n)),
-                LibraryTarget::Folder(path.clone()),
-                self.scope.as_ref() == Some(path),
-            ));
-        }
         targets
+    }
+
+    fn folder_targets(&self) -> Vec<(ElementId, LibraryTarget, bool)> {
+        self.source_rows()
+            .iter()
+            .filter_map(|row| self.folder_target(row))
+            .collect()
+    }
+
+    fn folder_target(
+        &self,
+        row: &folder_tree::SourceRow<'_>,
+    ) -> Option<(ElementId, LibraryTarget, bool)> {
+        use folder_tree::SourceRow;
+        let (key, action, disclosure, active) = match row {
+            SourceRow::Network | SourceRow::Folders => return None,
+            SourceRow::OpenFolder => {
+                return Some((
+                    "sidebar-open-empty".into(),
+                    LibraryTarget::Command(Cmd::OpenFolder),
+                    false,
+                ));
+            }
+            SourceRow::Host {
+                id,
+                host,
+                key,
+                open,
+            } => (
+                key.as_str(),
+                SourceAction::Host(id.to_string()),
+                (!host.roots.is_empty()).then(|| (key.clone(), *open)),
+                false,
+            ),
+            SourceRow::Drive {
+                scope, node, open, ..
+            } => (
+                scope.as_str(),
+                SourceAction::Browse(scope.clone()),
+                node.is_some_and(folder_tree::FolderNode::has_children)
+                    .then(|| (scope.clone(), *open)),
+                self.folder_is_active(scope),
+            ),
+            SourceRow::Folder(node, _) => (
+                node.scope.as_str(),
+                SourceAction::Browse(node.browse_scope()),
+                node.has_children().then(|| {
+                    (
+                        node.scope.clone(),
+                        self.folder_toggles.contains(&node.scope),
+                    )
+                }),
+                self.folder_is_active(&node.scope),
+            ),
+        };
+        Some((
+            folder_row_id(key),
+            LibraryTarget::Source { action, disclosure },
+            active,
+        ))
+    }
+
+    fn reveal_source_cursor(&self) {
+        if let Some((row, _)) = self
+            .source_rows()
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| {
+                !matches!(
+                    row,
+                    folder_tree::SourceRow::Network | folder_tree::SourceRow::Folders
+                )
+            })
+            .nth(self.library_cursor)
+        {
+            self.source_scroll.scroll_to_item(row, ScrollStrategy::Top);
+        }
     }
 
     /// The library row under the keyboard cursor, while the library has focus
@@ -266,17 +374,5 @@ impl Workspace {
             }
             .into_any_element(),
         )
-    }
-
-    /// Show one folder, clearing the other constraints (the folder row click).
-    pub(super) fn show_folder(&mut self, path: String) {
-        self.scope = Some(path);
-        self.duplicates_only = false;
-        self.label_filter = None;
-        self.bursts_only = false;
-        self.filter = Filter::All;
-        self.settings.filter = "all".into();
-        self.save_settings();
-        self.rebuild(None);
     }
 }

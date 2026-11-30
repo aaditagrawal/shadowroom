@@ -3,10 +3,14 @@ mod copy;
 mod culling;
 mod deletion_ui;
 mod dialog;
+mod eyes_ui;
 mod feedback;
+mod folder_actions;
 mod folder_picker;
+mod folder_tree;
 mod frame_trace;
 mod help;
+mod import_tab;
 mod ingest_ui;
 mod layout;
 mod ledger;
@@ -16,6 +20,7 @@ mod panes;
 mod platform_prefs;
 mod preferences;
 mod prefetch;
+mod rename_ui;
 mod review_actions;
 mod scrollbar;
 mod search;
@@ -40,8 +45,8 @@ use shadowroom::{
     indexer::Drive,
     ingest::Phase,
     media::{ColorStatus, MediaPipeline, PreviewKind},
-    model::{ColorLabel, Flag, Photo, PhotoDecision},
-    service::{GroupSlot, IoCommand, IoEvent, JobState, PhotoSlot, start_io},
+    model::{ColorLabel, FOLDER_TREE_SCOPE, Flag, Photo, PhotoDecision},
+    service::{GroupSlot, IoCommand, IoEvent, JobState, PhotoSlot, start_desktop_io},
     settings::{INTERFACE_FONTS, Settings},
     theme::Theme,
     theme_watch::{ThemeUpdate, ThemeWatcher, ZedSelection, start_theme_watch},
@@ -109,6 +114,7 @@ impl AssetSource for Assets {
             "import" => Some(include_bytes!("../assets/icons/shadowroom/import.svg")),
             "grid" => Some(include_bytes!("../assets/icons/shadowroom/view-grid.svg")),
             "group" => Some(include_bytes!("../assets/icons/layers.svg")),
+            "eyes" => Some(include_bytes!("../assets/icons/eye-closed.svg")),
             "duplicates" => Some(include_bytes!("../assets/icons/shadowroom/duplicate.svg")),
             "trash" => Some(include_bytes!("../assets/icons/trash.svg")),
             "restore" => Some(include_bytes!(
@@ -214,6 +220,9 @@ enum Cmd {
     KeepEditingPreferences,
     Appearance,
     PreferencesSection(PreferencesSection),
+    /// A "see Preferences" link: open Preferences on the tab holding this
+    /// settings key, highlight its row and give its control keyboard focus.
+    RevealPreference(&'static str),
     Close,
     /// Clear the error toast only; unlike Close it never closes a view.
     DismissError,
@@ -294,6 +303,10 @@ enum Cmd {
     PermanentDelete,
     ConfirmDelete,
     CancelDelete,
+    /// Shift+F2: batch-rename the selected photos (`rename_ui.rs`).
+    Rename,
+    ConfirmRename,
+    CancelRename,
     TrashMode(String),
     /// Show the operating system's Trash in the file manager.
     OpenSystemTrash,
@@ -303,6 +316,8 @@ enum Cmd {
     PreviewDetails,
     LabelFilter(ColorLabel),
     BurstsOnly,
+    /// Closed-eye detection, its smart filter and auto-reject (`eyes_ui.rs`).
+    Eyes(eyes_ui::EyeCmd),
     RatedAtLeast(u8),
     /// Catalog thumbnail size S / M / L (0–2), and a step through them.
     GridSize(usize),
@@ -703,6 +718,10 @@ fn folder_counts(photos: &[Photo]) -> Vec<(String, usize)> {
     folders
 }
 
+fn folder_row_id(path: &str) -> ElementId {
+    SharedString::from(format!("folder-row:{path}")).into()
+}
+
 fn adjust_folder(folders: &mut Vec<(String, usize)>, folder: &str, add: bool) {
     match folders.binary_search_by(|(path, _)| path.as_str().cmp(folder)) {
         Ok(i) => {
@@ -990,6 +1009,8 @@ impl PollWake {
 enum Overlay {
     FolderPicker,
     Deletion,
+    /// Batch "Rename…" for catalogued photos (`rename_ui.rs`).
+    Rename,
     ImageContext,
     GettingStarted,
     RatingFilter,
@@ -1001,9 +1022,10 @@ impl Overlay {
     /// Every overlay, topmost first. `render` paints them in reverse of this
     /// order and `key()` routes to the first open one; the palette and the
     /// guide layer over Preferences so they never discard its draft.
-    const STACK: [Self; 8] = [
+    const STACK: [Self; 9] = [
         Self::FolderPicker,
         Self::Deletion,
+        Self::Rename,
         Self::ImageContext,
         Self::GettingStarted,
         Self::RatingFilter,
@@ -1015,6 +1037,7 @@ impl Overlay {
         match self {
             Self::FolderPicker => "folder_picker",
             Self::Deletion => "deletion",
+            Self::Rename => "rename",
             Self::ImageContext => "image_context",
             Self::GettingStarted => "getting_started",
             Self::RatingFilter => "rating_filter",
@@ -1223,6 +1246,8 @@ pub struct Workspace {
     review_selection: Option<HashSet<i64>>,
     catalog_hover: Option<i64>,
     image_context: Option<review_actions::ImageContextMenu>,
+    /// Folder rename field, folder menu and rename undo (`folder_actions.rs`).
+    folder_actions: folder_actions::FolderActions,
     analysis_cursor: usize,
     analysis_pending: HashSet<i64>,
     analysis_errors: usize,
@@ -1230,6 +1255,9 @@ pub struct Workspace {
     min_rating: u8,
     scope: Option<String>,
     folders: Vec<(String, usize)>,
+    folder_tree: folder_tree::FolderTree,
+    folder_toggles: HashSet<String>,
+    source_scroll: UniformListScrollHandle,
     groups: Vec<Vec<i64>>,
     group_lookup: HashMap<i64, usize>,
     mode: ViewMode,
@@ -1262,6 +1290,8 @@ pub struct Workspace {
     /// Session-only smart collections layered over the main filter.
     label_filter: Option<ColorLabel>,
     bursts_only: bool,
+    /// Closed-eye reports, scan and the "Closed eyes" smart filter.
+    eyes: eyes_ui::State,
     /// Centre pane is too narrow for labelled controls; set each frame.
     compact: bool,
     last_grid_cols: usize,
@@ -1285,6 +1315,12 @@ pub struct Workspace {
     preferences: bool,
     preferences_draft: Option<preferences::Draft>,
     preferences_section: PreferencesSection,
+    /// The settings key a "see Preferences" link pointed at: its row stays
+    /// highlighted until the tab changes or Preferences closes.
+    preferences_highlight: Option<&'static str>,
+    /// Choice group whose active option takes focus once Preferences draws
+    /// it (`claim_dialog_focus`).
+    preferences_reveal: std::cell::Cell<Option<&'static str>>,
     /// Keyboard focus handles for dialog controls (`dialog.rs`).
     dialog_focus: RefCell<dialog::DialogFocus>,
     theme_list_scroll: ScrollHandle,
@@ -1310,6 +1346,7 @@ pub struct Workspace {
     /// Keyboard cursor over `library_targets()` while the library has focus.
     library_cursor: usize,
     deletion: deletion_ui::State,
+    renaming: rename_ui::State,
     folder_picker: Option<folder_picker::State>,
     getting_started: bool,
     text_edit: text_input::Edit,
@@ -1343,7 +1380,6 @@ pub struct Workspace {
     recovery_settings: Option<Settings>,
     quit: QuitState,
     import_ui: ingest_ui::ImportUi,
-    pending_ingest_scope: Option<PathBuf>,
     /// What the folder picker's choice does: Open Folder culls in place,
     /// Import from Card copies through the Import view.
     folder_intent: ingest_ui::FolderIntent,
@@ -1654,7 +1690,8 @@ impl Workspace {
             settings.memory_budget_bytes(),
         );
         media.set_disk_budget(settings.cache_budget_bytes() as u64);
-        let (io, events, photo_slot, group_slot) = start_io(
+        let open_folder = import.clone();
+        let (io, events, photo_slot, group_slot) = start_desktop_io(
             dirs.data_local_dir().to_path_buf(),
             settings.clone(),
             import,
@@ -1761,10 +1798,14 @@ impl Workspace {
             review_selection: None,
             catalog_hover: None,
             image_context: None,
+            folder_actions: folder_actions::FolderActions::default(),
             filter,
             min_rating,
             scope: None,
             folders: Vec::new(),
+            folder_tree: folder_tree::FolderTree::default(),
+            folder_toggles: HashSet::new(),
+            source_scroll: UniformListScrollHandle::new(),
             groups: Vec::new(),
             group_lookup: HashMap::new(),
             mode,
@@ -1792,6 +1833,7 @@ impl Workspace {
             palette_recent: Vec::new(),
             label_filter: None,
             bursts_only: false,
+            eyes: eyes_ui::State::new(dirs.cache_dir()),
             compact: false,
             last_grid_cols: 0,
             center_size: (800., 600.),
@@ -1810,6 +1852,8 @@ impl Workspace {
             preferences: false,
             preferences_draft: None,
             preferences_section: PreferencesSection::default(),
+            preferences_highlight: None,
+            preferences_reveal: std::cell::Cell::default(),
             dialog_focus: RefCell::default(),
             theme_list_scroll: ScrollHandle::new(),
             guide_scroll: ScrollHandle::new(),
@@ -1822,6 +1866,7 @@ impl Workspace {
             pane_ring: false,
             library_cursor: 0,
             deletion: deletion_ui::State::default(),
+            renaming: rename_ui::State::default(),
             folder_picker: None,
             getting_started,
             text_edit: text_input::Edit::default(),
@@ -1856,7 +1901,6 @@ impl Workspace {
             recovery_settings,
             quit: QuitState::Open,
             import_ui,
-            pending_ingest_scope: None,
             folder_intent: ingest_ui::FolderIntent::Import,
             window_active: true,
             export_jobs: Vec::new(),
@@ -1964,6 +2008,9 @@ impl Workspace {
                 }
             }
             workspace.status = "Recovering pending decisions from the previous session…".into();
+        }
+        if let Some(folder) = open_folder {
+            workspace.show_ingest_folder(&folder);
         }
         workspace
     }
@@ -2402,12 +2449,7 @@ impl Workspace {
             dirty = true;
             match event {
                 IoEvent::Ingest(event) => self.ingest_event(event),
-                IoEvent::IngestDetected(path, volume) => {
-                    let auto = self.settings.ingest_on_insert == "auto";
-                    if self.import_ui.card_detected(path.clone(), volume, auto) {
-                        self.scan_for_import(path);
-                    }
-                }
+                IoEvent::IngestDetected(path, volume) => self.card_inserted(path, volume),
                 IoEvent::RemoteProvider(provider) => self.media.set_remote_provider(provider),
                 IoEvent::Remote(snapshot) => {
                     self.palette_revision = self.palette_revision.wrapping_add(1);
@@ -2416,7 +2458,14 @@ impl Workspace {
                         if self
                             .remote_hosts
                             .get(&snapshot.config.id)
-                            .is_some_and(|old| old.state() == HostState::Indexing)
+                            .is_some_and(|old| {
+                                old.state() == HostState::Indexing
+                                    && old.root_errors == snapshot.root_errors
+                                    && !snapshot
+                                        .progress
+                                        .as_ref()
+                                        .is_some_and(|progress| progress.phase == "cancelled")
+                            })
                         {
                             self.announce(
                                 format!("{} · metadata synced", snapshot.config.display_name),
@@ -2468,8 +2517,31 @@ impl Workspace {
                             .chain(form.failed.iter())
                             .any(|id| s.starts_with(&format!("{id}: ")))
                     }) => {}
-                IoEvent::Error(s) => self.error = Some(s.into()),
+                IoEvent::Error(s) => {
+                    if self.error.as_ref().is_some_and(|notice| {
+                        matches!(
+                            notice.kind,
+                            NoticeKind::UnsavedDecisions | NoticeKind::UnsavedPreferences
+                        )
+                    }) {
+                        self.announce(s, Tone::Warning);
+                    } else {
+                        self.error = Some(s.into());
+                    }
+                }
                 IoEvent::FilesDeleted(report) => self.deletion_finished(report),
+                IoEvent::RenamePrepared { token, result } => {
+                    self.rename_prepared(token, result, cx);
+                    dirty = true;
+                }
+                IoEvent::FilesRenamed(report) => {
+                    self.files_renamed(report);
+                    dirty = true;
+                }
+                IoEvent::FolderRenamed { request, result } => {
+                    self.folder_renamed(request, result);
+                    dirty = true;
+                }
                 IoEvent::Busy(b) => self.busy = b,
                 IoEvent::Saved => {
                     self.awaiting = self.awaiting.saturating_sub(1);
@@ -2680,6 +2752,7 @@ impl Workspace {
                 let selected = self.selected_id().or(self.settings.last_photo_id);
                 // Rows equal to what the UI already shows (typically its own
                 // acknowledged decisions) change nothing and skip every rebuild.
+                let moved = self.moved_photos(&delta);
                 let changed =
                     shadowroom::snapshot::apply_delta(&mut self.photos, &self.photo_index, delta);
                 if self.status == "Opening local catalog…" {
@@ -2691,9 +2764,10 @@ impl Workspace {
                     self.photo_index = shadowroom::snapshot::positions(&self.photos);
                     self.counts = CollectionCounts::from_photos(&self.photos);
                     self.bursts = BurstIndex::new(&self.groups, &self.photos, &self.photo_index);
+                    // A renamed folder keeps its view open under the new name.
+                    self.follow_moved_folders(moved);
                     self.rebuild(selected);
                     self.refresh_folders();
-                    self.ingest_scope_arrived();
                     self.invalidate_duplicate_results();
                     self.retire_obsolete_textures();
                     dirty = true;
@@ -2724,6 +2798,7 @@ impl Workspace {
         if self.mode != ViewMode::Grid && !self.import_ui.open {
             self.read_ahead();
         }
+        dirty |= self.poll_eyes();
         let mut hashes = Vec::new();
         let mut candidates: HashSet<_> = self
             .visible_textures
@@ -2830,6 +2905,7 @@ impl Workspace {
                 .is_none_or(|scan| !scan.phase.is_active())
             && !self.export_jobs.iter().any(|job| job.state.is_active())
             && !analysis_running
+            && self.eyes_idle()
             && media.queued + media.active == 0
             // Without the wake bridge, automation requests are only seen by poll.
             && (self._automation_wake.is_some() || self.automation.is_none())
@@ -2837,6 +2913,7 @@ impl Workspace {
 
     fn refresh_folders(&mut self) {
         self.folders = folder_counts(&self.photos);
+        self.folder_tree = folder_tree::FolderTree::from_counts(&self.folders);
     }
     /// Retire textures whose photo is gone or whose display identity changed.
     /// Looks up only the resident textures, not every catalog photo.
@@ -2882,6 +2959,7 @@ impl Workspace {
             && self.scope.as_ref().is_none_or(|s| p.matches_scope(s))
             && self.label_filter.is_none_or(|l| p.label == l)
             && (!self.bursts_only || self.bursts.unresolved.contains(&p.id))
+            && (!self.eyes.only || self.eyes.closed.contains(&p.id))
     }
     fn visible_position(&self, id: i64) -> Option<usize> {
         let &index = self.photo_index.get(&id)?;
@@ -3175,7 +3253,13 @@ impl Workspace {
         self.read_ahead();
         cx.notify();
     }
-    fn select(&mut self, position: usize, extend: bool, range: bool, cx: &mut gpui::Context<Self>) {
+    fn select(
+        &mut self,
+        mut position: usize,
+        extend: bool,
+        range: bool,
+        cx: &mut gpui::Context<Self>,
+    ) {
         if position >= self.filtered.len() {
             return;
         }
@@ -3201,6 +3285,16 @@ impl Workspace {
             let id = self.photos[self.filtered[position]].id;
             if !self.multi.insert(id) {
                 self.multi.remove(&id);
+                if let Some(remaining) = self
+                    .multi
+                    .iter()
+                    .filter_map(|id| self.visible_position(*id))
+                    .min_by_key(|&candidate| (candidate.abs_diff(position), candidate))
+                {
+                    position = remaining;
+                } else {
+                    self.multi.insert(id);
+                }
             }
         } else {
             self.multi.clear();
@@ -3246,6 +3340,7 @@ impl Workspace {
         // Last decision for an ID wins, as in the former map + full-library pass.
         let decisions_by_id: HashMap<_, _> = decisions.iter().map(|d| (d.id, *d)).collect();
         let mut ledger_changes = Vec::new();
+        let mut folders_changed = false;
         for d in decisions_by_id.values() {
             let Some(&i) = self.photo_index.get(&d.id) else {
                 continue;
@@ -3279,6 +3374,7 @@ impl Workspace {
             }
             if before.trashed != d.trashed {
                 adjust_folder(&mut self.folders, &p.folder_key(), !d.trashed);
+                folders_changed = true;
             }
             if (before.flag == Flag::Pick) != (d.flag == Flag::Pick) {
                 let changed = self
@@ -3309,6 +3405,9 @@ impl Workspace {
                     }
                 }
             }
+        }
+        if folders_changed {
+            self.folder_tree = folder_tree::FolderTree::from_counts(&self.folders);
         }
         // The cull ledger follows in place, without another pass over the view
         // (a membership change rebuilds the view, and the ledger with it).
@@ -3679,6 +3778,14 @@ impl Workspace {
         {
             return;
         }
+        if self.renaming.open()
+            && !matches!(
+                cmd,
+                Cmd::ConfirmRename | Cmd::CancelRename | Cmd::Close | Cmd::DismissError | Cmd::Quit
+            )
+        {
+            return;
+        }
         self.image_context = None;
         let resize_focus = match &cmd {
             Cmd::ResizeDock(side) => Some(*side),
@@ -3734,6 +3841,19 @@ impl Workspace {
         ) && self.pending_bulk.take().is_some()
         {
             self.announce("Batch decision cancelled", Tone::Info);
+        }
+        // Import is a tab: a view tab, a library filter, a folder or a photo
+        // shows the photos instead, and Import keeps its state for coming back.
+        if matches!(
+            cmd,
+            Cmd::View(_)
+                | Cmd::ReviewSelection
+                | Cmd::Filter(_)
+                | Cmd::LabelFilter(_)
+                | Cmd::ScopeFolder(_)
+                | Cmd::RevealPhoto(_)
+        ) {
+            self.leave_import();
         }
         match cmd {
             Cmd::GridSize(size) if size > 0 && self.grid_size_forced() => {
@@ -3793,7 +3913,7 @@ impl Workspace {
             Cmd::ClearFilters => self.clear_filters(),
             Cmd::SearchPhotos => self.open_photo_search(),
             Cmd::RevealPhoto(id) => self.reveal_photo(id, cx),
-            Cmd::ScopeFolder(scope) => self.scope_folder(scope),
+            Cmd::ScopeFolder(scope) => self.open_catalog_folder(scope, cx),
             Cmd::Trash(trashed) => {
                 if trashed {
                     self.request_deletion(false, cx);
@@ -3812,6 +3932,9 @@ impl Workspace {
             Cmd::PermanentDelete => self.request_deletion(true, cx),
             Cmd::ConfirmDelete => self.confirm_deletion(cx),
             Cmd::CancelDelete => self.deletion.cancel(),
+            Cmd::Rename => self.request_rename(),
+            Cmd::ConfirmRename => self.confirm_rename(),
+            Cmd::CancelRename => self.renaming.cancel(),
             Cmd::ScanDuplicates => {
                 let ids: Vec<_> = self
                     .photos
@@ -3835,6 +3958,7 @@ impl Workspace {
                     self.duplicates_only = true;
                     self.label_filter = None;
                     self.bursts_only = false;
+                    self.eyes.only = false;
                     self.filter = Filter::All;
                     self.min_rating = 0;
                     self.reference_focus = false;
@@ -3851,6 +3975,7 @@ impl Workspace {
                 self.duplicates_only = true;
                 self.label_filter = None;
                 self.bursts_only = false;
+                self.eyes.only = false;
                 self.filter = Filter::All;
                 self.min_rating = 0;
                 self.scope = None;
@@ -4034,9 +4159,11 @@ impl Workspace {
                 if self.preferences_section != section {
                     self.prefs_scroll.set_offset(point(px(0.), px(0.)));
                     self.focus_revealed.borrow_mut().take();
+                    self.preferences_highlight = None;
                 }
                 self.preferences_section = section;
             }
+            Cmd::RevealPreference(key) => self.reveal_preference(key, window, cx),
             Cmd::Close => {
                 if self.folder_picker.take().is_some() {
                     self.refocus_ingest_field();
@@ -4045,6 +4172,11 @@ impl Workspace {
                 }
                 if self.deletion.open() {
                     self.deletion.cancel();
+                    cx.notify();
+                    return;
+                }
+                if self.renaming.open() {
+                    self.renaming.cancel();
                     cx.notify();
                     return;
                 }
@@ -4089,10 +4221,8 @@ impl Workspace {
                 } else if self.pending_bulk.take().is_some() {
                     self.announce("Batch decision cancelled", Tone::Info);
                 } else if self.import_ui.open {
-                    self.cancel_ingest_resize();
-                    self.import_ui.active_field = None;
-                    self.import_ui.open = false;
-                    self.error = None;
+                    // Import is a tab, not a dialog: once its field, menu or
+                    // question is answered, Escape has nothing to close.
                 } else if self.mode == ViewMode::Grid && self.multi.len() > 1 {
                     // Escape steps out of modes one at a time: a batch
                     // selection collapses to the outlined photo first…
@@ -4154,6 +4284,11 @@ impl Workspace {
                     self.decide(None, None, Some(l), true, cx);
                 }
             }
+            // A folder rename undoes in turn with decisions (`folder_actions.rs`).
+            // So does a batch photo rename (`rename_ui.rs`).
+            Cmd::Undo if self.rename_undo_ready() => self.undo_file_rename(),
+            Cmd::Undo if self.folder_undo_ready() => self.undo_folder_rename(),
+            Cmd::Redo if self.folder_redo_ready() => self.redo_folder_rename(),
             Cmd::Undo => {
                 if let Some(d) = self.history.undo() {
                     let id = d.first().map(|d| d.id);
@@ -4374,6 +4509,7 @@ impl Workspace {
                 // (breadcrumb chips show and clear each one).
                 self.duplicates_only = false;
                 self.bursts_only = false;
+                self.eyes.only = false;
                 self.reference_focus = false;
                 let id = self.selected_id();
                 self.filter = f;
@@ -4389,16 +4525,19 @@ impl Workspace {
                 let id = self.selected_id();
                 self.label_filter = (self.label_filter != Some(label)).then_some(label);
                 self.bursts_only = false;
+                self.eyes.only = false;
                 self.duplicates_only = false;
                 self.rebuild(id);
             }
             Cmd::BurstsOnly => {
                 let id = self.selected_id();
                 self.bursts_only = !self.bursts_only;
+                self.eyes.only = false;
                 self.label_filter = None;
                 self.duplicates_only = false;
                 self.rebuild(id);
             }
+            Cmd::Eyes(eyes) => self.eyes_command(eyes, cx),
             Cmd::RatedAtLeast(r) => {
                 // Like the toolbar's rating menu: narrows what is in view
                 // (folder, collection, label) and toggles off when active.
@@ -4622,7 +4761,15 @@ impl Workspace {
                 }
             }
             Cmd::AllSelect => {
-                self.multi = self.filtered.iter().map(|&i| self.photos[i].id).collect();
+                if self.mode == ViewMode::Grid {
+                    self.multi = self.filtered.iter().map(|&i| self.photos[i].id).collect();
+                    self.announce(
+                        format!("Selected {}", plural(self.multi.len(), "photo", "photos")),
+                        Tone::Info,
+                    );
+                } else {
+                    self.announce("Open Catalog to select all photos in this view", Tone::Info);
+                }
             }
             Cmd::Gap(g) => {
                 self.settings.burst_gap_ms = g;
@@ -4718,10 +4865,10 @@ impl Workspace {
     fn command_items() -> Vec<PaletteItem> {
         vec![
             item(
-                "Show Import Panel",
-                "File",
-                "",
-                "drive",
+                "Import",
+                "View · copy and verify from a card, drive or folder",
+                import_tab::IMPORT_TAB_KEY,
+                "import",
                 Cmd::Ingest("show".into()),
             ),
             item(
@@ -4863,6 +5010,13 @@ impl Workspace {
                 "Shift Delete",
                 "trash",
                 Cmd::PermanentDelete,
+            ),
+            item(
+                copy::RENAME_PHOTOS,
+                "File · rename selected photos with the import naming templates; pairs and sidecars follow",
+                "Shift F2",
+                "files",
+                Cmd::Rename,
             ),
             item(
                 "Restore from Trash",
@@ -5163,6 +5317,27 @@ impl Workspace {
                 "group",
                 Cmd::BurstsOnly,
             ),
+            item(
+                "Show Closed Eyes",
+                "Filter · someone's eyes are closed; checks photos in view first",
+                "",
+                "eyes",
+                Cmd::Eyes(eyes_ui::EyeCmd::ToggleFilter),
+            ),
+            item(
+                "Check Eyes in View",
+                "Culling · find closed eyes on this computer",
+                "",
+                "eyes",
+                Cmd::Eyes(eyes_ui::EyeCmd::Detect),
+            ),
+            item(
+                "Auto-Reject Closed Eyes",
+                "Culling · undecided frames in view; never deletes · undoable",
+                "",
+                "reject",
+                Cmd::Eyes(eyes_ui::EyeCmd::AutoReject),
+            ),
             item("Next Burst", "Bursts", "]", "group", Cmd::NextGroup),
             item("Previous Burst", "Bursts", "[", "group", Cmd::PreviousGroup),
             item(
@@ -5173,6 +5348,13 @@ impl Workspace {
                 Cmd::ResolveBurst,
             ),
             item(settings_noun(), "App", "⌘,", "settings", Cmd::Preferences),
+            item(
+                "Preview Memory Budget…",
+                &format!("{} · Performance", settings_noun()),
+                "",
+                "settings",
+                Cmd::RevealPreference("memory_budget_mb"),
+            ),
             item(
                 "Appearance & Themes…",
                 &format!("{} · Zed themes and fonts", settings_noun()),
@@ -5501,6 +5683,14 @@ impl Workspace {
         if self.deletion_key(event, window, cx) {
             return;
         }
+        if self.rename_key(event, window, cx) {
+            return;
+        }
+        // The folder rename field and folder menu own the keyboard; F2
+        // renames the current folder (`folder_actions.rs`).
+        if self.folder_action_key(event, window, cx) {
+            return;
+        }
         // Escape keeps Shadowroom open while a quit waits on writes, exports
         // or an import, in every view and Focus mode level.
         if event.keystroke.key == "escape" && self.cancel_quit() {
@@ -5540,8 +5730,8 @@ impl Workspace {
         }
         if key == "escape" {
             // Escape dismisses a showing toast first, and nothing else. In an
-            // Import text field it only leaves the field; a second Escape
-            // closes Import.
+            // Import text field it only leaves the field; Import itself is a
+            // tab and stays.
             if self.error.take().is_some() {
                 cx.notify();
             } else if self.import_ui.open
@@ -5603,6 +5793,9 @@ impl Workspace {
             if self.pane_key(event, window, cx) {
                 return;
             }
+        }
+        if !self.palette && self.add_host.is_none() && self.import_tab_key(event, window, cx) {
+            return;
         }
         if !self.palette && self.add_host.is_none() && self.ingest_key(event, cx) {
             return;
@@ -5721,6 +5914,8 @@ impl Workspace {
         if modifiers.shift && !primary {
             let command = match key {
                 "delete" | "backspace" => Some(Cmd::PermanentDelete),
+                // Plain F2 renames a folder (`folder_actions.rs`).
+                "f2" if !modifiers.alt && !self.import_ui.open => Some(Cmd::Rename),
                 "right" => Some(Cmd::Unreviewed(1)),
                 "left" => Some(Cmd::Unreviewed(-1)),
                 "p" => Some(Cmd::ResolveBurst),
@@ -5836,6 +6031,7 @@ impl Workspace {
                 "l" | "f19" | "enter" => Some(Cmd::ReviewSelection),
                 "c" | "f20" => Some(Cmd::View(ViewMode::Compare)),
                 "s" => Some(Cmd::View(ViewMode::Survey)),
+                "m" => Some(Cmd::Ingest("show".into())),
                 "z" | "f21" | "space" if self.mode != ViewMode::Grid => Some(Cmd::ZoomAtPointer),
                 "f" => Some(Cmd::FocusPeaking),
                 "j" => Some(Cmd::Clipping),
@@ -6155,6 +6351,14 @@ fn settings_noun() -> &'static str {
     } else {
         "Preferences"
     }
+}
+
+/// Tooltip on the status bar's memory figure, which opens the setting.
+fn memory_budget_hint() -> String {
+    format!(
+        "Preview memory near its budget · click to change it in {}",
+        settings_noun()
+    )
 }
 
 #[derive(Clone)]
@@ -6847,9 +7051,98 @@ impl Workspace {
             .items_center()
             .justify_between()
     }
+    fn folder_is_active(&self, path: &str) -> bool {
+        self.scope
+            .as_deref()
+            .is_some_and(|scope| scope.strip_prefix(FOLDER_TREE_SCOPE).unwrap_or(scope) == path)
+    }
+    fn open_catalog_folder(&mut self, scope: String, cx: &mut gpui::Context<Self>) {
+        self.scope_folder(scope);
+        if self.mode == ViewMode::Grid {
+            self.media.cancel_pending();
+            self.read_ahead();
+        } else {
+            self.change_photo_view(ViewMode::Grid, false, cx);
+        }
+        cx.notify();
+    }
+    fn folder_disclosure(
+        &self,
+        row: Stateful<Div>,
+        scope: &str,
+        depth: usize,
+        expanded: Option<bool>,
+        cx: &gpui::Context<Self>,
+    ) -> Stateful<Div> {
+        let inset = ui::PANEL_INSET - 2. + depth.min(6) as f32 * space::SM;
+        row.relative()
+            .pl(px(inset + 16.))
+            .when_some(expanded, |row, open| {
+                let key = scope.to_owned();
+                let hover = self.hover_bg();
+                row.child(
+                    div()
+                        .id("folder-disclosure")
+                        .absolute()
+                        .left(px(inset))
+                        .top_0()
+                        .h_full()
+                        .w(px(16.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .hover(move |s| s.bg(hover))
+                        .child(
+                            svg()
+                                .path(if open { "down" } else { "chevron" })
+                                .size(px(12.))
+                                .text_color(self.icon_muted()),
+                        )
+                        .tooltip(self.tip(
+                            if open {
+                                "Collapse folders"
+                            } else {
+                                "Expand folders"
+                            },
+                            "",
+                        ))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_folder(&key);
+                            cx.notify();
+                        })),
+                )
+            })
+    }
+    fn toggle_folder(&mut self, scope: &str) {
+        if !self.folder_toggles.remove(scope) {
+            self.folder_toggles.insert(scope.to_owned());
+        }
+    }
+    fn open_network_host(&mut self, id: &str, window: &mut Window, cx: &mut gpui::Context<Self>) {
+        let Some(host) = self.remote_hosts.get(id) else {
+            return;
+        };
+        match host.state() {
+            HostState::Connected | HostState::Indexing if !host.roots.is_empty() => {
+                self.toggle_folder(&format!("network-host:{id}"));
+                cx.notify();
+            }
+            HostState::Offline | HostState::Error => {
+                self.folder_toggles.remove(&format!("network-host:{id}"));
+                self.execute(
+                    Cmd::RemoteAction(id.into(), "connect".into(), None),
+                    window,
+                    cx,
+                );
+            }
+            _ => {}
+        }
+    }
     /// Display name for a library scope: "Host / root" for remote roots,
     /// otherwise the folder's own name. Never shows internal scope ids.
     fn scope_display(&self, scope: &str) -> String {
+        let scope = scope.strip_prefix(FOLDER_TREE_SCOPE).unwrap_or(scope);
         if scope.starts_with("remote-root:") {
             // Folder keys are "remote-root:<id>/<relative folder>"; root scopes omit the suffix.
             let (root_scope, sub) = scope.split_once('/').unwrap_or((scope, ""));
@@ -6859,9 +7152,10 @@ impl Workspace {
                         shadowroom::model::remote_root_scope(&hello.device_id, &r.id) == root_scope
                     }) {
                         let base = format!("{} / {}", host.config.display_name, root.label);
-                        return match Path::new(sub).file_name() {
-                            Some(leaf) => format!("{base} / {}", leaf.to_string_lossy()),
-                            None => base,
+                        return if sub.is_empty() {
+                            base
+                        } else {
+                            format!("{base} / {}", sub.replace('/', " / "))
                         };
                     }
                 }
@@ -6916,52 +7210,36 @@ impl Workspace {
         let narrow = viewport < 1120.;
         let tabs_iconic = viewport < 900.;
         let mut views = div().h_full().flex().items_center().gap(px(space::XS));
+        // Import leads: cards come in before they are culled, and it is a
+        // tab of its own rather than a panel over Catalog.
+        views = views.child(self.view_tab(
+            "Import",
+            "import",
+            import_tab::IMPORT_TAB_KEY,
+            self.import_ui.open,
+            self.import_badge(),
+            tabs_iconic,
+            Cmd::Ingest("show".into()),
+            cx,
+        ));
         for (mode, label, glyph, key) in [
             (ViewMode::Grid, "Catalog", "grid", "G"),
             (ViewMode::Loupe, "Review", "loupe", "L"),
             (ViewMode::Compare, "Compare", "compare", "C"),
             (ViewMode::Survey, "Survey", "group", "S"),
         ] {
-            // While Import replaces the centre, no view tab claims the location.
+            // While Import is the tab, no photo view claims the location.
             let active = self.mode == mode && !self.import_ui.open;
-            let hover = self.hover_bg();
-            views = views.child(
-                div()
-                    .id(SharedString::from(format!(
-                        "header-{}",
-                        label.to_lowercase()
-                    )))
-                    .h_full()
-                    .px(px(if tabs_iconic { space::SM } else { space::MD }))
-                    .flex()
-                    .flex_shrink_0()
-                    .items_center()
-                    .gap(px(space::SM))
-                    .border_b_2()
-                    .border_color(if active {
-                        self.accent()
-                    } else {
-                        transparent_black()
-                    })
-                    .text_color(if active { self.text() } else { self.muted() })
-                    .when(active, |s| s.font_weight(FontWeight::MEDIUM))
-                    .cursor_pointer()
-                    .occlude()
-                    .when(!active, |s| s.hover(move |s| s.bg(hover)))
-                    .child(icon(
-                        glyph,
-                        if active {
-                            self.c("icon", "#b8b8b8")
-                        } else {
-                            self.icon_muted()
-                        },
-                    ))
-                    .when(!tabs_iconic, |s| s.child(label))
-                    .tooltip(self.tip(&format!("{label} view"), key))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.execute(Cmd::View(mode), window, cx)
-                    })),
-            );
+            views = views.child(self.view_tab(
+                label,
+                glyph,
+                key,
+                active,
+                None,
+                tabs_iconic,
+                Cmd::View(mode),
+                cx,
+            ));
         }
         let palette_keys = if mac { "⌘K" } else { "Ctrl+K" };
         let mut bar = div()
@@ -7130,6 +7408,311 @@ impl Workspace {
         }
         bar.into_any_element()
     }
+    fn sidebar_row(
+        &self,
+        id: ElementId,
+        glyph: &'static str,
+        label: String,
+        count: Option<usize>,
+        active: bool,
+        cursor: Option<&ElementId>,
+    ) -> Stateful<Div> {
+        let importing = self.import_ui.open;
+        let hover = self.hover_bg();
+        let active = active && (!importing || glyph == "drive");
+        // One zero rule: no "0" except on the collection being viewed.
+        let count = count.filter(|n| *n > 0 || active);
+        let focused = cursor == Some(&id);
+        div()
+            .when(focused, |s| s.relative().child(self.library_cursor_ring()))
+            .id(id)
+            .h(px(ui::ROW_HEIGHT))
+            .pl(px(ui::PANEL_INSET - 2.))
+            .pr(px(ui::PANEL_INSET))
+            .flex()
+            .items_center()
+            .gap(px(space::SM))
+            .cursor_pointer()
+            .border_l_2()
+            .border_color(if active {
+                self.accent()
+            } else {
+                transparent_black()
+            })
+            .when(active, |s| s.bg(self.selected_bg()))
+            .when(!active, |s| s.hover(move |s| s.bg(hover)))
+            .child(icon(
+                glyph,
+                if active {
+                    self.c("icon", "#b8b8b8")
+                } else {
+                    self.icon_muted()
+                },
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_normal()
+                    .line_clamp(1)
+                    .when(active, |s| s.font_weight(FontWeight::MEDIUM))
+                    .child(label),
+            )
+            .when_some(count, |s, n| {
+                s.child(
+                    div()
+                        .text_size(ui::font(ui::text::LABEL))
+                        .text_color(self.muted())
+                        .child(copy::count(n)),
+                )
+            })
+    }
+    fn source_sidebar_row(
+        &self,
+        source: &folder_tree::SourceRow<'_>,
+        cursor: Option<&ElementId>,
+        cx: &gpui::Context<Self>,
+    ) -> AnyElement {
+        use folder_tree::SourceRow;
+        let row = |id, glyph, title, count, active| {
+            self.sidebar_row(id, glyph, title, count, active, cursor)
+        };
+        let element = match source {
+            SourceRow::Network => {
+                return self
+                    .section("Network")
+                    .mt_0()
+                    .h(px(ui::ROW_HEIGHT))
+                    .child(
+                        self.compact_button(
+                            "network-add",
+                            "",
+                            "add",
+                            Cmd::AddRemoteHost,
+                            false,
+                            cx,
+                        )
+                        .tooltip(self.tip("Add SSH host…", "")),
+                    )
+                    .into_any_element();
+            }
+            SourceRow::Folders => {
+                return self
+                    .section("Folders")
+                    .mt_0()
+                    .h(px(ui::ROW_HEIGHT))
+                    .child(
+                        self.compact_button("sidebar-open", "", "add", Cmd::OpenFolder, false, cx)
+                            .tooltip(self.tip("Open Folder…", "⌘O")),
+                    )
+                    .into_any_element();
+            }
+            SourceRow::OpenFolder => row(
+                "sidebar-open-empty".into(),
+                "folder-opened",
+                copy::OPEN_FOLDER.into(),
+                None,
+                false,
+            )
+            .text_color(self.muted())
+            .on_click(cx.listener(|this, _, window, cx| this.execute(Cmd::OpenFolder, window, cx))),
+            SourceRow::Host {
+                id,
+                host,
+                key,
+                open,
+            } => {
+                let color = match host.state() {
+                    HostState::Connected => self.c("success", "#7fbf7f"),
+                    HostState::Connecting | HostState::Indexing => self.warning(),
+                    HostState::Error => self.c("error", "#d46a6a"),
+                    HostState::Offline => self.muted(),
+                };
+                let host_id = id.to_string();
+                let row = row(
+                    folder_row_id(key),
+                    "drive",
+                    host.config.display_name.clone(),
+                    None,
+                    false,
+                )
+                .child(div().size(px(6.)).rounded_full().bg(color))
+                .tooltip(self.tip(
+                    &format!(
+                        "{} · {}{}",
+                        host.state(),
+                        host.config.ssh_alias,
+                        host.error().map(|e| format!(" · {e}")).unwrap_or_default()
+                    ),
+                    "",
+                ))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_network_host(&host_id, window, cx);
+                }));
+                self.folder_disclosure(row, key, 0, (!host.roots.is_empty()).then_some(*open), cx)
+            }
+            SourceRow::Drive {
+                host_id,
+                host,
+                root,
+                scope,
+                node,
+                open,
+            } => {
+                let count = node.map_or(0, |node| node.total);
+                let selected_scope = scope.clone();
+                let drive_error = host.root_errors.get(&root.id);
+                let mut identity = format!(
+                    "{} · {} ({}) · {}",
+                    root.path.display(),
+                    root.volume_id,
+                    root.identity_kind,
+                    host.state(),
+                );
+                if let Some(error) = drive_error {
+                    identity.push('\n');
+                    identity.push_str(error);
+                }
+                let drive = row(
+                    folder_row_id(scope),
+                    "drive",
+                    root.label.clone(),
+                    Some(count),
+                    self.folder_is_active(scope),
+                )
+                .tooltip(self.tip(&identity, ""))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_catalog_folder(selected_scope.clone(), cx)
+                }));
+                self.folder_disclosure(
+                    drive,
+                    scope,
+                    1,
+                    node.is_some_and(folder_tree::FolderNode::has_children)
+                        .then_some(*open),
+                    cx,
+                )
+                .when(
+                    (count == 0 || drive_error.is_some()) && host.state() == HostState::Connected,
+                    |drive| {
+                        let host_id = host_id.to_string();
+                        let root_id = root.id.clone();
+                        let hover = self.hover_bg();
+                        drive.child(
+                            div()
+                                .id("index-drive")
+                                .flex_shrink_0()
+                                .px(px(space::XS))
+                                .text_size(ui::font(ui::text::LABEL))
+                                .text_color(if drive_error.is_some() {
+                                    self.warning()
+                                } else {
+                                    self.muted()
+                                })
+                                .hover(move |s| s.bg(hover))
+                                .child(if drive_error.is_some() {
+                                    "Retry"
+                                } else {
+                                    "Index"
+                                })
+                                .tooltip(
+                                    self.tip(
+                                        drive_error.map_or(identity.as_str(), String::as_str),
+                                        "",
+                                    ),
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.execute(
+                                        Cmd::RemoteAction(
+                                            host_id.clone(),
+                                            "index".into(),
+                                            Some(root_id.clone()),
+                                        ),
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                    },
+                )
+            }
+            SourceRow::Folder(folder, depth) => {
+                let scope = folder.browse_scope();
+                let tip = if folder.scope.starts_with("remote-root:") {
+                    self.scope_display(&scope)
+                } else {
+                    // The full name first: long names are cut off in the row.
+                    format!(
+                        "{}\n{} · double-click or F2 to rename",
+                        folder.name, folder.scope
+                    )
+                };
+                let row = row(
+                    folder_row_id(&folder.scope),
+                    "folder",
+                    folder.name.clone(),
+                    Some(folder.total),
+                    self.folder_is_active(&folder.scope),
+                )
+                .tooltip(self.tip(&tip, ""))
+                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                    if event.click_count() == 2 {
+                        this.folder_row_double_click(&scope, cx);
+                    } else {
+                        this.open_catalog_folder(scope.clone(), cx);
+                    }
+                }));
+                let row = self.folder_row_actions(row, &folder.scope, cx);
+                self.folder_disclosure(
+                    row,
+                    &folder.scope,
+                    *depth,
+                    folder
+                        .has_children()
+                        .then(|| self.folder_toggles.contains(&folder.scope)),
+                    cx,
+                )
+            }
+        };
+        element.into_any_element()
+    }
+
+    fn source_sidebar(&self, cx: &gpui::Context<Self>) -> AnyElement {
+        let rows = self.source_rows().len();
+        let height = (rows as f32 * ui::ROW_HEIGHT).min((self.workspace_size.1 * 0.62).max(82.));
+        let cursor = self.library_cursor_id();
+        let list = uniform_list(
+            "catalog-sources",
+            rows,
+            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                let rows = this.source_rows();
+                rows[range]
+                    .iter()
+                    .map(|row| {
+                        div()
+                            .h(px(ui::ROW_HEIGHT))
+                            .w_full()
+                            .child(this.source_sidebar_row(row, cursor.as_ref(), cx))
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(self.source_scroll.clone())
+        .h_full()
+        .w_full()
+        .min_w(px(0.))
+        .into_any_element();
+        div()
+            .h(px(height))
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(self.border())
+            .child(self.scrollable_list("source-scrollbar", &self.source_scroll, list, cx))
+            .into_any_element()
+    }
     fn sidebar(&self, cx: &gpui::Context<Self>) -> AnyElement {
         // Counts follow the folder scope, so they agree with the breadcrumb.
         let counts = self.scope_counts.as_ref().unwrap_or(&self.counts);
@@ -7141,60 +7724,8 @@ impl Workspace {
         let importing = self.import_ui.open;
         // F6 keyboard cursor (`panes.rs`).
         let cursor = self.library_cursor_id();
-        let row = |id: ElementId,
-                   glyph: &'static str,
-                   label: String,
-                   count: Option<usize>,
-                   active: bool| {
-            let active = active && (!importing || glyph == "drive");
-            // One zero rule: no "0" except on the collection being viewed.
-            let count = count.filter(|n| *n > 0 || active);
-            let focused = cursor.as_ref() == Some(&id);
-            div()
-                .when(focused, |s| s.relative().child(self.library_cursor_ring()))
-                .id(id)
-                .h(px(ui::ROW_HEIGHT))
-                .pl(px(ui::PANEL_INSET - 2.))
-                .pr(px(ui::PANEL_INSET))
-                .flex()
-                .items_center()
-                .gap(px(space::SM))
-                .cursor_pointer()
-                .border_l_2()
-                .border_color(if active {
-                    self.accent()
-                } else {
-                    transparent_black()
-                })
-                .when(active, |s| s.bg(self.selected_bg()))
-                .when(!active, |s| s.hover(move |s| s.bg(hover)))
-                .child(icon(
-                    glyph,
-                    if active {
-                        self.c("icon", "#b8b8b8")
-                    } else {
-                        self.icon_muted()
-                    },
-                ))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_normal()
-                        .line_clamp(1)
-                        .when(active, |s| s.font_weight(FontWeight::MEDIUM))
-                        .child(label),
-                )
-                .when_some(count, |s, n| {
-                    s.child(
-                        div()
-                            .text_size(ui::font(ui::text::LABEL))
-                            .text_color(self.muted())
-                            .child(copy::count(n)),
-                    )
-                })
+        let row = |id, glyph, label, count, active| {
+            self.sidebar_row(id, glyph, label, count, active, cursor.as_ref())
         };
         let mut body = div()
             .id("library-scroll")
@@ -7226,8 +7757,8 @@ impl Workspace {
                         .bg(self.c("element.background", "#222222"))
                         .tooltip(self.tip("Copy and verify photos into your library", "⌘⇧I")),
                     ),
-            )
-            .child(self.section("Library"));
+            );
+        body = body.child(self.section("Library"));
         for (n, (f, g, count)) in [
             (Filter::All, "library", counts.all),
             (Filter::Picks, "pick", picks),
@@ -7245,6 +7776,7 @@ impl Workspace {
                         && self.scope.is_none()
                         && self.label_filter.is_none()
                         && !self.bursts_only
+                        && !self.eyes.only
                         && self.min_rating == 0
                 } else {
                     self.filter == f
@@ -7338,6 +7870,24 @@ impl Workspace {
                 ),
             );
         }
+        if !self.photos.is_empty() {
+            body = body.child(
+                row(
+                    "smart-eyes".into(),
+                    "eyes",
+                    "Closed eyes".into(),
+                    self.eyes_count(),
+                    self.eyes.only,
+                )
+                .tooltip(self.tip(
+                    "Photos where someone's eyes are closed · checked on this computer",
+                    "",
+                ))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.execute(Cmd::Eyes(eyes_ui::EyeCmd::ToggleFilter), window, cx)
+                })),
+            );
+        }
         for (n, label) in [
             ColorLabel::Red,
             ColorLabel::Yellow,
@@ -7402,125 +7952,6 @@ impl Workspace {
                     })),
             );
         }
-        body = body.child(
-            self.section("Folders").child(
-                self.compact_button("sidebar-open", "", "add", Cmd::OpenFolder, false, cx)
-                    .tooltip(self.tip("Open Folder… · cull in place, nothing is copied", "⌘O")),
-            ),
-        );
-        if self.folders.is_empty() {
-            body = body.child(
-                row(
-                    "sidebar-open-empty".into(),
-                    "folder-opened",
-                    copy::OPEN_FOLDER.into(),
-                    None,
-                    false,
-                )
-                .text_color(self.muted())
-                .on_click(
-                    cx.listener(|this, _, window, cx| this.execute(Cmd::OpenFolder, window, cx)),
-                ),
-            );
-        }
-        for (n, (path, count)) in self.folders.iter().enumerate() {
-            if path.starts_with("remote-root:") {
-                continue;
-            }
-            let scope = path.clone();
-            let active = self.scope.as_ref() == Some(path);
-            let name = Path::new(path)
-                .file_name()
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_else(|| path.clone());
-            body = body.child(
-                row(("folder", n).into(), "folder", name, Some(*count), active)
-                    .tooltip(self.tip(path, ""))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.execute(Cmd::ScopeFolder(scope.clone()), window, cx);
-                    })),
-            );
-        }
-        body = body.child(
-            self.section("Network").child(
-                self.compact_button("network-add", "", "add", Cmd::AddRemoteHost, false, cx)
-                    .tooltip(self.tip("Add SSH host…", "")),
-            ),
-        );
-        for (host_index, (id, host)) in self.remote_hosts.iter().enumerate() {
-            let color = match host.state() {
-                HostState::Connected => self.c("success", "#7fbf7f"),
-                HostState::Connecting | HostState::Indexing => self.warning(),
-                HostState::Error => self.c("error", "#d46a6a"),
-                HostState::Offline => self.muted(),
-            };
-            let host_id = id.clone();
-            body = body.child(
-                row(
-                    ("network-host", host_index).into(),
-                    "drive",
-                    host.config.display_name.clone(),
-                    None,
-                    false,
-                )
-                .child(div().size(px(6.)).rounded_full().bg(color))
-                .tooltip(self.tip(
-                    &format!(
-                            "{} · {}{}",
-                            host.state(),
-                            host.config.ssh_alias,
-                            host.error()
-                                .as_ref()
-                                .map(|e| format!(" · {e}"))
-                                .unwrap_or_default()
-                        ),
-                    "",
-                ))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.execute(
-                        Cmd::RemoteAction(host_id.clone(), "connect".into(), None),
-                        window,
-                        cx,
-                    )
-                })),
-            );
-            if let Some(hello) = &host.hello {
-                for (root_index, root) in host.roots.iter().enumerate() {
-                    let scope = shadowroom::model::remote_root_scope(&hello.device_id, &root.id);
-                    let active = self.scope.as_ref() == Some(&scope);
-                    let identity = format!(
-                        "{} · {} ({}) · {}",
-                        root.path.display(),
-                        root.volume_id,
-                        root.identity_kind,
-                        host.state()
-                    );
-                    body = body.child(
-                        row(
-                            SharedString::from(format!("network-root-{host_index}-{root_index}"))
-                                .into(),
-                            "folder",
-                            root.label.clone(),
-                            None,
-                            active,
-                        )
-                        .pl(px(ui::PANEL_INSET + 16. + space::SM - 2.))
-                        .tooltip(self.tip(&identity, ""))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.scope = Some(scope.clone());
-                            this.duplicates_only = false;
-                            this.label_filter = None;
-                            this.bursts_only = false;
-                            this.filter = Filter::All;
-                            this.settings.filter = "all".into();
-                            this.save_settings();
-                            this.rebuild(None);
-                            cx.notify();
-                        })),
-                    );
-                }
-            }
-        }
         if !self.drives.is_empty() {
             body = body.child(self.section("Drives"));
         }
@@ -7553,7 +7984,7 @@ impl Workspace {
                 })
                 .tooltip(self.tip(&tip, ""))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.scan_for_import(path.clone());
+                    this.show_import_source(path.clone(), cx);
                     cx.notify();
                 }))
                 // Eject lives on the drive's own row; occlude keeps the row click from firing.
@@ -7589,6 +8020,7 @@ impl Workspace {
             .bg(self.panel())
             .border_r_1()
             .border_color(self.border())
+            .child(self.source_sidebar(cx))
             .child(body)
             .into_any_element()
     }
@@ -7837,6 +8269,7 @@ impl Workspace {
         match overlay {
             Overlay::FolderPicker => self.folder_picker.is_some(),
             Overlay::Deletion => self.deletion.open(),
+            Overlay::Rename => self.renaming.open(),
             Overlay::ImageContext => self.image_context.is_some(),
             Overlay::GettingStarted => self.getting_started,
             Overlay::RatingFilter => self.rating_filter_open,
@@ -7859,6 +8292,12 @@ impl Workspace {
         let covered = self.top_overlay().is_some();
         if let Some(picker) = &mut self.folder_picker {
             return picker.focused_edit();
+        }
+        if let Some(rename) = &mut self.folder_actions.rename {
+            return Some(&mut rename.edit);
+        }
+        if self.renaming.open() {
+            return self.renaming.focused_edit();
         }
         if self.palette {
             return Some(&mut self.palette_edit);
@@ -9723,11 +10162,16 @@ impl Workspace {
         // Consecutive frames of one burst share a tinted run so group
         // boundaries are visible without opening the inspector.
         let mut run: Option<(usize, Div)> = None;
+        // Selected frames (the multi-selection, or the current frame alone)
+        // stand on the ledger's neutral plate; the accent ring stays the
+        // current frame's alone.
+        let plate = self.selection_plate(self.panel());
+        let single = self.multi.len() < 2;
         for position in start..end {
             let index = self.filtered[position];
             let p = &self.photos[index];
             let active = position == self.selected;
-            let multi = self.multi.contains(&p.id);
+            let multi = !single && self.multi.contains(&p.id);
             self.request_preview(p, PreviewKind::Thumbnail);
             let texture = self.texture(index, PreviewKind::Thumbnail, cx);
             let p = &self.photos[index];
@@ -9790,7 +10234,7 @@ impl Workspace {
                 .border_color(if active {
                     self.accent()
                 } else if multi {
-                    self.accent().opacity(0.8)
+                    plate
                 } else {
                     transparent_black()
                 })
@@ -9804,6 +10248,17 @@ impl Workspace {
                 .relative()
                 .flex_shrink_0()
                 .cursor_pointer()
+                .when(active || multi, |s| {
+                    s.child(
+                        div()
+                            .absolute()
+                            .top(px(-ui::FILM_PLATE))
+                            .bottom(px(-ui::FILM_PLATE))
+                            .left(px(-ui::FILM_PLATE))
+                            .right(px(-ui::FILM_PLATE))
+                            .bg(plate),
+                    )
+                })
                 .child(image)
                 .child(ring)
                 .tooltip(self.tip(
@@ -9842,7 +10297,11 @@ impl Workspace {
                                     .flex()
                                     .items_center()
                                     .gap(px(ui::FILM_GAP))
-                                    .pb(px(space::TINY))
+                                    // The selection plate fits between the
+                                    // group bar and the frames; equal extra
+                                    // padding below keeps them centred.
+                                    .pt(px(ui::FILM_PLATE))
+                                    .pb(px(space::TINY + ui::FILM_PLATE))
                                     .border_t_2()
                                     .border_color(self.icon_muted().opacity(0.6))
                                     .child(cell),
@@ -10682,7 +11141,8 @@ impl Workspace {
                         self.inspector_section("Label")
                             .child(div().text_color(self.text()).child(label_name)),
                     )
-                    .child(labels);
+                    .child(labels)
+                    .children(self.eyes_inspector(p, cx));
             }
             if self.inspector_info {
                 let gear: Vec<(&str, String)> =
@@ -10983,6 +11443,7 @@ impl Workspace {
         state["pending_bulk"] = json!(self.pending_bulk.as_ref().map(|bulk| bulk.count));
         state["label_filter"] = json!(self.label_filter.map(ColorLabel::as_str));
         state["image_context"] = self.image_context_state();
+        state["folder_actions"] = self.folder_actions_state();
         state["pane"] = json!({"focused":self.focused_pane().as_str(),"ring":self.pane_ring,
             "library_cursor":self.library_cursor_id().map(|id| id.to_string())});
         state["catalog_hover"] = json!(self.catalog_hover);
@@ -11518,6 +11979,7 @@ impl Workspace {
                 if p["clear_folder"] == true {
                     self.scope = None;
                 } else if let Some(folder) = p["folder"].as_str() {
+                    self.reveal_folder_ancestors(folder);
                     self.scope = Some(folder.into());
                 }
                 self.settings.filter = format!("{filter:?}").to_lowercase();
@@ -11900,6 +12362,23 @@ impl Workspace {
                     )
                     .child(results),
             )
+            .into_any_element()
+    }
+    /// Tints the row a "see Preferences" link opened, with an accent rule on
+    /// its leading edge; the row's text stays where it was.
+    fn highlight_preference(&self, key: &str, row: AnyElement) -> AnyElement {
+        if self.preferences_highlight != Some(key) {
+            return row;
+        }
+        div()
+            .id(SharedString::from(format!("pref-highlight-{key}")))
+            .mx(px(-space::SM))
+            .pl(px(space::SM - 2.))
+            .pr(px(space::SM))
+            .border_l_2()
+            .border_color(self.accent())
+            .bg(self.selected_bg())
+            .child(row)
             .into_any_element()
     }
     fn preference_row(&self, label: &str, description: &str, controls: AnyElement) -> AnyElement {
@@ -12492,12 +12971,13 @@ impl Workspace {
             .when(section == PreferencesSection::Import, |body| body.child(self.ingest_preferences(window, cx)))
             .when(section == PreferencesSection::Culling, |body| body
             .child(self.preference_row("Auto-advance", "Move to the next photo after a decision", advance()))
-            .child(self.preference_row("Trash destination", "OS Trash moves files to the system Trash. In-app keeps files in place and supports Undo. You'll always be asked to confirm.", trash()))
+            .child(self.highlight_preference("trash_mode", self.preference_row("Trash destination", "OS Trash moves files to the system Trash. In-app keeps files in place and supports Undo. You'll always be asked to confirm.", trash())))
             .child(self.preference_row("Peaking color", "Ink for focus peaking (F); pick one that stands out from the scene", peaking_colors()))
             .child(self.preference_row("Peaking sensitivity", "High also marks softer edges; Low only the crispest", peaking_levels()))
             .child(self.preference_row("Grouping", "Keep bursts and similar frames together", groups()))
             .child(self.preference_row("Burst gap", if gap_applies { "Maximum time between frames in a group" } else { "Applies when Grouping is on" }, gaps()))
             .child(self.preference_row("Similarity", if similarity_applies { "How alike frames must look to group" } else { "Applies to Visual and Burst grouping" }, thresholds()))
+            .children(self.eyes_preference_rows(window, cx))
             .child(self.preference_row("Drives", "Discover mounted cards and photo drives", drives())))
             // The theme list leads, so it stays in view at large text sizes
             // and in small windows; type and motion follow (R4-overlays-03).
@@ -12534,8 +13014,8 @@ impl Workspace {
             .child(self.preference_row("Text size", &text_size_description, text_sizes()))
             .child(self.preference_row("Reduce motion", motion_description, motion())))
             .when(section == PreferencesSection::Performance, |body| body
-            .child(self.preference_row("Preview memory", "Auto adapts to this computer; shared by decoded images and display copies", memory()))
-            .child(self.preference_row("Disk cache", "Reuses thumbnails and previews across launches; originals stay read-only", disk()))
+            .child(self.highlight_preference("memory_budget_mb", self.preference_row("Preview memory", "Auto adapts to this computer; shared by decoded images and display copies", memory())))
+            .child(self.highlight_preference("cache_budget_mb", self.preference_row("Disk cache", "Reuses thumbnails and previews across launches; originals stay read-only", disk())))
             .child(div().pt(px(space::SM)).text_color(self.muted()).child("The next and previous frames are read ahead for comparison, including while zoomed. Inspection prefers a paired JPEG or embedded camera preview."))
             .child(
                 div()
@@ -13064,21 +13544,35 @@ impl Workspace {
                     })),
             )
             // Memory is only worth attention when previews approach their budget.
+            // The figure stays on screen while it matters, so it is the link:
+            // a click opens Preferences on the Preview memory setting (the
+            // palette's "Preview Memory Budget…" is the keyboard route).
             .when(
                 stats.memory_bytes * 4 >= stats.memory_budget_bytes.max(1) * 3,
                 |s| {
                     s.child(
                         div()
                             .id("cache-usage")
+                            .h(px(ui::COMPACT_CONTROL_HEIGHT))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
                             .px(px(space::XS))
+                            .occlude()
+                            .cursor_pointer()
                             .text_color(self.warning())
+                            .hover({
+                                let hover = self.hover_bg();
+                                move |style| style.bg(hover).underline()
+                            })
                             .child(format!(
                                 "{:.0} MB",
                                 (stats.memory_bytes + self.texture_bytes) as f64 / 1048576.
                             ))
-                            .tooltip(
-                                self.tip("Preview memory near its budget · see Preferences", ""),
-                            ),
+                            .tooltip(self.tip(&memory_budget_hint(), ""))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.execute(Cmd::RevealPreference("memory_budget_mb"), window, cx)
+                            })),
                     )
                 },
             )
@@ -13556,10 +14050,19 @@ impl Workspace {
             let view = self.overlay_in("image-context-in", menu);
             layers.push((Some(Overlay::ImageContext), view));
         }
+        // Untinted, like the image menu: the folder menu or rename field.
+        if let Some(view) = self.folder_actions_layer(cx) {
+            layers.push((Some(Overlay::ImageContext), view));
+        }
         if self.deletion.open() {
             let deletion = self.deletion_view(cx);
             let view = self.overlay_in("deletion-in", deletion);
             layers.push((Some(Overlay::Deletion), view));
+        }
+        if self.renaming.open() {
+            let rename = self.rename_view(cx);
+            let view = self.overlay_in("rename-in", rename);
+            layers.push((Some(Overlay::Rename), view));
         }
         if self.folder_picker.is_some() {
             let view = self.overlay_in("picker-in", self.picker_view(cx));
@@ -13782,6 +14285,9 @@ pub fn run() -> Result<()> {
                             if !window.is_window_active() {
                                 this.flush_navigation();
                                 this.drain_settings();
+                            } else {
+                                // Files may have changed in another app meanwhile.
+                                let _ = this.io.try_send(IoCommand::Reconcile);
                             }
                         })
                         .detach();
@@ -14134,6 +14640,37 @@ mod ui_tests {
         let view = &view[..view.find("\n    }\n").expect("end of view")];
         assert!(!view.contains(concat!("= self.", "pref_choices(")));
         assert!(view.contains("let theme_list = || {"));
+    }
+
+    /// Every "see Preferences" link lands on a real setting: a key on the tab
+    /// that draws it, whose row can be highlighted and whose choice group
+    /// exists to take focus. The memory warning is one of those links.
+    #[test]
+    fn preference_links_reach_their_setting() {
+        use super::{PreferencesSection, preferences};
+        let source = include_str!("desktop.rs");
+        let view = &source[source.find("fn preferences_view(").expect("view")..];
+        let view = &view[..view.find("\n    }\n").expect("end of view")];
+        for (key, section) in [
+            ("memory_budget_mb", PreferencesSection::Performance),
+            ("cache_budget_mb", PreferencesSection::Performance),
+            ("trash_mode", PreferencesSection::Culling),
+        ] {
+            assert!(preferences::section_for(key) == section, "{key}: tab");
+            let group = preferences::choice_group(key).expect(key);
+            assert!(
+                view.contains(&format!("\"{group}\",")),
+                "{key}: group {group}"
+            );
+            assert!(
+                view.contains(&format!("highlight_preference(\"{key}\"")),
+                "{key}: row highlight"
+            );
+        }
+        let status = &source[source.find("fn status_bar(").expect("status bar")..];
+        let status = &status[..status.find("\n    }\n").expect("end of status bar")];
+        assert!(status.contains("Cmd::RevealPreference(\"memory_budget_mb\")"));
+        assert!(!source.contains(concat!("· see ", "Preferences")));
     }
 
     /// Beside photo results the palette keeps title matches only, at most
@@ -14493,13 +15030,21 @@ mod ui_tests {
             ("deletion_ui.rs", include_str!("desktop/deletion_ui.rs")),
             ("feedback.rs", include_str!("desktop/feedback.rs")),
             ("dialog.rs", include_str!("desktop/dialog.rs")),
+            ("eyes_ui.rs", include_str!("desktop/eyes_ui.rs")),
+            (
+                "folder_actions.rs",
+                include_str!("desktop/folder_actions.rs"),
+            ),
             ("folder_picker.rs", include_str!("desktop/folder_picker.rs")),
+            ("folder_tree.rs", include_str!("desktop/folder_tree.rs")),
             ("help.rs", include_str!("desktop/help.rs")),
+            ("import_tab.rs", include_str!("desktop/import_tab.rs")),
             ("ingest_ui.rs", include_str!("desktop/ingest_ui.rs")),
             ("layout.rs", include_str!("desktop/layout.rs")),
             ("ledger.rs", include_str!("desktop/ledger.rs")),
             ("loupe_aids.rs", include_str!("desktop/loupe_aids.rs")),
             ("preferences.rs", include_str!("desktop/preferences.rs")),
+            ("rename_ui.rs", include_str!("desktop/rename_ui.rs")),
             (
                 "review_actions.rs",
                 include_str!("desktop/review_actions.rs"),
@@ -14794,7 +15339,7 @@ mod ui_tests {
         assert!(rank(Overlay::FolderPicker) < rank(Overlay::Preferences));
         let mut seen = Overlay::STACK.to_vec();
         seen.dedup();
-        assert_eq!(seen.len(), 8);
+        assert_eq!(seen.len(), 9);
     }
 
     #[test]

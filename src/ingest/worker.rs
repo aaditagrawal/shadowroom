@@ -718,7 +718,7 @@ fn start_job_with_hooks_and_activity(
             }))
             .unwrap_or_else(|_| Err(anyhow::anyhow!("Import worker panicked")));
             match result {
-                Ok(report) => {
+                Ok(mut report) => {
                     let imported: HashSet<_> = report
                         .records
                         .iter()
@@ -757,6 +757,13 @@ fn start_job_with_hooks_and_activity(
                         .collect();
                     folders.sort();
                     folders.dedup();
+                    report.progress.imported_folder = folders
+                        .first()
+                        .zip(folders.last())
+                        .and_then(|(first, last)| {
+                            first.ancestors().find(|parent| last.starts_with(parent))
+                        })
+                        .map(Path::to_path_buf);
                     for folder in folders {
                         let index = indexer::Indexer::start(
                             catalog.clone(),
@@ -781,7 +788,7 @@ fn start_job_with_hooks_and_activity(
                         emit(&events, Event::History(history));
                     }
                     control.finish();
-                    emit(&events, Event::Progress(report.progress.clone()));
+                    emit(&events, Event::Progress(report.progress));
                 }
                 Err(error) => {
                     // Job failures are terminal; ancillary command errors remain

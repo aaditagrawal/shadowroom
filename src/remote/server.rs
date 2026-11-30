@@ -723,18 +723,37 @@ impl State {
                                 IndexEvent::Progress(p) => (p, "indexing", false, false),
                                 IndexEvent::Finished(p) => (p, "finished", true, false),
                                 IndexEvent::Cancelled(p) => (p, "cancelled", true, true),
-                                IndexEvent::Error { message, .. } => {
+                                IndexEvent::Error { path, message } => {
+                                    let relative =
+                                        path.strip_prefix(&root.info.path).unwrap_or(&path);
                                     send(
                                         writer,
                                         id,
                                         false,
                                         Response::Error {
                                             code: "index_warning".into(),
-                                            message,
+                                            message: format!("{}: {message}", relative.display()),
                                         },
                                         vec![],
                                     )?;
                                     continue;
+                                }
+                                IndexEvent::Failed { message, os_error } => {
+                                    let code = match os_error {
+                                        Some(libc::EPERM) => "index_operation_not_permitted",
+                                        Some(libc::EACCES) => "index_permission_denied",
+                                        _ => "index_failed",
+                                    };
+                                    return send(
+                                        writer,
+                                        id,
+                                        true,
+                                        Response::Error {
+                                            code: code.into(),
+                                            message,
+                                        },
+                                        vec![],
+                                    );
                                 }
                             };
                             summary.progress = Progress {

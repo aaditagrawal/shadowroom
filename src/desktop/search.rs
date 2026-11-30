@@ -91,30 +91,30 @@ impl Workspace {
             );
         }
         if !self.palette_photos {
-            let mut folders: Vec<(bool, &String)> = self
-                .folders
-                .iter()
-                .map(|(path, _)| (path, self.scope_display(path)))
-                .filter(|(path, name)| {
-                    contains_folded(name, needle) || contains_folded(path, needle)
+            let mut folders: Vec<_> = self
+                .folder_tree
+                .folders()
+                .map(|folder| (folder, self.scope_display(&folder.scope)))
+                .filter(|(folder, name)| {
+                    contains_folded(name, needle) || contains_folded(&folder.scope, needle)
                 })
-                .map(|(path, name)| (!starts_folded(&name, needle), path))
+                .map(|(folder, name)| (!starts_folded(&folder.name, needle), name, folder))
                 .collect();
-            folders.sort();
-            items.extend(folders.into_iter().take(GROUP_ROWS).map(|(_, path)| {
-                let count = self
-                    .folders
-                    .iter()
-                    .find(|(p, _)| p == path)
-                    .map_or(0, |(_, n)| *n);
-                item(
-                    &self.scope_display(path),
-                    &format!("Folder · {}", plural(count, "photo", "photos")),
-                    "",
-                    "folder",
-                    Cmd::ScopeFolder(path.clone()),
-                )
-            }));
+            folders.sort_by(|a, b| (&a.0, &a.1, &a.2.scope).cmp(&(&b.0, &b.1, &b.2.scope)));
+            items.extend(
+                folders
+                    .into_iter()
+                    .take(GROUP_ROWS)
+                    .map(|(_, name, folder)| {
+                        item(
+                            &name,
+                            &format!("Folder · {}", plural(folder.total, "photo", "photos")),
+                            "",
+                            "folder",
+                            Cmd::ScopeFolder(folder.browse_scope()),
+                        )
+                    }),
+            );
         }
         items
     }
@@ -154,13 +154,16 @@ impl Workspace {
 
     /// Scopes the view to a folder, as its sidebar row does.
     pub(super) fn scope_folder(&mut self, scope: String) {
+        if self.scope.as_ref() != Some(&scope) {
+            self.selected = 0;
+            self.multi.clear();
+            self.selection_anchor = None;
+            self.review_selection = None;
+            self.review_subset = None;
+            self.grid_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        }
+        self.reveal_folder_ancestors(&scope);
         self.scope = Some(scope);
-        self.duplicates_only = false;
-        self.label_filter = None;
-        self.bursts_only = false;
-        self.filter = Filter::All;
-        self.settings.filter = "all".into();
-        self.save_settings();
         self.rebuild(None);
     }
 }

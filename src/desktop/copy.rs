@@ -493,6 +493,8 @@ pub(super) const OPEN_IN_REVIEW: &str = "Open in Review";
 pub(super) const MOVE_TO_TRASH: &str = "Move to Trash…";
 /// Shift+Delete: asks before deleting from disk.
 pub(super) const DELETE_PERMANENTLY: &str = "Delete Permanently…";
+/// The batch rename dialog for photos already in the catalog (Shift+F2).
+pub(super) const RENAME_PHOTOS: &str = "Rename Photos…";
 /// Leave a selected subset in Review and show the whole folder again.
 pub(super) const SHOW_FULL_FOLDER: &str = "Show Full Folder";
 /// Copy the picks in the current view to a folder.

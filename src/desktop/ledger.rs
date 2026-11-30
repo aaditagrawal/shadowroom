@@ -3,7 +3,9 @@
 //! hairline rail; reviewed frames without a flag a short grey bar on it; picks
 //! stand above the line and rejects hang below it, so the two read apart by
 //! shape as well as colour. A short accent playhead marks the current frame
-//! (the accent's only use here). When the track is not laid out over the
+//! (the accent's only use here); the selected frames (the multi-selection, or
+//! the current frame alone) sit on a neutral grey plate, the same plate the
+//! filmstrip puts behind selected thumbnails. When the track is not laid out over the
 //! filmstrip's cells, a hairline bracket shows which frames the strip holds.
 //! Clicking or dragging along the track jumps to that frame.
 //!
@@ -332,7 +334,101 @@ pub(super) fn quads(ledger: &Ledger, track: Track) -> Vec<(f32, f32, Mark)> {
     out
 }
 
+/// Sorted frame positions folded into maximal runs `[start, end)`.
+pub(super) fn selection_runs(positions: impl IntoIterator<Item = usize>) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for position in positions {
+        match runs.last_mut() {
+            Some((_, end)) if position <= *end => *end = (*end).max(position + 1),
+            _ => runs.push((position, position + 1)),
+        }
+    }
+    runs
+}
+
+/// x-ranges (x, width) of the selection plate behind the track: one per run,
+/// so a contiguous selection reads as one grey band across per-frame gaps.
+/// A run narrower than [`BUCKET`] on a bucketed track keeps a 2 px plate
+/// centred on it, so one selected frame among thousands never vanishes.
+pub(super) fn selection_quads(
+    runs: &[(usize, usize)],
+    track: Track,
+    frames: usize,
+    cells: usize,
+) -> Vec<(f32, f32)> {
+    let mut out: Vec<(f32, f32)> = Vec::new();
+    if frames == 0 || track.width < 1. {
+        return out;
+    }
+    for &(start, end) in runs {
+        let (start, end) = (start.min(frames), end.min(frames));
+        if end <= start {
+            continue;
+        }
+        let (mut x0, mut x1) = track.span(start, end, frames, cells);
+        if x1 - x0 < BUCKET {
+            let centre = (x0 + x1) / 2.;
+            x0 = (centre - BUCKET / 2.)
+                .round()
+                .clamp(0., (track.width - BUCKET).max(0.));
+            x1 = x0 + BUCKET;
+        }
+        match out.last_mut() {
+            Some((x, w)) if x0 <= *x + *w => *w = (*w).max(x1 - *x),
+            _ => out.push((x0, x1 - x0)),
+        }
+    }
+    out
+}
+
 impl Workspace {
+    /// Positions of the selected frames in view order: the multi-selection,
+    /// or just the current frame. Cost is bounded by the smaller of the
+    /// selection and the view.
+    pub(super) fn selected_positions(&self) -> Vec<usize> {
+        let frames = self.filtered.len();
+        if frames == 0 {
+            return Vec::new();
+        }
+        let current = self.selected.min(frames - 1);
+        if self.multi.len() < 2 {
+            return vec![current];
+        }
+        if self.multi.len() >= frames / 4 {
+            return self
+                .filtered
+                .iter()
+                .enumerate()
+                .filter(|&(position, &i)| {
+                    position == current || self.multi.contains(&self.photos[i].id)
+                })
+                .map(|(position, _)| position)
+                .collect();
+        }
+        let mut positions: Vec<usize> = self
+            .multi
+            .iter()
+            .filter_map(|&id| self.visible_position(id))
+            .chain([current])
+            .collect();
+        positions.sort_unstable();
+        positions.dedup();
+        positions
+    }
+
+    /// Neutral plate behind selected frames, on the track and the filmstrip
+    /// alike: the muted icon ink washed over `surface` until it stands 1.5:1
+    /// from it (the rail's own step), so it reads as "selected" in any theme
+    /// without borrowing the accent (current frame) or pick/reject colours.
+    pub(super) fn selection_plate(&self, surface: Hsla) -> Hsla {
+        let ink = self.icon_muted();
+        [0.18, 0.24, 0.3, 0.38, 0.46]
+            .into_iter()
+            .map(|alpha| surface.blend(ink.opacity(alpha)))
+            .find(|plate| contrast(*plate, surface) >= 1.5)
+            .unwrap_or_else(|| surface.blend(ink.opacity(0.55)))
+    }
+
     /// The ledger for the current view at `cells` cells, cached until a
     /// decision, filter or catalog change bumps the decision epoch.
     fn ledger_data(&self, cells: usize) -> Rc<Ledger> {
@@ -498,6 +594,14 @@ impl Workspace {
         let geometry = self.ledger_track.clone();
         let painted = ledger.clone();
         let bracket = window.map(|(start, end)| track.span(start, end, frames, ledger.cells.len()));
+        let selected = self.selected_positions();
+        let selection = selection_quads(
+            &selection_runs(selected.iter().copied()),
+            track,
+            frames,
+            ledger.cells.len(),
+        );
+        let plate = self.selection_plate(surface);
         let track = canvas(
             move |bounds, _, _| {
                 geometry.set((f32::from(bounds.left()), track));
@@ -514,13 +618,30 @@ impl Workspace {
                 // The rail runs the whole view, so progress reads as the line
                 // filling up; decided frames stand on it or hang from it.
                 quad(window, 0., RAIL, width, 1., colors[0]);
+                // Selected frames sit on a neutral plate; the rail crossing it
+                // is knocked out to the surface so unreviewed frames still
+                // read as a line, and decided marks paint over it as usual.
+                for &(x, w) in &selection {
+                    quad(window, x, -1., w, TRACK + 2., plate);
+                    quad(window, x, RAIL, w, 1., surface);
+                }
+                let in_selection = |x: f32| selection.iter().any(|&(x0, w)| x >= x0 && x < x0 + w);
                 for (x, w, mark) in quads(&painted, track) {
+                    // The rail under it already draws an unreviewed cell.
+                    if mark == Mark::Unreviewed {
+                        continue;
+                    }
                     let (y, h) = mark.rows();
                     quad(window, x, y, w, h, colors[mark as usize]);
                 }
                 for x in notches(&painted, track) {
-                    quad(window, x, 0., 1., TRACK, surface);
-                    quad(window, x, RAIL, 1., 1., colors[0]);
+                    let (gap, line) = if in_selection(x) {
+                        (plate, surface)
+                    } else {
+                        (surface, colors[0])
+                    };
+                    quad(window, x, 0., 1., TRACK, gap);
+                    quad(window, x, RAIL, 1., 1., line);
                 }
                 // The strip's frames on a minimap: a hairline bracket.
                 if let Some((x0, x1)) = bracket
@@ -545,8 +666,13 @@ impl Workspace {
             },
         )
         .size_full();
+        let selected_count = if selected.len() > 1 {
+            format!(" · {} selected", copy::count(selected.len()))
+        } else {
+            String::new()
+        };
         let tip = format!(
-            "Cull ledger · {} of {} reviewed · {} · {} · click to jump",
+            "Cull ledger · {} of {} reviewed · {} · {}{selected_count} · click to jump",
             copy::count(ledger.reviewed),
             copy::count(frames),
             plural(ledger.picks, "pick", "picks"),
@@ -596,7 +722,10 @@ fn contrast(a: Hsla, b: Hsla) -> f32 {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: that glob brings in gpui's `test` attribute.
-    use super::{Mark, Track, build, cell_count, cell_of, cell_start, majority, notches, quads};
+    use super::{
+        Mark, Track, build, cell_count, cell_of, cell_start, majority, notches, quads,
+        selection_quads, selection_runs,
+    };
     use shadowroom::model::{Flag, Photo};
     use std::time::Instant;
 
@@ -649,6 +778,48 @@ mod tests {
         assert_eq!(track.frame_at(101., 7), 1);
         assert_eq!(track.frame_at(700., 7), 6);
         assert_eq!(track.playhead(1, 7), (151., 2.));
+    }
+
+    #[test]
+    fn selection_runs_merge_neighbours_and_duplicates() {
+        assert_eq!(selection_runs([]), []);
+        assert_eq!(selection_runs([4]), [(4, 5)]);
+        assert_eq!(
+            selection_runs([1, 2, 3, 3, 7, 9, 10]),
+            [(1, 4), (7, 8), (9, 11)]
+        );
+    }
+
+    #[test]
+    fn selection_plates_band_across_filmstrip_gaps() {
+        // Over the filmstrip: frames 1..4 form one band from the start of
+        // frame 1 to the end of frame 3, crossing the 8 px gaps between them.
+        let track = Track {
+            width: 7. * 104. - 8.,
+            gap: 8.,
+        };
+        let plates = selection_quads(&selection_runs([1, 2, 3, 5]), track, 7, 7);
+        assert_eq!(plates, [(104., 3. * 104. - 8.), (520., 96.)]);
+    }
+
+    #[test]
+    fn one_selected_frame_in_a_huge_view_keeps_a_visible_plate() {
+        let frames = 50_000;
+        let track = Track {
+            width: 1_000.,
+            gap: 0.,
+        };
+        let cells = cell_count(frames, track.width);
+        let plates = selection_quads(&selection_runs([25_000]), track, frames, cells);
+        assert_eq!(plates.len(), 1);
+        let (x, w) = plates[0];
+        assert_eq!(w, 2.);
+        assert!((499. ..=501.).contains(&x), "{x}");
+        // Ends clamp inside the track; a selection of everything is one plate.
+        let last = selection_quads(&selection_runs([frames - 1]), track, frames, cells);
+        assert_eq!(last, [(998., 2.)]);
+        let all = selection_quads(&selection_runs(0..frames), track, frames, cells);
+        assert_eq!(all, [(0., 1_000.)]);
     }
 
     #[test]

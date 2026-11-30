@@ -1,0 +1,1233 @@
+//! Batch renaming of catalogued local photos with the import naming templates.
+//!
+//! ```text
+//! prepare (reads disk once) ─▶ plan (pure, per keystroke) ─▶ execute ─▶ report ─▶ undo_plan
+//! ```
+//!
+//! [`prepare`] freezes each photo's files: the original, its RAW+JPEG companion
+//! and the sidecars the deletion rules attach to it. [`plan`] expands the same
+//! templates, tokens and presets as import and resolves every collision with a
+//! deterministic `-N` suffix shared by the whole group, so pairs and sidecars
+//! keep one name. [`RenamePlan::execute`] revalidates every file, never replaces
+//! an existing entry, and rolls the whole batch back when any group fails. Its
+//! [`RenameReport`] names the moves still in effect, for the catalog
+//! ([`crate::catalog::Catalog::relocate_files`]) and for a one-step Undo.
+use crate::{
+    catalog::Catalog,
+    deletion::{SidecarCache, canonical_file_path},
+    ingest::{IngestGroup, IngestOptions, SequenceState, SourceFile, naming},
+    model::Photo,
+};
+use anyhow::{Context, Result, bail, ensure};
+use rusqlite::params;
+use serde::Serialize;
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    fs,
+    path::{Path, PathBuf},
+};
+
+/// What a rename applies. Templates use the import tokens (`naming::TOKENS`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RenameOptions {
+    pub file_template: String,
+    /// Applied only with `move_folders`, relative to the photo's library or
+    /// source folder, exactly as import applies it to the library root.
+    pub folder_template: String,
+    pub move_folders: bool,
+    pub job_code: String,
+    pub day_start_hour: u8,
+    /// `{import:…}` expands to this time (the rename's own date).
+    pub now_ms: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemberKind {
+    Original,
+    Companion,
+    Sidecar,
+}
+
+/// The identity a rename preserves: same inode, size and modification time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Identity {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
+impl Identity {
+    fn of(path: &Path) -> Result<Self> {
+        let metadata =
+            fs::symlink_metadata(path).with_context(|| format!("Read {}", path.display()))?;
+        ensure!(
+            metadata.is_file() && !metadata.file_type().is_symlink(),
+            "Not a regular file: {}",
+            path.display()
+        );
+        Ok(Self::from(&metadata))
+    }
+    fn from(metadata: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            #[cfg(unix)]
+            device: metadata.dev(),
+            #[cfg(unix)]
+            inode: metadata.ino(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Member {
+    /// Canonical location on disk.
+    path: PathBuf,
+    /// The path the catalog records, when it differs (a folder alias).
+    catalog: PathBuf,
+    kind: MemberKind,
+    identity: Identity,
+}
+
+/// One photo's files, frozen by [`prepare`].
+#[derive(Clone, Debug)]
+pub struct RenameSource {
+    pub photo_id: i64,
+    /// Library or source folder the subfolder template starts from.
+    pub root: PathBuf,
+    group: IngestGroup,
+    /// Original first, then the companion, then sidecars.
+    members: Vec<Member>,
+}
+impl RenameSource {
+    pub fn path(&self) -> &Path {
+        &self.members[0].path
+    }
+    pub fn file_count(&self) -> usize {
+        self.members.len()
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RenameSources {
+    /// Capture order (then path), which numbers `{seq_*}` and `{letter}`.
+    pub sources: Vec<RenameSource>,
+    /// Stem sidecars shared with an unselected photo stay where they are.
+    pub kept_sidecars: Vec<PathBuf>,
+    /// The folders subfolder templates are relative to.
+    pub roots: Vec<PathBuf>,
+}
+impl RenameSources {
+    pub fn file_count(&self) -> usize {
+        self.sources.iter().map(RenameSource::file_count).sum()
+    }
+}
+
+/// Reads each photo's files: canonical paths, sidecars, identities and the
+/// camera make/serial the `{make}` and `{serial}` tokens need. `roots` are the
+/// library and indexed source folders; the deepest one holding a photo is its
+/// subfolder root (its own folder when none does).
+pub fn prepare(photos: &[Photo], roots: &[PathBuf]) -> Result<RenameSources> {
+    ensure!(!photos.is_empty(), "Select photos before renaming");
+    let mut ids = HashSet::new();
+    let mut included = BTreeSet::new();
+    let mut media = Vec::new();
+    for photo in photos {
+        photo.require_local("Renaming files")?;
+        ensure!(photo.id > 0, "Renaming requires catalog photo IDs");
+        ensure!(ids.insert(photo.id), "Duplicate photo ID {}", photo.id);
+        let original = canonical_file_path(&photo.path)?;
+        let companion = photo
+            .companion_path
+            .as_deref()
+            .map(canonical_file_path)
+            .transpose()?;
+        included.insert(original.clone());
+        included.extend(companion.iter().cloned());
+        media.push((photo, original, companion));
+    }
+    let mut roots: Vec<PathBuf> = roots
+        .iter()
+        .filter_map(|root| root.canonicalize().ok())
+        .collect();
+    roots.sort_by_key(|root| std::cmp::Reverse(root.components().count()));
+    roots.dedup();
+    let mut sidecars = SidecarCache::default();
+    let mut claimed = BTreeSet::new();
+    let mut used_roots = BTreeSet::new();
+    let mut sources = Vec::new();
+    for (photo, original, companion) in media {
+        let mut members = vec![Member {
+            identity: Identity::of(&original)?,
+            catalog: photo.path.clone(),
+            path: original.clone(),
+            kind: MemberKind::Original,
+        }];
+        if let (Some(path), Some(catalog)) = (&companion, &photo.companion_path) {
+            members.push(Member {
+                identity: Identity::of(path)?,
+                catalog: catalog.clone(),
+                path: path.clone(),
+                kind: MemberKind::Companion,
+            });
+        }
+        let mut related = BTreeSet::new();
+        for path in std::iter::once(&original).chain(companion.iter()) {
+            for sidecar in sidecars.related(path, &included)? {
+                // A sidecar two selected photos share follows the first.
+                if claimed.insert(sidecar.clone()) {
+                    related.insert(sidecar);
+                }
+            }
+        }
+        for path in related {
+            members.push(Member {
+                identity: Identity::of(&path)?,
+                catalog: path.clone(),
+                path,
+                kind: MemberKind::Sidecar,
+            });
+        }
+        let root = roots
+            .iter()
+            .find(|root| original.starts_with(root))
+            .cloned()
+            .or_else(|| original.parent().map(Path::to_path_buf))
+            .context("Photo has no folder")?;
+        used_roots.insert(root.clone());
+        let (make, serial) = camera_identity(&original);
+        let file = |member: &Member| SourceFile {
+            path: member.path.clone(),
+            size: member.identity.len,
+            mtime_ns: member
+                .identity
+                .modified
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |time| time.as_nanos() as i64),
+        };
+        let group = IngestGroup {
+            id: sources.len(),
+            primary: file(&members[0]),
+            companion: members
+                .iter()
+                .find(|m| m.kind == MemberKind::Companion)
+                .map(file),
+            sidecars: members
+                .iter()
+                .filter(|m| m.kind == MemberKind::Sidecar)
+                .map(file)
+                .collect(),
+            kind: if crate::ingest::is_video(&original) {
+                "video"
+            } else {
+                "photo"
+            }
+            .into(),
+            capture_ms: photo.captured_at.unwrap_or(photo.modified_at),
+            capture_kind: photo.capture_time_kind.clone(),
+            photo: photo.clone(),
+            make,
+            serial,
+            volume: String::new(),
+            relative_path: PathBuf::new(),
+            content_hash: None,
+            seen: None,
+            selected: true,
+            warning: None,
+        };
+        sources.push(RenameSource {
+            photo_id: photo.id,
+            root,
+            group,
+            members,
+        });
+    }
+    sources.sort_by(|a, b| {
+        a.group
+            .capture_ms
+            .cmp(&b.group.capture_ms)
+            .then_with(|| a.path().cmp(b.path()))
+    });
+    Ok(RenameSources {
+        sources,
+        kept_sidecars: sidecars.preserved.into_iter().collect(),
+        roots: used_roots.into_iter().collect(),
+    })
+}
+
+/// Make and body serial from the bounded EXIF header; empty when unreadable.
+fn camera_identity(path: &Path) -> (String, String) {
+    let Ok(Some(exif)) = crate::indexer::read_exif_bounded(path) else {
+        return Default::default();
+    };
+    let text = |tag| {
+        exif.get_field(tag, exif::In::PRIMARY)
+            .and_then(|field| match &field.value {
+                exif::Value::Ascii(values) => values.first().map(|value| {
+                    String::from_utf8_lossy(value)
+                        .trim_matches('\0')
+                        .trim()
+                        .to_string()
+                }),
+                _ => None,
+            })
+            .unwrap_or_default()
+    };
+    (text(exif::Tag::Make), text(exif::Tag::BodySerialNumber))
+}
+
+#[derive(Clone, Debug)]
+pub struct FileMove {
+    pub from: PathBuf,
+    pub to: PathBuf,
+    /// The catalog's record of `from`.
+    pub catalog_from: PathBuf,
+    pub kind: MemberKind,
+    identity: Identity,
+}
+
+/// One photo whose files change name or folder.
+#[derive(Clone, Debug)]
+pub struct PlannedRename {
+    pub photo_id: i64,
+    /// The original's path before and after.
+    pub from: PathBuf,
+    pub to: PathBuf,
+    /// A collision suffix (`-1`, `-2`, …) was added to the template's name.
+    pub suffixed: bool,
+    pub moves: Vec<FileMove>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RenamePlan {
+    pub groups: Vec<PlannedRename>,
+    /// Photos whose files already have the planned names.
+    pub unchanged: usize,
+    /// Folders an earlier rename created, removed after an Undo when empty.
+    cleanup_dirs: Vec<PathBuf>,
+    pub undo: bool,
+}
+impl RenamePlan {
+    pub fn file_count(&self) -> usize {
+        self.groups.iter().map(|group| group.moves.len()).sum()
+    }
+    pub fn suffixed(&self) -> usize {
+        self.groups.iter().filter(|group| group.suffixed).count()
+    }
+}
+
+/// True when `target` holds an entry other than `source` itself (a case-only
+/// rename on a case-insensitive volume finds the same file). Errors count as
+/// occupied, so an unreadable folder is never overwritten.
+pub fn occupied_on_disk(target: &Path, source: &Path) -> bool {
+    match fs::symlink_metadata(target) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+        Ok(found) => !fs::symlink_metadata(source).is_ok_and(|own| same_file(&found, &own)),
+    }
+}
+#[cfg(unix)]
+fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+#[cfg(not(unix))]
+fn same_file(_: &fs::Metadata, _: &fs::Metadata) -> bool {
+    false
+}
+
+/// Expands the templates for every photo, in capture order. Pure apart from
+/// `occupied(target, source)` ([`occupied_on_disk`] in the app): no file is
+/// read or changed, so the dialog can replan on every keystroke.
+pub fn plan(
+    sources: &RenameSources,
+    options: &RenameOptions,
+    occupied: impl Fn(&Path, &Path) -> bool,
+) -> Result<RenamePlan> {
+    ensure!(options.day_start_hour <= 23, "Invalid day start");
+    ensure!(options.job_code.len() <= 256, "Job code is too long");
+    ensure!(
+        !options.file_template.trim().is_empty(),
+        "Enter a filename template"
+    );
+    let naming_options = IngestOptions {
+        folder_template: options.folder_template.clone(),
+        file_template: options.file_template.clone(),
+        job_code: options.job_code.clone(),
+        day_start_hour: options.day_start_hour,
+        imported_at_ms: options.now_ms,
+        ..IngestOptions::default()
+    };
+    let mut sequences = SequenceState::default();
+    let mut seconds = HashMap::<i64, u64>::new();
+    let mut claimed = HashSet::<String>::new();
+    let mut result = RenamePlan::default();
+    for (index, source) in sources.sources.iter().enumerate() {
+        let letter = seconds
+            .entry(source.group.capture_ms.div_euclid(1000))
+            .or_default();
+        let context = naming::Context {
+            group: &source.group,
+            options: &naming_options,
+            sequences: &sequences,
+            session: index as u64,
+            letter: *letter,
+        };
+        let folder = if options.move_folders {
+            source
+                .root
+                .join(context.expand(&options.folder_template, true)?)
+        } else {
+            source
+                .path()
+                .parent()
+                .context("Photo has no folder")?
+                .to_path_buf()
+        };
+        let stem = context.expand(&options.file_template, false)?;
+        let stem = stem.to_string_lossy();
+        // Members share the stem; a second member with the same extension
+        // (rare) gets `.alternate-N`, as on import.
+        let mut used = HashSet::new();
+        let bases: Vec<(String, String)> = source
+            .members
+            .iter()
+            .map(|member| {
+                let suffix = naming::member_suffix(&member.path, &source.group);
+                let mut base = stem.to_string();
+                let mut alternate = 0;
+                while !used.insert(format!("{base}{suffix}").to_lowercase()) {
+                    alternate += 1;
+                    base = format!("{stem}.alternate-{alternate}");
+                }
+                (base, suffix)
+            })
+            .collect();
+        let targets = |number: usize| -> Vec<PathBuf> {
+            bases
+                .iter()
+                .map(|(base, suffix)| {
+                    folder.join(if number == 0 {
+                        format!("{base}{suffix}")
+                    } else {
+                        format!("{base}-{number}{suffix}")
+                    })
+                })
+                .collect()
+        };
+        let free = |paths: &[PathBuf]| {
+            paths.iter().zip(&source.members).all(|(target, member)| {
+                !claimed.contains(&target.to_string_lossy().to_lowercase())
+                    && (target == &member.path || !occupied(target, &member.path))
+            })
+        };
+        let mut number = 0;
+        let mut chosen = targets(0);
+        while !free(&chosen) {
+            number += 1;
+            ensure!(
+                number <= 9999,
+                "No free name for {}",
+                source.path().display()
+            );
+            chosen = targets(number);
+        }
+        for target in &chosen {
+            claimed.insert(target.to_string_lossy().to_lowercase());
+        }
+        sequences.stored += 1;
+        *sequences
+            .days
+            .entry(naming::day_key(&source.group, options.day_start_hour))
+            .or_default() += 1;
+        *letter += 1;
+        let moves: Vec<FileMove> = source
+            .members
+            .iter()
+            .zip(chosen)
+            .filter(|(member, target)| &member.path != target)
+            .map(|(member, to)| FileMove {
+                from: member.path.clone(),
+                to,
+                catalog_from: member.catalog.clone(),
+                kind: member.kind,
+                identity: member.identity.clone(),
+            })
+            .collect();
+        if moves.is_empty() {
+            result.unchanged += 1;
+            continue;
+        }
+        let to = moves
+            .iter()
+            .find(|m| m.kind == MemberKind::Original)
+            .map_or_else(|| source.path().to_path_buf(), |m| m.to.clone());
+        // The original moves last, as deletion removes it last: a failure
+        // part-way leaves the viewable file where the catalog expects it.
+        let mut moves = moves;
+        moves.sort_by_key(|m| match m.kind {
+            MemberKind::Sidecar => 0,
+            MemberKind::Companion => 1,
+            MemberKind::Original => 2,
+        });
+        result.groups.push(PlannedRename {
+            photo_id: source.photo_id,
+            from: source.path().to_path_buf(),
+            to,
+            suffixed: number > 0,
+            moves,
+        });
+    }
+    Ok(result)
+}
+
+/// The moves of one photo that are in effect on disk.
+#[derive(Clone, Debug)]
+pub struct CompletedRename {
+    pub photo_id: i64,
+    pub moves: Vec<FileMove>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RenameReport {
+    pub undo: bool,
+    /// Moves in effect: every planned move on success, nothing after a clean
+    /// rollback, and whatever a failed rollback could not return.
+    pub completed: Vec<CompletedRename>,
+    /// Folders this rename created (an Undo removes them when empty).
+    pub created_dirs: Vec<PathBuf>,
+    pub error: Option<String>,
+    pub rollback_errors: Vec<String>,
+    pub catalog_error: Option<String>,
+}
+impl RenameReport {
+    pub fn photo_count(&self) -> usize {
+        self.completed.len()
+    }
+    pub fn file_count(&self) -> usize {
+        self.completed.iter().map(|group| group.moves.len()).sum()
+    }
+    pub fn is_success(&self) -> bool {
+        self.error.is_none() && self.catalog_error.is_none()
+    }
+    /// (catalog path, new path) for [`crate::catalog::Catalog::relocate_files`].
+    pub fn catalog_moves(&self) -> Vec<(PathBuf, PathBuf)> {
+        self.completed
+            .iter()
+            .flat_map(|group| group.moves.iter())
+            .map(|m| (m.catalog_from.clone(), m.to.clone()))
+            .collect()
+    }
+    /// The exact inverse: every move in effect, back to where it came from.
+    /// Each file must still be the one this rename moved.
+    pub fn undo_plan(&self) -> Result<RenamePlan> {
+        ensure!(!self.completed.is_empty(), "Nothing to undo");
+        let groups = self
+            .completed
+            .iter()
+            .rev()
+            .map(|group| {
+                let moves: Vec<FileMove> = group
+                    .moves
+                    .iter()
+                    .rev()
+                    .map(|m| FileMove {
+                        from: m.to.clone(),
+                        to: m.from.clone(),
+                        catalog_from: m.to.clone(),
+                        kind: m.kind,
+                        identity: m.identity.clone(),
+                    })
+                    .collect();
+                let original = moves.iter().find(|m| m.kind == MemberKind::Original);
+                PlannedRename {
+                    photo_id: group.photo_id,
+                    from: original.map_or_else(PathBuf::new, |m| m.from.clone()),
+                    to: original.map_or_else(PathBuf::new, |m| m.to.clone()),
+                    suffixed: false,
+                    moves,
+                }
+            })
+            .collect();
+        Ok(RenamePlan {
+            groups,
+            unchanged: 0,
+            cleanup_dirs: self.created_dirs.iter().rev().cloned().collect(),
+            undo: true,
+        })
+    }
+}
+
+impl RenamePlan {
+    /// Moves every group, never replacing an entry. Any failure rolls back
+    /// the whole batch, so a rename either completes or changes nothing.
+    pub fn execute(&self) -> RenameReport {
+        self.execute_with(move_noreplace)
+    }
+
+    fn execute_with(&self, mut mover: impl FnMut(&Path, &Path) -> Result<()>) -> RenameReport {
+        let mut report = RenameReport {
+            undo: self.undo,
+            ..RenameReport::default()
+        };
+        if let Some(error) = self
+            .groups
+            .iter()
+            .flat_map(|group| group.moves.iter())
+            .find_map(|m| validate(m).err())
+        {
+            report.error = Some(format!("No files were renamed: {error:#}"));
+            return report;
+        }
+        let mut done: Vec<CompletedRename> = Vec::new();
+        let mut created = Vec::new();
+        for group in &self.groups {
+            let mut moved = Vec::new();
+            let outcome = (|| -> Result<()> {
+                for m in &group.moves {
+                    validate(m)?;
+                    create_parents(&m.to, &mut created)?;
+                    mover(&m.from, &m.to).with_context(|| {
+                        format!("Rename {} to {}", m.from.display(), m.to.display())
+                    })?;
+                    moved.push(m.clone());
+                }
+                Ok(())
+            })();
+            if let Err(error) = outcome {
+                done.push(CompletedRename {
+                    photo_id: group.photo_id,
+                    moves: moved,
+                });
+                // Newest first, so each file returns to a vacated name.
+                for group in done.iter_mut().rev() {
+                    let mut kept = Vec::new();
+                    for m in group.moves.drain(..).rev() {
+                        if let Err(failure) = mover(&m.to, &m.from) {
+                            report.rollback_errors.push(format!(
+                                "{} stays at {}: {failure:#}",
+                                m.from.display(),
+                                m.to.display()
+                            ));
+                            kept.push(m);
+                        }
+                    }
+                    kept.reverse();
+                    group.moves = kept;
+                }
+                done.retain(|group| !group.moves.is_empty());
+                remove_empty(&created);
+                created.retain(|dir| dir.exists());
+                report.error = Some(if report.rollback_errors.is_empty() {
+                    format!("No files were renamed: {error:#}")
+                } else {
+                    format!("Rename failed and could not be fully rolled back: {error:#}")
+                });
+                report.completed = done;
+                report.created_dirs = created;
+                sync_parents(&self.groups);
+                return report;
+            }
+            done.push(CompletedRename {
+                photo_id: group.photo_id,
+                moves: moved,
+            });
+        }
+        remove_empty(&self.cleanup_dirs);
+        sync_parents(&self.groups);
+        report.completed = done;
+        report.created_dirs = created;
+        report
+    }
+}
+
+fn validate(m: &FileMove) -> Result<()> {
+    ensure!(
+        Identity::of(&m.from)? == m.identity,
+        "{} changed since the preview",
+        m.from.display()
+    );
+    ensure!(
+        !occupied_on_disk(&m.to, &m.from),
+        "{} already exists",
+        m.to.display()
+    );
+    Ok(())
+}
+
+/// Creates the missing folders above `path` one at a time, recording each.
+fn create_parents(path: &Path, created: &mut Vec<PathBuf>) -> Result<()> {
+    let parent = path.parent().context("Target has no folder")?;
+    let missing: Vec<&Path> = parent
+        .ancestors()
+        .take_while(|dir| fs::symlink_metadata(dir).is_err())
+        .collect();
+    for dir in missing.into_iter().rev() {
+        match fs::create_dir(dir) {
+            Ok(()) => created.push(dir.to_path_buf()),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("Create folder {}", dir.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Deepest first; a folder that is not empty stays.
+fn remove_empty(dirs: &[PathBuf]) {
+    let mut dirs = dirs.to_vec();
+    dirs.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
+    for dir in dirs {
+        let _ = fs::remove_dir(dir);
+    }
+}
+
+/// Renames are directory updates: make them durable like import does.
+fn sync_parents(groups: &[PlannedRename]) {
+    #[cfg(unix)]
+    {
+        let mut dirs = BTreeSet::new();
+        for m in groups.iter().flat_map(|group| group.moves.iter()) {
+            dirs.extend(m.from.parent().map(Path::to_path_buf));
+            dirs.extend(m.to.parent().map(Path::to_path_buf));
+        }
+        for dir in dirs {
+            if let Ok(dir) = fs::File::open(dir) {
+                let _ = dir.sync_all();
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = groups;
+}
+
+/// Moves `from` to `to` without ever replacing an existing entry: the
+/// kernel's no-replace rename where available, else link-then-unlink.
+pub(crate) fn move_noreplace(from: &Path, to: &Path) -> Result<()> {
+    // A case-only rename on a case-insensitive volume names the same file.
+    if let (Ok(source), Ok(target)) = (fs::symlink_metadata(from), fs::symlink_metadata(to)) {
+        ensure!(
+            same_file(&source, &target),
+            "{} already exists",
+            to.display()
+        );
+        return fs::rename(from, to).map_err(Into::into);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let source = std::ffi::CString::new(from.as_os_str().as_bytes())?;
+        let target = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+        #[cfg(target_os = "linux")]
+        {
+            // The raw syscall: glibc's renameat2 wrapper needs 2.28.
+            // SAFETY: both paths are live, NUL-terminated strings; the flag
+            // forbids replacing any existing entry.
+            if unsafe {
+                libc::syscall(
+                    libc::SYS_renameat2,
+                    libc::AT_FDCWD,
+                    source.as_ptr(),
+                    libc::AT_FDCWD,
+                    target.as_ptr(),
+                    libc::RENAME_NOREPLACE,
+                )
+            } == 0
+            {
+                return Ok(());
+            }
+            let error = std::io::Error::last_os_error();
+            if !matches!(
+                error.raw_os_error(),
+                Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
+            ) {
+                return Err(error.into());
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // SAFETY: valid C paths; RENAME_EXCL refuses an existing target.
+            if unsafe { libc::renamex_np(source.as_ptr(), target.as_ptr(), libc::RENAME_EXCL) } == 0
+            {
+                return Ok(());
+            }
+            let error = std::io::Error::last_os_error();
+            if !matches!(error.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL)) {
+                return Err(error.into());
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = (source, target);
+    }
+    // A hard link also refuses an existing target; then drop the old name.
+    match fs::hard_link(from, to) {
+        Ok(()) => {
+            if let Err(error) = fs::remove_file(from) {
+                let _ = fs::remove_file(to);
+                return Err(error).context("Remove the old name");
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            bail!("{} already exists", to.display())
+        }
+        // Volumes without links (FAT, exFAT): check, then rename.
+        Err(_) => {
+            ensure!(
+                fs::symlink_metadata(to).is_err(),
+                "{} already exists",
+                to.display()
+            );
+            fs::rename(from, to).map_err(Into::into)
+        }
+    }
+}
+
+impl Catalog {
+    /// Records local files that moved on disk (`(old, new)` paths, as the
+    /// catalog knows them). The record follows its file, so IDs, ratings,
+    /// flags and labels stay with the photo; a companion pointer follows its
+    /// JPEG, and duplicate hashes and sidecar sync state follow the path.
+    /// The filesystem moves must finish before this transaction begins.
+    pub fn relocate_files(&self, moves: &[(PathBuf, PathBuf)]) -> Result<usize> {
+        if moves.is_empty() {
+            return Ok(0);
+        }
+        for (_, to) in moves {
+            fs::symlink_metadata(to)
+                .with_context(|| format!("Moved file is missing at {}", to.display()))?;
+        }
+        let _ingest = self
+            .ingest_lock
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Ingest lock poisoned"))?;
+        let mut connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Catalog lock poisoned"))?;
+        let transaction = connection.transaction()?;
+        let has_xmp_state: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='xmp_state')",
+            [],
+            |row| row.get(0),
+        )?;
+        let mut relocated = 0;
+        {
+            let mut rows = transaction.prepare("SELECT id,path,data FROM photos WHERE source_device IS NULL AND (path=?1 OR json_extract(data,'$.companion_path')=?1)")?;
+            for (from, to) in moves {
+                let (from, to_text) = (from.to_string_lossy(), to.to_string_lossy());
+                let found = rows
+                    .query_map([from.as_ref()], |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                for (id, path, data) in found {
+                    let mut metadata: serde_json::Value = serde_json::from_str(&data)?;
+                    let object = metadata
+                        .as_object_mut()
+                        .context("Photo metadata is not an object")?;
+                    if path == from {
+                        let text = |value: Option<&std::ffi::OsStr>| {
+                            serde_json::Value::from(
+                                value.unwrap_or_default().to_string_lossy().into_owned(),
+                            )
+                        };
+                        object.insert("path".into(), to_text.as_ref().into());
+                        object.insert("filename".into(), text(to.file_name()));
+                        object.insert("folder".into(), text(to.parent().map(Path::as_os_str)));
+                        // A record left behind by a file that vanished outside
+                        // the app cannot keep the name the move just took.
+                        transaction.execute(
+                            "DELETE FROM photos WHERE path=?1 AND id<>?2 AND source_device IS NULL",
+                            params![to_text.as_ref(), id],
+                        )?;
+                        transaction.execute(
+                            "UPDATE photos SET path=?1,data=?2 WHERE id=?3",
+                            params![to_text.as_ref(), serde_json::to_string(&metadata)?, id],
+                        )?;
+                        relocated += 1;
+                    } else {
+                        object.insert("companion_path".into(), to_text.as_ref().into());
+                        transaction.execute(
+                            "UPDATE photos SET data=?1 WHERE id=?2",
+                            params![serde_json::to_string(&metadata)?, id],
+                        )?;
+                    }
+                }
+                transaction.execute(
+                    "UPDATE OR REPLACE exact_hashes SET path=?2 WHERE path=?1",
+                    params![from.as_ref(), to_text.as_ref()],
+                )?;
+                if has_xmp_state {
+                    transaction.execute(
+                        "UPDATE OR REPLACE xmp_state SET path=?2 WHERE path=?1",
+                        params![from.as_ref(), to_text.as_ref()],
+                    )?;
+                }
+            }
+        }
+        transaction.commit()?;
+        Ok(relocated)
+    }
+
+    /// The current records of these photos, in ID order; missing IDs are skipped.
+    pub fn rename_candidates(&self, ids: &[i64]) -> Result<Vec<Photo>> {
+        let mut wanted: HashSet<i64> = ids.iter().copied().collect();
+        let mut photos: Vec<Photo> = self
+            .photos()?
+            .into_iter()
+            .filter(|photo| wanted.remove(&photo.id))
+            .collect();
+        photos.sort_by_key(|photo| photo.id);
+        Ok(photos)
+    }
+
+    /// Every folder indexed as a source; subfolder templates start from the
+    /// deepest one holding a photo.
+    pub fn source_roots(&self) -> Result<Vec<PathBuf>> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Catalog lock poisoned"))?;
+        let mut statement = connection.prepare_cached("SELECT path FROM sources")?;
+        let roots = statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .map(|row| row.map(PathBuf::from))
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(roots)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Flag;
+
+    const NOON: i64 = 1_780_000_000_000; // 2026-05-28 20:26:40 UTC
+
+    fn write(path: &Path, bytes: &[u8]) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    fn photo(id: i64, path: &Path, companion: Option<&Path>, captured: i64) -> Photo {
+        Photo {
+            id,
+            path: path.to_path_buf(),
+            filename: path.file_name().unwrap().to_string_lossy().into(),
+            folder: path.parent().unwrap().to_string_lossy().into(),
+            companion_path: companion.map(Path::to_path_buf),
+            captured_at: Some(captured),
+            capture_time_kind: "camera_local".into(),
+            camera: "X-T5".into(),
+            ..Photo::default()
+        }
+    }
+    fn options(file: &str) -> RenameOptions {
+        RenameOptions {
+            file_template: file.into(),
+            folder_template: String::new(),
+            move_folders: false,
+            job_code: String::new(),
+            day_start_hour: 0,
+            now_ms: NOON,
+        }
+    }
+    fn names(plan: &RenamePlan) -> Vec<String> {
+        let mut names: Vec<_> = plan
+            .groups
+            .iter()
+            .flat_map(|group| group.moves.iter())
+            .map(|m| m.to.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn templates_expand_with_import_tokens_and_keep_extensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let a = root.join("in/DSCF0001.RAF");
+        let b = root.join("in/DSCF0002.JPG");
+        write(&a, b"a");
+        write(&b, b"b");
+        let sources = prepare(
+            &[photo(2, &b, None, NOON + 1000), photo(1, &a, None, NOON)],
+            std::slice::from_ref(&root),
+        )
+        .unwrap();
+        let mut opts = options("{date}_{time}_{seq_session:3}_{camera}{_job}");
+        opts.job_code = "Ice land".into();
+        let plan = plan(&sources, &opts, occupied_on_disk).unwrap();
+        // Capture order numbers the sequence; extensions keep their case.
+        assert_eq!(
+            names(&plan),
+            [
+                "2026-05-28_202640_001_X-T5_Ice-land.RAF",
+                "2026-05-28_202641_002_X-T5_Ice-land.JPG"
+            ]
+        );
+        assert!(plan.groups.iter().all(|g| g.to.parent() == a.parent()));
+        // Subfolders are relative to the library root, exactly as on import.
+        opts.move_folders = true;
+        opts.folder_template = "{YYYY}/{YYYY}-{MM}-{DD}{_job}".into();
+        let moved = super::plan(&sources, &opts, occupied_on_disk).unwrap();
+        assert_eq!(
+            moved.groups[0].to.parent().unwrap(),
+            root.join("2026/2026-05-28_Ice-land")
+        );
+        // Unknown tokens and folder separators in a filename are refused.
+        assert!(super::plan(&sources, &options("{nope}"), occupied_on_disk).is_err());
+        assert!(super::plan(&sources, &options("a/{original}"), occupied_on_disk).is_err());
+        // {original} without folder moves changes nothing.
+        let same = super::plan(&sources, &options("{original}"), occupied_on_disk).unwrap();
+        assert!(same.groups.is_empty());
+        assert_eq!(same.unchanged, 2);
+    }
+
+    #[test]
+    fn collisions_get_one_deterministic_suffix_and_never_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let a = root.join("a.jpg");
+        let b = root.join("b.jpg");
+        let taken = root.join("shot.jpg");
+        write(&a, b"a");
+        write(&b, b"b");
+        write(&taken, b"keep me");
+        let sources = prepare(
+            &[photo(1, &a, None, NOON), photo(2, &b, None, NOON)],
+            std::slice::from_ref(&root),
+        )
+        .unwrap();
+        let plan = plan(&sources, &options("shot"), occupied_on_disk).unwrap();
+        // The existing file keeps its name; the two photos take -1 and -2.
+        assert_eq!(names(&plan), ["shot-1.jpg", "shot-2.jpg"]);
+        assert_eq!(plan.suffixed(), 2);
+        let again = super::plan(&sources, &options("shot"), occupied_on_disk).unwrap();
+        assert_eq!(names(&again), names(&plan));
+        let report = plan.execute();
+        assert!(report.is_success(), "{:?}", report.error);
+        assert_eq!(fs::read(&taken).unwrap(), b"keep me");
+        assert_eq!(fs::read(root.join("shot-1.jpg")).unwrap(), b"a");
+        assert_eq!(fs::read(root.join("shot-2.jpg")).unwrap(), b"b");
+    }
+
+    #[test]
+    fn a_target_that_appears_after_the_preview_cancels_without_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let a = root.join("a.jpg");
+        write(&a, b"a");
+        let sources = prepare(&[photo(1, &a, None, NOON)], &[]).unwrap();
+        let plan = plan(&sources, &options("new"), occupied_on_disk).unwrap();
+        write(&root.join("new.jpg"), b"someone else");
+        let report = plan.execute();
+        assert!(report.error.is_some());
+        assert!(report.completed.is_empty());
+        assert_eq!(fs::read(&a).unwrap(), b"a");
+        assert_eq!(fs::read(root.join("new.jpg")).unwrap(), b"someone else");
+        // So does an edited source.
+        fs::remove_file(root.join("new.jpg")).unwrap();
+        write(&a, b"edited");
+        assert!(plan.execute().error.is_some());
+        assert!(a.exists());
+    }
+
+    #[test]
+    fn raw_jpeg_pairs_and_sidecars_rename_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let raw = root.join("IMG_0001.CR3");
+        let jpeg = root.join("IMG_0001.JPG");
+        let xmp = root.join("IMG_0001.xmp");
+        let raw_xmp = root.join("IMG_0001.CR3.xmp");
+        let other = root.join("IMG_0002.CR3");
+        for path in [&raw, &jpeg, &xmp, &raw_xmp, &other] {
+            write(path, path.to_string_lossy().as_bytes());
+        }
+        // Only the JPEG name is taken: the whole group takes the suffix.
+        write(&root.join("trip.JPG"), b"taken");
+        let sources = prepare(&[photo(1, &raw, Some(&jpeg), NOON)], &[]).unwrap();
+        assert_eq!(sources.file_count(), 4);
+        let plan = plan(&sources, &options("trip"), occupied_on_disk).unwrap();
+        assert_eq!(
+            names(&plan),
+            ["trip-1.CR3", "trip-1.CR3.xmp", "trip-1.JPG", "trip-1.xmp"]
+        );
+        let report = plan.execute();
+        assert!(report.is_success(), "{:?}", report.error);
+        for name in ["trip-1.CR3", "trip-1.JPG", "trip-1.xmp", "trip-1.CR3.xmp"] {
+            assert!(root.join(name).exists(), "{name}");
+        }
+        assert!(other.exists(), "unselected photos stay");
+        assert!(!raw.exists() && !jpeg.exists() && !xmp.exists());
+        assert_eq!(
+            fs::read(root.join("trip-1.xmp")).unwrap(),
+            xmp.to_string_lossy().as_bytes()
+        );
+    }
+
+    #[test]
+    fn a_stem_sidecar_shared_with_an_unselected_photo_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let heic = root.join("IMG_1.HEIC");
+        let tiff = root.join("IMG_1.TIF");
+        let xmp = root.join("IMG_1.xmp");
+        for path in [&heic, &tiff, &xmp] {
+            write(path, b"x");
+        }
+        let sources = prepare(&[photo(1, &heic, None, NOON)], &[]).unwrap();
+        assert_eq!(sources.kept_sidecars, vec![xmp.clone()]);
+        let plan = plan(&sources, &options("new"), occupied_on_disk).unwrap();
+        assert_eq!(names(&plan), ["new.HEIC"]);
+    }
+
+    #[test]
+    fn a_failure_rolls_back_the_whole_batch_and_created_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let raw = root.join("in/a.CR3");
+        let jpeg = root.join("in/a.JPG");
+        let b = root.join("in/b.jpg");
+        for path in [&raw, &jpeg, &b] {
+            write(path, b"x");
+        }
+        let sources = prepare(
+            &[
+                photo(1, &raw, Some(&jpeg), NOON),
+                photo(2, &b, None, NOON + 5),
+            ],
+            std::slice::from_ref(&root),
+        )
+        .unwrap();
+        let mut opts = options("{seq_session}");
+        opts.move_folders = true;
+        opts.folder_template = "{YYYY}/{date}".into();
+        let plan = plan(&sources, &opts, occupied_on_disk).unwrap();
+        // The third move (the second photo) fails.
+        let mut calls = 0;
+        let report = plan.execute_with(|from, to| {
+            calls += 1;
+            if calls == 3 {
+                bail!("disk full");
+            }
+            move_noreplace(from, to)
+        });
+        assert!(
+            report
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("No files were renamed")
+        );
+        assert!(report.completed.is_empty() && report.rollback_errors.is_empty());
+        assert!(raw.exists() && jpeg.exists() && b.exists());
+        assert!(!root.join("2026").exists(), "created folders are removed");
+    }
+
+    #[test]
+    fn undo_restores_names_and_removes_created_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let raw = root.join("a.CR3");
+        let jpeg = root.join("a.JPG");
+        let xmp = root.join("a.xmp");
+        for path in [&raw, &jpeg, &xmp] {
+            write(path, b"x");
+        }
+        let sources = prepare(
+            &[photo(1, &raw, Some(&jpeg), NOON)],
+            std::slice::from_ref(&root),
+        )
+        .unwrap();
+        let mut opts = options("{date}");
+        opts.move_folders = true;
+        opts.folder_template = "{YYYY}/{MM}".into();
+        let report = plan(&sources, &opts, occupied_on_disk).unwrap().execute();
+        assert!(report.is_success());
+        assert_eq!(report.file_count(), 3);
+        assert_eq!(
+            report.created_dirs,
+            [root.join("2026"), root.join("2026/05")]
+        );
+        let undo = report.undo_plan().unwrap().execute();
+        assert!(undo.is_success(), "{:?}", undo.error);
+        assert!(undo.undo);
+        assert!(raw.exists() && jpeg.exists() && xmp.exists());
+        assert!(!root.join("2026").exists());
+        // An Undo of files changed since the rename refuses to run.
+        let report = plan(&sources, &options("b"), occupied_on_disk)
+            .unwrap()
+            .execute();
+        write(&root.join("b.xmp"), b"edited after the rename");
+        assert!(report.undo_plan().unwrap().execute().error.is_some());
+        assert!(root.join("b.CR3").exists());
+    }
+
+    #[test]
+    fn catalog_relocation_keeps_ids_and_decisions_with_the_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let raw = root.join("a.CR3");
+        let jpeg = root.join("a.JPG");
+        write(&raw, b"x");
+        write(&jpeg, b"y");
+        let catalog = crate::catalog::Catalog::open(&root.join("catalog.sqlite3")).unwrap();
+        catalog
+            .upsert_photos(&[photo(0, &raw, Some(&jpeg), NOON)])
+            .unwrap();
+        let stored = catalog.photos().unwrap();
+        let id = stored[0].id;
+        catalog.set_rating(id, 4).unwrap();
+        catalog.set_flag(id, Flag::Pick).unwrap();
+        let stored = catalog.photos().unwrap();
+        let sources = prepare(&stored, &[]).unwrap();
+        let report = plan(&sources, &options("keeper"), occupied_on_disk)
+            .unwrap()
+            .execute();
+        assert!(report.is_success());
+        catalog.relocate_files(&report.catalog_moves()).unwrap();
+        let moved = catalog.photos().unwrap();
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].id, id);
+        assert_eq!((moved[0].rating, moved[0].flag), (4, Flag::Pick));
+        assert_eq!(moved[0].path, root.join("keeper.CR3"));
+        assert_eq!(moved[0].filename, "keeper.CR3");
+        assert_eq!(moved[0].companion_path, Some(root.join("keeper.JPG")));
+        let undo = report.undo_plan().unwrap().execute();
+        catalog.relocate_files(&undo.catalog_moves()).unwrap();
+        let back = catalog.photos().unwrap();
+        assert_eq!((back[0].id, back[0].path.clone()), (id, raw));
+        assert_eq!(back[0].companion_path, Some(jpeg));
+    }
+
+    #[test]
+    fn remote_photos_are_refused() {
+        let mut remote = photo(1, Path::new("/x/a.jpg"), None, NOON);
+        remote.source = crate::model::PhotoSource::Remote(crate::model::RemoteSource {
+            device_id: "fixture".into(),
+            root_id: "r".into(),
+            volume_id: "v".into(),
+            relative_path: "a.jpg".into(),
+            size_bytes: 1,
+            modified_at: 0,
+            companion_path: None,
+            companion_size_bytes: 0,
+            companion_modified_at: 0,
+            available: true,
+        });
+        assert!(prepare(&[remote], &[]).is_err());
+    }
+}

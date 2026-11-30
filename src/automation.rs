@@ -857,7 +857,7 @@ fn build_tool_definitions() -> Vec<Value> {
         "library_root":path,"folder_template":{"type":"string","maxLength":4096},"file_template":path,
         "backup_roots":{"type":"array","items":path,"maxItems":16},"job_code":{"type":"string","maxLength":256},
         "day_start_hour":{"type":"integer","minimum":0,"maximum":23},"collision":{"type":"string","enum":["suffix","skip"]},
-        "include_videos":{"type":"boolean"},"selection":{"type":"string","enum":["all","picks","except_rejects","rated"]},
+        "include_videos":{"type":"boolean"},"video_folder":{"type":"string","maxLength":4096},"selection":{"type":"string","enum":["all","picks","except_rejects","rated"]},
         "min_rating":rating,"selected_ids":{"type":"array","items":{"type":"integer","minimum":0},"maxItems":100000}
     }});
     let import_settings = json!({
@@ -866,7 +866,7 @@ fn build_tool_definitions() -> Vec<Value> {
         "ingest_backup_roots":{"type":"array","items":path,"maxItems":16},"ingest_job_codes":{"type":"array","items":{"type":"string"},"maxItems":20},
         "ingest_day_start_hour":{"type":"integer","minimum":0,"maximum":23},"ingest_collision":{"type":"string","enum":["suffix","skip"]},
         "ingest_time_group_minutes":{"type":"integer","minimum":1,"maximum":1440},"eject_after_ingest":{"type":"boolean"},"ingest_notify":{"type":"boolean"},
-        "ingest_include_videos":{"type":"boolean"},"ingest_volumes":{"type":"object"},"ingest_presets":{"type":"object"}
+        "ingest_include_videos":{"type":"boolean"},"ingest_video_folder":{"type":"string","maxLength":4096},"export_video_folder":{"type":"string","maxLength":4096},"ingest_volumes":{"type":"object"},"ingest_presets":{"type":"object"}
     });
     settings["properties"]
         .as_object_mut()

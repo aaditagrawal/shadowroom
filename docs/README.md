@@ -10,12 +10,14 @@
 | [Keyboard and controllers](CONTROLS.md) | Shortcuts and Creator Micro mapping |
 | [Themes and preferences](THEMES.md) | Fonts, Zed themes, live reload, and budgets |
 | [Grouping](GROUPING.md) | Time, Visual, and Burst matching |
+| [Closed eyes](CLOSED_EYES.md) | On-device closed-eye detection, the smart filter, and burst-aware auto-reject |
 | [Trash and duplicates](DUPLICATES_TRASH.md) | OS/in-app Trash, confirmed permanent deletion, and exact-byte matching |
 | [darktable comparison](DARKTABLE.md) | Source-backed review, Trash, preferences, and XMP design reference |
 | [Media](MEDIA.md) | RAW/HEIF/JXL/TIFF support, color, alpha, and caches |
 | [Recovery](RECOVERY.md) | Pending saves, retries, shutdown, and journals |
 | [Remote access](NETWORK.md) | Headless agent, SSH, protocol, and offline previews |
 | [MCP](MCP.md) | Connect an agent and control the desktop |
+| [Library on disk](LIBRARY.md) | Folders as the source of truth, reconciliation, XMP sidecars, and "already imported" |
 | [Catalog](CATALOG.md) | Schema, metadata, pairing, and indexing |
 | [Background service](SERVICE.md) | Actors, bounded queues, and shutdown |
 | [Performance](PERFORMANCE.md) | Measured results, raw data, and reproduction |

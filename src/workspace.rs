@@ -160,6 +160,20 @@ impl History {
         self.undo.push_back(item);
         Some(result)
     }
+    /// Undoable decision commands; orders other undoable actions among them.
+    pub fn undo_len(&self) -> usize {
+        self.undo.len()
+    }
+    pub fn redo_len(&self) -> usize {
+        self.redo.len()
+    }
+    /// A new non-decision action ends what Redo could replay, as push does.
+    pub fn clear_redo(&mut self) {
+        self.snapshot_bytes = self
+            .snapshot_bytes
+            .saturating_sub(self.redo.iter().map(snapshot_bytes).sum::<usize>());
+        self.redo.clear();
+    }
 }
 
 /// Ordered-subsequence matching rewards word starts and contiguous letters.

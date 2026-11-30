@@ -4,6 +4,7 @@ mod client;
 pub mod protocol;
 mod server;
 
+pub(crate) use client::RemoteRequestError;
 pub use client::{
     ConnectionSpec, PendingRequest, PreviewCache, PreviewResult, RemoteHost, TransferStats,
 };

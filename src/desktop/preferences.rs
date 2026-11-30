@@ -26,7 +26,10 @@ pub(super) fn section_for(key: &str) -> PreferencesSection {
         | "visual_threshold"
         | "auto_discover_drives"
         | "peaking_color"
-        | "peaking_sensitivity" => PreferencesSection::Culling,
+        | "peaking_sensitivity"
+        | "eyes_sensitivity"
+        | "eyes_require_better_frame"
+        | "eyes_auto_detect" => PreferencesSection::Culling,
         "memory_budget_mb" | "cache_budget_mb" => PreferencesSection::Performance,
         "show_getting_started" => PreferencesSection::Help,
         key if key.starts_with("ingest_") || key == "eject_after_ingest" => {
@@ -34,6 +37,17 @@ pub(super) fn section_for(key: &str) -> PreferencesSection {
         }
         _ => PreferencesSection::Appearance,
     }
+}
+
+/// The choice group (`pref_choices` id) that edits a settings key, for the
+/// "see Preferences" links that open Preferences on that one setting.
+pub(super) fn choice_group(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "memory_budget_mb" => "memory",
+        "cache_budget_mb" => "disk",
+        "trash_mode" => "trash-mode",
+        _ => return None,
+    })
 }
 
 pub(super) struct Draft {
@@ -74,6 +88,30 @@ impl Workspace {
     pub(super) fn close_preferences(&mut self) {
         self.preferences = false;
         self.preferences_draft = None;
+        self.preferences_highlight = None;
+        self.preferences_reveal.set(None);
+    }
+
+    /// A "see Preferences" link: opens Preferences (keeping an open draft) on
+    /// the tab that holds `key`, highlights its row, and focuses its control
+    /// with the ring showing, so Tab and arrows carry on from there and the
+    /// row scrolls into view.
+    pub(super) fn reveal_preference(
+        &mut self,
+        key: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.getting_started = false;
+        self.palette = false;
+        self.open_preferences();
+        self.execute(Cmd::PreferencesSection(section_for(key)), window, cx);
+        self.preferences_highlight = Some(key);
+        self.preferences_reveal.set(choice_group(key));
+        // Scroll to the control even when this tab was already showing it.
+        self.focus_revealed.borrow_mut().take();
+        self.focus_visible = true;
+        cx.notify();
     }
 
     /// Esc, the close button, Ctrl+, and an outside click. A clean draft
@@ -400,6 +438,7 @@ impl Draft {
                 level.key(),
                 *level == Default::default(),
             ),
+            Cmd::Eyes(eyes) => return super::eyes_ui::edit_preference(s, *eyes),
             Cmd::Font(font) => s.interface_font = font.clone(),
             Cmd::Group(mode) => s.grouping_mode = mode.clone(),
             Cmd::Gap(gap) => s.burst_gap_ms = *gap,

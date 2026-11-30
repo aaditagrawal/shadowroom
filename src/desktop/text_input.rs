@@ -29,6 +29,12 @@ impl Edit {
         self.anchor = self.cursor;
         self.reset();
     }
+    /// Focuses with all of `text` selected, so typing replaces it.
+    pub fn select_all(&mut self, text: &str) {
+        self.anchor = 0;
+        self.cursor = text.len();
+        self.reset();
+    }
     #[cfg(test)]
     pub fn caret(&self) -> usize {
         self.cursor

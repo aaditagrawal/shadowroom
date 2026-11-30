@@ -53,25 +53,41 @@ pub struct SpaceProjection {
     pub available: u64,
     pub remaining: u64,
     pub sufficient: bool,
+    /// This row is the videos' own folder (listed after the library and
+    /// backups, and only when videos go to an absolute folder of their own).
+    #[serde(default)]
+    pub videos: bool,
 }
 pub fn space(plan: &IngestPlan, stats: &dyn FsStats) -> Result<Vec<SpaceProjection>> {
-    let roots = std::iter::once(&plan.options.library_root).chain(plan.options.backup_roots.iter());
+    // Videos in a folder of their own need their bytes there instead of in
+    // the library; every backup still receives everything.
+    let video_folder = plan.video_folder().filter(|_| plan.videos > 0);
+    let video_bytes = video_folder.as_ref().map_or(0, |_| plan.video_bytes());
+    let roots = std::iter::once((&plan.options.library_root, plan.bytes - video_bytes, false))
+        .chain(
+            plan.options
+                .backup_roots
+                .iter()
+                .map(|r| (r, plan.bytes, false)),
+        )
+        .chain(video_folder.iter().map(|r| (r, video_bytes, true)));
     let mut projections = Vec::new();
     let mut totals = HashMap::<String, u64>::new();
-    for root in roots {
+    for (root, required, videos) in roots {
         let capacity = stats.capacity(root)?;
         let total = totals.entry(capacity.filesystem.clone()).or_default();
         *total = total
-            .checked_add(plan.bytes)
+            .checked_add(required)
             .context("Space calculation overflow")?;
         projections.push(SpaceProjection {
             root: root.clone(),
             filesystem: capacity.filesystem,
-            required: plan.bytes,
+            required,
             filesystem_required: 0,
             available: capacity.available,
             remaining: 0,
             sufficient: false,
+            videos,
         });
     }
     for item in &mut projections {
@@ -84,7 +100,8 @@ pub fn space(plan: &IngestPlan, stats: &dyn FsStats) -> Result<Vec<SpaceProjecti
     Ok(projections)
 }
 pub fn preflight(plan: &IngestPlan, stats: &dyn FsStats) -> Result<Vec<SpaceProjection>> {
-    validate_roots(plan)?;
+    let roots = validate_roots(plan)?;
+    video_roots(plan, &roots)?;
     let space = space(plan, stats)?;
     for item in &space {
         ensure!(
@@ -153,6 +170,31 @@ fn validate_roots(plan: &IngestPlan) -> Result<Vec<PathBuf>> {
         }
     }
     Ok(roots)
+}
+/// Where a separate video folder's groups are written: that folder, then the
+/// same backups as photos (so every video still gets its verified copies).
+/// None when videos go with the photos or none are planned.
+fn video_roots(plan: &IngestPlan, roots: &[PathBuf]) -> Result<Option<Vec<PathBuf>>> {
+    let Some(folder) = plan.video_folder().filter(|_| plan.videos > 0) else {
+        return Ok(None);
+    };
+    let source = plan.source.canonicalize()?;
+    let resolved = resolve_future(&folder)?;
+    ensure!(
+        !resolved.starts_with(&source) && !source.starts_with(&resolved),
+        "Video folder and import source must be separate directory trees"
+    );
+    ensure!(
+        !roots[1..]
+            .iter()
+            .any(|backup| resolved.starts_with(backup) || backup.starts_with(&resolved)),
+        "Video folder and backup destinations must be separate directory trees"
+    );
+    Ok(Some(
+        std::iter::once(resolved)
+            .chain(roots[1..].iter().cloned())
+            .collect(),
+    ))
 }
 fn safe_parent(root: &Path, relative: &Path) -> Result<PathBuf> {
     let directory = root.join(relative.parent().unwrap_or(Path::new("")));
@@ -1464,6 +1506,14 @@ pub fn execute_with(
         .map_err(|_| anyhow::anyhow!("Ingest job lock poisoned"))?;
     preflight(plan, stats)?;
     let roots = validate_roots(plan)?;
+    let video_roots = video_roots(plan, &roots)?;
+    // The destinations a group is written to (primary first, then backups).
+    let roots_for = |group: &IngestGroup| -> &[PathBuf] {
+        match &video_roots {
+            Some(videos) if group.kind == "video" => videos,
+            _ => &roots,
+        }
+    };
     let job = format!(
         "{}-{:016x}",
         Utc::now().timestamp_millis(),
@@ -1482,6 +1532,7 @@ pub fn execute_with(
             volume_path: watch.inside(),
             destinations: roots
                 .iter()
+                .chain(video_roots.iter().flat_map(|v| v.first()))
                 .map(|p| format!("{}: pending verification", p.display()))
                 .collect(),
             ..Default::default()
@@ -1507,7 +1558,10 @@ pub fn execute_with(
         let mut state = SequenceState::default();
         let mut session = 0;
         let run = (|| -> Result<()> {
-            for root in &roots {
+            for root in roots
+                .iter()
+                .chain(video_roots.iter().flat_map(|v| v.first()))
+            {
                 fs::create_dir_all(root)?;
                 File::open(root)?.sync_all()?;
                 if let Some(parent) = root.parent() {
@@ -1663,13 +1717,14 @@ pub fn execute_with(
                 let planned = &watch.rebase_group(&plan.groups[index]);
                 control.checkpoint()?;
                 if let Some(record) = catalog.ingest_previous(&planned.group)? {
+                    let roots = roots_for(&planned.group);
                     let same_roots = record.files.len() == planned.files.len()
                         && !record.files.is_empty()
                         && record.files.iter().all(|f| {
                             f.destinations.len() == roots.len()
                                 && f.destinations
                                     .iter()
-                                    .zip(&roots)
+                                    .zip(roots)
                                     .all(|(path, root)| path.starts_with(root))
                         });
                     let fingerprints_match =
@@ -1726,7 +1781,7 @@ pub fn execute_with(
                 let result = group_copy(
                     &named,
                     &plan.options,
-                    &roots,
+                    roots_for(&named.group),
                     &job,
                     control,
                     hooks,
@@ -1824,15 +1879,27 @@ pub fn execute_with(
     } else {
         Phase::Failed
     };
+    let completed = report.progress.completed;
+    let videos = report.progress.completed_videos.min(completed);
     report.progress.destinations = roots
         .iter()
-        .map(|p| {
-            format!(
-                "{}: {} verified groups",
-                p.display(),
-                report.progress.completed
-            )
+        .enumerate()
+        .map(|(n, p)| {
+            // With a video folder of its own, the library holds the photos only.
+            let groups = if n == 0 && video_roots.is_some() {
+                completed - videos
+            } else {
+                completed
+            };
+            (p, groups)
         })
+        .chain(
+            video_roots
+                .iter()
+                .flat_map(|v| v.first())
+                .map(|p| (p, videos)),
+        )
+        .map(|(p, groups)| format!("{}: {groups} verified groups", p.display()))
         .collect();
     finalize_report(&mut report, &roots[0], catalog, hooks);
     update(&report.progress);

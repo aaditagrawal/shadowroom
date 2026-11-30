@@ -22,7 +22,8 @@ def prepare(source, metadata, output, release, source_sha, source_epoch):
     if not re.fullmatch(r"[0-9a-f]{40,64}", source_sha):
         raise ValueError("RPM provenance requires the full source commit SHA")
     resolved = {node["id"] for node in metadata["resolve"]["nodes"]}
-    licenses = {"Apache-2.0", "CC-BY-4.0", "OFL-1.1"}
+    # Bundled non-crate assets: fonts, icons and the closed-eye models (MIT YuNet).
+    licenses = {"Apache-2.0", "CC-BY-4.0", "OFL-1.1", "MIT"}
     rust_versions = [(1, 89, 0)]
     inventory = []
     for dependency in metadata["packages"]:

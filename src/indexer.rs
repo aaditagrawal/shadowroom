@@ -42,6 +42,11 @@ pub struct IndexProgress {
     pub indexed: u64,
     pub unchanged: u64,
     pub errors: u64,
+    /// Records retired because their files are gone from disk.
+    pub removed: u64,
+    /// Decisions taken from XMP sidecars edited outside Shadowroom, plus rows
+    /// shown again because their folder came back.
+    pub synced: u64,
     pub current_path: PathBuf,
     pub elapsed_ms: u64,
 }
@@ -49,7 +54,14 @@ pub struct IndexProgress {
 pub enum IndexEvent {
     Started(PathBuf),
     Progress(IndexProgress),
-    Error { path: PathBuf, message: String },
+    Error {
+        path: PathBuf,
+        message: String,
+    },
+    Failed {
+        message: String,
+        os_error: Option<i32>,
+    },
     Finished(IndexProgress),
     Cancelled(IndexProgress),
 }
@@ -141,9 +153,11 @@ impl Indexer {
                     external: external.as_deref(),
                 };
                 if let Err(error) = scan(&catalog, &root, &options, cancel, &sender) {
-                    let _ = sender.send(IndexEvent::Error {
-                        path: root,
+                    let _ = sender.send(IndexEvent::Failed {
                         message: format!("{error:#}"),
+                        os_error: error
+                            .downcast_ref::<std::io::Error>()
+                            .and_then(std::io::Error::raw_os_error),
                     });
                 }
                 done.store(true, Ordering::Release);
@@ -183,6 +197,10 @@ fn scan(
         last_flush: start,
     };
     let mut directories = vec![root.clone()];
+    // What this scan saw on disk, so records of vanished files can be retired.
+    let mut seen = HashSet::new();
+    let mut listed = HashSet::new();
+    let mut root_entries = 0usize;
     while let Some(directory) = directories.pop() {
         if stop.is_set() {
             break;
@@ -191,9 +209,13 @@ fn scan(
         let mut children = Vec::new();
         match fs::read_dir(&directory) {
             Ok(entries) => {
+                listed.insert(directory.clone());
                 for file in entries {
                     if stop.is_set() {
                         break;
+                    }
+                    if directory == root {
+                        root_entries += 1;
                     }
                     match file {
                         Ok(file) => {
@@ -203,6 +225,7 @@ fn scan(
                             match file.file_type() {
                                 Ok(kind) if kind.is_dir() => children.push(file.path()),
                                 Ok(kind) if kind.is_file() && is_photo(&file.path()) => {
+                                    seen.insert(file.path());
                                     paths.push(file)
                                 }
                                 Ok(kind)
@@ -232,6 +255,9 @@ fn scan(
                     }
                 }
             }
+            Err(error) if directory == root => {
+                return Err(error).with_context(|| format!("Read source {}", root.display()));
+            }
             Err(error) => report_error(sender, &mut progress, &directory, error.to_string()),
         }
         children.sort_by(|a, b| b.cmp(a));
@@ -253,6 +279,35 @@ fn scan(
     if !batch.photos.is_empty() {
         progress.indexed += catalog.upsert_photos(&batch.photos)? as u64;
     }
+    // A completely empty folder that used to hold photos is far more likely an
+    // unmounted mount point than a deliberate deletion: keep its records.
+    if !stop.is_set() && (root_entries > 0 || existing.is_empty()) {
+        let missing: Vec<PathBuf> = existing
+            .keys()
+            .filter(|path| !seen.contains(*path) && vanished(path, &root, &listed))
+            .cloned()
+            .collect();
+        let inserted: Vec<PathBuf> = if missing.is_empty() {
+            Vec::new()
+        } else {
+            seen.iter()
+                .filter(|path| !existing.contains_key(*path))
+                .cloned()
+                .collect()
+        };
+        let cleanup = catalog.finish_scan(&root, &missing, &inserted, true)?;
+        progress.removed += cleanup.removed as u64;
+        progress.synced += cleanup.restored as u64;
+    }
+    match catalog.sync_sidecars_under(&root, &seen) {
+        Ok(sync) => progress.synced += sync.applied as u64,
+        Err(error) => report_error(
+            sender,
+            &mut progress,
+            &root,
+            format!("Sync XMP sidecars: {error:#}"),
+        ),
+    }
     progress.elapsed_ms = start.elapsed().as_millis() as u64;
     let event = if stop.is_set() {
         IndexEvent::Cancelled(progress)
@@ -261,6 +316,29 @@ fn scan(
     };
     let _ = sender.send(event);
     Ok(())
+}
+/// Whether a cataloged file under `root` is verifiably gone: the filesystem
+/// answers NotFound (permission and I/O errors never count), the file lies
+/// below a folder this scan listed successfully, and no skipped (hidden or
+/// system) folder lies between them.
+fn vanished(path: &Path, root: &Path, listed: &HashSet<PathBuf>) -> bool {
+    if !matches!(fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return false;
+    }
+    let Some(relative) = path.strip_prefix(root).ok().and_then(Path::parent) else {
+        return false;
+    };
+    if relative
+        .components()
+        .any(|component| !allowed_name(component.as_os_str()))
+    {
+        return false;
+    }
+    path.ancestors()
+        .skip(1)
+        .take_while(|folder| folder.starts_with(root))
+        .any(|folder| listed.contains(folder))
 }
 fn allowed_name(name: &std::ffi::OsStr) -> bool {
     let name = name.to_string_lossy();

@@ -5,6 +5,13 @@ use shadowroom::ingest::{
 };
 use std::time::Instant;
 
+/// A row of the Import timeline: a day header, or one of its sessions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TimelineRow {
+    Day(usize),
+    Session(usize, usize),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ImportPanel {
     Photos,
@@ -205,17 +212,33 @@ pub(super) struct ImportUi {
     /// seen state changes, so the grid never clones a group or formats per frame.
     cells: Vec<IngestCell>,
     pub visible: Vec<usize>,
+    /// The sessions as shown: `timeline_full`, or only its new photos (and
+    /// sessions that have any) while New is on.
     pub timeline: Vec<ingest::TimeGroup>,
-    pub timeline_lookup: HashMap<usize, usize>,
-    pub timeline_selected: Vec<usize>,
-    pub day_counts: HashMap<String, (usize, usize)>,
+    /// Every session of the scan, whatever is shown.
+    timeline_full: Vec<ingest::TimeGroup>,
+    /// `timeline` folded into days of sessions.
+    pub timeline_days: Vec<ingest::TimelineDay>,
+    /// Listed id → (day, session) in `timeline_days`.
+    pub timeline_lookup: HashMap<usize, (usize, usize)>,
+    /// Checked photos per day, and per session, parallel to `timeline_days`.
+    pub timeline_selected: Vec<(usize, Vec<usize>)>,
+    /// The list's rows: each day header, then its sessions unless collapsed.
+    pub timeline_rows: Vec<TimelineRow>,
+    /// Days (`YYYY-MM-DD`) folded to their header; kept across rescans.
+    pub collapsed_days: HashSet<String>,
     pub new_only: bool,
     pub new_count: usize,
     pub photos: usize,
     pub videos: usize,
     pub bytes: u64,
     pub options: IngestOptions,
-    pub fields: [String; 5],
+    /// Library, subfolder template, filename template, job code, backups
+    /// (`;`-separated) and the video folder (`VIDEO_FIELD`).
+    pub fields: [String; 6],
+    /// "Videos go to": a folder of their own (`fields[VIDEO_FIELD]`) instead
+    /// of beside the photos. The folder text is kept while this is off.
+    pub separate_videos: bool,
     pub active_field: Option<usize>,
     pub dirty_at: Option<Instant>,
     pub plan: Option<Arc<PlanSummary>>,
@@ -370,8 +393,10 @@ impl ImportUi {
                 .map(|p| p.to_string_lossy())
                 .collect::<Vec<_>>()
                 .join(";"),
+            video_field_text(&options.video_folder),
         ];
         Self {
+            separate_videos: !options.video_folder.trim().is_empty(),
             open: false,
             scan_state: ScanState::Idle,
             scan: None,
@@ -386,9 +411,12 @@ impl ImportUi {
             cells: Vec::new(),
             visible: Vec::new(),
             timeline: Vec::new(),
+            timeline_full: Vec::new(),
+            timeline_days: Vec::new(),
             timeline_lookup: HashMap::new(),
             timeline_selected: Vec::new(),
-            day_counts: HashMap::new(),
+            timeline_rows: Vec::new(),
+            collapsed_days: HashSet::new(),
             new_only: false,
             new_count: 0,
             photos: 0,
@@ -503,32 +531,224 @@ impl ImportUi {
         self.cells.clear();
         self.visible.clear();
         self.timeline.clear();
+        self.timeline_full.clear();
+        self.timeline_days.clear();
         self.timeline_lookup.clear();
         self.timeline_selected.clear();
-        self.day_counts.clear();
+        self.timeline_rows.clear();
         self.new_count = 0;
         self.photos = 0;
         self.videos = 0;
         self.bytes = 0;
         self.range = None;
     }
+    /// Whether `group` is on the page: every group, or only new ones while
+    /// New is on. A check on a hidden group is kept for All, never imported.
+    fn shown(&self, group: &IngestGroup) -> bool {
+        !self.new_only || group.seen.is_none()
+    }
+    /// Checked and shown: what Import copies and Mark as imported records.
+    fn included(&self, id: usize) -> bool {
+        self.selected.contains(&id)
+            && self
+                .lookup
+                .get(&id)
+                .is_some_and(|&index| self.shown(&self.items[index]))
+    }
+    /// The groups Import copies, in scan order.
+    pub fn import_ids(&self) -> Vec<usize> {
+        self.items
+            .iter()
+            .filter(|group| self.shown(group) && self.selected.contains(&group.id))
+            .map(|group| group.id)
+            .collect()
+    }
+    pub fn import_len(&self) -> usize {
+        self.selected
+            .iter()
+            .filter(|&&id| self.included(id))
+            .count()
+    }
+    /// How many groups the page shows (the "of M" in "N of M checked").
+    pub fn shown_len(&self) -> usize {
+        if self.new_only {
+            self.new_count
+        } else {
+            self.items.len()
+        }
+    }
+    /// The import count and size, from the checked groups that are shown.
+    fn recount(&mut self) {
+        self.photos = 0;
+        self.videos = 0;
+        self.bytes = 0;
+        for group in &self.items {
+            if self.shown(group) && self.selected.contains(&group.id) {
+                if group.kind == "video" {
+                    self.videos += 1;
+                } else {
+                    self.photos += 1;
+                }
+                self.bytes += group.bytes();
+            }
+        }
+    }
+    /// A new scan or session gap: every session, then what is shown of it.
+    pub fn set_timeline(&mut self, timeline: Vec<ingest::TimeGroup>) {
+        self.timeline_full = timeline;
+        self.reshow();
+    }
+    /// The grid and the sessions follow All/New: hidden groups leave the
+    /// grid, sessions keep only shown groups, and a session with none left
+    /// is not listed.
+    fn reshow(&mut self) {
+        self.visible = (0..self.items.len())
+            .filter(|&index| self.shown(&self.items[index]))
+            .collect();
+        self.timeline = if self.new_only {
+            self.timeline_full
+                .iter()
+                .filter_map(|session| {
+                    let mut session = session.clone();
+                    session.ids.retain(|id| {
+                        self.lookup
+                            .get(id)
+                            .is_some_and(|&index| self.shown(&self.items[index]))
+                    });
+                    (!session.ids.is_empty()).then_some(session)
+                })
+                .collect()
+        } else {
+            self.timeline_full.clone()
+        };
+        self.timeline_counts();
+    }
+    /// All or New for the whole page: grid, sessions, counts and the plan.
+    /// The user's checks stay as they are, so All brings hidden ones back.
+    pub fn set_new_only(&mut self, new_only: bool) {
+        if self.new_only == new_only {
+            return;
+        }
+        self.new_only = new_only;
+        self.range_base = None;
+        self.reshow();
+        self.recount();
+        self.changed();
+    }
+    /// Check All / Uncheck All act on the shown groups only; checks on
+    /// hidden ones are kept.
+    fn check_shown(&mut self, check: bool) {
+        for position in 0..self.visible.len() {
+            let id = self.items[self.visible[position]].id;
+            if check {
+                self.selected.insert(id);
+            } else {
+                self.selected.remove(&id);
+            }
+        }
+        self.recount();
+        self.range_base = None;
+        self.timeline_counts();
+        self.changed();
+    }
+    /// Rebuilds the day → session list and its counts from `timeline` (the
+    /// sessions as shown), so a filter narrows the days, totals and ranges.
     fn timeline_counts(&mut self) {
+        let (items, lookup) = (&self.items, &self.lookup);
+        self.timeline_days = ingest::timeline_days(&self.timeline, |id| {
+            lookup
+                .get(&id)
+                .map(|&index| ingest::naming::wall_time(&items[index]))
+        });
         self.timeline_lookup.clear();
         self.timeline_selected.clear();
-        self.day_counts.clear();
-        for (index, group) in self.timeline.iter().enumerate() {
-            let selected = group
-                .ids
-                .iter()
-                .filter(|id| self.selected.contains(id))
-                .count();
-            self.timeline_selected.push(selected);
-            for id in &group.ids {
-                self.timeline_lookup.insert(*id, index);
+        for (d, day) in self.timeline_days.iter().enumerate() {
+            let mut checked = (0, Vec::with_capacity(day.sessions.len()));
+            for (s, session) in day.sessions.iter().enumerate() {
+                let selected = session
+                    .ids
+                    .iter()
+                    .filter(|id| self.selected.contains(id))
+                    .count();
+                checked.0 += selected;
+                checked.1.push(selected);
+                for &id in &session.ids {
+                    self.timeline_lookup.insert(id, (d, s));
+                }
             }
-            let day = self.day_counts.entry(group.day.clone()).or_default();
-            day.0 += selected;
-            day.1 += group.ids.len();
+            self.timeline_selected.push(checked);
+        }
+        self.timeline_rows();
+    }
+    /// Flattens days and their unfolded sessions into list rows.
+    fn timeline_rows(&mut self) {
+        self.timeline_rows.clear();
+        for (d, day) in self.timeline_days.iter().enumerate() {
+            self.timeline_rows.push(TimelineRow::Day(d));
+            if !self.collapsed_days.contains(&day.day) {
+                self.timeline_rows
+                    .extend((0..day.sessions.len()).map(|s| TimelineRow::Session(d, s)));
+            }
+        }
+    }
+    /// Checked and listed photos under a timeline row.
+    pub(super) fn timeline_row_counts(&self, row: TimelineRow) -> (usize, usize) {
+        match row {
+            TimelineRow::Day(d) => (
+                self.timeline_selected.get(d).map_or(0, |c| c.0),
+                self.timeline_days
+                    .get(d)
+                    .map_or(0, ingest::TimelineDay::total),
+            ),
+            TimelineRow::Session(d, s) => (
+                self.timeline_selected
+                    .get(d)
+                    .and_then(|c| c.1.get(s))
+                    .copied()
+                    .unwrap_or(0),
+                self.timeline_days
+                    .get(d)
+                    .and_then(|day| day.sessions.get(s))
+                    .map_or(0, |s| s.ids.len()),
+            ),
+        }
+    }
+    /// Ids under a timeline row, in capture order.
+    fn timeline_row_ids(&self, row: TimelineRow) -> Vec<usize> {
+        match row {
+            TimelineRow::Day(d) => self
+                .timeline_days
+                .get(d)
+                .map(|day| day.ids().collect())
+                .unwrap_or_default(),
+            TimelineRow::Session(d, s) => self
+                .timeline_days
+                .get(d)
+                .and_then(|day| day.sessions.get(s))
+                .map(|s| s.ids.clone())
+                .unwrap_or_default(),
+        }
+    }
+    /// Checks a row's photos, or unchecks them all when every one is checked
+    /// (a day checks every session under it). Returns the first id, so the
+    /// grid can scroll to it.
+    fn toggle_timeline_row(&mut self, row: TimelineRow) -> Option<usize> {
+        let ids = self.timeline_row_ids(row);
+        let all = ids.iter().all(|id| self.selected.contains(id));
+        for &id in &ids {
+            if self.selected.contains(&id) == all {
+                self.toggle(id);
+            }
+        }
+        ids.first().copied()
+    }
+    /// Folds or unfolds a day's sessions under its header.
+    fn toggle_day_collapsed(&mut self, d: usize) {
+        if let Some(day) = self.timeline_days.get(d) {
+            if !self.collapsed_days.remove(&day.day) {
+                self.collapsed_days.insert(day.day.clone());
+            }
+            self.timeline_rows();
         }
     }
     pub(super) fn defaults(&mut self, settings: &Settings) {
@@ -544,13 +764,18 @@ impl ImportUi {
                 .map(|p| p.to_string_lossy())
                 .collect::<Vec<_>>()
                 .join(";"),
+            video_field_text(&options.video_folder),
         ];
+        self.separate_videos = !options.video_folder.trim().is_empty();
         self.options = options;
         self.active_field = None;
         self.changed();
     }
     fn select_count(&mut self, index: usize, add: bool) {
         let group = &self.items[index];
+        if !self.shown(group) {
+            return;
+        }
         let counter = if group.kind == "video" {
             &mut self.videos
         } else {
@@ -574,17 +799,14 @@ impl ImportUi {
                 true
             };
             self.select_count(index, add);
-            if let Some(&index) = self.timeline_lookup.get(&id) {
-                let day = self
-                    .day_counts
-                    .get_mut(&self.timeline[index].day)
-                    .expect("timeline day");
+            if let Some(&(d, s)) = self.timeline_lookup.get(&id) {
+                let (day, sessions) = &mut self.timeline_selected[d];
                 if add {
-                    self.timeline_selected[index] += 1;
-                    day.0 += 1;
+                    *day += 1;
+                    sessions[s] += 1;
                 } else {
-                    self.timeline_selected[index] -= 1;
-                    day.0 -= 1;
+                    *day -= 1;
+                    sessions[s] -= 1;
                 }
             }
             self.changed();
@@ -712,16 +934,7 @@ impl ImportUi {
                 self.cells[index] = IngestCell::new(&self.items[index], &self.previews[index]);
             }
         }
-        self.timeline_counts();
-        if self.new_only {
-            self.visible = self
-                .items
-                .iter()
-                .enumerate()
-                .filter(|(_, g)| g.seen.is_none())
-                .map(|(i, _)| i)
-                .collect();
-        }
+        self.reshow();
         if job {
             self.plan = None;
         } else {
@@ -744,8 +957,7 @@ impl ImportUi {
             }
             self.append(group);
         }
-        self.timeline = ingest::timeline(&scan, time_group_minutes);
-        self.timeline_counts();
+        self.set_timeline(ingest::timeline(&scan, time_group_minutes));
         self.source = scan.source.clone();
         self.scan = Some(scan);
         self.scan_state = ScanState::Ready;
@@ -771,7 +983,14 @@ impl ImportUi {
             .filter(|p| !p.is_empty())
             .map(PathBuf::from)
             .collect();
-        self.options.selected_ids = Some(self.selected.iter().copied().collect());
+        self.options.video_folder = if self.separate_videos {
+            self.fields[VIDEO_FIELD].trim().to_owned()
+        } else {
+            String::new()
+        };
+        // Only shown checks import: with New on, a photo already imported
+        // is never copied again, even if it was checked under All.
+        self.options.selected_ids = Some(self.import_ids());
         self.options.clone()
     }
     pub fn active(&self) -> bool {
@@ -997,28 +1216,18 @@ impl ImportUi {
     /// plan is ready; verified photos are never copied again.
     fn retry_select(&mut self, ids: Vec<usize>) {
         self.selected.clear();
-        self.photos = 0;
-        self.videos = 0;
-        self.bytes = 0;
         for id in ids {
-            if let Some(&index) = self.lookup.get(&id)
-                && self.selected.insert(id)
-            {
-                let group = &self.items[index];
-                if group.kind == "video" {
-                    self.videos += 1;
-                } else {
-                    self.photos += 1;
-                }
-                self.bytes += group.bytes();
+            if self.lookup.contains_key(&id) {
+                self.selected.insert(id);
             }
         }
+        self.recount();
         self.range_base = None;
         self.timeline_counts();
         self.outcome = None;
         self.details_open = false;
         self.changed();
-        self.start_when_planned = !self.selected.is_empty();
+        self.start_when_planned = self.import_len() > 0;
     }
     /// A scan finished: a pending "Retry failed" picks its photos, and a
     /// result kept for this card finds its failed tiles in the new scan.
@@ -1245,7 +1454,9 @@ impl Workspace {
             "columns":self.ingest_columns(),"selected_ids":self.import_ui.selected,"focused_id":self.import_ui.focused,"active_field":self.import_ui.active_field,
             "active_text":self.import_ui.active_field.map(|i| &self.import_ui.fields[i]),
             "scroll_offset":f32::from(self.import_ui.scroll.0.borrow().base_handle.offset().y),"visible_rows":self.import_ui.range,
-            "time_groups":self.import_ui.timeline.iter().enumerate().map(|(i,g)|json!({"day":g.day,"total":g.ids.len(),"selected":self.import_ui.timeline_selected.get(i),"state":selection_icon(self.import_ui.timeline_selected.get(i).copied().unwrap_or(0),g.ids.len())})).collect::<Vec<_>>()})
+            "time_groups":self.import_ui.timeline_days.iter().enumerate().flat_map(|(d,day)|(0..day.sessions.len()).map(move |s|(d,s,day))).map(|(d,s,day)|{let (n,total)=self.import_ui.timeline_row_counts(TimelineRow::Session(d,s));json!({"day":day.day,"range":day.sessions[s].range_label(),"total":total,"selected":n,"state":selection_icon(n,total)})}).collect::<Vec<_>>(),
+            "time_days":self.import_ui.timeline_days.iter().enumerate().map(|(d,day)|{let (n,total)=self.import_ui.timeline_row_counts(TimelineRow::Day(d));json!({"day":day.day,"sessions":day.sessions.len(),"total":total,"selected":n,"state":selection_icon(n,total),"collapsed":self.import_ui.collapsed_days.contains(&day.day)})}).collect::<Vec<_>>(),
+            "timeline_rows":self.import_ui.timeline_rows.len()})
     }
 
     /// The folder picker's choice (Linux picker and macOS panel): Open
@@ -1270,15 +1481,12 @@ impl Workspace {
             self.error = Some(format!("Could not open {name}; try again").into());
             return;
         }
-        self.scope = None;
-        self.mode = ViewMode::Grid;
+        self.show_ingest_folder(&path);
         // The next Open Folder starts here.
         self.settings
             .extra
             .insert("last_open_dir".into(), json!(path.to_string_lossy()));
         self.save_settings();
-        self.pending_ingest_scope = Some(path);
-        self.ingest_scope_arrived();
         self.announce(
             format!("Opening {name} · culling in place, nothing is copied"),
             Tone::Info,
@@ -1299,6 +1507,8 @@ impl Workspace {
             }
             Some(path) => self.scan_for_import(path),
             None => {
+                // The picker opens over the Import tab, which lists sources too.
+                self.ingest_action("show", cx);
                 self.folder_intent = FolderIntent::Import;
                 self.choose_folder(None, cx);
             }
@@ -1484,11 +1694,7 @@ impl Workspace {
                 };
                 // The job's result stays in the panel: what is safe, what is left.
                 if was_active && p.phase.is_terminal() {
-                    let remaining = if here {
-                        self.import_ui.selected.len()
-                    } else {
-                        0
-                    };
+                    let remaining = if here { self.import_ui.import_len() } else { 0 };
                     let source = p.source.clone().unwrap_or_default();
                     let skipped = self.import_ui.skipping.take().is_some_and(|s| s == source);
                     let mut outcome = match p.phase {
@@ -1637,7 +1843,7 @@ impl Workspace {
                     // at another mount point is ejected (and marked safe) there.
                     let source = p.current_source.clone().or_else(|| p.source.clone());
                     self.import_ui.done_source = source.clone();
-                    let root = p.library_root.clone();
+                    let root = p.imported_folder.clone();
                     // The verified-offload sentence is the one that earns trust:
                     // show it once, with a way to the new photos.
                     let text = if here {
@@ -1672,13 +1878,8 @@ impl Workspace {
                     {
                         self.enqueue(IoCommand::Eject(source));
                     }
-                    if behind_panel {
-                        if let Some(root) = root {
-                            self.scope = None;
-                            self.mode = ViewMode::Grid;
-                            self.pending_ingest_scope = Some(root);
-                        }
-                        self.ingest_scope_arrived();
+                    if behind_panel && let Some(root) = root {
+                        self.show_ingest_folder(&root);
                     }
                 }
             }
@@ -1753,20 +1954,20 @@ impl Workspace {
         }
         false
     }
-    pub(super) fn ingest_scope_arrived(&mut self) {
-        if let Some(root) = &self.pending_ingest_scope {
-            // Source selection changes once on arrival, never scans each frame.
-            let root = root.to_string_lossy();
-            if let Some(photo) = self
-                .photos
-                .iter()
-                .find(|p| p.path.starts_with(root.as_ref()))
-            {
-                self.scope = Some(photo.folder_key());
-                self.rebuild(None);
-                self.pending_ingest_scope = None;
-            }
-        }
+    pub(super) fn show_ingest_folder(&mut self, folder: &Path) {
+        let canonical = folder.canonicalize().ok();
+        let folder = canonical.as_deref().unwrap_or(folder);
+        self.mode = ViewMode::Grid;
+        self.filter = Filter::All;
+        self.min_rating = 0;
+        self.duplicates_only = false;
+        self.label_filter = None;
+        self.bursts_only = false;
+        self.eyes.only = false;
+        self.reference_focus = false;
+        let folder = folder.to_string_lossy();
+        self.folder_toggles.insert(folder.to_string());
+        self.scope_folder(format!("{FOLDER_TREE_SCOPE}{folder}"));
     }
     pub(super) fn ingest_api(
         &mut self,
@@ -1816,7 +2017,9 @@ impl Workspace {
                         .map(|p| p.to_string_lossy())
                         .collect::<Vec<_>>()
                         .join(";"),
+                    video_field_text(&options.video_folder),
                 ];
+                self.import_ui.separate_videos = !options.video_folder.trim().is_empty();
                 self.import_ui.plan = None;
                 self.import_ui.dirty_at = None;
                 self.import_ui.error = None;
@@ -1868,7 +2071,7 @@ impl Workspace {
                     .min(usize::MAX as u64) as usize;
                 let limit = params["limit"].as_u64().unwrap_or(100).min(1000) as usize;
                 let items: Vec<_> = self.import_ui.items.iter().skip(start).take(limit).map(|g| json!({"id":g.id,"path":g.primary.path,"filename":g.photo.filename,"kind":g.kind,"size":g.bytes(),"capture_ms":g.capture_ms,"capture_kind":g.capture_kind,"selected":self.import_ui.selected.contains(&g.id),"seen":g.seen,"warning":g.warning,"companion":g.companion,"sidecars":g.sidecars})).collect();
-                let plan = self.import_ui.plan.as_ref().map(|s| json!({"ready":s.ready,"error":s.error,"photos":s.plan.photos,"videos":s.plan.videos,"files":s.plan.files,"bytes":s.plan.bytes,"example":s.plan.example,"space":s.space,"options":s.plan.options,"examples":s.plan.groups.iter().take(5).map(|g| &g.files).collect::<Vec<_>>()}));
+                let plan = self.import_ui.plan.as_ref().map(|s| json!({"ready":s.ready,"error":s.error,"photos":s.plan.photos,"videos":s.plan.videos,"files":s.plan.files,"bytes":s.plan.bytes,"example":s.plan.example,"video_example":s.plan.video_example,"space":s.space,"options":s.plan.options,"examples":s.plan.groups.iter().take(5).map(|g| &g.files).collect::<Vec<_>>()}));
                 let outcome = |o: &Outcome| json!({"source":o.source,"text":o.text,"failed_ids":o.failed_ids,"failed_sources":o.failed_sources,"errors":o.errors});
                 return Ok(
                     json!({"scanning":self.import_ui.scanning(),"source":self.import_ui.source,"total":self.import_ui.items.len(),"items":items,"plan":plan,"progress":self.import_ui.progress,"queue":self.import_ui.queue,"error":self.import_ui.error,"history":self.import_ui.history.as_ref(),"warnings":self.import_ui.scan.as_ref().map(|s| &s.warnings),"clock":self.import_ui.scan.as_ref().map(|s| s.clock),
@@ -1963,10 +2166,7 @@ impl Workspace {
                 if let Some(root) = self.import_ui.last_root.clone() {
                     self.import_ui.open = false;
                     self.import_ui.show_history = false;
-                    self.scope = None;
-                    self.mode = ViewMode::Grid;
-                    self.pending_ingest_scope = Some(root);
-                    self.ingest_scope_arrived();
+                    self.show_ingest_folder(&root);
                 }
             }
             "details" => self.import_ui.details_open = !self.import_ui.details_open,
@@ -2038,13 +2238,10 @@ impl Workspace {
                 self.import_ui.open = true;
                 self.enqueue(IoCommand::IngestHistory(100));
             }
-            "close" => {
-                self.import_ui.show_history = false;
-                self.import_ui.open = false;
-                self.import_ui.menu = None;
-                self.import_ui.active_field = None;
-                self.import_ui.resizing = None;
-            }
+            // History's Close returns to the Import tab; anywhere else Import
+            // is left for the photos (it is a tab, and keeps its state).
+            "close" if self.import_ui.show_history => self.import_ui.show_history = false,
+            "close" => self.leave_import(),
             "panel:photos" => {
                 self.import_ui.panel = ImportPanel::Photos;
                 self.import_ui.active_field = None;
@@ -2063,32 +2260,8 @@ impl Workspace {
                     }
                 }
             }
-            "all" | "none" => {
-                // Check all adds the shown photos and leaves hidden ones as
-                // they are; Uncheck all leaves out everything.
-                if action == "none" {
-                    self.import_ui.selected.clear();
-                    self.import_ui.photos = 0;
-                    self.import_ui.videos = 0;
-                    self.import_ui.bytes = 0;
-                } else {
-                    for &index in &self.import_ui.visible {
-                        let group = &self.import_ui.items[index];
-                        if !self.import_ui.selected.insert(group.id) {
-                            continue;
-                        }
-                        if group.kind == "video" {
-                            self.import_ui.videos += 1;
-                        } else {
-                            self.import_ui.photos += 1;
-                        }
-                        self.import_ui.bytes += group.bytes();
-                    }
-                }
-                self.import_ui.range_base = None;
-                self.import_ui.timeline_counts();
-                self.import_ui.changed();
-            }
+            // Both act on the shown photos and leave hidden ones as they are.
+            "all" | "none" => self.import_ui.check_shown(action == "all"),
             action if action.starts_with("backup_remove:") => {
                 if let Ok(index) = action[14..].parse::<usize>() {
                     let mut backups: Vec<&str> = self.import_ui.fields[4]
@@ -2104,17 +2277,7 @@ impl Workspace {
                     }
                 }
             }
-            "new" => {
-                self.import_ui.new_only = !self.import_ui.new_only;
-                self.import_ui.visible = self
-                    .import_ui
-                    .items
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, g)| !self.import_ui.new_only || g.seen.is_none())
-                    .map(|(i, _)| i)
-                    .collect();
-            }
+            "new" => self.import_ui.set_new_only(!self.import_ui.new_only),
             "save_preset" => {
                 let name = if self.import_ui.fields[3].trim().is_empty() {
                     "Custom"
@@ -2133,6 +2296,26 @@ impl Workspace {
                 self.save_settings();
                 self.announce(format!("Saved naming preset “{name}”"), Tone::Success);
             }
+            "videos_to:same" | "videos_to:separate" => {
+                self.import_ui.separate_videos = action == "videos_to:separate";
+                if self.import_ui.separate_videos {
+                    if self.import_ui.fields[VIDEO_FIELD].trim().is_empty() {
+                        self.import_ui.fields[VIDEO_FIELD] = "Videos/".into();
+                    }
+                } else if self.import_ui.active_field == Some(VIDEO_FIELD) {
+                    self.import_ui.active_field = None;
+                }
+                self.import_ui.changed();
+            }
+            action if action.starts_with("export_videos:") => {
+                match &action[14..] {
+                    "same" => self.settings.export_video_folder.clear(),
+                    "subfolder" => self.settings.export_video_folder = "Videos/".into(),
+                    "choose" => return self.ingest_picker(EXPORT_VIDEO_FIELD, cx),
+                    _ => return,
+                }
+                self.save_settings();
+            }
             "videos:include" | "videos:skip" => {
                 self.import_ui.options.include_videos = action == "videos:include";
                 self.import_ui.changed();
@@ -2150,19 +2333,19 @@ impl Workspace {
                         _ => 15,
                     };
                 if let Some(scan) = &self.import_ui.scan {
-                    self.import_ui.timeline =
-                        ingest::timeline(scan, self.settings.ingest_time_group_minutes);
-                    self.import_ui.timeline_counts();
+                    let timeline = ingest::timeline(scan, self.settings.ingest_time_group_minutes);
+                    self.import_ui.set_timeline(timeline);
                 }
                 self.save_settings();
             }
             "cull" => {
                 self.import_ui.open = false;
                 self.import_ui.active_field = None;
-                self.enqueue(IoCommand::Import(self.import_ui.source.clone()));
-                self.pending_ingest_scope = Some(self.import_ui.source.clone());
-                self.ingest_scope_arrived();
-                self.mode = ViewMode::Grid;
+                let source = self.import_ui.source.clone();
+                if !self.enqueue(IoCommand::Import(source.clone())) {
+                    return;
+                }
+                self.show_ingest_folder(&source);
                 self.announce_action(
                     "Cull in place, then import Picks, Except rejects or Rated",
                     Tone::Info,
@@ -2207,13 +2390,11 @@ impl Workspace {
             "mark" => {
                 // Recording photos as imported without copying them is how a
                 // never-copied photo gets left on a card: ask once, inline.
-                if self.import_ui.selected.is_empty() {
+                if self.import_ui.import_len() == 0 {
                     self.announce("Select photos to mark as imported", Tone::Warning);
                 } else if self.import_ui.confirming(IngestConfirm::Mark) {
                     self.import_ui.confirm = None;
-                    self.enqueue(IoCommand::IngestMarkImported(
-                        self.import_ui.selected.iter().copied().collect(),
-                    ));
+                    self.enqueue(IoCommand::IngestMarkImported(self.import_ui.import_ids()));
                 } else {
                     self.import_ui.arm(IngestConfirm::Mark);
                 }
@@ -2248,8 +2429,8 @@ impl Workspace {
                 if let Ok(minutes) = action[4..].parse::<u32>() {
                     self.settings.ingest_time_group_minutes = minutes;
                     if let Some(scan) = &self.import_ui.scan {
-                        self.import_ui.timeline = ingest::timeline(scan, minutes);
-                        self.import_ui.timeline_counts();
+                        let timeline = ingest::timeline(scan, minutes);
+                        self.import_ui.set_timeline(timeline);
                     }
                     self.save_settings();
                 }
@@ -2282,6 +2463,7 @@ impl Workspace {
                 self.settings.ingest_file_template = options.file_template;
                 self.settings.ingest_backup_roots = options.backup_roots;
                 self.settings.ingest_include_videos = options.include_videos;
+                self.settings.ingest_video_folder = options.video_folder;
                 self.settings.ingest_collision = options.collision;
                 self.settings
                     .ingest_job_codes
@@ -2490,7 +2672,10 @@ impl Workspace {
             let modifiers = event.keystroke.modifiers;
             let primary = modifiers.control || modifiers.platform;
             if key == "tab" {
-                let next = next_field(field, modifiers.shift);
+                let mut next = next_field(field, modifiers.shift);
+                if next == VIDEO_FIELD && !self.import_ui.separate_videos {
+                    next = next_field(next, modifiers.shift);
+                }
                 self.import_ui.active_field = Some(next);
                 self.text_edit.focus(&self.import_ui.fields[next]);
             } else if primary && key == "enter" {
@@ -2569,6 +2754,149 @@ impl Workspace {
             border: self.c("border.variant", "#333333"),
         };
         move |_, cx| cx.new(|_| tip.clone()).into()
+    }
+    /// One row of the Import timeline. A day header carries the fold toggle,
+    /// the day's checkbox and total; its sessions sit indented on a guide
+    /// line with their time range, checkbox and count. A click checks or
+    /// unchecks the row's photos and scrolls the grid to them.
+    fn ingest_timeline_row(&self, index: usize, cx: &mut gpui::Context<Self>) -> AnyElement {
+        const ROW_HEIGHT: f32 = 30.;
+        const FOLD_WIDTH: f32 = 16.;
+        let Some(&row) = self.import_ui.timeline_rows.get(index) else {
+            return div().h(px(ROW_HEIGHT)).into_any_element();
+        };
+        let (selected, total) = self.import_ui.timeline_row_counts(row);
+        let days = &self.import_ui.timeline_days;
+        let base = div()
+            .w_full()
+            .h(px(ROW_HEIGHT))
+            .px(px(space::SM))
+            .flex()
+            .items_center()
+            .gap(px(space::XS))
+            .min_w(px(0.))
+            .overflow_hidden()
+            .cursor_pointer()
+            .hover(|s| s.bg(self.hover_bg()));
+        // The label yields; the count never clips (R4-io-10).
+        let label = |text: String| {
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(text)
+        };
+        let count = |color: Hsla| {
+            div()
+                .flex_shrink_0()
+                .pl(px(space::SM))
+                .text_size(ui::font(ui::text::LABEL))
+                .text_color(color)
+                .child(copy::count(total))
+        };
+        let toggle = move |this: &mut Self, cx: &mut gpui::Context<Self>| {
+            if let Some(&row) = this.import_ui.timeline_rows.get(index) {
+                let first = this.import_ui.toggle_timeline_row(row);
+                this.ingest_scroll_to_group(first);
+                cx.notify();
+            }
+        };
+        match row {
+            TimelineRow::Day(d) => {
+                let day = &days[d];
+                // The year only when the list spans more than one.
+                let one_year = days.first().zip(days.last()).is_some_and(|(a, b)| {
+                    a.day.get(..4).is_some() && a.day.get(..4) == b.day.get(..4)
+                });
+                let date = chrono::NaiveDate::parse_from_str(&day.day, "%Y-%m-%d").map_or_else(
+                    |_| day.day.clone(),
+                    |date| {
+                        date.format(if one_year {
+                            "%a %-d %b"
+                        } else {
+                            "%a %-d %b %Y"
+                        })
+                        .to_string()
+                    },
+                );
+                let collapsed = self.import_ui.collapsed_days.contains(&day.day);
+                let sessions = day.sessions.len();
+                base.id(("ingest-day", index))
+                    .when(d > 0, |s| s.border_t_1().border_color(self.border()))
+                    .text_color(self.text())
+                    .child(
+                        div()
+                            .id(("ingest-day-fold", index))
+                            .w(px(FOLD_WIDTH))
+                            .flex_shrink_0()
+                            .flex()
+                            .justify_center()
+                            .child(icon(
+                                if collapsed { "chevron" } else { "down" },
+                                self.icon_muted(),
+                            ))
+                            .tooltip(self.tip(
+                                &if collapsed {
+                                    format!("Show {}", plural(sessions, "session", "sessions"))
+                                } else {
+                                    "Fold this day's sessions".to_string()
+                                },
+                                "",
+                            ))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.import_ui.toggle_day_collapsed(d);
+                                cx.stop_propagation();
+                                cx.notify();
+                            })),
+                    )
+                    .child(icon(selection_icon(selected, total), self.icon_muted()))
+                    .child(label(date))
+                    .child(count(self.text()))
+                    .tooltip(self.tip(
+                        &format!(
+                            "{} in {} · check or uncheck the whole day",
+                            plural(total, "photo", "photos"),
+                            plural(sessions, "session", "sessions")
+                        ),
+                        "",
+                    ))
+                    .on_click(cx.listener(move |this, _, _, cx| toggle(this, cx)))
+                    .into_any_element()
+            }
+            TimelineRow::Session(d, s) => {
+                let range = days[d].sessions[s].range_label();
+                base.id(("ingest-session", index))
+                    .relative()
+                    // Indented past the fold toggle, under the day's checkbox,
+                    // on a guide line that ties the sessions to their day.
+                    .pl(px(space::SM + FOLD_WIDTH + space::XS))
+                    .text_size(ui::font(ui::text::LABEL))
+                    .text_color(self.muted())
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(px(space::SM + FOLD_WIDTH / 2.))
+                            .w(px(1.))
+                            .bg(self.border()),
+                    )
+                    .child(icon(selection_icon(selected, total), self.icon_muted()))
+                    .child(label(range.clone()))
+                    .child(count(self.muted()))
+                    .tooltip(self.tip(
+                        &format!(
+                            "{} · {range} · check or uncheck this session",
+                            plural(total, "photo", "photos")
+                        ),
+                        "",
+                    ))
+                    .on_click(cx.listener(move |this, _, _, cx| toggle(this, cx)))
+                    .into_any_element()
+            }
+        }
     }
     /// Scrolls the Import grid to a group's tile (timeline clicks).
     fn ingest_scroll_to_group(&mut self, id: Option<usize>) {
@@ -2905,6 +3233,18 @@ impl Workspace {
                 }),
             )
             .into_any_element()
+    }
+    /// Where the first planned video goes, when videos have a folder of
+    /// their own: relative to the library when inside it, else in full.
+    fn ingest_video_example(&self) -> Option<String> {
+        let plan = self.import_ui.plan.as_ref()?;
+        let path = plan.plan.video_example.as_ref()?;
+        let root = std::path::Path::new(self.import_ui.fields[0].trim());
+        Some(
+            path.strip_prefix(root)
+                .map(|r| format!("…/{}", r.display()))
+                .unwrap_or_else(|_| path.display().to_string()),
+        )
     }
     fn ingest_preset_label(&self) -> String {
         let (folder, file) = (&self.import_ui.fields[1], &self.import_ui.fields[2]);
@@ -3349,7 +3689,19 @@ impl Workspace {
     ) -> Div {
         let error = self.c("error", "#d46a6a");
         let volume = self.volume_name(&capacity.root);
-        let text = if capacity.sufficient {
+        // A video folder on the library's disk shares its free space above.
+        let with_library = capacity.videos
+            && self.import_ui.plan.as_ref().is_some_and(|plan| {
+                plan.space
+                    .first()
+                    .is_some_and(|library| library.filesystem == capacity.filesystem)
+            });
+        let text = if with_library && capacity.sufficient {
+            format!(
+                "Videos need {} · same disk as the library",
+                copy::fmt_bytes(capacity.required)
+            )
+        } else if capacity.sufficient {
             format!(
                 "Needs {} · {} free on {volume} ({} after)",
                 copy::fmt_bytes(capacity.filesystem_required),
@@ -3390,7 +3742,13 @@ impl Workspace {
                                 .text_size(ui::font(ui::text::LABEL))
                                 .child(format!(
                                     "{} · {}",
-                                    if index == 0 { "Library" } else { "Backup" },
+                                    if capacity.videos {
+                                        "Videos"
+                                    } else if index == 0 {
+                                        "Library"
+                                    } else {
+                                        "Backup"
+                                    },
                                     copy::middle_path(
                                         &path,
                                         self.ingest_field_chars().saturating_sub(10)
@@ -3398,7 +3756,7 @@ impl Workspace {
                                 ))
                                 .tooltip(self.tip(&path, "")),
                         )
-                        .when(index > 0, |s| {
+                        .when(index > 0 && !capacity.videos, |s| {
                             s.child(
                                 self.compact_button(
                                     ("ingest-backup-remove", index),
@@ -3505,6 +3863,38 @@ impl Workspace {
                         |this, cx| this.ingest_picker(4, cx),
                     )),
             );
+        let separate = self.import_ui.separate_videos;
+        panel = panel.child(self.ingest_choice_row(
+            "Videos go to",
+            "ingest-videos-to",
+            [
+                (
+                    "Same as photos".into(),
+                    Cmd::Ingest("videos_to:same".into()),
+                    !separate,
+                ),
+                (
+                    "Separate folder".into(),
+                    Cmd::Ingest("videos_to:separate".into()),
+                    separate,
+                ),
+            ],
+            cx,
+        ));
+        if separate {
+            panel = panel.child(
+                self.ingest_field(VIDEO_FIELD, "Video folder", cx)
+                    .child(self.ingest_hint(
+                        "A subfolder of the library like Videos/ (backups get it too), or a full path like ~/Videos/Shadowroom. The subfolder and filename templates still apply.",
+                    ))
+                    .child(self.ingest_link(
+                        "ingest-pick-videos",
+                        "Choose folder…",
+                        cx,
+                        |this, cx| this.ingest_picker(VIDEO_FIELD, cx),
+                    )),
+            );
+        }
         if let Some(plan) = &self.import_ui.plan {
             let labeled = plan.space.len() > 1;
             for (index, capacity) in plan.space.iter().enumerate() {
@@ -3560,6 +3950,16 @@ impl Workspace {
                         .whitespace_normal()
                         .child(example.clone()),
                 )
+                .when_some(self.ingest_video_example(), |s, videos| {
+                    s.child(
+                        div()
+                            .id("ingest-video-example")
+                            .min_w(px(0.))
+                            .text_size(ui::font(ui::text::LABEL))
+                            .whitespace_normal()
+                            .child(format!("Videos: {videos}")),
+                    )
+                })
                 .tooltip(self.tip(&example, "")),
         );
         // The token reference stays folded unless a template is being edited.
@@ -3689,7 +4089,7 @@ impl Workspace {
         panel = panel.child(more);
         // Mark as imported records photos without copying them: it asks first,
         // with the count and what it means for the next scan of this card.
-        let count = self.import_ui.selected.len();
+        let count = self.import_ui.import_len();
         let marking = self.import_ui.confirming(IngestConfirm::Mark);
         let mut mark = div()
             .flex()
@@ -3774,7 +4174,10 @@ impl Workspace {
                     self.import_ui.new_only,
                     cx,
                 )
-                .tooltip(self.tip("Hide photos already in the library", "")),
+                .tooltip(self.tip(
+                    "Show, count and import only photos not already in the library",
+                    "",
+                )),
             )
             .child(self.control_divider())
             .child(
@@ -3800,7 +4203,10 @@ impl Workspace {
                     false,
                     cx,
                 )
-                .tooltip(self.tip("Leave out every photo", "")),
+                .tooltip(self.tip(
+                    "Leave out every shown photo; hidden photos are unaffected",
+                    "",
+                )),
             )
             .into_any_element()
     }
@@ -3918,171 +4324,24 @@ impl Workspace {
                 )
                 .into_any_element();
         }
+        // No source chosen yet: the tab offers the cards, drives and folders.
+        if self.import_ui.scan.is_none()
+            && !self.import_ui.scanning()
+            && self.import_ui.items.is_empty()
+            && self.import_ui.progress.phase == Phase::Idle
+        {
+            return self.import_sources(cx);
+        }
         let layout = self.ingest_layout();
         let narrow = layout.destination == 0.;
         let focus_timeline = layout.timeline == 0. && self.import_ui.panel == ImportPanel::Timeline;
         let focus_destination = narrow && self.import_ui.panel == ImportPanel::Destination;
         let timeline = uniform_list(
             "ingest-timeline",
-            self.import_ui.timeline.len(),
+            self.import_ui.timeline_rows.len(),
             cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
                 range
-                    .map(|index| {
-                        let group = &this.import_ui.timeline[index];
-                        // Day level, then the session indented under it; each
-                        // level's checkbox sits at one left edge.
-                        // The year only when the card spans more than one.
-                        let timeline = &this.import_ui.timeline;
-                        let one_year =
-                            timeline.first().zip(timeline.last()).is_some_and(|(a, b)| {
-                                a.day.get(..4).is_some() && a.day.get(..4) == b.day.get(..4)
-                            });
-                        let date = chrono::NaiveDate::parse_from_str(&group.day, "%Y-%m-%d")
-                            .map_or_else(
-                                |_| group.day.clone(),
-                                |d| {
-                                    d.format(if one_year {
-                                        "%a %-d %b"
-                                    } else {
-                                        "%a %-d %b %Y"
-                                    })
-                                    .to_string()
-                                },
-                            );
-                        let (day_selected, day_total) = this
-                            .import_ui
-                            .day_counts
-                            .get(&group.day)
-                            .copied()
-                            .unwrap_or((0, 0));
-                        let first_of_day =
-                            index == 0 || this.import_ui.timeline[index - 1].day != group.day;
-                        div()
-                            .id(("ingest-time", index))
-                            .w_full()
-                            .h(px(66.))
-                            .px(px(ui::PANEL_INSET))
-                            .py(px(space::SM))
-                            .flex()
-                            .flex_col()
-                            .gap(px(space::XS))
-                            .overflow_hidden()
-                            .border_b_1()
-                            .border_color(this.border())
-                            .cursor_pointer()
-                            .child(
-                                div()
-                                    .id(("ingest-day", index))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(space::XS))
-                                    .min_w(px(0.))
-                                    .when(!first_of_day, |s| s.text_color(this.muted()))
-                                    .child(icon(
-                                        selection_icon(day_selected, day_total),
-                                        this.icon_muted(),
-                                    ))
-                                    // The label yields; the count never clips.
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.))
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_ellipsis()
-                                            .child(date),
-                                    )
-                                    // Counts in one right-aligned column,
-                                    // kept clear of the date (R4-io-10).
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .pl(px(space::SM))
-                                            .flex()
-                                            .justify_end()
-                                            .text_size(ui::font(ui::text::LABEL))
-                                            .text_color(this.muted())
-                                            .child(copy::count(day_total)),
-                                    )
-                                    .tooltip(this.tip(
-                                        &format!(
-                                            "{} · check or uncheck the whole day",
-                                            plural(day_total, "photo", "photos")
-                                        ),
-                                        "",
-                                    ))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let day = this.import_ui.timeline[index].day.clone();
-                                        let ids: Vec<_> = this
-                                            .import_ui
-                                            .timeline
-                                            .iter()
-                                            .filter(|g| g.day == day)
-                                            .flat_map(|g| g.ids.iter().copied())
-                                            .collect();
-                                        let all = ids
-                                            .iter()
-                                            .all(|id| this.import_ui.selected.contains(id));
-                                        for &id in &ids {
-                                            if this.import_ui.selected.contains(&id) == all {
-                                                this.import_ui.toggle(id);
-                                            }
-                                        }
-                                        this.ingest_scroll_to_group(ids.first().copied());
-                                        cx.stop_propagation();
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .pl(px(space::LG))
-                                    .min_w(px(0.))
-                                    .text_size(ui::font(ui::text::LABEL))
-                                    .text_color(this.muted())
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(space::XS))
-                                    .child(icon(
-                                        selection_icon(
-                                            this.import_ui
-                                                .timeline_selected
-                                                .get(index)
-                                                .copied()
-                                                .unwrap_or(0),
-                                            group.ids.len(),
-                                        ),
-                                        this.icon_muted(),
-                                    ))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.))
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_ellipsis()
-                                            .child(group.label.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .pl(px(space::SM))
-                                            .flex()
-                                            .justify_end()
-                                            .child(copy::count(group.ids.len())),
-                                    ),
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let ids = this.import_ui.timeline[index].ids.clone();
-                                let all = ids.iter().all(|id| this.import_ui.selected.contains(id));
-                                for &id in &ids {
-                                    if this.import_ui.selected.contains(&id) == all {
-                                        this.import_ui.toggle(id);
-                                    }
-                                }
-                                this.ingest_scroll_to_group(ids.first().copied());
-                                cx.notify();
-                            }))
-                    })
+                    .map(|index| this.ingest_timeline_row(index, cx))
                     .collect()
             }),
         )
@@ -4591,7 +4850,7 @@ impl Workspace {
             Some("Wait for the scan to finish")
         } else if self.import_ui.active() && self.import_ui.queued(&self.import_ui.source) {
             Some("Already queued: it starts when the current import finishes")
-        } else if self.import_ui.selected.is_empty() {
+        } else if self.import_ui.import_len() == 0 {
             Some("Check the photos to import")
         } else if !self.unsaved.is_empty() || self.awaiting > 0 || !self.outbox.is_empty() {
             Some("Wait for cull decisions to finish saving")
@@ -4674,8 +4933,8 @@ impl Workspace {
         ui.outcome.as_ref().is_some_and(|outcome| {
             !outcome.failed_ids.is_empty()
                 && !ui.active()
-                && outcome.failed_ids.len() == ui.selected.len()
-                && outcome.failed_ids.iter().all(|id| ui.selected.contains(id))
+                && outcome.failed_ids.len() == ui.import_len()
+                && outcome.failed_ids.iter().all(|&id| ui.included(id))
         })
     }
     /// A job's result: this card's (`elsewhere` false) with its follow-ups,
@@ -4753,7 +5012,7 @@ impl Workspace {
                 .child(self.action_button(
                     "ingest-outcome-cull",
                     "Cull Imported Photos",
-                    Cmd::Ingest("close".into()),
+                    Cmd::Ingest("show_imported".into()),
                     ButtonKind::Secondary,
                     false,
                     cx,
@@ -5280,11 +5539,23 @@ impl Workspace {
                 .count();
             let mut summary = format!(
                 "{} of {} checked · → {target}",
-                ui_state.selected.len(),
-                ui_state.items.len()
+                ui_state.import_len(),
+                ui_state.shown_len()
             );
             if backups > 0 {
                 summary.push_str(&format!(" · +{}", plural(backups, "backup", "backups")));
+            }
+            if let Some(videos) = ui_state
+                .plan
+                .as_ref()
+                .filter(|plan| plan.plan.videos > 0)
+                .and_then(|plan| plan.plan.video_folder())
+            {
+                let name = videos.file_name().map_or_else(
+                    || videos.display().to_string(),
+                    |n| n.to_string_lossy().into_owned(),
+                );
+                summary.push_str(&format!(" · videos → {name}"));
             }
             if ui_state.scanning() {
                 summary = format!("Scanning · {} found so far", ui_state.items.len());
@@ -5340,7 +5611,7 @@ impl Workspace {
             };
             if ui_state.active() && ui_state.queued(&ui_state.source) {
                 // Queued: a statement in full ink, not a dimmed button, with
-                // its own ✕ inside it (apart from Close Import).
+                // its own ✕ inside it.
                 actions = actions.child(
                     div()
                         .id("ingest-queued")
@@ -5415,31 +5686,33 @@ impl Workspace {
                 );
             }
         }
-        actions = actions.child(
-            self.button(
-                "ingest-close",
-                "",
-                "close",
-                Cmd::Ingest("close".into()),
-                false,
-                cx,
-            )
-            .tooltip(self.tip("Close Import", "Esc")),
-        );
         footer.child(row.child(actions)).into_any_element()
     }
     fn ingest_picker(&mut self, field: usize, cx: &mut gpui::Context<Self>) {
         if cfg!(target_os = "linux") {
-            let initial = if field == 4 {
-                self.import_ui.fields[field].split(';').next().unwrap_or("")
-            } else {
-                &self.import_ui.fields[field]
+            let initial = match field {
+                4 => PathBuf::from(self.import_ui.fields[4].split(';').next().unwrap_or("")),
+                // The folder the typed text resolves to, else the library.
+                VIDEO_FIELD | EXPORT_VIDEO_FIELD => {
+                    let (text, base) = if field == VIDEO_FIELD {
+                        (
+                            self.import_ui.fields[VIDEO_FIELD].as_str(),
+                            PathBuf::from(self.import_ui.fields[0].trim()),
+                        )
+                    } else {
+                        (
+                            self.settings.export_video_folder.as_str(),
+                            directories::UserDirs::new()
+                                .and_then(|dirs| dirs.video_dir().map(Path::to_path_buf))
+                                .unwrap_or_default(),
+                        )
+                    };
+                    shadowroom::videos::resolve(text, &base, shadowroom::videos::home().as_deref())
+                        .map_or(base.clone(), |route| route.root(&base))
+                }
+                _ => PathBuf::from(&self.import_ui.fields[field]),
             };
-            self.show_path_picker(
-                super::folder_picker::Purpose::Ingest(field),
-                PathBuf::from(initial),
-                cx,
-            );
+            self.show_path_picker(super::folder_picker::Purpose::Ingest(field), initial, cx);
             return;
         }
         let prompt = cx.prompt_for_paths(PathPromptOptions {
@@ -5447,10 +5720,11 @@ impl Workspace {
             directories: true,
             multiple: false,
             prompt: Some(
-                if field == 0 {
-                    "Choose photo library"
-                } else {
-                    "Choose verified backup destination"
+                match field {
+                    0 => "Choose photo library",
+                    VIDEO_FIELD => "Choose folder for imported videos",
+                    EXPORT_VIDEO_FIELD => "Choose folder for exported videos",
+                    _ => "Choose verified backup destination",
                 }
                 .into(),
             ),
@@ -5459,15 +5733,7 @@ impl Workspace {
             if let Ok(Ok(Some(paths))) = prompt.await {
                 if let Some(path) = paths.first() {
                     let _ = this.update(cx, |this, cx| {
-                        if field == 4 && !this.import_ui.fields[4].is_empty() {
-                            this.import_ui.fields[4].push(';');
-                            this.import_ui.fields[4].push_str(&path.to_string_lossy());
-                        } else {
-                            this.import_ui.fields[field] = path.to_string_lossy().into_owned();
-                        }
-                        this.import_ui.active_field = Some(field);
-                        this.refocus_ingest_field();
-                        this.import_ui.changed();
+                        this.apply_ingest_path(field, path);
                         cx.notify();
                     });
                 }
@@ -5476,6 +5742,11 @@ impl Workspace {
         .detach();
     }
     pub(super) fn apply_ingest_path(&mut self, field: usize, path: &std::path::Path) {
+        if field == EXPORT_VIDEO_FIELD {
+            self.settings.export_video_folder = path.to_string_lossy().into_owned();
+            self.save_settings();
+            return;
+        }
         if field >= self.import_ui.fields.len() {
             return;
         }
@@ -5698,7 +5969,52 @@ impl Workspace {
                         .child("Set in Import → Naming")
                         .into_any_element(),
                 ),
+            )
+            .child(
+                self.preference_row(
+                    "Imported videos",
+                    &video_folder_detail(&settings.ingest_video_folder, "library"),
+                    div()
+                        .text_size(ui::font(ui::text::LABEL))
+                        .text_color(self.muted())
+                        .child("Set in Import → Destination")
+                        .into_any_element(),
+                ),
             );
+        // Export has no options panel of its own: its video folder is here.
+        let exported = settings.export_video_folder.trim();
+        let own_folder = !exported.is_empty()
+            && (exported.starts_with('~') || std::path::Path::new(exported).is_absolute());
+        body = body.child(self.preference_row(
+            "Exported videos",
+            &format!(
+                "Where Export picks puts picked videos · {}",
+                video_folder_detail(exported, "export folder")
+            ),
+            self.pref_choices(
+                "pref-export-videos",
+                [
+                    (
+                        "With photos".to_owned(),
+                        Cmd::Ingest("export_videos:same".into()),
+                        exported.is_empty(),
+                    ),
+                    (
+                        "Videos subfolder".to_owned(),
+                        Cmd::Ingest("export_videos:subfolder".into()),
+                        !exported.is_empty() && !own_folder,
+                    ),
+                    (
+                        "Folder…".to_owned(),
+                        Cmd::Ingest("export_videos:choose".into()),
+                        own_folder,
+                    ),
+                ],
+                false,
+                window,
+                cx,
+            ),
+        ));
         body.into_any_element()
     }
 }
@@ -5772,7 +6088,39 @@ fn selection_icon(selected: usize, total: usize) -> &'static str {
 
 /// Tab order of the destination fields: Job code (the per-shoot field)
 /// first, then library, backups and the two naming templates.
-const FIELD_ORDER: [usize; 5] = [3, 0, 4, 1, 2];
+const FIELD_ORDER: [usize; 6] = [3, 0, 4, VIDEO_FIELD, 1, 2];
+/// The import video folder's text field ("Videos go to" → Separate folder).
+pub(super) const VIDEO_FIELD: usize = 5;
+/// The folder picker's target for Preferences → Exported videos (no field).
+pub(super) const EXPORT_VIDEO_FIELD: usize = 6;
+
+/// The video folder field's text: the saved folder, else a subfolder to start from.
+fn video_field_text(folder: &str) -> String {
+    if folder.trim().is_empty() {
+        "Videos/".into()
+    } else {
+        folder.to_owned()
+    }
+}
+
+/// How a "Videos go to" folder reads in Preferences.
+fn video_folder_detail(folder: &str, destination: &str) -> String {
+    let folder = folder.trim();
+    if folder.is_empty() {
+        return format!("With the photos in the {destination}");
+    }
+    if folder.starts_with('~') || std::path::Path::new(folder).is_absolute() {
+        return format!("In their own folder: {}", copy::middle_path(folder, 48));
+    }
+    // A relative folder never reaches the destination check: only its form matters.
+    match shadowroom::videos::resolve(folder, std::path::Path::new("/"), None) {
+        Ok(_) => format!(
+            "In {}/ inside the {destination}",
+            folder.trim_start_matches("./").trim_end_matches('/')
+        ),
+        Err(error) => format!("{error:#}"),
+    }
+}
 
 fn next_field(field: usize, back: bool) -> usize {
     let at = FIELD_ORDER.iter().position(|&f| f == field).unwrap_or(0);
@@ -5805,8 +6153,7 @@ mod responsive_tests {
         for group in &scan.groups {
             state.append(group.clone());
         }
-        state.timeline = ingest::timeline(&scan, 60);
-        state.timeline_counts();
+        state.set_timeline(ingest::timeline(&scan, 60));
         state
     }
 
@@ -6078,7 +6425,10 @@ mod responsive_tests {
         assert_eq!(state.photos, 11);
         state.select_position(8, GridPick::Toggle);
         assert_eq!(state.selected, all);
-        assert_eq!(state.timeline_selected.iter().sum::<usize>(), 12);
+        assert_eq!(
+            state.timeline_selected.iter().map(|c| c.0).sum::<usize>(),
+            12
+        );
     }
 
     #[test]
@@ -6090,13 +6440,11 @@ mod responsive_tests {
         state.select_position(6, GridPick::Range);
         assert_eq!(state.selected, ids[2..=6].iter().copied().collect());
         assert_eq!(state.photos, 5);
-        assert!(state.timeline_selected.iter().any(|&n| n > 0));
-        assert!(
-            state
-                .day_counts
-                .values()
-                .any(|&(n, total)| selection_icon(n, total) == "partial")
-        );
+        assert!(state.timeline_selected.iter().any(|c| c.0 > 0));
+        assert!((0..state.timeline_days.len()).any(|d| {
+            let (n, total) = state.timeline_row_counts(super::TimelineRow::Day(d));
+            selection_icon(n, total) == "partial"
+        }));
         // Shrinking the range restores the photos that left it.
         state.select_position(2, GridPick::Range);
         assert_eq!(state.selected, [ids[2]].into_iter().collect());
@@ -6108,7 +6456,10 @@ mod responsive_tests {
             [ids[2], ids[4], ids[6]].into_iter().collect()
         );
         assert_eq!(state.photos, 3);
-        assert_eq!(state.timeline_selected.iter().sum::<usize>(), 3);
+        assert_eq!(
+            state.timeline_selected.iter().map(|c| c.0).sum::<usize>(),
+            3
+        );
     }
 
     #[test]
@@ -6138,9 +6489,16 @@ mod responsive_tests {
         assert_eq!(state.navigate("up", 3, true), Some(3));
         assert_eq!(state.selected, ids[..=3].iter().copied().collect());
         assert_eq!(state.photos, 4);
-        assert_eq!(state.timeline_selected.iter().sum::<usize>(), 4);
+        assert_eq!(
+            state.timeline_selected.iter().map(|c| c.0).sum::<usize>(),
+            4
+        );
         assert_eq!(state.navigate("end", 3, true), Some(11));
-        assert!(state.day_counts.values().all(|&(n, total)| n == total));
+        assert!(
+            (0..state.timeline_days.len())
+                .map(|d| state.timeline_row_counts(super::TimelineRow::Day(d)))
+                .all(|(n, total)| n == total)
+        );
         // A plain arrow ends the range without touching the import.
         assert_eq!(state.navigate("left", 3, false), Some(10));
         assert_eq!(state.photos, 12);
@@ -6260,12 +6618,143 @@ mod responsive_tests {
         state.committed(vec![(ids[4], seen)]);
         assert_eq!(state.selected, [ids[3], ids[5]].into_iter().collect());
         assert_eq!(state.photos, 2);
-        assert_eq!(state.timeline_selected.iter().sum::<usize>(), 2);
+        assert_eq!(
+            state.timeline_selected.iter().map(|c| c.0).sum::<usize>(),
+            2
+        );
         assert_eq!(state.new_count, new_before - 1);
         assert!(state.cells[4].seen && state.cells[4].seen_label.is_some());
         assert!(!state.cells[3].seen);
         assert!(!state.visible.contains(&4));
         assert!(state.dirty_at.is_some(), "a mark must trigger a replan");
+    }
+
+    #[test]
+    fn new_only_filters_sessions_counts_and_the_import_set_and_all_restores_checks() {
+        use super::TimelineRow::{Day, Session};
+        let mut state = import_fixture();
+        let ids: Vec<_> = state.items.iter().map(|g| g.id).collect();
+        let session = |day: &str, label: &str, ids: &[usize]| ingest::TimeGroup {
+            month: day[..7].into(),
+            day: day.into(),
+            label: label.into(),
+            ids: ids.to_vec(),
+        };
+        // Fri: 09:45 (all imported before) and 12:30 (one imported); Sat: new.
+        state.set_timeline(vec![
+            session("2026-11-27", "09:45", &ids[0..4]),
+            session("2026-11-27", "12:30", &ids[4..8]),
+            session("2026-11-28", "08:00", &ids[8..12]),
+        ]);
+        let seen = || ingest::store::SeenRecord {
+            record_id: 1,
+            imported_at: 0,
+            destination: None,
+            job_id: String::new(),
+            matched_by: String::new(),
+        };
+        state.committed(ids[0..5].iter().map(|&id| (id, seen())).collect());
+        // Under All the user checks two imported photos again on purpose.
+        state.toggle(ids[0]);
+        state.toggle(ids[1]);
+        assert_eq!(state.import_len(), 9);
+        assert_eq!(state.photos, 9);
+        let all_bytes = state.bytes;
+        state.plan = None;
+        state.dirty_at = None;
+
+        state.set_new_only(true);
+        // The session with nothing new is gone; the others count new only.
+        let sessions: Vec<_> = state
+            .timeline
+            .iter()
+            .map(|g| (g.label.as_str(), g.ids.len()))
+            .collect();
+        assert_eq!(sessions, [("12:30", 3), ("08:00", 4)]);
+        let days: Vec<_> = state.timeline_days.iter().map(|d| d.day.as_str()).collect();
+        assert_eq!(days, ["2026-11-27", "2026-11-28"]);
+        assert_eq!(state.timeline_row_counts(Day(0)), (3, 3));
+        assert_eq!(state.timeline_row_counts(Day(1)), (4, 4));
+        assert_eq!(state.timeline_selected, [(3, vec![3]), (4, vec![4])]);
+        // Grid, counts, size and the import set: new photos only.
+        assert_eq!(state.visible.len(), 7);
+        assert_eq!((state.shown_len(), state.import_len()), (7, 7));
+        assert_eq!((state.photos, state.videos), (7, 0));
+        let new_bytes: u64 = state.items[5..].iter().map(|g| g.bytes()).sum();
+        assert_eq!(state.bytes, new_bytes);
+        assert!(state.bytes < all_bytes);
+        assert_eq!(state.import_ids(), ids[5..].to_vec());
+        assert_eq!(state.options().selected_ids, Some(ids[5..].to_vec()));
+        assert!(
+            !state.included(ids[0]),
+            "imported photos never import under New"
+        );
+        assert!(state.dirty_at.is_some(), "switching must replan");
+        // Uncheck All / Check All touch only the shown photos.
+        state.check_shown(false);
+        assert_eq!((state.import_len(), state.photos, state.bytes), (0, 0, 0));
+        assert!(
+            state
+                .options()
+                .selected_ids
+                .is_some_and(|ids| ids.is_empty())
+        );
+        assert_eq!(state.timeline_selected, [(0, vec![0]), (0, vec![0])]);
+        state.check_shown(true);
+        assert_eq!(state.import_len(), 7);
+
+        // All again: every session, and the hidden checks are back.
+        state.set_new_only(false);
+        assert_eq!(state.timeline.len(), 3);
+        assert_eq!(state.timeline_selected, [(5, vec![2, 3]), (4, vec![4])]);
+        assert_eq!(state.timeline_row_counts(Day(0)), (5, 8));
+        assert_eq!(state.timeline_row_counts(Session(0, 0)), (2, 4));
+        assert_eq!(state.visible.len(), 12);
+        assert_eq!((state.shown_len(), state.import_len()), (12, 9));
+        assert_eq!(state.photos, 9);
+        assert!(state.included(ids[0]) && state.included(ids[1]));
+    }
+
+    #[test]
+    fn marking_under_new_drops_a_session_left_with_nothing_new() {
+        let mut state = import_fixture();
+        let ids: Vec<_> = state.items.iter().map(|g| g.id).collect();
+        state.set_timeline(vec![
+            ingest::TimeGroup {
+                month: "2026-11".into(),
+                day: "2026-11-27".into(),
+                label: "09:45".into(),
+                ids: ids[..6].to_vec(),
+            },
+            ingest::TimeGroup {
+                month: "2026-11".into(),
+                day: "2026-11-27".into(),
+                label: "12:30".into(),
+                ids: ids[6..].to_vec(),
+            },
+        ]);
+        state.set_new_only(true);
+        let seen = ingest::store::SeenRecord {
+            record_id: 1,
+            imported_at: 0,
+            destination: None,
+            job_id: String::new(),
+            matched_by: String::new(),
+        };
+        state.committed(ids[..6].iter().map(|&id| (id, seen.clone())).collect());
+        assert_eq!(state.timeline.len(), 1);
+        assert_eq!(state.timeline[0].label, "12:30");
+        assert_eq!(state.timeline_days.len(), 1);
+        assert_eq!(state.timeline_days[0].sessions.len(), 1);
+        assert_eq!(
+            state.timeline_row_counts(super::TimelineRow::Day(0)),
+            (6, 6)
+        );
+        assert_eq!(
+            (state.shown_len(), state.import_len(), state.photos),
+            (6, 6, 6)
+        );
+        assert_eq!(state.visible.len(), 6);
     }
 
     #[test]
@@ -6293,7 +6782,7 @@ mod responsive_tests {
         assert_eq!(state.selected, expected);
         assert_eq!(state.photos, expected.len());
         assert_eq!(
-            state.timeline_selected.iter().sum::<usize>(),
+            state.timeline_selected.iter().map(|c| c.0).sum::<usize>(),
             expected.len()
         );
         assert_eq!(state.cells.len(), state.items.len());

@@ -40,6 +40,23 @@ distinguishes its CC BY 4.0 artwork/content from its MIT-licensed program code;
 Shadowroom bundles the SVG artwork. Packages retain the icon provenance table
 and adapted SVG under `licenses/icons/`.
 
+## Closed-eye detection models
+
+Closed-eye detection embeds two unmodified upstream model files from
+`assets/models/`; neither is relicensed under Shadowroom's license:
+
+- **YuNet** face detector (`face_detection_yunet_2023mar.onnx`), Copyright (c)
+  2020 Shiqi Yu, from [OpenCV Zoo](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet),
+  under the MIT License (`assets/models/LICENSE-YuNet-MIT.txt`).
+- **MediaPipe Face Mesh V2** landmarks (`face_landmarks_detector.tflite`,
+  extracted unchanged from MediaPipe's `face_landmarker.task`), Copyright The
+  MediaPipe Authors, under the Apache License 2.0
+  (`assets/models/LICENSE-MediaPipe-Apache-2.0.txt`).
+
+`assets/models/README.md` records sources and checksums. Packages copy it and
+both license texts to `licenses/models/`. No Google or OpenCV endorsement is
+implied.
+
 ## Vendored xattr compatibility patch
 
 `vendor/xattr` contains xattr 0.2.3, Copyright (c) 2015 Steven Allen, licensed

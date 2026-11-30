@@ -964,6 +964,20 @@ impl MediaPipeline {
         Some(preview)
     }
 
+    /// Carries persisted previews to photos' new paths after their folder was
+    /// renamed (`(before, after)` pairs of the same local photo), so the
+    /// catalog does not decode them again. Runs on its own thread; a preview
+    /// it misses is simply rebuilt on demand.
+    pub fn relocate_disk_cache(&self, moves: Vec<(crate::model::Photo, crate::model::Photo)>) {
+        if moves.is_empty() {
+            return;
+        }
+        let shared = self.shared.clone();
+        let _ = thread::Builder::new()
+            .name("shadowroom-cache-move".into())
+            .spawn(move || relocate_disk(&shared, &moves));
+    }
+
     pub fn best_available(
         &self,
         path: &Path,
@@ -2159,6 +2173,15 @@ pub fn decode_preview(path: &Path, kind: PreviewKind) -> Result<Preview> {
     decode_preview_bytes(&data, path, kind)
 }
 
+/// Blocking decode of source bytes a background worker already read (for
+/// example to hash them first). `path` selects the codec. Not for UI threads.
+pub fn decode_preview_from_bytes(bytes: &[u8], path: &Path, kind: PreviewKind) -> Result<Preview> {
+    if bytes.len() as u64 > SOURCE_LIMIT {
+        bail!("Compressed source exceeds safety limit");
+    }
+    decode_preview_bytes(bytes, path, kind)
+}
+
 fn decode_preview_bytes(bytes: &[u8], path: &Path, kind: PreviewKind) -> Result<Preview> {
     decode_preview_bytes_budget(bytes, path, kind, 512 * 1024 * 1024)
 }
@@ -3121,6 +3144,37 @@ fn write_disk(shared: &Shared, key: &Key, preview: &Preview) -> Result<()> {
         let _ = fs::remove_file(temp);
     }
     result
+}
+
+fn relocate_disk(shared: &Shared, moves: &[(crate::model::Photo, crate::model::Photo)]) {
+    let mut disk = shared.disk_write.lock().unwrap_or_else(|e| e.into_inner());
+    for (before, after) in moves {
+        if before.is_remote() || after.is_remote() || before.preview_path() == after.preview_path()
+        {
+            continue;
+        }
+        for kind in [PreviewKind::Thumbnail, PreviewKind::Fit, PreviewKind::Full] {
+            for sensor_raw in [false, true] {
+                let mut old = photo_key(before, kind);
+                let mut new = photo_key(after, kind);
+                old.source.sensor_raw = sensor_raw;
+                new.source.sensor_raw = sensor_raw;
+                let (old, new) = (cache_path(shared, &old), cache_path(shared, &new));
+                if new.exists() || fs::rename(&old, &new).is_err() {
+                    continue;
+                }
+                // Keep the quota index pointing at the file's new name.
+                if let Some(entry) = disk.entries.remove(&old) {
+                    disk.order.remove(&(entry.0, old.clone()));
+                    disk.order.insert((entry.0, new.clone()));
+                    if disk.fit_order.remove(&(entry.0, old.clone())) {
+                        disk.fit_order.insert((entry.0, new.clone()));
+                    }
+                    disk.entries.insert(new, entry);
+                }
+            }
+        }
+    }
 }
 
 fn is_fit_cache(path: &Path) -> bool {
@@ -5091,6 +5145,48 @@ mod tests {
                 .message,
             original_error,
         );
+    }
+
+    #[test]
+    fn renamed_folders_keep_their_persisted_previews() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("before/a.png");
+        fs::create_dir(source.parent().unwrap()).unwrap();
+        numbered().save(&source).unwrap();
+        let size = fs::metadata(&source).unwrap().len();
+        let pipeline = MediaPipeline::new(temp.path().join("cache"), 8_000_000);
+        let before = crate::model::Photo {
+            path: source.clone(),
+            size_bytes: size,
+            modified_at: 1,
+            ..Default::default()
+        };
+        let after = crate::model::Photo {
+            path: temp.path().join("after/a.png"),
+            ..before.clone()
+        };
+        let preview = decode_preview(&source, PreviewKind::Thumbnail).unwrap();
+        write_disk(
+            &pipeline.shared,
+            &photo_key(&before, PreviewKind::Thumbnail),
+            &preview,
+        )
+        .unwrap();
+        relocate_disk(&pipeline.shared, &[(before.clone(), after.clone())]);
+        assert!(
+            read_disk(
+                &pipeline.shared,
+                &photo_key(&before, PreviewKind::Thumbnail)
+            )
+            .is_none()
+        );
+        let moved = read_disk(&pipeline.shared, &photo_key(&after, PreviewKind::Thumbnail));
+        assert_eq!(moved.unwrap().width, preview.width);
+        let disk = pipeline.shared.disk_write.lock().unwrap();
+        assert!(disk.entries.contains_key(&cache_path(
+            &pipeline.shared,
+            &photo_key(&after, PreviewKind::Thumbnail)
+        )));
     }
 
     #[test]

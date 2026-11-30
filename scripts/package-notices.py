@@ -26,6 +26,10 @@ def collect(project: Path, destination: Path, cargo: str, features: str,
         target = legal / "fonts" / family
         target.mkdir(parents=True)
         shutil.copy2(project / "assets/fonts" / family / "OFL.txt", target / "OFL.txt")
+    target = legal / "models"
+    target.mkdir()
+    for name in ("README.md", "LICENSE-YuNet-MIT.txt", "LICENSE-MediaPipe-Apache-2.0.txt"):
+        shutil.copy2(project / "assets/models" / name, target / name)
     target = legal / "xattr"
     target.mkdir()
     for name in ("LICENSE-MIT", "LICENSE-APACHE", "SHADOWROOM-PATCH.md"):

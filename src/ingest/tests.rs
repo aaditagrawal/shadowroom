@@ -112,6 +112,40 @@ where
         (self.0)(path, output, bytes)
     }
 }
+#[test]
+fn photos_deleted_from_the_library_are_no_longer_already_imported() {
+    let f = Fixture::new();
+    f.write("A.jpg", b"first photo");
+    f.write("B.jpg", b"second photo");
+    let plan = f.plan();
+    assert_eq!(f.run(&plan, &DefaultHooks).progress.completed, 2);
+    let seen = |scan: &Scan, name: &str| {
+        scan.groups
+            .iter()
+            .find(|group| group.photo.filename == name)
+            .unwrap()
+            .seen
+            .clone()
+    };
+    let scan = f.scan();
+    assert!(seen(&scan, "A.jpg").is_some() && seen(&scan, "B.jpg").is_some());
+    // Deleted from the library in a file manager: the card's copy is new again.
+    fs::remove_file(plan.options.library_root.join("A.jpg")).unwrap();
+    let scan = f.scan();
+    assert!(seen(&scan, "A.jpg").is_none());
+    let b = seen(&scan, "B.jpg").expect("B.jpg still exists in the library");
+    assert_eq!(b.destination, Some(plan.options.library_root.join("B.jpg")));
+    // Re-importing restores it without touching B.
+    let replan = f.plan();
+    let report = f.run(&replan, &DefaultHooks);
+    assert!(report.progress.completed >= 1);
+    assert_eq!(
+        fs::read(plan.options.library_root.join("A.jpg")).unwrap(),
+        b"first photo"
+    );
+    assert!(seen(&f.scan(), "A.jpg").is_some());
+}
+
 fn assert_no_parts(root: &Path) {
     for entry in walkdir::WalkDir::new(root).into_iter().flatten() {
         assert!(
@@ -450,6 +484,8 @@ fn worker_final_history_update_failure_is_terminal_and_publishes_committed_photo
         .unwrap();
     let source_photo = f.scan().groups.remove(0).photo;
     f.catalog.upsert_photos(&[source_photo]).unwrap();
+    // A card is read-only for decision sidecars, as on removable media.
+    f.catalog.set_sidecar_read_only(vec![f.source.clone()]);
     let id = f.catalog.photos().unwrap()[0].id;
     f.catalog
         .set_decisions(&[PhotoDecision {
@@ -477,8 +513,9 @@ fn worker_final_history_update_failure_is_terminal_and_publishes_committed_photo
         })
         .unwrap();
     next_event(&rx, |e| matches!(e, Event::Scanned(_)));
-    let options = f.plan().options;
-    let destination = options.library_root.join("A.jpg");
+    let mut options = f.plan().options;
+    options.folder_template = "Trips/Day 1".into();
+    let destination = options.library_root.join("Trips/Day-1/A.jpg");
     worker.send(Command::Plan(options)).unwrap();
     next_event(&rx, |e| matches!(e, Event::Plan(_)));
     worker.send(Command::Start).unwrap();
@@ -498,6 +535,7 @@ fn worker_final_history_update_failure_is_terminal_and_publishes_committed_photo
     assert_eq!(progress.total, 1);
     assert_eq!(progress.files, 1);
     assert_eq!(progress.photos, 1);
+    assert_eq!(progress.imported_folder.as_deref(), destination.parent());
     assert!(
         progress
             .errors
@@ -2053,4 +2091,128 @@ fn a_held_queue_keeps_its_cards_until_released() {
     assert_eq!(b.phase, Phase::Completed, "{b:?}");
     worker.stop().unwrap();
     assert!(f.temp.path().join("library/B_0001.mov").is_file());
+}
+
+fn time_group(day: &str, label: &str, ids: &[usize]) -> TimeGroup {
+    TimeGroup {
+        month: day[..7].into(),
+        day: day.into(),
+        label: label.into(),
+        ids: ids.to_vec(),
+    }
+}
+
+fn at(day: &str, hm: &str) -> chrono::NaiveDateTime {
+    chrono::NaiveDateTime::parse_from_str(&format!("{day} {hm}"), "%Y-%m-%d %H:%M").unwrap()
+}
+
+#[test]
+fn timeline_days_put_one_header_over_each_days_sessions() {
+    // Sun 25 Oct: 00:52 (3 photos) and 09:33 (2); Fri 27 Nov: 09:45–10:30, 12:30.
+    let groups = [
+        time_group("2026-10-25", "00:52", &[0, 1, 2]),
+        time_group("2026-10-25", "09:33", &[3, 4]),
+        time_group("2026-11-27", "09:45", &[5, 6, 7]),
+        time_group("2026-11-27", "12:30", &[8]),
+    ];
+    let times = [
+        at("2026-10-25", "00:52"),
+        at("2026-10-25", "00:58"),
+        at("2026-10-25", "01:10"),
+        at("2026-10-25", "09:33"),
+        at("2026-10-25", "09:33"),
+        at("2026-11-27", "09:45"),
+        at("2026-11-27", "10:02"),
+        at("2026-11-27", "10:30"),
+        at("2026-11-27", "12:30"),
+    ];
+    let days = timeline_days(&groups, |id| Some(times[id]));
+    assert_eq!(
+        days.iter().map(|d| d.day.as_str()).collect::<Vec<_>>(),
+        ["2026-10-25", "2026-11-27"],
+        "one header per day, never one per session"
+    );
+    assert_eq!(days[0].total(), 5);
+    assert_eq!(days[1].total(), 4);
+    assert_eq!(days[0].ids().collect::<Vec<_>>(), [0, 1, 2, 3, 4]);
+    let labels: Vec<Vec<String>> = days
+        .iter()
+        .map(|d| {
+            d.sessions
+                .iter()
+                .map(TimelineSession::range_label)
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            vec!["00:52–01:10".to_string(), "09:33".to_string()],
+            vec!["09:45–10:30".to_string(), "12:30".to_string()],
+        ]
+    );
+}
+
+#[test]
+fn timeline_days_count_only_what_the_filter_shows() {
+    let groups = [
+        time_group("2026-10-25", "00:52", &[0, 1]),
+        time_group("2026-10-25", "09:33", &[2, 3]),
+        time_group("2026-11-27", "09:45", &[4]),
+    ];
+    let times = [
+        at("2026-10-25", "00:52"),
+        at("2026-10-25", "01:40"),
+        at("2026-10-25", "09:33"),
+        at("2026-10-25", "09:50"),
+        at("2026-11-27", "09:45"),
+    ];
+    // "New" hides 1 (already imported), the whole 09:33 session and 27 Nov.
+    let shown = [0usize];
+    let days = timeline_days(&groups, |id| shown.contains(&id).then(|| times[id]));
+    assert_eq!(days.len(), 1, "a day with nothing shown has no header");
+    assert_eq!(days[0].sessions.len(), 1, "an empty session is dropped");
+    assert_eq!(days[0].total(), 1);
+    // The range narrows to what is shown.
+    assert_eq!(days[0].sessions[0].range_label(), "00:52");
+    assert!(timeline_days(&groups, |_| None).is_empty());
+}
+
+#[test]
+fn timeline_days_merge_a_day_split_across_groups_and_follow_the_gap() {
+    // Groups arrive in capture order, but an offset can interleave a day.
+    let groups = [
+        time_group("2026-10-25", "08:00", &[0]),
+        time_group("2026-10-26", "07:00", &[1]),
+        time_group("2026-10-25", "23:30", &[2]),
+    ];
+    let times = [
+        at("2026-10-25", "08:00"),
+        at("2026-10-26", "07:00"),
+        at("2026-10-25", "23:30"),
+    ];
+    let days = timeline_days(&groups, |id| Some(times[id]));
+    assert_eq!(days.len(), 2);
+    assert_eq!(days[0].day, "2026-10-25");
+    assert_eq!(days[0].sessions.len(), 2);
+    assert_eq!(days[0].total(), 2);
+    // Built from a real scan: a wider gap folds sessions, never days.
+    let fixture = Fixture::new();
+    fixture.write("A.mov", b"first video");
+    fixture.write("B.mov", b"second video");
+    let scan = fixture.scan();
+    assert_eq!(scan.groups.len(), 2);
+    let lookup: HashMap<usize, &IngestGroup> = scan.groups.iter().map(|g| (g.id, g)).collect();
+    for gap in [15, 120] {
+        let days = timeline_days(&timeline(&scan, gap), |id| {
+            lookup.get(&id).map(|g| naming::wall_time(g))
+        });
+        assert_eq!(
+            days.iter().map(TimelineDay::total).sum::<usize>(),
+            scan.groups.len()
+        );
+        let mut keys: Vec<_> = days.iter().map(|d| d.day.clone()).collect();
+        keys.dedup();
+        assert_eq!(keys.len(), days.len());
+    }
 }

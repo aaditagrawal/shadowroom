@@ -207,6 +207,27 @@ impl Workspace {
         } else {
             return;
         };
+        // A "see Preferences" link asked for one setting: its choice group's
+        // active option takes focus once this frame has drawn it.
+        if scope == FocusScope::Preferences
+            && let Some(group) = self.preferences_reveal.take()
+        {
+            let focus = self.dialog_focus.borrow();
+            let stop = group_stop(
+                focus
+                    .stops
+                    .iter()
+                    .filter(|stop| stop.scope == scope)
+                    .map(|stop| (stop.key.as_ref(), stop.tab_stop)),
+                group,
+            )
+            .and_then(|key| focus.handles.get(key).cloned());
+            drop(focus);
+            if let Some(handle) = stop {
+                window.focus(&handle);
+                return;
+            }
+        }
         if self.dialog_focus.borrow().scope_focused(scope, window) {
             return;
         }
@@ -782,10 +803,38 @@ impl Workspace {
     }
 }
 
+/// The Tab stop of choice group `group` among `(key, tab_stop)` controls:
+/// its options are keyed `{group}-{index}` and only the active one is a stop.
+fn group_stop<'a>(
+    stops: impl IntoIterator<Item = (&'a str, bool)>,
+    group: &str,
+) -> Option<&'a str> {
+    stops.into_iter().find_map(|(key, tab_stop)| {
+        let index = key.strip_prefix(group)?.strip_prefix('-')?;
+        (tab_stop && !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit())).then_some(key)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     // Explicit import: the parent glob carries gpui::test, which shadows #[test].
-    use super::cycle_index;
+    use super::{cycle_index, group_stop};
+
+    /// A "see Preferences" link focuses the chosen option of its group, not
+    /// the first option, nor a group whose id merely starts the same way.
+    #[test]
+    fn reveal_focuses_the_active_option_of_its_group() {
+        let stops = [
+            ("prefs-tab-3", true),
+            ("memory-extra-0", true),
+            ("memory-0", false),
+            ("memory-4", true),
+            ("disk-0", true),
+        ];
+        assert_eq!(group_stop(stops, "memory"), Some("memory-4"));
+        assert_eq!(group_stop(stops, "disk"), Some("disk-0"));
+        assert_eq!(group_stop(stops, "trash-mode"), None);
+    }
 
     #[test]
     fn dialog_tab_cycle_wraps_inside_the_dialog() {

@@ -1,0 +1,97 @@
+# Closed eyes
+
+Shadowroom can find photos where someone's eyes are closed and, on request,
+reject them. Detection runs entirely on this computer: no network, no account,
+no upload. Nothing is ever deleted, and every automatic reject is one Undo step.
+
+## Using it
+
+- **Closed eyes** (sidebar, Smart filters): shows photos in which at least one
+  judged face has closed eyes. Turning it on checks the photos in the current
+  folder (or the whole library) that have not been checked yet, and the list
+  fills in as results arrive. The count appears once anything has been checked.
+- **Culling panel → Eyes**: each judged face of the current photo with its
+  closed confidence (`Face 1 · Closed · 87%`), a Low/Medium/High sensitivity
+  switch, **Check eyes** for photos not yet checked, progress with Cancel while
+  a check runs, and **Auto-reject closed eyes**.
+- **Command palette**: Show Closed Eyes, Check Eyes in View, Auto-Reject Closed
+  Eyes.
+- **Preferences → Culling**:
+  - *Closed eyes*: sensitivity. Low counts only clearly shut eyes; High also
+    counts heavy squints and half blinks.
+  - *Auto-reject*: **Better frame** (default) rejects a closed-eye frame only
+    when its burst holds another frame that is not rejected, shows at least as
+    many judged faces, and has fewer closed eyes. **Always** rejects every
+    undecided closed-eye frame in view.
+  - *Eye detection*: **On request** (default) or **Automatic**, which checks new
+    photos in the background without being asked.
+
+Auto-reject only changes undecided photos (no pick, no reject). It never
+changes a pick, an existing reject or a trashed photo, and it ignores photos
+without faces and photos not yet checked (it checks those first, then rejects
+when the check finishes). With Better frame, the best frames of every burst
+always survive. Bursts come from [Grouping](GROUPING.md); with grouping off
+there are no bursts to compare and Better frame rejects nothing.
+
+## How it works
+
+`src/eyes.rs` runs two bundled, unmodified networks through a small built-in
+CPU interpreter (`src/eyes/net.rs`, `src/eyes/formats.rs`); no ONNX Runtime or
+other native library is involved:
+
+1. The photo's display preview is decoded exactly as the loupe does it (paired
+   JPEG or the RAW's embedded JPEG first, up to 2560 px on the long edge).
+2. [YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet)
+   (MIT, 230 KB) finds faces and their eye positions at 640 px and again at
+   320 px for close-ups.
+3. Each face is cropped square at 1.5× its box, rotated so the eyes are level,
+   and passed to MediaPipe's Face Mesh V2 (Apache-2.0, 2.4 MB), which places
+   478 landmarks including both eyelids.
+4. Eye openness is the eye aspect ratio: the mean of three upper-to-lower
+   eyelid distances divided by the eye's corner-to-corner width. It does not
+   depend on face size or head roll. A ratio of 0.25 or more maps to 0%
+   closed, 0.10 or less to 100%. Low, Medium and High count a face as closed
+   at 90%, 75% and 50% confidence.
+5. Faces are **not judged** when they are too small (eyes under 20 px apart in
+   the preview), turned more than about halfway to profile, or not confirmed
+   by the face mesh. Photos without judged faces are never "closed".
+
+The models are embedded in the binary and checked against BLAKE3 digests when
+first used; see `assets/models/README.md` for sources, licenses and SHA-256.
+
+## Background work and cache
+
+Checks run on up to four low-priority worker threads (half the cores), never on
+the UI thread. Results are cached in `eyes.sqlite3` in Shadowroom's cache
+directory, keyed by the BLAKE3 hash of the analyzed file, so a copied, renamed
+or re-imported file reuses its result. A second table remembers the hash for a
+path with its size, modification time and inode, so unchanged files are not
+even read again. The cache holds no decisions and is safe to delete; the next
+check simply recomputes it. Changing the analysis bumps
+`eyes::ANALYSIS_VERSION`, which ignores older entries.
+
+## Limits
+
+This is a heuristic aid, not a judgment of the photo. Eye aspect ratio
+measures how open an eye is, not why: strong smiles, squinting into the sun,
+downward gazes and naturally narrow eyes can read as closed, and sunglasses,
+glasses glare and very soft focus can go either way. On a set of 124 public
+photos, clearly shut eyes scored 86–100%, but some smiling, narrow-eyed faces
+did too. That is why Better frame is the default: it compares frames of the
+same burst, so a person whose eyes always measure narrow counts the same in
+every frame and never causes a reject on their own. Use Always only after
+reviewing the Closed eyes filter. Faces that are very small in the frame are
+ignored rather than guessed. Remote photos are not checked.
+
+## Tests and evaluation
+
+`cargo test --lib eyes::` covers the planner and verdicts with mocked detector
+output, interpreter parity with ONNX Runtime and LiteRT on a fixed input, model
+verification, the content cache across a file copy, and the background job.
+`eyes::tests::evaluate_folder` (ignored) prints per-face measurements for a
+folder of photos:
+
+```sh
+SHADOWROOM_EYES_EVAL=/path/to/jpegs cargo test --release --lib \
+  eyes::tests::evaluate_folder -- --ignored --nocapture
+```

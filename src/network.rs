@@ -3,7 +3,7 @@ use crate::{
     catalog::{Catalog, RemotePublish},
     media::RemotePreviewProvider,
     remote::{
-        ConnectionSpec, RemoteHost,
+        ConnectionSpec, RemoteHost, RemoteRequestError,
         protocol::{Hello, PhotoRecord, Progress, RemoteRoot, Request, Response},
     },
     service::IoEvent,
@@ -157,6 +157,7 @@ pub struct HostSnapshot {
     pub status: HostStatus,
     pub progress: Option<Progress>,
     pub revisions: BTreeMap<String, u64>,
+    pub root_errors: BTreeMap<String, String>,
 }
 /// Field order and spelling are the persisted hosts.json and MCP format.
 #[derive(Serialize, Deserialize)]
@@ -169,6 +170,8 @@ struct HostSnapshotWire {
     progress: Option<Progress>,
     #[serde(default)]
     revisions: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    root_errors: BTreeMap<String, String>,
 }
 impl From<HostSnapshot> for HostSnapshotWire {
     fn from(s: HostSnapshot) -> Self {
@@ -180,6 +183,7 @@ impl From<HostSnapshot> for HostSnapshotWire {
             roots: s.roots,
             progress: s.progress,
             revisions: s.revisions,
+            root_errors: s.root_errors,
         }
     }
 }
@@ -202,6 +206,7 @@ impl From<HostSnapshotWire> for HostSnapshot {
             status,
             progress: w.progress,
             revisions: w.revisions,
+            root_errors: w.root_errors,
         }
     }
 }
@@ -214,6 +219,7 @@ impl HostSnapshot {
             status: HostStatus::default(),
             progress: None,
             revisions: BTreeMap::new(),
+            root_errors: BTreeMap::new(),
         }
     }
     pub fn state(&self) -> HostState {
@@ -511,6 +517,14 @@ impl Warnings {
             format!("{} remote indexing warnings; first: {first}", self.count)
         })
     }
+
+    fn macos_drive_access_denied(&self, progress: &Progress) -> bool {
+        // The agent sends the OS error as an unstructured warning.
+        progress.scanned == 0
+            && progress.errors == 1
+            && self.count == 1
+            && self.first.as_deref() == Some("Operation not permitted (os error 1)")
+    }
 }
 /// Fallback wake-up while idle. Commands, session closure and retry deadlines
 /// wake the actor directly; this only bounds any missed-signal edge case.
@@ -545,6 +559,9 @@ fn connect(
     }
     let roots = remote.list_roots()?;
     snapshot.hello = Some(hello.clone());
+    snapshot
+        .root_errors
+        .retain(|id, _| roots.iter().any(|root| &root.id == id));
     snapshot.roots = roots;
     provider.connect(hello.device_id, remote.clone());
     *host = Some(remote);
@@ -722,31 +739,35 @@ fn run_host(
             continue;
         }
         if let Some(command @ (Command::Index(_, _) | Command::Sync(_, _, _))) = command {
+            let (root, index, full, epoch) = match command {
+                Command::Index(root, epoch) => (root, true, false, epoch),
+                Command::Sync(root, full, epoch) => (root, false, full, epoch),
+                _ => unreachable!(),
+            };
             let mut warnings = Warnings::default();
+            let cancelled =
+                || cancel.load(Ordering::Acquire) != epoch || stop.load(Ordering::Acquire);
             let result = (|| -> Result<()> {
                 let remote = host
                     .as_ref()
                     .filter(|h| h.is_connected())
                     .context("Host is offline; connect before indexing or refreshing")?;
-                let (root, index, full, epoch) = match command {
-                    Command::Index(root, epoch) => (root, true, false, epoch),
-                    Command::Sync(root, full, epoch) => (root, false, full, epoch),
-                    _ => unreachable!(),
-                };
-                ensure!(
-                    snapshot.roots.iter().any(|r| r.id == root),
-                    "Unknown root id; reconnect to refresh reported roots"
-                );
-                ensure!(
-                    cancel.load(Ordering::Acquire) == epoch,
-                    "Remote operation cancelled before starting"
-                );
+                let source = snapshot
+                    .roots
+                    .iter()
+                    .find(|r| r.id == root)
+                    .context("Unknown root id; reconnect to refresh reported roots")?;
+                let remote_mac = snapshot.config.local_program.is_none()
+                    && snapshot.hello.as_ref().is_some_and(|h| h.os == "macos");
+                let mac_drive = remote_mac && source.path.starts_with("/Volumes");
+                let label = source.label.clone();
+                ensure!(!cancelled(), "Remote operation cancelled before starting");
+                snapshot.root_errors.remove(&root);
+                snapshot.progress = None;
                 snapshot.status = HostStatus::Indexing;
                 emit(&snapshot, &events);
-                let cancelled =
-                    || cancel.load(Ordering::Acquire) != epoch || stop.load(Ordering::Acquire);
                 if index {
-                    stream_index(
+                    let scan = stream_index(
                         remote,
                         Request::Index { root: root.clone() },
                         true,
@@ -754,7 +775,27 @@ fn run_host(
                         &mut warnings,
                         &events,
                         cancelled,
-                    )?;
+                    );
+                    let denied = scan
+                        .as_ref()
+                        .err()
+                        .and_then(|error| error.downcast_ref::<RemoteRequestError>())
+                        .is_some_and(|error| error.code == "index_operation_not_permitted");
+                    let legacy_denied = scan.is_ok()
+                        && mac_drive
+                        && snapshot
+                            .progress
+                            .as_ref()
+                            .is_some_and(|p| warnings.macos_drive_access_denied(p));
+                    if remote_mac && (denied || legacy_denied) {
+                        // Report the failed scan once and skip sync, which would otherwise
+                        // leave the drive looking like it was successfully indexed empty.
+                        warnings = Warnings::default();
+                        bail!(
+                            "macOS blocked access while scanning {label}. On the remote Mac, open System Settings → General → Sharing → Remote Login and enable “Allow full disk access for remote users”. Then disconnect and reconnect the host in Shadowroom and index the drive again."
+                        );
+                    }
+                    scan?;
                 }
                 let device = &remote.hello().device_id;
                 let mut revision =
@@ -776,7 +817,7 @@ fn run_host(
                     revision = sync_root(
                         &catalog, remote, device, &root, false, epoch, &cancel, &stop,
                     )?;
-                    snapshot.revisions.insert(root, revision);
+                    snapshot.revisions.insert(root.clone(), revision);
                     let _ = changed.try_send(());
                 }
                 Ok(())
@@ -788,10 +829,22 @@ fn run_host(
                 Ok(()) => snapshot.status = HostStatus::Connected,
                 Err(e) => {
                     let message = format!("Remote operation: {e:#}");
-                    alerts.raise(&message, &events);
                     snapshot.status = if host.as_ref().is_some_and(|h| h.is_connected()) {
-                        HostStatus::Error(message)
+                        if cancelled() {
+                            if snapshot.state() == HostState::Indexing {
+                                snapshot.progress = Some(Progress {
+                                    phase: "cancelled".into(),
+                                    ..snapshot.progress.take().unwrap_or_default()
+                                });
+                            }
+                        } else if snapshot.roots.iter().any(|source| source.id == root) {
+                            snapshot.root_errors.insert(root, message);
+                        } else {
+                            alerts.raise(&message, &events);
+                        }
+                        HostStatus::Connected
                     } else {
+                        alerts.raise(&message, &events);
                         HostStatus::Offline {
                             error: Some(message),
                         }
@@ -1029,6 +1082,27 @@ mod tests {
             })
             .collect();
         assert_eq!(raised, ["Host: down", "Host: other", "Host: other"]);
+    }
+
+    #[test]
+    fn macos_drive_access_hint_requires_a_scan_blocked_before_finding_photos() {
+        let mut warnings = Warnings::default();
+        let blocked = Progress {
+            errors: 1,
+            ..Progress::default()
+        };
+        assert!(!warnings.macos_drive_access_denied(&Progress::default()));
+        warnings.push("Operation not permitted (os error 1)".into());
+        assert!(warnings.macos_drive_access_denied(&blocked));
+        assert!(!warnings.macos_drive_access_denied(&Progress {
+            scanned: 1,
+            ..blocked.clone()
+        }));
+        warnings.push("Unsupported preview format".into());
+        assert!(!warnings.macos_drive_access_denied(&Progress {
+            errors: 2,
+            ..blocked
+        }));
     }
 
     #[test]

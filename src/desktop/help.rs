@@ -41,6 +41,7 @@ fn quick_keys() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
             "Navigate",
             vec![
                 ("← →", "Previous / Next"),
+                ("M", "Import"),
                 ("G", "Catalog"),
                 ("L", "Review"),
                 ("C", "Compare"),

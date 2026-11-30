@@ -297,7 +297,7 @@ impl DeletionReport {
     }
 }
 
-fn canonical_file_path(path: &Path) -> Result<PathBuf> {
+pub(crate) fn canonical_file_path(path: &Path) -> Result<PathBuf> {
     ensure!(!path.as_os_str().is_empty(), "Photo path is empty");
     let filename = path.file_name().context("Photo path has no filename")?;
     // Resolve legitimate ancestor aliases once, before showing confirmation.
@@ -349,10 +349,11 @@ fn add_file(
     );
     Ok(())
 }
+/// Sidecars that belong to a media file, shared with batch renaming.
 #[derive(Default)]
-struct SidecarCache {
+pub(crate) struct SidecarCache {
     directories: HashMap<PathBuf, DirectoryEntries>,
-    preserved: BTreeSet<PathBuf>,
+    pub(crate) preserved: BTreeSet<PathBuf>,
 }
 #[derive(Default)]
 struct DirectoryEntries {
@@ -360,7 +361,11 @@ struct DirectoryEntries {
     media: BTreeMap<Vec<u8>, Vec<PathBuf>>,
 }
 impl SidecarCache {
-    fn related(&mut self, media: &Path, included: &BTreeSet<PathBuf>) -> Result<Vec<PathBuf>> {
+    pub(crate) fn related(
+        &mut self,
+        media: &Path,
+        included: &BTreeSet<PathBuf>,
+    ) -> Result<Vec<PathBuf>> {
         let parent = media.parent().context("Photo has no parent directory")?;
         if !self.directories.contains_key(parent) {
             let mut entries = DirectoryEntries::default();

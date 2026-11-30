@@ -15,7 +15,7 @@ Shadowroom receives normal keyboard shortcuts from the focused application windo
 | `0`–`5` | Set star rating; zero clears it |
 | `R` | Reset stars and pick/reject together without advancing; keep color label |
 | `6`–`9` | Red / yellow / green / blue label; the key of the label a photo already has clears it, without advancing |
-| `G` / `L` (or `E`) / `C` / `S` | Grid / loupe / compare / survey |
+| `M` / `G` / `L` (or `E`) / `C` / `S` | Import / grid / loupe / compare / survey tabs; the view keys also leave the Import grid |
 | Enter or Space in Catalog | Enter Review; a selection of two or more photos limits navigation (and Survey) to that set |
 | Double-click a Catalog photo | Review the full current collection at that photo |
 | `Z` or Space | Toggle fit / 100% zoom, centred on the point under the pointer when it rests on the photo |
@@ -42,9 +42,10 @@ Shadowroom receives normal keyboard shortcuts from the focused application windo
 | Ctrl+Shift+I or Cmd+Shift+I | Import from Card…: copy and verify into the library (the mounted card, else a chosen folder) |
 | Ctrl+, or Cmd+, | Settings |
 | Ctrl+Q or Cmd+Q | Quit from any view, field, menu or dialog, Focus mode and lights out included; waits for pending saves, exports and imports, and says so (in Focus mode, in the bottom bar or above the lights-out ledger). Escape while it waits keeps Shadowroom open and lets the work continue. With unsaved decisions it asks first; a second press quits anyway from the recovery journal |
-| Escape | Keep Shadowroom open while a quit waits for writes, exports or an import; dismiss the error notice when one is showing (nothing else that press); in an Import field, leave the field; otherwise close the topmost menu, dialog or Import, then cancel a held batch decision, collapse a Catalog multi-selection, return zoom to Fit, step back from lights out to Focus mode and leave Focus mode, one step per press |
+| Escape | Keep Shadowroom open while a quit waits for writes, exports or an import; dismiss the error notice when one is showing (nothing else that press); in an Import field, leave the field; otherwise close the topmost menu or dialog (Import is a tab and stays), then cancel a held batch decision, collapse a Catalog multi-selection, return zoom to Fit, step back from lights out to Focus mode and leave Focus mode, one step per press |
 | Delete / Backspace | Open the confirmation for the configured Trash destination |
 | Shift+Delete | Open the permanent-deletion confirmation |
+| Shift+F2 | Rename Photos…: rename the selected photos (or the photo in Review) with the import naming templates; see [Import](INGEST.md#rename-photos-already-in-the-catalog) |
 
 Automatic advance has no bare-letter shortcut, so a stray key can't change how decisions move: use Shift+A or the toggle in the bottom bar (underlined while on), which also shows your position (`2 / 7`). The status bar confirms each change. When the bar is narrow it drops, in order, the **Reset** label, the reviewed count, the zoom −/+ buttons, Pin and Survey, and finally the Pick/Reject words; the keycaps, position, auto-advance and zoom stay. In Catalog the bar shows an **S / M / L** thumbnail-size control instead of loupe zoom, focus peaking, Pin and Survey; M and L are disabled while the catalog is too narrow for them (`=` then says so).
 

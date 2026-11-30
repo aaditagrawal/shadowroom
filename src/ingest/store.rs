@@ -5,7 +5,7 @@ use crate::{
     model::{PhotoDecision, PhotoSource},
 };
 use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -108,31 +108,72 @@ impl Catalog {
     }
     /// Strongest available match wins. Hash mismatch never downgrades to metadata.
     /// Timezone matching checks every candidate; it does not use LIMIT 1 before the predicate.
+    ///
+    /// The history only vouches for files that still exist: a record whose
+    /// every imported copy (library and backups) was deleted from disk does
+    /// not count, so deleting an imported folder makes its photos new again.
+    /// Copies on a drive that is not connected still count (they cannot be
+    /// checked), as do explicit "mark as imported" records, which copied
+    /// nothing. See docs/LIBRARY.md.
     pub fn ingest_seen(&self, group: &IngestGroup) -> Result<Option<SeenRecord>> {
         let connection = self
             .connection
             .lock()
             .map_err(|_| anyhow::anyhow!("Catalog lock poisoned"))?;
-        let read = |row: &rusqlite::Row<'_>| -> rusqlite::Result<SeenRecord> {
-            let destinations: String = row.get(1)?;
-            let paths: Vec<PathBuf> = serde_json::from_str(&destinations).unwrap_or_default();
-            Ok(SeenRecord {
+        let read = |row: &rusqlite::Row<'_>| -> rusqlite::Result<Option<SeenRecord>> {
+            let parse = |column: usize| -> rusqlite::Result<Vec<PathBuf>> {
+                let text: String = row.get(column)?;
+                Ok(serde_json::from_str(&text).unwrap_or_default())
+            };
+            let destinations = parse(1)?;
+            let backups = parse(4)?;
+            let mut copies = destinations.iter().chain(&backups);
+            let alive = destinations.is_empty() && backups.is_empty()
+                || copies.any(|path| !crate::library::verifiably_missing(path));
+            if !alive {
+                return Ok(None);
+            }
+            Ok(Some(SeenRecord {
                 record_id: row.get(3)?,
                 imported_at: row.get(0)?,
-                destination: paths.into_iter().next(),
+                destination: destinations
+                    .iter()
+                    .find(|path| path.exists())
+                    .or(destinations.first())
+                    .cloned(),
                 job_id: row.get(2)?,
                 matched_by: String::new(),
-            })
+            }))
+        };
+        let first = |sql: &str, args: &[&dyn rusqlite::ToSql]| -> Result<Option<SeenRecord>> {
+            let mut statement = connection.prepare_cached(sql)?;
+            let mut rows = statement.query(args)?;
+            while let Some(row) = rows.next()? {
+                if let Some(found) = read(row)? {
+                    return Ok(Some(found));
+                }
+            }
+            Ok(None)
         };
         if let Some(hash) = &group.content_hash {
-            let mut found = connection.prepare_cached("SELECT imported_at,destinations,job_id,id FROM ingest_log WHERE content_hash=?1 ORDER BY imported_at DESC LIMIT 1")?.query_row([hash], read).optional()?;
+            let mut found = first(
+                "SELECT imported_at,destinations,job_id,id,backups FROM ingest_log WHERE content_hash=?1 ORDER BY imported_at DESC",
+                &[hash],
+            )?;
             if let Some(found) = &mut found {
                 found.matched_by = "hash".into();
             }
             return Ok(found);
         }
         if group.capture_kind != "mtime" {
-            let mut found = connection.prepare_cached("SELECT imported_at,destinations,job_id,id FROM ingest_log WHERE original_filename=?1 AND size=?2 AND capture_ms=?3 AND capture_kind<>'mtime' ORDER BY imported_at DESC LIMIT 1")?.query_row(params![group.photo.filename, group.primary.size, group.capture_ms], read).optional()?;
+            let mut found = first(
+                "SELECT imported_at,destinations,job_id,id,backups FROM ingest_log WHERE original_filename=?1 AND size=?2 AND capture_ms=?3 AND capture_kind<>'mtime' ORDER BY imported_at DESC",
+                &[
+                    &group.photo.filename,
+                    &group.primary.size,
+                    &group.capture_ms,
+                ],
+            )?;
             if let Some(found) = &mut found {
                 found.matched_by = "capture".into();
             }
@@ -142,7 +183,17 @@ impl Catalog {
         }
         const DAY: i64 = 86_400_000_000_000;
         const QUARTER: i64 = 900_000_000_000;
-        let mut found = connection.prepare_cached("SELECT imported_at,destinations,job_id,id FROM ingest_log WHERE original_filename=?1 AND size=?2 AND mtime_ns BETWEEN ?3 AND ?4 AND ((mtime_ns-?5) % ?6)=0 ORDER BY imported_at DESC LIMIT 1")?.query_row(params![group.photo.filename, group.primary.size, group.primary.mtime_ns.saturating_sub(DAY), group.primary.mtime_ns.saturating_add(DAY), group.primary.mtime_ns, QUARTER], read).optional()?;
+        let mut found = first(
+            "SELECT imported_at,destinations,job_id,id,backups FROM ingest_log WHERE original_filename=?1 AND size=?2 AND mtime_ns BETWEEN ?3 AND ?4 AND ((mtime_ns-?5) % ?6)=0 ORDER BY imported_at DESC",
+            &[
+                &group.photo.filename,
+                &group.primary.size,
+                &group.primary.mtime_ns.saturating_sub(DAY),
+                &group.primary.mtime_ns.saturating_add(DAY),
+                &group.primary.mtime_ns,
+                &QUARTER,
+            ],
+        )?;
         if let Some(found) = &mut found {
             found.matched_by = "mtime_timezone".into();
         }
