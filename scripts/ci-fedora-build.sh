@@ -41,6 +41,12 @@ done
         dnf -y --setopt=install_weak_deps=False --setopt=max_parallel_downloads=12 install /artifacts/shadowroom-[0-9]*.x86_64.rpm
         rpm -q turbojpeg
         rpm -V turbojpeg
+        # Fedora container images may set tsflags=nodocs. Check the package
+        # manifest even when the clean install omits documentation.
+        rpm -qpl /artifacts/shadowroom-[0-9]*.x86_64.rpm > /tmp/shadowroom-files
+        for file in index.html guide.js guide.css images/import.png images/deep-check.png type/DM-Sans.ttf type/OFL.txt; do
+            grep -Fx "/usr/share/doc/shadowroom/docs/guide/$file" /tmp/shadowroom-files
+        done
         shadowroom --help
         shadowroom-remote --version
         rpm -q --requires shadowroom

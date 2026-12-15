@@ -1,4 +1,10 @@
-# Shadowroom 0.2.10
+# Shadowroom 0.2.11
+
+**Scan JPEGs faster.** If you import pictures that lost their camera details during editing or sharing, Shadowroom spends less time looking for that information. This also helps with RAW+JPEG pairs. The improvement is automatic.
+
+**New to Import?** Press **F1** and choose **Open User Guide** to learn how to import from a folder, check for duplicates and choose what to copy.
+
+## Shadowroom 0.2.10
 
 **Check a card before copying it.** In Import, choose **Deep Check** to compare every photo with earlier imports and the local catalog. It works across different folders and filenames. Review the matches before unchecking them. Nothing is deleted, and a normal scan stays quick.
 

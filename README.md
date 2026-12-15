@@ -25,20 +25,20 @@ versions and system codecs.
 
 ### Other Linux distributions (x86_64)
 
-Download the [AppImage](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.10/Shadowroom-0.2.10-x86_64.AppImage).
+Download the [AppImage](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.11/Shadowroom-0.2.11-x86_64.AppImage).
 Run these commands in the download folder.
 
 ```sh
-chmod +x Shadowroom-0.2.10-x86_64.AppImage
-./Shadowroom-0.2.10-x86_64.AppImage
+chmod +x Shadowroom-0.2.11-x86_64.AppImage
+./Shadowroom-0.2.11-x86_64.AppImage
 ```
 
-If AppImage mounting is unavailable, download the [Linux archive](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.10/shadowroom-0.2.10-linux-x86_64.tar.gz)
+If AppImage mounting is unavailable, download the [Linux archive](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.11/shadowroom-0.2.11-linux-x86_64.tar.gz)
 and install it under `~/.local` with Python 3 available.
 
 ```sh
-tar -xzf shadowroom-0.2.10-linux-x86_64.tar.gz
-cd shadowroom-0.2.10-linux-x86_64
+tar -xzf shadowroom-0.2.11-linux-x86_64.tar.gz
+cd shadowroom-0.2.11-linux-x86_64
 ./install.sh
 ~/.local/bin/shadowroom
 ```
@@ -48,7 +48,7 @@ They include the [RAW and HEIF codecs](docs/MEDIA.md).
 
 ### macOS (Apple silicon)
 
-Download the [macOS archive](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.10/Shadowroom-0.2.10-macos-arm64.zip),
+Download the [macOS archive](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.11/Shadowroom-0.2.11-macos-arm64.zip),
 unzip it, and drag **Shadowroom.app** into **Applications**. Open Shadowroom
 from Applications. The app requires macOS 12 or later and is signed ad hoc
 without Apple notarization.

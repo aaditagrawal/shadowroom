@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    io::{BufReader, Read, Seek, SeekFrom},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -999,7 +999,69 @@ fn raw_sensor_dimensions(data: &[u8]) -> Option<(u32, u32)> {
 pub(crate) fn read_exif_bounded(path: &Path) -> Result<Option<exif::Exif>> {
     read_exif_from(path, &mut fs::File::open(path)?)
 }
-fn read_exif_from(path: &Path, file: &mut fs::File) -> Result<Option<exif::Exif>> {
+
+// The caller consumed SOI and capped the reader. APP1 can follow a scan,
+// so skipping everything after the first SOS would lose late metadata.
+fn jpeg_exif(mut input: impl BufRead) -> Result<exif::Exif, exif::Error> {
+    use exif::Error;
+    fn marker(input: &mut impl BufRead) -> std::io::Result<u8> {
+        loop {
+            let buf = match input.fill_buf() {
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                result => result?,
+            };
+            let n = buf.len();
+            if n == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            // Skip stuffed FF 00 bytes in place, without a temporary allocation
+            // per occurrence. A final FF can straddle the buffer boundary.
+            if let Some(i) = memchr::memchr_iter(0xff, buf).find(|&i| buf.get(i + 1) != Some(&0)) {
+                input.consume(i + 1);
+                let mut code = [0xff];
+                while code[0] == 0xff {
+                    input.read_exact(&mut code)?;
+                }
+                return Ok(code[0]);
+            }
+            input.consume(n);
+        }
+    }
+    let read_error = |err: std::io::Error| match err.kind() {
+        std::io::ErrorKind::UnexpectedEof => Error::InvalidFormat("Broken JPEG file"),
+        _ => Error::Io(err),
+    };
+    loop {
+        let code = marker(&mut input).map_err(read_error)?;
+        match code {
+            0 | 1 | 0xd0..=0xd7 => continue,
+            0xd8 => return Err(Error::InvalidFormat("Unexpected SOI")),
+            0xd9 => return Err(Error::NotFound("JPEG")),
+            _ => {}
+        }
+        let mut length = [0; 2];
+        input.read_exact(&mut length).map_err(read_error)?;
+        let mut len = u16::from_be_bytes(length)
+            .checked_sub(2)
+            .ok_or(Error::InvalidFormat("Invalid segment length"))?;
+        if code == 0xe1 && len >= 6 {
+            let mut id = [0; 6];
+            input.read_exact(&mut id).map_err(read_error)?;
+            len -= 6;
+            if id == *b"Exif\0\0" {
+                let mut payload = vec![0; usize::from(len)];
+                input.read_exact(&mut payload).map_err(read_error)?;
+                return exif::Reader::new().read_raw(payload);
+            }
+        }
+        // Read through unrelated segments so they count against the budget.
+        // A short segment will hit EOF at the start of the next iteration.
+        std::io::copy(&mut input.by_ref().take(len.into()), &mut std::io::sink())
+            .map_err(read_error)?;
+    }
+}
+
+fn read_exif_from(path: &Path, file: &mut (impl Read + Seek)) -> Result<Option<exif::Exif>> {
     if extension(path) == "bmp" || crate::jxl::is_jxl(path) {
         return Ok(None);
     }
@@ -1023,6 +1085,14 @@ fn read_exif_from(path: &Path, file: &mut fs::File) -> Result<Option<exif::Exif>
         reader
             .read_raw(prefix)
             .or_else(|e| e.distill_partial_result(|_| {}))
+    } else if magic.starts_with(&[0xff, 0xd8]) {
+        // Retain the first marker from the format probe without reopening or
+        // rewinding the file. Include the probe itself in the read budget.
+        let tail = BufReader::new(MetadataReader {
+            file,
+            remaining: METADATA_READ_LIMIT - magic.len(),
+        });
+        jpeg_exif(magic[2..].chain(tail))
     } else {
         file.seek(SeekFrom::Start(0))?;
         reader.read_from_container(&mut BufReader::new(MetadataReader {
@@ -1795,6 +1865,109 @@ mod tests {
             .unwrap();
         bytes
     }
+
+    fn app1(tiff: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0xff, 0xe1];
+        bytes.extend(u16::try_from(tiff.len() + 8).unwrap().to_be_bytes());
+        bytes.extend(b"Exif\0\0");
+        bytes.extend(tiff);
+        bytes
+    }
+
+    #[test]
+    fn jpeg_exif_matches_container_reader_across_marker_boundaries() {
+        let mut jpeg = test_jpeg();
+        assert_eq!(jpeg.split_off(jpeg.len() - 2), [0xff, 0xd9]);
+        // Entropy stuffing, restart, padding, TEM and an unrelated APP1
+        // containing marker-like bytes must not hide or impersonate EXIF.
+        jpeg.extend([0xff, 0, 0xe1, 0xff, 0xd3, 0xff, 0xff, 1]);
+        jpeg.extend([0xff, 0xe1, 0, 10, 0xff, 0xd9, 0xff, 0xe1, 0, 0, 0, 0]);
+        let last_scan = jpeg.len();
+        let tiff = tiff_with_metadata(
+            33,
+            23,
+            "camera",
+            "lens",
+            "2025:01:01 12:00:00",
+            "+05:30",
+            200,
+        );
+        jpeg.extend(app1(&tiff));
+        jpeg.extend([0xff, 0xd9]);
+        let comparable = |parsed: Result<exif::Exif, exif::Error>| {
+            parsed
+                .map(|meta| meta.buf().to_vec())
+                .map_err(|err| format!("{err:?}"))
+        };
+        for end in (4..last_scan).step_by(17).chain(last_scan..=jpeg.len()) {
+            let reference = comparable(
+                exif::Reader::new().read_from_container(&mut std::io::Cursor::new(&jpeg[..end])),
+            );
+            for size in [1, 2, 7, 127, 8192] {
+                let input = BufReader::with_capacity(size, &jpeg[2..end]);
+                assert_eq!(
+                    comparable(jpeg_exif(input)),
+                    reference,
+                    "end {end}, buffer {size}"
+                );
+            }
+        }
+        let mut file = CountReads::new(&jpeg);
+        let metadata = read_exif_from(Path::new("late.jpg"), &mut file)
+            .unwrap()
+            .unwrap();
+        assert_eq!(metadata.buf(), tiff);
+    }
+
+    #[test]
+    fn jpeg_exif_stops_at_the_first_record_or_end_marker() {
+        let tiff = tiff_with_metadata(33, 23, "first", "", "2026:01:01 01:20:00", "", 100);
+        let mut data = vec![0xff, 0xd8];
+        data.extend(app1(&tiff));
+        data.extend(app1(b"broken"));
+        data.resize(METADATA_READ_LIMIT, 0);
+        let mut file = CountReads::new(&data);
+        let path = Path::new("tagged.JPG");
+        assert_eq!(
+            read_exif_from(path, &mut file).unwrap().unwrap().buf(),
+            tiff
+        );
+        assert!(file.bytes <= 16 * 1024);
+        data.splice(2..2, [0xff, 0xd9]);
+        assert!(
+            read_exif_from(path, &mut CountReads::new(&data))
+                .unwrap()
+                .is_none()
+        );
+        for truncated in [
+            b"\xff\xd8\xff\xd8".as_slice(),
+            b"\xff\xd8\xff\xe1\x00\x01",
+            b"\xff\xd8\xff\xe0\x00\x06xx",
+        ] {
+            assert!(read_exif_from(path, &mut CountReads::new(truncated)).is_err());
+        }
+    }
+
+    #[test]
+    fn jpeg_exif_preserves_the_read_limit_including_the_probe() {
+        let app = app1(b"II\x2a\0\x08\0\0\0\0\0\0\0\0\0");
+        let mut bytes = vec![0xff, 0xd8, 0xff, 0xda, 0, 2];
+        bytes.resize(METADATA_READ_LIMIT - app.len(), 0);
+        bytes.extend(app);
+        let path = Path::new("limit.jpg");
+        let mut file = CountReads::new(&bytes);
+        assert!(read_exif_from(path, &mut file).unwrap().is_some());
+        assert_eq!(file.bytes, METADATA_READ_LIMIT);
+
+        bytes.insert(6, 0);
+        let mut file = CountReads::new(&bytes);
+        assert!(matches!(
+            read_exif_from(path, &mut file),
+            Err(err) if err.to_string().contains("2 MiB safety limit")
+        ));
+        assert_eq!(file.bytes, METADATA_READ_LIMIT);
+    }
+
     struct CountReads<'a> {
         cursor: std::io::Cursor<&'a [u8]>,
         bytes: usize,
