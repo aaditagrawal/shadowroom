@@ -16,8 +16,9 @@ import statistics
 from pathlib import Path
 
 # Per-input columns kept in the portable JSON (null when not applicable).
-COLUMNS = ("deliver_ms", "input_to_present_ms", "input_to_damage_ms", "cpu_ms", "input_to_sharp_ms")
-SAMPLE_KEYS = ("deliver_ms", "wait_ms", "cpu_ms", "frame_ms", "input_to_present_ms", "input_to_damage_ms",
+COLUMNS = ("deliver_ms", "input_to_paint_ms", "dispatch_first", "input_to_present_ms",
+           "input_to_damage_ms", "cpu_ms", "input_to_sharp_ms")
+SAMPLE_KEYS = ("deliver_ms", "input_to_paint_ms", "wait_ms", "cpu_ms", "frame_ms", "input_to_present_ms", "input_to_damage_ms",
                "input_to_last_frame_ms", "input_to_sharp_ms")
 
 
@@ -41,14 +42,14 @@ def pool(reports):
             scenarios.setdefault(sample["scenario"], []).append(sample)
     out = {}
     for name, samples in scenarios.items():
-        good = [s for s in samples if "input_to_present_ms" in s]
         tables = [r["scenarios"][name] for r in reports if name in r["scenarios"]]
         out[name] = {
             "inputs": len(samples),
             "inputs_without_new_frame": sum(1 for s in samples if s.get("no_frame")),
+            "inputs_drawn_for_dispatch_first": sum(1 for s in samples if s.get("dispatch_first")),
             "inputs_unmatched": sum(1 for s in samples if s.get("missing")),
-            **{key: summary([s.get(key) for s in good]) for key in SAMPLE_KEYS},
-            "first_frame_sharp": sum(1 for s in good if s.get("first_frame_photo") in ("fit", "full")),
+            **{key: summary([s.get(key) for s in samples]) for key in SAMPLE_KEYS},
+            "first_frame_sharp": sum(1 for s in samples if s.get("first_frame_photo") in ("fit", "full")),
             "frames": sum(t["all_frames"] for t in tables),
             "frames_over_one_interval": sum(t["frames_over_one_interval"] for t in tables),
             "dispatch_draws": sum(t.get("dispatch_draws", 0) for t in tables),
@@ -108,16 +109,18 @@ def main():
         configurations[label] = {"runs": len(group), "scenarios": scenarios, "idle": idle,
                                  "binary_sha256": sorted({r["binary_sha256"] for r in group})}
         print(f"\n### {label} ({len(group)} runs)\n")
-        print("| Interaction | Inputs | Input → present p50 / p95 / max ms | Input → X damage p50 ms "
+        print("| Interaction | Inputs | Dispatch first | Input → paint p50 / p95 / max ms "
+              "| Input → present p50 / p95 / max ms | Input → X damage p50 ms "
               "| Frame CPU p50 / p95 ms | Frames > 1 interval |")
-        print("| --- | ---: | ---: | ---: | ---: | ---: |")
+        print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
         for name, row in scenarios.items():
             damage = row["input_to_damage_ms"]
             cpu = row["cpu_ms"]
-            print(f"| {name} | {row['inputs']} | {fmt(row['input_to_present_ms'])} | "
-                  f"{damage['p50']:.1f} | {cpu['p50']:.1f} / {cpu['p95']:.1f} | "
-                  f"{row['frames_over_one_interval']} of {row['frames']} |" if damage and cpu else
-                  f"| {name} | {row['inputs']} | {fmt(row['input_to_present_ms'])} | – | – | – |")
+            damage_cell = f"{damage['p50']:.1f}" if damage else "–"
+            cpu_cell = f"{cpu['p50']:.1f} / {cpu['p95']:.1f}" if cpu else "–"
+            print(f"| {name} | {row['inputs']} | {row['inputs_drawn_for_dispatch_first']} | "
+                  f"{fmt(row['input_to_paint_ms'])} | {fmt(row['input_to_present_ms'])} | "
+                  f"{damage_cell} | {cpu_cell} | {row['frames_over_one_interval']} of {row['frames']} |")
         print("\n| Idle state | CPU % | Main-thread wakeups/s | Frames/s |")
         print("| --- | ---: | ---: | ---: |")
         for name, row in idle.items():

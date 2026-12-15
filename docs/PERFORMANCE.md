@@ -159,6 +159,21 @@ nothing changes. [Raw data](benchmarks/hi-responsiveness.json) keeps every
 run's environment, binary hash, scenario tables, idle samples and per-input
 latencies.
 
+**Reading these historical results.** The November analysis paired each input
+with the next recorded draw and presentation. Sometimes GPUI draws while
+dispatching a key release, then presents that scene on the next refresh without
+calling `Workspace::render` again. The trace records the draw but misses that
+presentation. A later background repaint can then inflate the reported latency.
+This affects the historical input-to-present and sharp-preview numbers.
+
+The current driver reports the first **paint** time, including draws made for
+dispatch. It counts these separately and leaves the corresponding presentation
+and XDamage times unknown. Paint measures completion of the app's scene, before
+GPU submission and display scan-out. To recalculate a saved run, use
+`uv run --no-project python scripts/native-responsiveness.py --reanalyse --output DIR`
+in a copy of the run directory containing `driver.json`, `trace.jsonl` and
+`report.json`. This updates the copy of `report.json`.
+
 ### How GPUI 0.2.2 turns input into a frame
 
 - **One view, whole-tree frames.** `Workspace` is the only GPUI view. Any

@@ -5,20 +5,21 @@
         --binary target/release/shadowroom --photos /path/to/demo/photos \
         --output /tmp/shadowroom-hi-1
 
-The app runs on a private rootful Xwayland server with a private HOME and XDG
-directories; the photos are copied into the output directory and never written.
+The app runs on a private rootful Xwayland server with private HOME and XDG
+directories. The driver works on copies of the input photos.
 The app records `SHADOWROOM_FRAME_TRACE` (see src/desktop/frame_trace.rs): key
 and pointer input stamped before dispatch, `Workspace::render` start/end, and
 the instant GPUI's draw + present returned. This driver injects input with
-XTEST, stamping each event with CLOCK_MONOTONIC right after XFlush, and listens
-for XDamage on the app window from a second X connection: damage arrives when
-the X server has the new frame, which includes the Vulkan present into Xwayland
-but not the host compositor or display scan-out.
+XTEST, stamping each event with CLOCK_MONOTONIC before sending it. It listens
+for XDamage on the app window from a second X connection. These notifications
+can include re-presentation of an existing scene. The measurement excludes
+the host compositor and display scan-out.
 
-For each input it reports send -> app keystroke, send -> next frame presented,
-send -> damage, that frame's render and draw+present costs, and how many display
-intervals each frame took. Idle periods record CPU time, main-thread wakeups and
-frames drawn. Python stdlib only.
+For each input it reports delivery and time to the first paint. If GPUI drew
+the scene for dispatch, a later tick can present it without another draw. The
+trace cannot timestamp that presentation. Report submission and XDamage only
+when the first draw also presented. Idle periods record CPU time, main-thread
+wakeups and frames drawn. Python stdlib only.
 """
 from __future__ import annotations
 
@@ -679,6 +680,7 @@ def load_trace(path: Path):
         elif kind == "frame":
             (frames if record.get("presented", True) else dispatch_draws).append(record)
     frames.sort(key=lambda f: f["render_start"])
+    dispatch_draws.sort(key=lambda f: f["render_start"])
     return inputs, handled, frames, dispatch_draws
 
 
@@ -706,6 +708,7 @@ def analyse(driver_inputs, idle, trace_path: Path, damage: list[int], refresh_hz
     app_inputs, handled, frames, dispatch_draws = load_trace(trace_path)
     interval_ms = 1000.0 / refresh_hz
     starts = [f["render_start"] for f in frames]
+    dispatch_starts = [f["render_start"] for f in dispatch_draws]
     samples = []
     # Expand held keys into the app's repeated keystrokes.
     expanded = []
@@ -743,16 +746,28 @@ def analyse(driver_inputs, idle, trace_path: Path, damage: list[int], refresh_hz
             samples.append(sample)
             continue
         next_sent = expanded[index + 1]["sent"] if index + 1 < len(expanded) else None
-        h = first_at_or_after(handled, app_t)
+        sample["deliver_ms"] = (app_t - item["sent"]) / 1e6
         fi = first_at_or_after(starts, app_t)
-        if fi >= len(frames) or (next_sent is not None and frames[fi]["render_start"] > next_sent
-                                 and item["kind"] != "drag"):
-            sample.update(deliver_ms=(app_t - item["sent"]) / 1e6, no_frame=True)
+        di = first_at_or_after(dispatch_starts, app_t)
+        # A key release can force a draw before the next refresh. A later
+        # draw+present may be unrelated (e.g. an idle poll hundreds of ms later).
+        frame = frames[fi] if fi < len(frames) else None
+        if di < len(dispatch_draws) and (frame is None or dispatch_starts[di] < starts[fi]):
+            frame = dispatch_draws[di]
+        if frame is None or (next_sent is not None and frame["render_start"] >= next_sent
+                             and item["kind"] != "drag"):
+            sample["no_frame"] = True
             samples.append(sample)
             continue
-        frame = frames[fi]
-        di = first_at_or_after(damage, frame["present"])
-        damage_t = damage[di] if di < len(damage) else None
+        if frame.get("painted"):
+            sample["input_to_paint_ms"] = (frame["painted"] - item["sent"]) / 1e6
+        if not frame.get("presented", True):
+            sample["dispatch_first"] = True
+            samples.append(sample)
+            continue
+        h = first_at_or_after(handled, app_t)
+        damage_index = first_at_or_after(damage, frame["present"])
+        damage_t = damage[damage_index] if damage_index < len(damage) else None
         # The last frame before the next input (or within 1 s) approximates completion.
         limit = min(next_sent or float("inf"), app_t + 1_000_000_000)
         last = fi
@@ -763,7 +778,6 @@ def analyse(driver_inputs, idle, trace_path: Path, damage: list[int], refresh_hz
         sample.update({
             "first_frame_photo": frame.get("photo"),
             "input_to_sharp_ms": (sharp["present"] - item["sent"]) / 1e6 if sharp else None,
-            "deliver_ms": (app_t - item["sent"]) / 1e6,
             "handle_ms": (handled[h] - app_t) / 1e6 if item["kind"] != "drag" and h < len(handled) else None,
             "wait_ms": (frame["render_start"] - (handled[h] if item["kind"] != "drag" and h < len(handled) else app_t)) / 1e6,
             "render_ms": (frame["render_end"] - frame["render_start"]) / 1e6,
@@ -802,8 +816,10 @@ def analyse(driver_inputs, idle, trace_path: Path, damage: list[int], refresh_hz
         table[name] = {
             "inputs": len(rows),
             "inputs_without_new_frame": sum(1 for r in rows if r.get("no_frame")),
+            "inputs_drawn_for_dispatch_first": sum(1 for r in rows if r.get("dispatch_first")),
             "inputs_unmatched": sum(1 for r in rows if r.get("missing")),
             "deliver_ms": summary([r.get("deliver_ms") for r in rows]),
+            "input_to_paint_ms": summary([r.get("input_to_paint_ms") for r in rows]),
             "input_to_present_ms": summary([r["input_to_present_ms"] for r in good]),
             "input_to_damage_ms": summary([r["input_to_damage_ms"] for r in good]),
             "input_to_last_frame_ms": summary([r["input_to_last_frame_ms"] for r in good]),
@@ -837,18 +853,23 @@ def analyse(driver_inputs, idle, trace_path: Path, damage: list[int], refresh_hz
 
 
 def print_report(result):
+    def fmt(s, keys=("p50", "p95", "max")):
+        return "/".join(f"{s[k]:.1f}" for k in keys) if s else "-"
+
     print(f"\nDisplay interval {result['interval_ms']} ms ({result['refresh_hz']} Hz)")
     header = f"{'scenario':24} {'n':>4} {'in→present p50/p95/max ms':>28} {'render p50/p95/max':>22} " \
              f"{'layout p50/p95':>15} {'paint p50/p95':>15} {'present p50/p95':>16} {'cpu p50/p95':>12} {'>1 int':>6} {'nofr':>5}"
     print(header)
     for name, row in result["scenarios"].items():
-        def fmt(s, keys=("p50", "p95", "max")):
-            return "/".join(f"{s[k]:.1f}" for k in keys) if s else "-"
         print(f"{name:24} {row['inputs']:>4} {fmt(row['input_to_present_ms']):>28} "
               f"{fmt(row['all_frames_render_ms']):>22} {fmt(row['all_frames_layout_prepaint_ms'], ('p50', 'p95')):>15} "
               f"{fmt(row['all_frames_paint_ms'], ('p50', 'p95')):>15} {fmt(row['all_frames_present_ms'], ('p50', 'p95')):>16} "
               f"{fmt(row['all_frames_cpu_ms'], ('p50', 'p95')):>12} "
               f"{row['frames_over_one_interval']:>6} {row['inputs_without_new_frame']:>5}")
+    print("\nFirst paint includes dispatch draws. These have no presentation timestamp.")
+    for name, row in result["scenarios"].items():
+        print(f"{name:24} in→paint p50/p95/max ms {fmt(row['input_to_paint_ms']):>22}  "
+              f"dispatch first {row['inputs_drawn_for_dispatch_first']:>4}")
     print("\nMean main-thread CPU ms per presented frame by region (request_layout + prepaint + paint)")
     for name, row in result["scenarios"].items():
         regions = " ".join(f"{k}={v:.2f}" for k, v in row["region_cpu_ms_mean"].items())
