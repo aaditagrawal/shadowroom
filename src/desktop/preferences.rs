@@ -49,6 +49,7 @@ pub(super) fn choice_group(key: &str) -> Option<&'static str> {
         "cache_budget_mb" => "disk",
         "trash_mode" => "trash-mode",
         "ingest_file_template" => "import-file",
+        "ingest_restart_day_sequence" => "pref-day-sequence",
         _ => return None,
     })
 }

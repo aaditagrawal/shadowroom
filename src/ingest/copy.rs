@@ -413,6 +413,70 @@ fn same_source(before: &fs::Metadata, after: &fs::Metadata) -> bool {
     }
 }
 
+const COPY_CHUNK_BYTES: u64 = 1024 * 1024;
+
+fn read_chunks(
+    input: &mut File,
+    before: &fs::Metadata,
+    control: &Control,
+    mut write: impl FnMut(Vec<u8>) -> Result<()>,
+    mut update: impl FnMut(u64, Phase),
+) -> Result<blake3::Hash> {
+    let mut hasher = blake3::Hasher::new();
+    let mut remaining = before.len();
+    while remaining > 0 {
+        control.checkpoint()?;
+        let mut bytes = vec![0; remaining.saturating_add(1).min(COPY_CHUNK_BYTES) as usize];
+        let read = input.read(&mut bytes)?;
+        ensure!(read != 0, "Source changed while copying");
+        ensure!(read as u64 <= remaining, "Source grew while copying");
+        bytes.truncate(read);
+        hasher.update(&bytes);
+        remaining -= read as u64;
+        write(bytes)?;
+        update(read as u64, Phase::Copying);
+    }
+    // Also probe empty files and exact chunk boundaries for growth.
+    control.checkpoint()?;
+    ensure!(input.read(&mut [0])? == 0, "Source changed while copying");
+    let after = input.metadata()?;
+    ensure!(
+        before.len() == after.len() && before.modified()? == after.modified()?,
+        "Source changed while copying"
+    );
+    Ok(hasher.finalize())
+}
+
+// Use the copier itself for the primary. Only backups need a worker.
+// Preserve the same panic handling on either thread and always join all
+// workers before a failed group can remove its staging files.
+fn on_destinations<T: Send>(
+    mut destinations: impl ExactSizeIterator<Item = T>,
+    task: impl Fn(T) -> Result<()> + Sync,
+    panic_message: &'static str,
+) -> Result<()> {
+    let primary = destinations.next().context("Missing import destination")?;
+    let panicked = |_| Err(anyhow::anyhow!(panic_message));
+    let run_primary = || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| task(primary)))
+            .unwrap_or_else(panicked)
+    };
+    if destinations.len() == 0 {
+        return run_primary();
+    }
+    std::thread::scope(|scope| {
+        let task = &task;
+        let backups: Vec<_> = destinations
+            .map(|item| scope.spawn(move || task(item)))
+            .collect();
+        let mut result = run_primary();
+        for backup in backups {
+            result = result.and(backup.join().unwrap_or_else(panicked));
+        }
+        result
+    })
+}
+
 fn stage(
     file: &PlannedFile,
     roots: &[PathBuf],
@@ -442,15 +506,15 @@ fn stage(
         "Source changed since scan: {}",
         file.source.path.display()
     );
-    let mut outputs = Vec::new();
-    let mut temps = Vec::new();
+    let mut outputs = Vec::with_capacity(roots.len());
+    let mut temps = Vec::with_capacity(roots.len());
+    let name = file
+        .relative
+        .file_name()
+        .context("Destination filename")?
+        .to_string_lossy();
     for (n, root) in roots.iter().enumerate() {
         let directory = safe_parent(root, &file.relative)?;
-        let name = file
-            .relative
-            .file_name()
-            .context("Destination filename")?
-            .to_string_lossy();
         let temp = directory.join(format!(".{name}.shadowroom-part-{job}-{index}-{n}"));
         let output = OpenOptions::new()
             .write(true)
@@ -461,84 +525,85 @@ fn stage(
         outputs.push(output);
         temps.push(temp);
     }
-    let mut hasher = blake3::Hasher::new();
-    let mut size = 0;
-    // One sequential source reader fans out Arc-backed 1 MiB chunks to independent
-    // writers. Each channel holds at most four chunks, including large video files.
-    let written = std::thread::scope(|scope| -> Result<Vec<File>> {
-        let mut senders = Vec::new();
-        let mut writers = Vec::new();
-        for (mut output, path) in outputs.into_iter().zip(temps.iter().cloned()) {
-            let (tx, rx) = crossbeam_channel::bounded::<Arc<Vec<u8>>>(4);
-            senders.push(tx);
-            let source_time = source_time(&file.source);
-            writers.push(scope.spawn(move || -> Result<File> {
-                while let Ok(bytes) = rx.recv() {
-                    control.checkpoint()?;
-                    hooks.write_chunk(&path, &mut output, &bytes)?;
-                }
-                output.set_times(fs::FileTimes::new().set_modified(source_time))?;
-                Ok(output)
-            }));
-        }
-        let read_result = (|| -> Result<()> {
-            loop {
-                control.checkpoint()?;
-                let remaining = before.len().saturating_sub(size);
-                let length = remaining.saturating_add(1).min(1024 * 1024) as usize;
-                let mut bytes = vec![0; length];
-                let read = input.read(&mut bytes)?;
-                if read == 0 {
-                    break;
-                }
-                ensure!(read as u64 <= remaining, "Source grew while copying");
-                bytes.truncate(read);
-                hasher.update(&bytes);
-                size += read as u64;
-                let bytes = Arc::new(bytes);
-                for sender in &senders {
-                    let mut pending = bytes.clone();
-                    loop {
+    let size = before.len();
+    let times = fs::FileTimes::new().set_modified(source_time(&file.source));
+    let hash = if size <= COPY_CHUNK_BYTES {
+        // There is no next chunk to read while the destinations write.
+        let hash = read_chunks(
+            &mut input,
+            &before,
+            control,
+            |bytes| {
+                on_destinations(
+                    outputs.iter_mut().zip(&temps),
+                    |(output, path)| {
                         control.checkpoint()?;
-                        match sender.send_timeout(pending, Duration::from_millis(50)) {
-                            Ok(()) => break,
-                            Err(crossbeam_channel::SendTimeoutError::Timeout(bytes)) => {
-                                pending = bytes
+                        hooks.write_chunk(path, output, &bytes)
+                    },
+                    "Ingest writer panicked",
+                )
+            },
+            &mut update,
+        )?;
+        for output in &outputs {
+            output.set_times(times)?;
+        }
+        hash
+    } else {
+        // Keep large transfers pipelined and independent disks writing in parallel.
+        std::thread::scope(|scope| -> Result<blake3::Hash> {
+            let mut senders = Vec::with_capacity(outputs.len());
+            let mut writers = Vec::with_capacity(outputs.len());
+            for (output, path) in outputs.iter_mut().zip(&temps) {
+                let (tx, rx) = crossbeam_channel::bounded::<Arc<Vec<u8>>>(4);
+                senders.push(tx);
+                writers.push(scope.spawn(move || -> Result<()> {
+                    while let Ok(bytes) = rx.recv() {
+                        control.checkpoint()?;
+                        hooks.write_chunk(path, output, &bytes)?;
+                    }
+                    output.set_times(times)?;
+                    Ok(())
+                }));
+            }
+            let read_result = read_chunks(
+                &mut input,
+                &before,
+                control,
+                |bytes| {
+                    let bytes = Arc::new(bytes);
+                    for sender in &senders {
+                        let mut pending = bytes.clone();
+                        loop {
+                            control.checkpoint()?;
+                            match sender.send_timeout(pending, Duration::from_millis(50)) {
+                                Ok(()) => break,
+                                Err(crossbeam_channel::SendTimeoutError::Timeout(bytes)) => {
+                                    pending = bytes
+                                }
+                                Err(_) => bail!("Destination writer failed"),
                             }
-                            Err(_) => bail!("Destination writer failed"),
                         }
                     }
-                }
-                update(read as u64, Phase::Copying);
-            }
-            let after = input.metadata()?;
-            ensure!(
-                size == before.len()
-                    && before.len() == after.len()
-                    && before.modified()? == after.modified()?,
-                "Source changed while copying"
+                    Ok(())
+                },
+                &mut update,
             );
-            Ok(())
-        })();
-        drop(senders);
-        // Always join writers, including on read failure; cleanup cannot race writes.
-        let mut writer_error = None;
-        let mut finished = Vec::new();
-        for writer in writers {
-            match writer
-                .join()
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("Ingest writer panicked")))
-            {
-                Ok(output) => finished.push(output),
-                Err(error) => writer_error = Some(error),
+            drop(senders);
+            // Join every writer before cleanup, even on read or write failure.
+            let mut writer_result = Ok(());
+            for writer in writers {
+                if let Err(error) = writer
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("Ingest writer panicked")))
+                {
+                    writer_result = Err(error);
+                }
             }
-        }
-        if let Some(error) = writer_error {
-            return Err(error);
-        }
-        read_result?;
-        Ok(finished)
-    })?;
+            writer_result?;
+            read_result
+        })?
+    };
     // Writers can outlive the reader. Recheck the path after joining them, so a
     // source replaced or edited by then cannot be committed as the scanned file.
     ensure!(
@@ -546,29 +611,21 @@ fn stage(
         "Source changed while copying: {}",
         file.source.path.display()
     );
-    let hash = hasher.finalize();
     update(0, Phase::Verifying);
-    // Destinations are independent (often separate disks): reread them concurrently.
-    std::thread::scope(|scope| -> Result<()> {
-        let checks: Vec<_> = temps
-            .iter()
-            .map(|temp| scope.spawn(|| verify_interruptible(temp, size, &hash, control)))
-            .collect();
-        for check in checks {
-            check
-                .join()
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("Ingest verifier panicked")))?;
-        }
-        Ok(())
-    })?;
+    on_destinations(
+        temps.iter(),
+        |temp| verify_interruptible(temp, size, &hash, control),
+        "Ingest verifier panicked",
+    )?;
     Ok(Staged {
-        outputs: written,
+        outputs,
         temps,
         size,
         hash,
         source_metadata: before,
     })
 }
+
 fn verify_interruptible(
     path: &Path,
     size: u64,
@@ -578,7 +635,7 @@ fn verify_interruptible(
     let mut file = crate::fsutil::open_regular(path)?.take(size.saturating_add(1));
     let mut hash = blake3::Hasher::new();
     let mut total = 0u64;
-    let mut buffer = vec![0; 1024 * 1024];
+    let mut buffer = vec![0; size.saturating_add(1).min(COPY_CHUNK_BYTES) as usize];
     loop {
         control.checkpoint()?;
         let n = file.read(&mut buffer)?;
@@ -595,6 +652,134 @@ fn verify_interruptible(
     );
     Ok(())
 }
+
+#[cfg(test)]
+mod staging_tests {
+    use super::*;
+
+    fn fixture(bytes: &[u8]) -> (tempfile::TempDir, PlannedFile, [PathBuf; 2]) {
+        let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+        let path = dir.path().join("source.mov");
+        fs::write(&path, bytes).unwrap();
+        let file = PlannedFile {
+            source: SourceFile {
+                mtime_ns: modified_ns(&fs::metadata(&path).unwrap()),
+                size: bytes.len() as u64,
+                path,
+            },
+            relative: "A.mov".into(),
+        };
+        let roots = ["primary", "backup"].map(|name| {
+            let root = dir.path().join(name);
+            fs::create_dir(&root).unwrap();
+            root
+        });
+        (dir, file, roots)
+    }
+
+    #[test]
+    fn empty_and_chunk_boundary_files_preserve_bytes_hash_times_and_progress() {
+        for size in [0, COPY_CHUNK_BYTES, COPY_CHUNK_BYTES + 1] {
+            let mut bytes = vec![7; size as usize];
+            if let Some(last) = bytes.last_mut() {
+                *last = 42;
+            }
+            let (_dir, file, roots) = fixture(&bytes);
+            let mut rollback = Rollback::default();
+            let mut progress = Vec::new();
+            let staged = stage(
+                &file,
+                &roots,
+                "boundary",
+                0,
+                &mut rollback,
+                &Control::default(),
+                &DefaultHooks,
+                |n, phase| progress.push((n, phase)),
+            )
+            .unwrap();
+            assert_eq!(progress.pop(), Some((0, Phase::Verifying)));
+            assert!(progress.iter().all(|&(n, phase)| {
+                phase == Phase::Copying && (1..=COPY_CHUNK_BYTES).contains(&n)
+            }));
+            assert_eq!(progress.iter().map(|(n, _)| n).sum::<u64>(), size);
+            assert_eq!(staged.size, size);
+            assert_eq!(staged.hash, blake3::hash(&bytes));
+            assert_eq!(staged.temps.len(), roots.len());
+            for path in &staged.temps {
+                assert_eq!(fs::read(path).unwrap(), bytes);
+                assert_eq!(
+                    modified_ns(&fs::metadata(path).unwrap()),
+                    file.source.mtime_ns
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn single_destination_rereads_staging_and_observes_cancellation_at_verification() {
+        for cancel in [false, true] {
+            let (_dir, file, roots) = fixture(b"original");
+            let control = Control::default();
+            let error = stage(
+                &file,
+                &roots[..1],
+                "interrupt",
+                0,
+                &mut Rollback::default(),
+                &control,
+                &DefaultHooks,
+                |_, phase| {
+                    if phase == Phase::Verifying {
+                        if cancel {
+                            control.cancel();
+                        } else {
+                            let temp = fs::read_dir(&roots[0]).unwrap().next().unwrap().unwrap();
+                            fs::write(temp.path(), b"modified").unwrap();
+                        }
+                    }
+                },
+            )
+            .err()
+            .expect("interrupted or corrupted copy accepted");
+            let expected = if cancel {
+                "cancelled"
+            } else {
+                "verification failed"
+            };
+            assert!(error.to_string().contains(expected), "{error:#}");
+            assert_eq!(fs::read_dir(&roots[0]).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn writer_panics_are_group_errors_and_leave_no_staged_outputs() {
+        struct BrokenWriter;
+        impl CopyHooks for BrokenWriter {
+            fn write_chunk(&self, _: &Path, _: &mut File, _: &[u8]) -> Result<()> {
+                panic!("injected writer panic");
+            }
+        }
+        let (_dir, file, roots) = fixture(b"photo");
+        let error = stage(
+            &file,
+            &roots,
+            "panic",
+            0,
+            &mut Rollback::default(),
+            &Control::default(),
+            &BrokenWriter,
+            |_, _| {},
+        )
+        .err()
+        .expect("writer panic ignored");
+        assert_eq!(error.to_string(), "Ingest writer panicked");
+        for root in &roots {
+            assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+        }
+    }
+}
+
 /// Atomic publication with a kernel-enforced no-replace operation. Unlike plain
 /// rename, this works on library/backup filesystems without hard-link support.
 fn publish_noreplace(source: &Path, target: &Path) -> std::io::Result<()> {
@@ -746,7 +931,7 @@ fn group_copy(
 ) -> Result<Option<PendingGroup>> {
     let mut rollback = Rollback::default();
     let outcome = (|| -> Result<Option<(ImportRecord, Vec<Staged>, Vec<PathBuf>)>> {
-        let mut staged = Vec::new();
+        let mut staged = Vec::with_capacity(group.files.len());
         for (n, file) in group.files.iter().enumerate() {
             staged.push(stage(
                 file,
@@ -759,22 +944,27 @@ fn group_copy(
                 &mut update,
             )?);
         }
-        let mut files = group.files.clone();
+        let mut files = std::borrow::Cow::Borrowed(group.files.as_slice());
         let mut suffix = 0;
         loop {
             control.checkpoint()?;
             let mut collision = false;
-            for (file, staged) in files.iter().zip(&staged) {
+            'candidate: for (file, staged) in files.iter().zip(&staged) {
                 for root in roots {
                     let target = root.join(&file.relative);
                     match fs::symlink_metadata(&target) {
                         Ok(metadata) => {
                             if !metadata.is_file()
                                 || metadata.file_type().is_symlink()
+                                || metadata.len() != staged.size
                                 || verify_interruptible(&target, staged.size, &staged.hash, control)
                                     .is_err()
                             {
+                                // The entire group shares one suffix. No other member
+                                // can make this candidate usable.
+                                control.checkpoint()?;
                                 collision = true;
+                                break 'candidate;
                             }
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -790,13 +980,13 @@ fn group_copy(
             }
             suffix += 1;
             ensure!(suffix <= 100_000, "Too many ingest name collisions");
-            files = suffixed(&group.files, &group.group, suffix);
+            files = std::borrow::Cow::Owned(suffixed(&group.files, &group.group, suffix));
         }
-        let mut records = Vec::new();
+        let mut records = Vec::with_capacity(files.len());
         let mut directories = Vec::new();
         for (file, staged) in files.iter().zip(&staged) {
-            let mut destinations = Vec::new();
-            let mut existed = Vec::new();
+            let mut destinations = Vec::with_capacity(roots.len());
+            let mut existed = Vec::with_capacity(roots.len());
             for (root, temp) in roots.iter().zip(&staged.temps) {
                 control.checkpoint()?;
                 let target = root.join(&file.relative);
@@ -817,11 +1007,13 @@ fn group_copy(
                         false
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                        // An identical file appeared after the collision check:
-                        // verify its content in full; publication never replaces
-                        // any directory entry.
+                        // An existing file may have appeared or changed since
+                        // the collision check. Verify it again in full.
+                        let metadata = fs::symlink_metadata(&target)?;
                         ensure!(
-                            !fs::symlink_metadata(&target)?.file_type().is_symlink(),
+                            metadata.is_file()
+                                && !metadata.is_symlink()
+                                && metadata.len() == staged.size,
                             "Collision appeared while publishing import"
                         );
                         verify_interruptible(&target, staged.size, &staged.hash, control)
@@ -1180,7 +1372,7 @@ fn run_committer(
 mod batch_tests {
     use super::*;
 
-    fn pending_group() -> (tempfile::TempDir, Catalog, PendingGroup) {
+    fn group_plan() -> (tempfile::TempDir, Catalog, IngestPlan) {
         let directory = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         let source = directory.path().join("card");
         fs::create_dir(&source).unwrap();
@@ -1200,21 +1392,84 @@ mod batch_tests {
             SequenceState::default(),
         )
         .unwrap();
+        (directory, catalog, plan)
+    }
+
+    fn copy_group(plan: &IngestPlan, roots: &[PathBuf]) -> Result<PendingGroup> {
+        group_copy(
+            &plan.groups[0],
+            &plan.options,
+            roots,
+            "batch-test",
+            &Control::default(),
+            &DefaultHooks,
+            |_, _| {},
+        )?
+        .context("Unexpected group skip")
+    }
+
+    fn pending_group() -> (tempfile::TempDir, Catalog, PendingGroup) {
+        let (directory, catalog, plan) = group_plan();
         let roots = validate_roots(&plan).unwrap();
         fs::create_dir_all(&roots[0]).unwrap();
         catalog.ingest_begin("batch-test", &plan).unwrap();
-        let pending = group_copy(
-            &plan.groups[0],
-            &plan.options,
-            &roots,
-            "batch-test",
-            &control,
-            &DefaultHooks,
-            |_, _| {},
-        )
-        .unwrap()
-        .unwrap();
+        let pending = copy_group(&plan, &roots).unwrap();
         (directory, catalog, pending)
+    }
+
+    #[test]
+    fn wrong_length_primary_and_same_length_backup_each_reject_a_group_name() {
+        let (directory, _catalog, mut plan) = group_plan();
+        plan.options
+            .backup_roots
+            .push(directory.path().join("backup"));
+        plan.options.collision = "suffix".into();
+        let roots = validate_roots(&plan).unwrap();
+        for root in &roots {
+            fs::create_dir(root).unwrap();
+        }
+        fs::write(roots[0].join("A.mov"), b"short").unwrap();
+        fs::write(roots[0].join("A-1.mov"), b"verified video").unwrap();
+        fs::write(roots[1].join("A-1.mov"), b"modified video").unwrap();
+        let pending = copy_group(&plan, &roots).unwrap();
+        for root in &roots {
+            assert_eq!(fs::read(root.join("A-2.mov")).unwrap(), b"verified video");
+        }
+        drop(pending);
+        assert_eq!(fs::read(roots[0].join("A.mov")).unwrap(), b"short");
+        assert_eq!(
+            fs::read(roots[0].join("A-1.mov")).unwrap(),
+            b"verified video"
+        );
+        assert_eq!(
+            fs::read(roots[1].join("A-1.mov")).unwrap(),
+            b"modified video"
+        );
+        assert_eq!(fs::read_dir(&roots[0]).unwrap().count(), 2);
+        assert_eq!(fs::read_dir(&roots[1]).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn same_size_collision_after_precheck_reverifies_bytes_and_rolls_back() {
+        let (_directory, _catalog, mut plan) = group_plan();
+        let roots = validate_roots(&plan).unwrap();
+        fs::create_dir(&roots[0]).unwrap();
+        // Give two members the same target so both prechecks see it absent.
+        // Publishing the first creates a collision for the second deterministically.
+        let mut second = plan.groups[0].files[0].clone();
+        second.source.path = plan.source.join("B.mov");
+        fs::write(&second.source.path, b"modified video").unwrap();
+        second.source.mtime_ns = modified_ns(&fs::metadata(&second.source.path).unwrap());
+        plan.groups[0].files.push(second);
+        let error = copy_group(&plan, &roots)
+            .err()
+            .expect("different bytes adopted after the collision check");
+        assert!(
+            error
+                .to_string()
+                .contains("Destination changed while publishing")
+        );
+        assert_eq!(fs::read_dir(&roots[0]).unwrap().count(), 0);
     }
 
     #[test]
@@ -1525,6 +1780,75 @@ impl<'a> SourceWatch<'a> {
     }
 }
 
+/// A retry can have a fresh counter, timestamp or collision suffix. Compare
+/// both naming recipes under the same conditions, before reading old media.
+#[derive(Default)]
+struct RestartNaming {
+    jobs: HashMap<String, Option<[String; 3]>>,
+    previous: Option<IngestOptions>,
+}
+impl RestartNaming {
+    fn changed(
+        &mut self,
+        catalog: &Catalog,
+        record: &ImportRecord,
+        planned: &PlannedGroup,
+        options: &IngestOptions,
+        sequences: &SequenceState,
+        session: u64,
+    ) -> Result<bool> {
+        if options.selected_ids.is_none()
+            || planned
+                .files
+                .iter()
+                .zip(&record.files)
+                .all(|(new, old)| new.relative == old.relative)
+            || ![&options.folder_template, &options.file_template]
+                .iter()
+                .any(|template| template.contains("{job}") || template.contains("{_job}"))
+        {
+            return Ok(false);
+        }
+        let job = &record.job_id;
+        if !self.jobs.contains_key(job) {
+            self.jobs
+                .insert(job.to_owned(), catalog.ingest_job_naming(job)?);
+        }
+        let Some([code, folder, file]) = &self.jobs[job] else {
+            return Ok(false);
+        };
+        if code == &options.job_code {
+            return Ok(false);
+        }
+        // Reuse a single options buffer. Cloning the current selection for
+        // each prior job would turn a large card into quadratic work.
+        let previous = self.previous.get_or_insert_with(|| IngestOptions {
+            day_start_hour: options.day_start_hour,
+            imported_at_ms: options.imported_at_ms,
+            ..Default::default()
+        });
+        previous.job_code.clone_from(code);
+        previous.folder_template.clone_from(folder);
+        previous.file_template.clone_from(file);
+        let current = naming::Context {
+            group: &planned.group,
+            options,
+            sequences,
+            session,
+            letter: planned.letter,
+        };
+        let prior = naming::Context {
+            options: previous,
+            ..current
+        };
+        // A retired template token cannot prove the target changed.
+        Ok(matches!(
+            (prior.expand_names(), current.expand_names()),
+            (Ok(old), Ok(new)) if old != new
+        ))
+    }
+}
+
 pub fn execute(
     plan: &IngestPlan,
     catalog: &Catalog,
@@ -1605,8 +1929,6 @@ pub fn execute_with(
                 control,
             )
         });
-        let mut state = SequenceState::default();
-        let mut session = 0;
         let run = (|| -> Result<()> {
             for root in roots
                 .iter()
@@ -1624,7 +1946,27 @@ pub fn execute_with(
             // whole groups skipped or failed (the bar and time left).
             let mut moved = 0u64;
             let mut handled = 0u64;
-            state = catalog.ingest_sequences()?;
+            let mut restart_naming = RestartNaming::default();
+            // Take this job's baseline under the catalog import lease. A job
+            // queued earlier may have changed the counts since preview. Keep
+            // the persistent counters intact even when naming starts from 1.
+            let mut session = 0;
+            let mut state = catalog.ingest_sequences()?;
+            let baseline = plan
+                .options
+                .restart_day_sequence
+                .then(|| std::mem::take(&mut state.days));
+            let reload_sequences = || -> Result<SequenceState> {
+                let mut current = catalog.ingest_sequences()?;
+                if let Some(initial) = &baseline {
+                    // A failed batch or reinserted card resumes this job.
+                    // Only its successful groups consume daily numbers.
+                    for (day, count) in &mut current.days {
+                        *count = count.saturating_sub(initial.get(day).copied().unwrap_or(0));
+                    }
+                }
+                Ok(current)
+            };
             // A group that failed because the source vanished is retried, in
             // plan order, once the same source is back.
             let index_of: HashMap<usize, usize> = plan
@@ -1666,7 +2008,7 @@ pub fn execute_with(
                             FromCommitter::Resynced => break,
                         }
                     }
-                    state = catalog.ingest_sequences()?;
+                    state = reload_sequences()?;
                     session = report.progress.completed as u64;
                     resync = false;
                 }
@@ -1756,7 +2098,7 @@ pub fn execute_with(
                         }
                     }
                     if failed {
-                        state = catalog.ingest_sequences()?;
+                        state = reload_sequences()?;
                         session = report.progress.completed as u64;
                     }
                     if deferred.is_empty() {
@@ -1783,10 +2125,17 @@ pub fn execute_with(
                                 && s.size == r.size
                                 && s.mtime_ns == r.mtime_ns
                         });
-                    let source_unchanged = fingerprints_match
-                        && planned.group.files().all(|f| checked_source(f).is_ok());
                     if same_roots
-                        && source_unchanged
+                        && fingerprints_match
+                        && !restart_naming.changed(
+                            catalog,
+                            &record,
+                            planned,
+                            &plan.options,
+                            &state,
+                            session,
+                        )?
+                        && planned.group.files().all(|f| checked_source(f).is_ok())
                         && planned.group.files().zip(&record.files).all(|(source, f)| {
                             blake3::Hash::from_hex(&f.blake3).ok().is_some_and(|hash| {
                                 // Metadata is only a history hint. A source may have been

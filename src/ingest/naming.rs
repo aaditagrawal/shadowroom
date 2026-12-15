@@ -2,7 +2,11 @@
 use super::{IngestGroup, IngestOptions, SequenceState};
 use anyhow::{Result, bail, ensure};
 use chrono::{DateTime, Duration, NaiveDateTime, Utc};
-use std::path::{Component, Path, PathBuf};
+use std::{
+    cell::OnceCell,
+    fmt::Write,
+    path::{Component, Path, PathBuf},
+};
 
 pub const PRESETS: &[(&str, &str, &str)] = &[
     ("Original names", "", "{original}"),
@@ -89,9 +93,10 @@ pub fn wall_time(group: &IngestGroup) -> NaiveDateTime {
     time.naive_utc() + Duration::seconds(offset)
 }
 pub fn day_key(group: &IngestGroup, hour: u8) -> String {
-    (wall_time(group) - Duration::hours(i64::from(hour)))
-        .format("%Y-%m-%d")
-        .to_string()
+    day_at(wall_time(group), hour)
+}
+fn day_at(time: NaiveDateTime, hour: u8) -> String {
+    (time - Duration::hours(i64::from(hour))).date().to_string()
 }
 pub fn letter(mut index: u64) -> String {
     let mut bytes = Vec::new();
@@ -107,7 +112,7 @@ pub fn letter(mut index: u64) -> String {
 }
 /// Conservative cross-platform component policy, UTF-8 boundary safe.
 pub fn sanitize(text: &str) -> String {
-    let mut result = String::new();
+    let mut result = String::with_capacity(text.len().min(180));
     let mut separator = false;
     for ch in text.chars() {
         if ch.is_control()
@@ -125,17 +130,22 @@ pub fn sanitize(text: &str) -> String {
             separator = false;
         }
     }
-    result = result.trim_matches(['-', '_', '.', ' ']).to_string();
-    while result.len() > 180 {
-        result.pop();
+    let trimmed = result.trim_matches(['-', '_', '.', ' ']);
+    if trimmed.len() != result.len() {
+        result = trimmed.to_owned();
     }
-    result = result.trim_end_matches(['-', '_', '.', ' ']).to_string();
-    let base = result.split('.').next().unwrap_or("").to_ascii_uppercase();
-    if [
-        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-    ]
-    .contains(&base.as_str())
+    if result.len() > 180 {
+        result.truncate(result.floor_char_boundary(180));
+        result.truncate(result.trim_end_matches(['-', '_', '.', ' ']).len());
+    }
+    let base = result.split('.').next().unwrap_or("");
+    if matches!(base.len(), 3 | 4)
+        && [
+            "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+            "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        ]
+        .iter()
+        .any(|reserved| base.eq_ignore_ascii_case(reserved))
     {
         result.insert(0, '_');
     }
@@ -149,9 +159,26 @@ pub struct Context<'a> {
     pub session: u64,
     pub letter: u64,
 }
+
+// A plan expands two templates for the same capture. The counter day can differ
+// from the calendar date shown in the name when the day starts after midnight.
+#[derive(Default)]
+struct Capture {
+    wall: OnceCell<NaiveDateTime>,
+    day: OnceCell<String>,
+}
+impl Capture {
+    fn time(&self, ctx: &Context<'_>) -> NaiveDateTime {
+        *self.wall.get_or_init(|| wall_time(ctx.group))
+    }
+    fn day(&self, ctx: &Context<'_>) -> &str {
+        self.day
+            .get_or_init(|| day_at(self.time(ctx), ctx.options.day_start_hour))
+    }
+}
+
 impl Context<'_> {
-    fn token(&self, token: &str) -> Result<String> {
-        let time = wall_time(self.group);
+    fn token(&self, token: &str, capture: &Capture, out: &mut String) -> Result<()> {
         let format = match token {
             "YYYY" => Some("%Y"),
             "YY" => Some("%y"),
@@ -162,12 +189,16 @@ impl Context<'_> {
             "mm" => Some("%M"),
             "ss" => Some("%S"),
             "subsec" => Some("%3f"),
-            "date" => Some("%Y-%m-%d"),
+            "date" => {
+                write!(out, "{}", capture.time(self).date())?;
+                return Ok(());
+            }
             "time" => Some("%H%M%S"),
             _ => None,
         };
         if let Some(format) = format {
-            return Ok(time.format(format).to_string());
+            capture.time(self).format(format).write_to(out)?;
+            return Ok(());
         }
         if let Some(format) = token.strip_prefix("import:") {
             ensure!(!format.is_empty(), "Import date format is empty");
@@ -182,57 +213,55 @@ impl Context<'_> {
             );
             let time = DateTime::from_timestamp_millis(self.options.imported_at_ms)
                 .unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
-            return Ok(time.format(&converted).to_string());
+            time.format(&converted).write_to(out)?;
+            return Ok(());
         }
-        for (prefix, value) in [
-            ("seq_session", self.session + 1),
-            ("seq_stored", self.sequences.stored + 1),
-            (
-                "seq_day",
-                self.sequences
+        if token.starts_with("seq_") {
+            let (name, width) = token
+                .split_once(':')
+                .map_or((token, None), |(name, width)| (name, Some(width)));
+            let value = match name {
+                "seq_session" => self.session,
+                "seq_stored" => self.sequences.stored,
+                "seq_day" => self
+                    .sequences
                     .days
-                    .get(&day_key(self.group, self.options.day_start_hour))
+                    .get(capture.day(self))
                     .copied()
-                    .unwrap_or(0)
-                    + 1,
-            ),
-        ] {
-            if token == prefix {
-                return Ok(value.to_string());
-            }
-            if let Some(width) = token.strip_prefix(&format!("{prefix}:")) {
+                    .unwrap_or(0),
+                _ => bail!("Unknown naming token {{{token}}}"),
+            } + 1;
+            if let Some(width) = width {
                 let width: usize = width.parse()?;
                 ensure!((1..=18).contains(&width), "Sequence width must be 1–18");
-                return Ok(format!("{value:0width$}"));
+                write!(out, "{value:0width$}")?;
+            } else {
+                write!(out, "{value}")?;
             }
+            return Ok(());
         }
         let path = &self.group.primary.path;
+        // Token values cannot inject a path separator into a folder template.
         let value = match token {
-            "original" => path
-                .file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned(),
-            "original_ext" => path
-                .extension()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned(),
-            "ext" => path
-                .extension()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_ascii_lowercase(),
-            "camera" => self.group.photo.camera.clone(),
-            "make" => self.group.make.clone(),
-            "serial" => self.group.serial.clone(),
-            "lens" => self.group.photo.lens.clone(),
+            "original" => sanitize(&path.file_stem().unwrap_or_default().to_string_lossy()),
+            "original_ext" => sanitize(&path.extension().unwrap_or_default().to_string_lossy()),
+            "ext" => sanitize(
+                &path
+                    .extension()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_ascii_lowercase(),
+            ),
+            "camera" => sanitize(&self.group.photo.camera),
+            "make" => sanitize(&self.group.make),
+            "serial" => sanitize(&self.group.serial),
+            "lens" => sanitize(&self.group.photo.lens),
             "iso" => self
                 .group
                 .photo
                 .iso
                 .map_or(String::new(), |iso| iso.to_string()),
-            "job" => self.options.job_code.clone(),
+            "job" => sanitize(&self.options.job_code),
             "_job" => {
                 if self.options.job_code.trim().is_empty() {
                     String::new()
@@ -240,23 +269,32 @@ impl Context<'_> {
                     format!("_{}", sanitize(&self.options.job_code))
                 }
             }
-            "letter" => letter(self.letter),
+            "letter" => sanitize(&letter(self.letter)),
             _ => bail!("Unknown naming token {{{token}}}"),
         };
-        // Token values cannot inject a path separator into a folder template.
-        Ok(if token == "_job" {
-            value
-        } else {
-            sanitize(&value)
-        })
+        out.push_str(&value);
+        Ok(())
     }
     pub fn expand(&self, template: &str, folder: bool) -> Result<PathBuf> {
+        self.expand_with(template, folder, &Capture::default())
+    }
+    pub(super) fn expand_names(&self) -> Result<(PathBuf, PathBuf, String)> {
+        let mut capture = Capture::default();
+        let folder = self.expand_with(&self.options.folder_template, true, &capture)?;
+        let stem = self.expand_with(&self.options.file_template, false, &capture)?;
+        let day = capture
+            .day
+            .take()
+            .unwrap_or_else(|| day_at(capture.time(self), self.options.day_start_hour));
+        Ok((folder, stem, day))
+    }
+    fn expand_with(&self, template: &str, folder: bool, capture: &Capture) -> Result<PathBuf> {
         ensure!(template.len() <= 4096, "Template is too long");
         ensure!(
             !template.starts_with(['/', '\\']) && !template.contains('\\'),
             "Template must be relative; use / between folders"
         );
-        let mut result = String::new();
+        let mut result = String::with_capacity(template.len());
         let mut remaining = template;
         while let Some(open) = remaining.find('{') {
             ensure!(!remaining[..open].contains('}'), "Unmatched naming brace");
@@ -266,7 +304,7 @@ impl Context<'_> {
                 .ok_or_else(|| anyhow::anyhow!("Unclosed naming token"))?
                 + open
                 + 1;
-            result.push_str(&self.token(&remaining[open + 1..close])?);
+            self.token(&remaining[open + 1..close], capture, &mut result)?;
             remaining = &remaining[close + 1..];
         }
         ensure!(!remaining.contains(['{', '}']), "Unmatched naming brace");
@@ -322,11 +360,200 @@ pub fn member_suffix(source: &Path, group: &IngestGroup) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ingest::{Scan, SourceFile, plan};
     #[test]
     fn portable_component_policy_and_excel_style_letters() {
         assert_eq!(sanitize("  a::b / c__d.. "), "a-b-c_d");
         assert_eq!(sanitize("nul.txt"), "_nul.txt");
+        let prefix = "é".repeat(89);
+        assert_eq!(sanitize(&format!("{prefix}界")), prefix);
+        assert_eq!(sanitize(&format!("{prefix}--.x")), prefix);
         assert_eq!(letter(26), "aa");
         assert_eq!(letter(18277), "zzz");
+    }
+
+    fn group(primary: &str, companion: Option<&str>, sidecars: &[&str]) -> IngestGroup {
+        let file = |name: &str| SourceFile {
+            path: name.into(),
+            size: 7,
+            mtime_ns: 0,
+        };
+        IngestGroup {
+            id: 0,
+            primary: file(primary),
+            companion: companion.map(file),
+            sidecars: sidecars.iter().map(|name| file(name)).collect(),
+            kind: "photo".into(),
+            capture_ms: 0,
+            capture_kind: String::new(),
+            photo: Default::default(),
+            make: String::new(),
+            serial: String::new(),
+            volume: String::new(),
+            relative_path: primary.into(),
+            content_hash: None,
+            seen: None,
+            selected: true,
+            warning: None,
+        }
+    }
+
+    fn options() -> IngestOptions {
+        IngestOptions {
+            library_root: std::env::temp_dir().join("library"),
+            folder_template: String::new(),
+            file_template: "{original}".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn shared_suffix_uses_the_first_gap_for_each_member_set() {
+        let pair = || {
+            group(
+                "Shot.ARW",
+                Some("Shot.JPG"),
+                &["Shot.xmp", "Shot.ARW.xmp", "Shot.XMP"],
+            )
+        };
+        let scan = Scan {
+            groups: vec![
+                pair(),
+                group("SHOT-1.jpg", None, &[]),
+                group("shot-3.cr3", None, &["shot-3.xmp"]),
+                pair(),
+                group("shot.ArW", None, &[]),
+                pair(),
+                group("Shot.jpg", None, &[]),
+                group("shot.arw", None, &[]),
+                group("Shot-1.Arw", None, &[]),
+            ],
+            ..Default::default()
+        };
+        let result = plan(&scan, options(), SequenceState::default()).unwrap();
+        assert_eq!((result.photos, result.files, result.bytes), (9, 22, 154));
+        let names = |i: usize| {
+            result.groups[i]
+                .files
+                .iter()
+                .map(|f| f.relative.to_str().unwrap())
+                .collect::<Vec<_>>()
+        };
+        // The JPEG alone blocks 1, and the plain XMP alone blocks 3.
+        assert_eq!(
+            names(3),
+            [
+                "Shot-2.ARW",
+                "Shot-2.JPG",
+                "Shot-2.xmp",
+                "Shot-2.ARW.xmp",
+                "Shot.alternate-1-2.XMP"
+            ]
+        );
+        assert_eq!(names(4), ["shot-1.ArW"]);
+        assert_eq!(
+            names(5),
+            [
+                "Shot-4.ARW",
+                "Shot-4.JPG",
+                "Shot-4.xmp",
+                "Shot-4.ARW.xmp",
+                "Shot.alternate-1-4.XMP"
+            ]
+        );
+        assert_eq!(names(6), ["Shot-3.jpg"]);
+        assert_eq!(names(7), ["shot-3.arw"]);
+        assert_eq!(names(8), ["Shot-1-1.Arw"]);
+    }
+
+    #[test]
+    fn equal_unsuffixed_paths_can_have_different_numbered_names() {
+        let scan = Scan {
+            groups: vec![
+                group("pic.RAW.xmp", None, &[]),
+                group("pic.RAW.xmp", None, &[]),
+                // Only the sidecar conflicts. Its number goes before ".RAW".
+                group("pic.RAW", None, &["pic.RAW.xmp"]),
+                group("PIC.raw.XMP", None, &[]),
+                group("pic.RAW", None, &[]),
+                // Inserting the hyphen makes the capital sigma word-final.
+                group("ΟΣ.JPG", None, &[]),
+                group("οσ.jpg", None, &[]),
+                group("ΟΣ.JPG", None, &[]),
+            ],
+            ..Default::default()
+        };
+        let result = plan(&scan, options(), SequenceState::default()).unwrap();
+        let names: Vec<_> = result
+            .groups
+            .iter()
+            .flat_map(|g| &g.files)
+            .map(|f| f.relative.to_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "pic.RAW.xmp",
+                "pic.RAW-1.xmp",
+                "pic-1.RAW",
+                "pic-1.RAW.xmp",
+                "PIC.raw-2.XMP",
+                "pic.RAW",
+                "ΟΣ.JPG",
+                "οσ-1.jpg",
+                "ΟΣ-1.JPG"
+            ]
+        );
+    }
+
+    #[test]
+    fn templates_share_day_counters_but_show_unshifted_wall_time() {
+        let mut scan = Scan {
+            groups: vec![group("IMG.JPG", None, &[]); 4],
+            ..Default::default()
+        };
+        let boundary = DateTime::parse_from_rfc3339("2026-04-01T03:00:00.050+05:30")
+            .unwrap()
+            .timestamp_millis();
+        for (i, g) in scan.groups.iter_mut().enumerate() {
+            g.id = i;
+            g.capture_ms = if i == 0 { boundary - 100 } else { boundary };
+            g.photo.captured_offset = Some(if i == 2 { "-04:00" } else { "+05:30" }.into());
+        }
+        let options = IngestOptions {
+            day_start_hour: 3,
+            folder_template: "{date}/{seq_day:3}".into(),
+            file_template: "{time}_{subsec}_{seq_day}_{seq_session:2}_{seq_stored:3}_{letter}_{original_ext}_{ext}".into(),
+            ..options()
+        };
+        let state = SequenceState {
+            stored: 41,
+            days: [("2026-03-31".into(), 7), ("2026-04-01".into(), 2)].into(),
+        };
+        let result = plan(&scan, options, state).unwrap();
+        let expected = [
+            (
+                "2026-03-31",
+                "2026-04-01/008/025959_950_8_01_042_a_JPG_jpg.JPG",
+            ),
+            (
+                "2026-04-01",
+                "2026-04-01/003/030000_050_3_02_043_a_JPG_jpg.JPG",
+            ),
+            (
+                "2026-03-31",
+                "2026-03-31/009/173000_050_9_03_044_b_JPG_jpg.JPG",
+            ),
+            (
+                "2026-04-01",
+                "2026-04-01/004/030000_050_4_04_045_c_JPG_jpg.JPG",
+            ),
+        ];
+        assert_eq!(result.groups.len(), expected.len());
+        for (i, (day, path)) in expected.iter().enumerate() {
+            let g = &result.groups[i];
+            assert_eq!((g.group.id, g.session, g.day.as_str()), (i, i as u64, *day));
+            assert_eq!(g.files[0].relative, Path::new(path));
+        }
     }
 }

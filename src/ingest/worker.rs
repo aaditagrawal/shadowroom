@@ -1,6 +1,7 @@
 //! Bounded command dispatcher. Ingest work never holds up the catalog IO actor.
+use super::store::SeenRecord;
 use super::*;
-use crate::service::IoEvent;
+use crate::service::{IoEvent, UiWake};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use std::{
     process::Command as ProcessCommand,
@@ -20,8 +21,13 @@ pub enum Command {
     },
     /// A manual folder selection is always reviewed before copying.
     ScanFolders(Vec<PathBuf>),
+    /// Check only the supplied deleted paths, or all known library copies
+    /// when returning to Import or reconciling changes made outside the app.
+    RefreshSeen(Option<Vec<PathBuf>>),
     Plan(IngestOptions),
     Start,
+    /// Desktop approval is tied to the exact immutable plan it displayed.
+    StartReviewed(Arc<PlanSummary>),
     Pause,
     Resume,
     /// Stop the running import only; the next queued card starts. With no
@@ -44,15 +50,31 @@ pub enum Command {
     MarkImported(Vec<usize>),
     Eject(PathBuf),
 }
+impl Command {
+    // A read-only background refresh must not cause a concurrent Catalog
+    // deletion to be refused as "wait for import work". The deletion
+    // queues its own targeted check behind any refresh already in flight.
+    fn blocks_file_changes(&self) -> bool {
+        !matches!(self, Self::RefreshSeen(_))
+    }
+}
 #[derive(Clone, Debug)]
 pub enum Event {
     Scanning(PathBuf),
-    /// A scan of this path was refused: it is the card being copied (at its
-    /// first or a new mount point) or a card already queued. Nothing scans.
+    /// The card is being copied, possibly at a new mount point. Nothing scans.
     Busy(PathBuf),
+    /// At least one requested root belongs to a waiting import. Report the
+    /// first requested path so the view can restore the scan it was showing.
+    QueuedSource(PathBuf),
     Batch(Vec<IngestGroup>),
     Scanned(Arc<Scan>),
     Plan(Arc<PlanSummary>),
+    /// A card-insertion job chooses its own names. Its preview must never
+    /// satisfy a manual request or trigger a retry in the open view.
+    AutomaticPlan(Arc<PlanSummary>),
+    /// The exact reviewed plan passed admission and will run now or wait in
+    /// the queue. An automatic import never consumes the user's job code.
+    Accepted(Arc<PlanSummary>),
     Progress(Progress),
     /// Acknowledges a pause or resume with the job's real progress: `Paused`
     /// while paused, otherwise the phase the job resumed into.
@@ -63,7 +85,12 @@ pub enum Event {
     /// another card (scanned while this job copies) must not apply them.
     Committed {
         source: PathBuf,
-        groups: Vec<(usize, super::store::SeenRecord)>,
+        groups: Vec<(usize, SeenRecord)>,
+    },
+    /// Changes to the open scan only. Group IDs are scoped to that scan.
+    SeenChanged {
+        source: PathBuf,
+        groups: Vec<(usize, Option<SeenRecord>)>,
     },
     /// Imports waiting for the running job, in the order they will start.
     Queue(Vec<QueuedJob>),
@@ -124,7 +151,20 @@ pub struct Worker {
 }
 impl Worker {
     pub fn start(catalog: Catalog, events: Sender<IoEvent>, changed: Sender<()>) -> Self {
-        Self::spawn(catalog, events, changed, Arc::new(DefaultHooks))
+        Self::start_with_wake(catalog, events, changed, UiWake::default())
+    }
+    pub(crate) fn start_with_wake(
+        catalog: Catalog,
+        tx: Sender<IoEvent>,
+        changed: Sender<()>,
+        ready: UiWake,
+    ) -> Self {
+        Self::spawn(
+            catalog,
+            Events { tx, ready },
+            changed,
+            Arc::new(DefaultHooks),
+        )
     }
     /// A worker whose copy jobs run through `hooks` (fault injection in tests).
     #[cfg(test)]
@@ -134,11 +174,11 @@ impl Worker {
         changed: Sender<()>,
         hooks: Arc<dyn CopyHooks>,
     ) -> Self {
-        Self::spawn(catalog, events, changed, hooks)
+        Self::spawn(catalog, events.into(), changed, hooks)
     }
     fn spawn(
         catalog: Catalog,
-        events: Sender<IoEvent>,
+        events: Events,
         changed: Sender<()>,
         hooks: Arc<dyn CopyHooks>,
     ) -> Self {
@@ -228,9 +268,14 @@ impl Worker {
             Command::Resume if self.control.snapshot().phase.is_active() => self.control.resume(),
             _ => {}
         }
-        self.activity.fetch_add(1, Ordering::AcqRel);
+        let busy = command.blocks_file_changes();
+        if busy {
+            self.activity.fetch_add(1, Ordering::AcqRel);
+        }
         if let Err(error) = self.tx.try_send(command) {
-            self.activity.fetch_sub(1, Ordering::AcqRel);
+            if busy {
+                self.activity.fetch_sub(1, Ordering::AcqRel);
+            }
             return Err(error).context("Import command queue is full or disconnected");
         }
         Ok(())
@@ -273,8 +318,24 @@ impl Drop for Done {
         }
     }
 }
-fn emit(events: &Sender<IoEvent>, event: Event) {
-    let _ = events.send(IoEvent::Ingest(event));
+#[derive(Clone)]
+struct Events {
+    tx: Sender<IoEvent>,
+    ready: UiWake,
+}
+#[cfg(test)]
+impl From<Sender<IoEvent>> for Events {
+    fn from(tx: Sender<IoEvent>) -> Self {
+        Self {
+            tx,
+            ready: UiWake::default(),
+        }
+    }
+}
+fn emit(events: &Events, event: Event) {
+    if events.tx.send(IoEvent::Ingest(event)).is_ok() {
+        events.ready.notify();
+    }
 }
 /// The dispatcher's controls: the copy job's, the scans', and the queue
 /// generation that retires queued imports.
@@ -289,7 +350,7 @@ struct Lanes {
 }
 /// The running copy job and the imports waiting for it.
 struct Jobs {
-    running: Option<JoinHandle<()>>,
+    running: Option<JoinHandle<Vec<(usize, SeenRecord)>>>,
     /// Source of the running job: a scan or import of it is refused.
     sources: Vec<PathBuf>,
     /// Volume of the running job: the same card mounted at another path is
@@ -297,13 +358,13 @@ struct Jobs {
     volume: Option<String>,
     /// Waiting imports, each with the cancel generation it was accepted in and
     /// an activity guard (app exit and deletion wait for queued work too).
-    queue: std::collections::VecDeque<(IngestPlan, usize, Activity)>,
+    queue: std::collections::VecDeque<(Arc<PlanSummary>, usize, Activity)>,
 }
 impl Jobs {
     fn summary(&self) -> Vec<QueuedJob> {
         self.queue
             .iter()
-            .map(|(plan, _, _)| QueuedJob::of(plan))
+            .map(|(summary, _, _)| QueuedJob::of(&summary.plan))
             .collect()
     }
     fn busy_with(&self, path: &Path, hooks: &dyn CopyHooks) -> bool {
@@ -318,15 +379,17 @@ impl Jobs {
                 .is_some_and(|volume| hooks.volume_mounts(volume).contains(&path))
     }
     fn queued(&self, path: &Path) -> bool {
-        self.queue.iter().any(|(plan, _, _)| {
-            plan.sources()
+        self.queue.iter().any(|(summary, _, _)| {
+            summary
+                .plan
+                .sources()
                 .any(|source| source.starts_with(path) || path.starts_with(source))
         })
     }
 }
 fn run(
     catalog: Catalog,
-    events: Sender<IoEvent>,
+    events: Events,
     changed: Sender<()>,
     incoming: Receiver<Command>,
     lanes: Lanes,
@@ -348,7 +411,10 @@ fn run(
         _ => {}
     }
     let mut scanned: Option<Scan> = None;
-    let mut planned: Option<IngestPlan> = None;
+    // Previously imported groups whose primary was missing at the last
+    // check. Truly new groups need no history lookup on a library refresh.
+    let mut missing = HashSet::new();
+    let mut planned: Option<Arc<PlanSummary>> = None;
     let mut jobs = Jobs {
         running: None,
         sources: Vec::new(),
@@ -357,7 +423,8 @@ fn run(
     };
     // A finished job wakes the dispatcher, which starts the next queued import.
     let (done_tx, done_rx) = bounded::<()>(4);
-    let launch = |plan: IngestPlan, jobs: &mut Jobs, guard: Activity| {
+    let launch = |summary: Arc<PlanSummary>, jobs: &mut Jobs, guard: Activity| {
+        let plan = &summary.plan;
         // A Cancel read from now on names an earlier job unless it was sent
         // after this job became the active one.
         lanes.launches.fetch_add(1, Ordering::AcqRel);
@@ -377,7 +444,7 @@ fn run(
             ..Progress::default()
         });
         jobs.running = Some(start_job_with_hooks_and_activity(
-            plan,
+            summary,
             catalog.clone(),
             control.clone(),
             events.clone(),
@@ -395,28 +462,28 @@ fn run(
             return;
         }
         let epoch = lanes.cancel_epoch.load(Ordering::Acquire);
-        while let Some((plan, accepted, guard)) = jobs.queue.pop_front() {
+        while let Some((summary, accepted, guard)) = jobs.queue.pop_front() {
             if accepted != epoch {
                 continue;
             }
-            match super::copy::preflight(&plan, &NativeFsStats) {
+            match super::copy::preflight(&summary.plan, &NativeFsStats) {
                 Ok(_) => {
                     let _admission = lanes.admission.lock().unwrap();
                     if accepted != lanes.cancel_epoch.load(Ordering::Acquire) {
                         continue;
                     }
                     if lanes.held.load(Ordering::Acquire) {
-                        jobs.queue.push_front((plan, accepted, guard));
+                        jobs.queue.push_front((summary, accepted, guard));
                         break;
                     }
-                    launch(plan, jobs, guard);
+                    launch(summary, jobs, guard);
                     break;
                 }
                 Err(error) => emit(
                     &events,
                     Event::Error(format!(
                         "Queued import of {} cannot start: {error:#}",
-                        plan.source.display()
+                        summary.plan.source.display()
                     )),
                 ),
             }
@@ -439,7 +506,24 @@ fn run(
             .as_ref()
             .is_some_and(|j| j.is_finished() || control.is_finished())
         {
-            let _ = jobs.running.take().unwrap().join();
+            // The copier reports commits directly to the UI. Keep the
+            // dispatcher's scan in sync too, so a later deletion can find
+            // the new destination without rescanning the source card.
+            let committed = jobs.running.take().unwrap().join();
+            if let Ok(committed) = committed
+                && let Some(scan) = &mut scanned
+                && jobs.sources.first() == Some(&scan.source)
+                && jobs.sources[1..] == scan.additional_sources
+            {
+                let mut committed: HashMap<_, _> = committed.into_iter().collect();
+                for group in &mut scan.groups {
+                    if let Some(seen) = committed.remove(&group.id) {
+                        group.seen = Some(seen);
+                        group.selected = false;
+                        missing.remove(&group.id);
+                    }
+                }
+            }
             jobs.sources.clear();
             jobs.volume = None;
         }
@@ -447,7 +531,9 @@ fn run(
             start_next(&mut jobs);
             continue;
         };
-        let _command_activity = Activity(activity.clone());
+        let _command_activity = command
+            .blocks_file_changes()
+            .then(|| Activity(activity.clone()));
         let result = (|| -> Result<()> {
             match command {
                 Command::Scan { .. } | Command::ScanCard { .. } | Command::ScanFolders(_) => {
@@ -458,10 +544,21 @@ fn run(
                         _ => unreachable!(),
                     };
                     let path = paths.first().context("Choose at least one import folder")?;
-                    if paths.iter().any(|root| {
-                        jobs.busy_with(root, lanes.hooks.as_ref())
-                            || (auto.is_some() && jobs.queued(root))
-                    }) {
+                    // A queued plan owns the group IDs of its original scan.
+                    // Reusing a root with a different selection of folders
+                    // could otherwise mark unrelated files as committed.
+                    if !jobs.queue.is_empty()
+                        && paths.iter().any(|root| {
+                            jobs.queued(&root.canonicalize().unwrap_or_else(|_| root.clone()))
+                        })
+                    {
+                        emit(&events, Event::QueuedSource(path.clone()));
+                        return Ok(());
+                    }
+                    if paths
+                        .iter()
+                        .any(|root| jobs.busy_with(root, lanes.hooks.as_ref()))
+                    {
                         // The card being copied came back (reinserted after a
                         // pull): its job continues by itself; never rescan it
                         // or queue it twice. The app hears so, and a view
@@ -472,42 +569,63 @@ fn run(
                     lanes.hooks.before_scan(path);
                     scan_control.reset();
                     scanned = None;
+                    missing.clear();
                     planned = None;
                     emit(&events, Event::Scanning(path.clone()));
                     let mut callback = |batch: &[IngestGroup]| {
-                        if events.len() < 32 {
+                        if events.tx.len() < 32 {
                             emit(&events, Event::Batch(batch.to_vec()));
                         }
                     };
-                    let result = if card_scan {
-                        scan_card(path, &catalog, &mut callback, &scan_control)?
-                    } else {
-                        scan_folders(&paths, &catalog, &mut callback, &scan_control)?
-                    };
+                    let result = scan_internal(
+                        paths.iter().map(PathBuf::as_path),
+                        &catalog,
+                        &mut callback,
+                        &scan_control,
+                        card_scan,
+                        |id| {
+                            missing.insert(id);
+                        },
+                    )?;
                     emit(&events, Event::Scanned(Arc::new(result.clone())));
                     scanned = Some(result);
                     if let Some(options) = auto {
-                        planned = Some(make_plan(
-                            scanned.as_ref().unwrap(),
-                            options,
-                            &catalog,
-                            &events,
-                        )?);
-                        let plan = planned.as_ref().unwrap();
+                        let summary = make_plan(scanned.as_ref().unwrap(), options, &catalog)?;
+                        emit(&events, Event::AutomaticPlan(summary.clone()));
+                        let plan = &summary.plan;
                         ensure!(!plan.groups.is_empty(), "No new media to import");
                         super::copy::preflight(plan, &NativeFsStats)?;
                         let admission = lanes.admission.lock().unwrap();
                         if jobs.running.is_some() || lanes.held.load(Ordering::Acquire) {
                             jobs.queue.push_back((
-                                plan.clone(),
+                                summary,
                                 lanes.cancel_epoch.load(Ordering::Acquire),
                                 Activity::start(&activity),
                             ));
                             drop(admission);
                             emit(&events, Event::Queue(jobs.summary()));
                         } else {
-                            launch(plan.clone(), &mut jobs, Activity::start(&activity));
+                            launch(summary, &mut jobs, Activity::start(&activity));
                         }
+                    }
+                }
+                Command::RefreshSeen(removed) => {
+                    let Some(scan) = scanned.as_mut() else {
+                        return Ok(());
+                    };
+                    if jobs.sources.contains(&scan.source) {
+                        return Ok(());
+                    }
+                    let groups = refresh_seen(scan, &catalog, &mut missing, removed)?;
+                    if !groups.is_empty() {
+                        planned = None;
+                        emit(
+                            &events,
+                            Event::SeenChanged {
+                                source: scan.source.clone(),
+                                groups,
+                            },
+                        );
                     }
                 }
                 Command::Plan(options) => {
@@ -535,10 +653,24 @@ fn run(
                             group.photo.trashed = decision.trashed;
                         }
                     }
-                    planned = Some(make_plan(scan, options, &catalog, &events)?);
+                    let summary = make_plan(scan, options, &catalog)?;
+                    emit(&events, Event::Plan(summary.clone()));
+                    planned = Some(summary);
                 }
-                Command::Start => {
-                    let plan = planned.as_ref().context("Compute an import plan first")?;
+                Command::Start | Command::StartReviewed(_) => {
+                    let summary = planned.as_ref().context("Compute an import plan first")?;
+                    if let Command::StartReviewed(reviewed) = &command {
+                        ensure!(
+                            Arc::ptr_eq(summary, reviewed),
+                            "The import changed. Review its new names before importing"
+                        );
+                    }
+                    let accepted = || {
+                        if matches!(command, Command::StartReviewed(_)) {
+                            emit(&events, Event::Accepted(summary.clone()));
+                        }
+                    };
+                    let plan = &summary.plan;
                     ensure!(!plan.groups.is_empty(), "No media selected for import");
                     super::copy::preflight(plan, &NativeFsStats)?;
                     let admission = lanes.admission.lock().unwrap();
@@ -554,14 +686,18 @@ fn run(
                             "This source is already queued"
                         );
                         jobs.queue.push_back((
-                            plan.clone(),
+                            summary.clone(),
                             lanes.cancel_epoch.load(Ordering::Acquire),
                             Activity::start(&activity),
                         ));
                         drop(admission);
+                        accepted();
                         emit(&events, Event::Queue(jobs.summary()));
                     } else {
-                        launch(plan.clone(), &mut jobs, Activity::start(&activity));
+                        // A very short job can report progress immediately.
+                        // Acknowledge before the copier can publish anything.
+                        accepted();
+                        launch(summary.clone(), &mut jobs, Activity::start(&activity));
                     }
                 }
                 Command::Pause => {
@@ -585,7 +721,8 @@ fn run(
                 }
                 Command::Dequeue(source) => {
                     let before = jobs.queue.len();
-                    jobs.queue.retain(|(plan, _, _)| plan.source != source);
+                    jobs.queue
+                        .retain(|(summary, _, _)| summary.plan.source != source);
                     if jobs.queue.len() != before {
                         emit(&events, Event::Queue(jobs.summary()));
                     }
@@ -622,6 +759,7 @@ fn run(
                     for group in &mut scan.groups {
                         if ids.contains(&group.id) {
                             group.seen = catalog.ingest_seen(group)?;
+                            missing.remove(&group.id);
                             group.selected = false;
                             if let Some(seen) = &group.seen {
                                 marked.push((group.id, seen.clone()));
@@ -645,7 +783,8 @@ fn run(
                     let path_key = path.canonicalize().unwrap_or_else(|_| path.clone());
                     ensure!(
                         !jobs.busy_with(&path, lanes.hooks.as_ref())
-                            && !jobs.queue.iter().any(|(plan, _, _)| plan
+                            && !jobs.queue.iter().any(|(summary, _, _)| summary
+                                .plan
                                 .sources()
                                 .any(|source| source.starts_with(&path_key))),
                         "Import is still using the device; wait for completion before ejecting"
@@ -666,27 +805,68 @@ fn run(
         let _ = job.join();
     }
 }
-fn make_plan(
-    scan: &Scan,
-    options: IngestOptions,
+fn refresh_seen(
+    scan: &mut Scan,
     catalog: &Catalog,
-    events: &Sender<IoEvent>,
-) -> Result<IngestPlan> {
+    missing: &mut HashSet<usize>,
+    removed: Option<Vec<PathBuf>>,
+) -> Result<Vec<(usize, Option<SeenRecord>)>> {
+    let removed = removed.map(|paths| paths.into_iter().collect::<HashSet<_>>());
+    let mut changes = Vec::new();
+    for (index, group) in scan.groups.iter().enumerate() {
+        let path = group.seen.as_ref().and_then(|s| s.destination.as_ref());
+        let check = match &removed {
+            Some(paths) => path.is_some_and(|p| paths.contains(p)),
+            None => {
+                missing.contains(&group.id)
+                    || path.is_some_and(|p| crate::library::verifiably_missing(p))
+            }
+        };
+        if !check {
+            continue;
+        }
+        // There may be another verified import of this file, or an explicit
+        // mark, in an older job. Never erase history to make an item new.
+        let seen = catalog.ingest_seen(group)?;
+        if seen != group.seen {
+            changes.push((index, seen));
+        }
+    }
+    // Apply only after every lookup succeeded. The worker and UI must see
+    // the same set of updates, even if a query fails halfway through.
+    for (index, seen) in &mut changes {
+        let group = &mut scan.groups[*index];
+        *index = group.id;
+        group.selected = seen.is_none();
+        group.seen.clone_from(seen);
+        if group.selected {
+            missing.insert(group.id);
+        } else {
+            missing.remove(&group.id);
+        }
+    }
+    Ok(changes)
+}
+
+fn make_plan(scan: &Scan, options: IngestOptions, catalog: &Catalog) -> Result<Arc<PlanSummary>> {
     let plan = plan(scan, options, catalog.ingest_sequences()?)?;
-    let space = super::copy::space(&plan, &NativeFsStats)?;
-    let error = super::copy::preflight(&plan, &NativeFsStats)
-        .err()
-        .map(|e| format!("{e:#}"));
-    emit(
-        events,
-        Event::Plan(Arc::new(PlanSummary {
-            ready: error.is_none(),
-            error,
-            plan: plan.clone(),
-            space,
-        })),
-    );
-    Ok(plan)
+    // The common case only needs one set of filesystem probes. Invalid
+    // plans still show how much space each destination would need.
+    let (space, error) = match super::copy::preflight(&plan, &NativeFsStats) {
+        Ok(space) => (space, None),
+        Err(e) => (
+            super::copy::space(&plan, &NativeFsStats)?,
+            Some(format!("{e:#}")),
+        ),
+    };
+    // Keep a single copy of every expanded name, source and group across
+    // the UI, planning worker, queue and copy thread.
+    Ok(Arc::new(PlanSummary {
+        ready: error.is_none(),
+        error,
+        plan,
+        space,
+    }))
 }
 #[cfg(test)]
 pub(super) fn start_job_with_hooks(
@@ -696,24 +876,40 @@ pub(super) fn start_job_with_hooks(
     events: Sender<IoEvent>,
     changed: Sender<()>,
     hooks: Arc<dyn CopyHooks>,
-) -> JoinHandle<()> {
-    start_job_with_hooks_and_activity(plan, catalog, control, events, changed, hooks, None, None)
+) -> JoinHandle<Vec<(usize, SeenRecord)>> {
+    let summary = Arc::new(PlanSummary {
+        plan,
+        space: Vec::new(),
+        ready: true,
+        error: None,
+    });
+    start_job_with_hooks_and_activity(
+        summary,
+        catalog,
+        control,
+        events.into(),
+        changed,
+        hooks,
+        None,
+        None,
+    )
 }
 #[allow(clippy::too_many_arguments)]
 fn start_job_with_hooks_and_activity(
-    plan: IngestPlan,
+    summary: Arc<PlanSummary>,
     catalog: Catalog,
     control: Control,
-    events: Sender<IoEvent>,
+    events: Events,
     changed: Sender<()>,
     hooks: Arc<dyn CopyHooks>,
     activity: Option<Activity>,
     done: Option<Sender<()>>,
-) -> JoinHandle<()> {
+) -> JoinHandle<Vec<(usize, SeenRecord)>> {
     thread::Builder::new()
         .name("shadowroom-ingest-copy".into())
         .spawn(move || {
             let _activity = activity;
+            let plan = &summary.plan;
             // Wakes the dispatcher once every event of this job is sent.
             let _done = Done(done);
             let mut latest = Progress {
@@ -728,7 +924,7 @@ fn start_job_with_hooks_and_activity(
             control.report(&latest);
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 execute_with(
-                    &plan,
+                    plan,
                     &catalog,
                     &control,
                     &NativeFsStats,
@@ -736,7 +932,7 @@ fn start_job_with_hooks_and_activity(
                     |progress| {
                         latest = progress.clone();
                         control.report(progress);
-                        if events.len() < 64 && !progress.phase.is_terminal() {
+                        if events.tx.len() < 64 && !progress.phase.is_terminal() {
                             emit(&events, Event::Progress(progress.clone()));
                         }
                     },
@@ -750,7 +946,7 @@ fn start_job_with_hooks_and_activity(
                         .iter()
                         .map(|record| (&record.source_volume, &record.source_relative))
                         .collect();
-                    let committed = plan
+                    let committed: Vec<_> = plan
                         .groups
                         .iter()
                         .filter(|g| imported.contains(&(&g.group.volume, &g.group.relative_path)))
@@ -766,7 +962,7 @@ fn start_job_with_hooks_and_activity(
                         &events,
                         Event::Committed {
                             source: plan.source.clone(),
-                            groups: committed,
+                            groups: committed.clone(),
                         },
                     );
                     let mut indexing = report.progress.clone();
@@ -814,17 +1010,21 @@ fn start_job_with_hooks_and_activity(
                         emit(&events, Event::History(history));
                     }
                     control.finish();
+                    report.progress.job_code.clone_from(&plan.options.job_code);
                     emit(&events, Event::Progress(report.progress));
+                    committed
                 }
                 Err(error) => {
                     // Job failures are terminal; ancillary command errors remain
                     // ordinary Event::Error diagnostics in the dispatcher.
                     latest.phase = Phase::Failed;
+                    latest.job_code.clone_from(&plan.options.job_code);
                     latest.errors.push(format!("{error:#}"));
                     let _ = changed.try_send(());
                     control.finish();
                     emit(&events, Event::Progress(latest));
                     emit(&events, Event::Error(format!("{error:#}")));
+                    Vec::new()
                 }
             }
         })

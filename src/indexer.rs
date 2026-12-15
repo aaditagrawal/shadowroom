@@ -646,12 +646,72 @@ pub fn is_photo(path: &Path) -> bool {
                 | "jxl"
         )
 }
-fn image_dimensions_from(path: &Path, file: &mut fs::File) -> Result<(u32, u32)> {
-    file.seek(SeekFrom::Start(0))?;
-    Ok(
-        image::ImageReader::with_format(BufReader::new(file), image::ImageFormat::from_path(path)?)
-            .into_dimensions()?,
-    )
+const METADATA_READ_LIMIT: usize = 2 * 1024 * 1024;
+// JPEG dimensions need a complete header through the first start of scan.
+// Skip APP/COM payloads by length: camera thumbnails and multi-segment ICC
+// profiles can put the frame far beyond the read budget. EXIF is read separately.
+fn jpeg_header(input: &mut BufReader<impl Read + Seek>) -> Option<Vec<u8>> {
+    let mut soi = [0; 2];
+    input.read_exact(&mut soi).ok()?;
+    if soi != [0xff, 0xd8] {
+        return None;
+    }
+    let mut header = Vec::with_capacity(1024);
+    header.extend(soi);
+    loop {
+        let mut marker = [0; 4];
+        input.read_exact(&mut marker[..2]).ok()?;
+        while marker[1] == 0xff {
+            input.read_exact(&mut marker[1..2]).ok()?;
+        }
+        if marker[0] != 0xff || matches!(marker[1], 0 | 1 | 0xd0..=0xd9) {
+            return None;
+        }
+        input.read_exact(&mut marker[2..]).ok()?;
+        let length = u16::from_be_bytes([marker[2], marker[3]]).checked_sub(2)?;
+        if matches!(marker[1], 0xe0..=0xef | 0xfe) {
+            input.seek_relative(i64::from(length)).ok()?;
+            continue;
+        }
+        if header.len() + marker.len() + usize::from(length) > METADATA_READ_LIMIT {
+            return None;
+        }
+        header.extend(marker);
+        let start = header.len();
+        header.resize(start + usize::from(length), 0);
+        input.read_exact(&mut header[start..]).ok()?;
+        if marker[1] == 0xda {
+            // Require a complete SOS segment before validating its contents.
+            return ((6..=12).contains(&length) && length == 4 + 2 * u16::from(header[start]))
+                .then_some(header);
+        }
+    }
+}
+fn image_dimensions_from(path: &Path, file: &mut (impl Read + Seek)) -> Result<(u32, u32)> {
+    let format = image::ImageFormat::from_path(path)?;
+    file.rewind()?;
+    if format == image::ImageFormat::Jpeg {
+        // image's JPEG decoder buffers its entire input, even for dimensions.
+        let mut input = BufReader::new(MetadataReader {
+            file,
+            remaining: METADATA_READ_LIMIT,
+        });
+        if let Some(header) = jpeg_header(&mut input) {
+            // Keep image's scan/component validation, but only buffer this
+            // bounded header. A SOF-only decoder can accept an invalid SOS.
+            return Ok(
+                image::ImageReader::with_format(std::io::Cursor::new(header), format)
+                    .into_dimensions()?,
+            );
+        }
+        // Unusual marker layout. Retry on the original bytes, charging both
+        // passes to one read budget even when the decoder rewinds.
+        let remaining = input.into_inner().remaining;
+        file.rewind()?;
+        let input = BufReader::new(file.take(remaining as u64));
+        return Ok(image::ImageReader::with_format(input, format).into_dimensions()?);
+    }
+    Ok(image::ImageReader::with_format(BufReader::new(file), format).into_dimensions()?)
 }
 fn read_metadata(photo: &mut Photo) -> Result<()> {
     let mut failure = None;
@@ -762,7 +822,9 @@ fn read_metadata(photo: &mut Photo) -> Result<()> {
                     }
                 }
             }
-        } else if fallback.width == 0 || fallback.height == 0 {
+        } else if (photo.width == 0 && fallback.width == 0)
+            || (photo.height == 0 && fallback.height == 0)
+        {
             if let Ok((width, height)) = source
                 .as_mut()
                 .map_err(|error| anyhow::anyhow!("{error}"))
@@ -963,7 +1025,7 @@ fn read_exif_from(path: &Path, file: &mut fs::File) -> Result<Option<exif::Exif>
         file.seek(SeekFrom::Start(0))?;
         reader.read_from_container(&mut BufReader::new(MetadataReader {
             file,
-            remaining: 2 * 1024 * 1024,
+            remaining: METADATA_READ_LIMIT,
         }))
     };
     match parsed {
@@ -979,6 +1041,11 @@ fn extend_tiff_prefix(
     bytes: &mut Vec<u8>,
     end: usize,
 ) -> std::io::Result<()> {
+    // For a short final page the requested tag may already be present.
+    // Rounding first would issue another EOF read for every such tag.
+    if end <= bytes.len() {
+        return Ok(());
+    }
     let end = end.saturating_add(4095).min(TIFF_PREFIX_LIMIT) & !4095;
     if end > bytes.len() {
         file.take((end - bytes.len()) as u64).read_to_end(bytes)?;
@@ -1076,11 +1143,11 @@ fn read_tiff_prefix(file: &mut impl Read, magic: [u8; 4]) -> std::io::Result<Vec
     }
     Ok(bytes)
 }
-struct MetadataReader<'a> {
-    file: &'a mut fs::File,
+struct MetadataReader<'a, R> {
+    file: &'a mut R,
     remaining: usize,
 }
-impl Read for MetadataReader<'_> {
+impl<R: Read> Read for MetadataReader<'_, R> {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
         if buffer.is_empty() {
             return Ok(0);
@@ -1096,7 +1163,7 @@ impl Read for MetadataReader<'_> {
         Ok(n)
     }
 }
-impl Seek for MetadataReader<'_> {
+impl<R: Seek> Seek for MetadataReader<'_, R> {
     fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
         self.file.seek(position)
     }
@@ -1719,6 +1786,107 @@ mod tests {
             |event| matches!(event,IndexEvent::Finished(p) if p.unchanged==2 && p.indexed==0)
         ));
     }
+    fn test_jpeg() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut bytes)
+            .encode_image(&image::RgbImage::new(33, 23))
+            .unwrap();
+        bytes
+    }
+    struct CountReads<'a> {
+        cursor: std::io::Cursor<&'a [u8]>,
+        bytes: usize,
+        eof_reads: usize,
+    }
+    impl<'a> CountReads<'a> {
+        fn new(bytes: &'a [u8]) -> Self {
+            Self {
+                cursor: std::io::Cursor::new(bytes),
+                bytes: 0,
+                eof_reads: 0,
+            }
+        }
+    }
+    impl Read for CountReads<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.cursor.read(buffer)?;
+            self.bytes += n;
+            if n == 0 && !buffer.is_empty() {
+                self.eof_reads += 1;
+            }
+            Ok(n)
+        }
+    }
+    impl Seek for CountReads<'_> {
+        fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+            self.cursor.seek(position)
+        }
+    }
+    #[test]
+    fn jpeg_dimensions_read_only_headers_and_bound_the_legacy_fallback() {
+        let probe = |bytes: &[u8]| {
+            let mut input = CountReads::new(bytes);
+            input.cursor.set_position(37); // A preceding EXIF read moved the file.
+            let result = image_dimensions_from(Path::new("frame.JpEg"), &mut input);
+            (result, input.bytes)
+        };
+        let mut bytes = test_jpeg();
+        bytes.resize(3 * METADATA_READ_LIMIT, 0);
+        let (result, read) = probe(&bytes);
+        assert_eq!(result.unwrap(), (33, 23));
+        assert!(read <= 16 * 1024, "read {read} bytes");
+
+        // A large multi-segment application payload can push SOF past 2 MiB.
+        // Ignore embedded marker bytes and jump straight to the next segment.
+        let mut large_header = vec![0xff, 0xd8];
+        for _ in 0..34 {
+            large_header.extend([0xff, 0xe2, 0xff, 0xff]);
+            large_header.resize(large_header.len() + 65533, 0xff);
+        }
+        large_header.extend_from_slice(&test_jpeg()[2..]);
+        let (result, read) = probe(&large_header);
+        assert_eq!(result.unwrap(), (33, 23));
+        assert!(read <= 512 * 1024, "read {read} bytes");
+
+        // Preserve image's handling of reserved JPEG extension markers.
+        bytes.splice(2..2, [0xff, 0xf0, 0, 4, 0, 1]);
+        assert!(jpeg_decoder::Decoder::new(&bytes[..]).read_info().is_err());
+        let (result, read) = probe(&bytes);
+        assert_eq!(result.unwrap(), (33, 23));
+        assert!(read <= 16 * 1024, "read {read} bytes");
+
+        bytes[2..].fill(0);
+        let (result, read) = probe(&bytes);
+        assert!(result.is_err());
+        assert!(read <= METADATA_READ_LIMIT, "read {read} bytes");
+    }
+    #[test]
+    fn jpeg_dimensions_reject_incomplete_frame_and_scan_headers() {
+        use std::io::Cursor;
+        let bytes = test_jpeg();
+        let scan = bytes.windows(2).position(|b| b == [0xff, 0xda]).unwrap();
+        let length = u16::from_be_bytes([bytes[scan + 2], bytes[scan + 3]]) as usize;
+        let header_end = scan + 2 + length;
+        for len in [0, 1, 2, 12, scan, scan + 2, header_end - 1, header_end] {
+            let prefix = &bytes[..len];
+            let legacy =
+                image::ImageReader::with_format(Cursor::new(prefix), image::ImageFormat::Jpeg)
+                    .into_dimensions();
+            assert_eq!(
+                image_dimensions_from(Path::new("test.jpg"), &mut Cursor::new(prefix)).ok(),
+                legacy.ok(),
+                "prefix of {len} bytes"
+            );
+        }
+        let mut invalid = bytes.clone();
+        invalid[scan + 5] = 0xfe; // A complete SOS naming a component absent from SOF.
+        assert!(
+            image::ImageReader::with_format(Cursor::new(&invalid), image::ImageFormat::Jpeg)
+                .into_dimensions()
+                .is_err()
+        );
+        assert!(image_dimensions_from(Path::new("test.jpg"), &mut Cursor::new(invalid)).is_err());
+    }
     #[test]
     fn adaptive_tiff_prefix_matches_full_bounded_parser() {
         fn check(bytes: &[u8]) -> usize {
@@ -1757,6 +1925,10 @@ mod tests {
             "+05:30",
             100,
         );
+        let mut short = CountReads::new(&bytes[4..]);
+        let prefix = read_tiff_prefix(&mut short, bytes[..4].try_into().unwrap()).unwrap();
+        assert_eq!(prefix, bytes);
+        assert_eq!(short.eof_reads, 1, "re-read a short page for each EXIF tag");
         bytes.resize(1024 * 1024, 0);
         assert_eq!(check(&bytes), 4096);
         // Relocate the complete root IFD while keeping its tag-value offsets
@@ -1890,6 +2062,73 @@ mod tests {
         let pointer = root + 2 + 4 * 12 + 8;
         bytes[pointer..pointer + 4].copy_from_slice(&exif.to_le_bytes());
         bytes
+    }
+    #[test]
+    fn jpeg_dimensions_keep_exif_orientation_and_only_fill_missing_raw_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let jpeg = dir.path().join("frame.JPG");
+        let raw = dir.path().join("frame.nef");
+        let mut bytes = test_jpeg();
+        // Put APP1 after SOF, where read_info has already returned. The EXIF
+        // has orientation and a lens, but no dimensions.
+        let scan = bytes.windows(2).position(|b| b == [0xff, 0xda]).unwrap();
+        let mut payload = b"Exif\0\0".to_vec();
+        payload.extend(tiff_with_metadata(
+            0,
+            0,
+            "JPEG camera",
+            "JPEG lens",
+            "2024:01:01 06:30:00",
+            "+05:30",
+            200,
+        ));
+        let mut app1 = vec![0xff, 0xe1];
+        app1.extend(((payload.len() + 2) as u16).to_be_bytes());
+        app1.extend(payload);
+        bytes.splice(scan..scan, app1);
+        fs::write(&jpeg, bytes).unwrap();
+        let mut single = Photo {
+            path: jpeg.clone(),
+            ..Default::default()
+        };
+        read_metadata(&mut single).unwrap();
+        assert_eq!(
+            (single.width, single.height, single.orientation),
+            (33, 23, 6)
+        );
+        assert_eq!(single.lens, "JPEG lens");
+
+        for (width, height, expected) in [
+            (6000, 4000, (6000, 4000)),
+            (6000, 0, (6000, 23)),
+            (0, 4000, (33, 4000)),
+            (0, 0, (33, 23)),
+        ] {
+            fs::write(
+                &raw,
+                tiff_with_metadata(
+                    width,
+                    height,
+                    "RAW camera",
+                    "",
+                    "2024:01:02 00:00:00",
+                    "",
+                    100,
+                ),
+            )
+            .unwrap();
+            let mut pair = Photo {
+                path: raw.clone(),
+                companion_path: Some(jpeg.clone()),
+                ..Default::default()
+            };
+            read_metadata(&mut pair).unwrap();
+            assert_eq!((pair.width, pair.height), expected);
+            assert_eq!(pair.camera, "RAW camera");
+            assert_eq!(pair.lens, "JPEG lens");
+            assert_eq!(pair.iso, Some(100));
+            assert_eq!(pair.capture_display(), "2024-01-02 00:00:00.125 +05:30");
+        }
     }
     #[test]
     fn raw_pair_keeps_source_dimensions_camera_and_capture_time() {

@@ -1,11 +1,17 @@
 use super::*;
 use std::time::{Duration, Instant};
+use unicode_segmentation::UnicodeSegmentation;
 
 /// Like GTK's default `gtk-cursor-blink-timeout`, the caret stops blinking and
 /// stays visible this long after the last key in the field. Each blink repaints
 /// the whole window, so an open but idle field would otherwise keep drawing
 /// two frames a second (docs/PERFORMANCE.md, "Human interface responsiveness").
 const BLINK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Use the actual glyph positions and horizontal scroll from the last paint.
+/// A click on a wide character does not line up with a byte or column count.
+#[derive(Clone, Default)]
+pub(super) struct FieldHit(Rc<RefCell<Option<(Pixels, ShapedLine)>>>);
 
 pub(super) struct Edit {
     cursor: usize,
@@ -34,6 +40,39 @@ impl Edit {
         self.anchor = 0;
         self.cursor = text.len();
         self.reset();
+    }
+    fn select_word(&mut self, text: &str, index: usize) {
+        if let Some((start, word)) = text
+            .split_word_bound_indices()
+            .find(|(start, word)| index < *start + word.len())
+        {
+            self.anchor = start;
+            self.cursor = start + word.len();
+            self.reset();
+        } else {
+            self.focus(text);
+        }
+    }
+    pub(super) fn click(&mut self, text: &str, hit: &FieldHit, event: &ClickEvent) {
+        if event.click_count() >= 3 {
+            self.select_all(text);
+            return;
+        }
+        let rendered = hit.0.borrow();
+        let Some((origin, line)) = rendered.as_ref() else {
+            return self.focus(text);
+        };
+        if event.mouse_position().is_none() || line.text.as_ref() != text {
+            return self.focus(text);
+        }
+        let x = event.position().x - *origin;
+        if event.click_count() == 2 {
+            self.select_word(text, line.index_for_x(x).unwrap_or(text.len()));
+        } else {
+            self.cursor = boundary(text, line.closest_index_for_x(x));
+            self.anchor = self.cursor;
+            self.reset();
+        }
     }
     #[cfg(test)]
     pub fn caret(&self) -> usize {
@@ -152,9 +191,15 @@ impl Workspace {
     /// A field edited through the shared `text_edit` state (import form).
     /// Its caret hides while an overlay (palette, Preferences, …) owns the
     /// keyboard; the field stays active and resumes when the overlay closes.
-    pub(super) fn input_text(&self, text: &str, placeholder: &str, active: bool) -> AnyElement {
+    pub(super) fn input_text(
+        &self,
+        text: &str,
+        placeholder: &str,
+        active: bool,
+        hit: Option<FieldHit>,
+    ) -> AnyElement {
         let focused = active && self.top_overlay().is_none();
-        self.input_field(&self.text_edit, text, placeholder, active, focused)
+        self.paint_field(&self.text_edit, text, placeholder, active, focused, hit)
     }
     /// Paints `text` with `edit`'s caret and selection. `active` marks the
     /// field's own current input (selection and scroll); `focused` is false
@@ -166,6 +211,17 @@ impl Workspace {
         placeholder: &str,
         active: bool,
         focused: bool,
+    ) -> AnyElement {
+        self.paint_field(edit, text, placeholder, active, focused, None)
+    }
+    fn paint_field(
+        &self,
+        edit: &Edit,
+        text: &str,
+        placeholder: &str,
+        active: bool,
+        focused: bool,
+        hit: Option<FieldHit>,
     ) -> AnyElement {
         let color = if text.is_empty() {
             self.muted()
@@ -210,6 +266,9 @@ impl Workspace {
                 // actual text area instead of painting over those edges.
                 window.with_content_mask(Some(ContentMask { bounds }), |window| {
                     let origin = point(bounds.left() - shift, bounds.top());
+                    if let Some(hit) = hit {
+                        hit.0.replace(Some((origin.x, line.clone())));
+                    }
                     if active && !range.is_empty() {
                         window.paint_quad(fill(
                             Bounds::new(
@@ -245,6 +304,27 @@ impl Workspace {
 mod tests {
     use super::{Edit, boundary, next, previous};
     use std::time::{Duration, Instant};
+    #[test]
+    fn word_selection_handles_utf8_combining_marks_and_separator_runs() {
+        let mut edit = Edit::default();
+        let mut text = String::from("Autumn  O'Neil cafe\u{301}-2026 📷");
+        for word in ["Autumn", "  ", "O'Neil", "cafe\u{301}", "-", "2026", "📷"] {
+            let offset = text.find(word).unwrap();
+            for index in offset..offset + word.len() {
+                edit.select_word(&text, index);
+                assert_eq!(&text[edit.range()], word);
+            }
+        }
+        edit.select_word(&text, text.find("Neil").unwrap());
+        edit.insert(&mut text, "Arun");
+        assert_eq!(text, "Autumn  Arun cafe\u{301}-2026 📷");
+        edit.select_all(&text);
+        edit.insert(&mut text, "Trip");
+        assert_eq!(text, "Trip");
+        edit.select_word("", 0);
+        assert!(edit.range().is_empty());
+    }
+
     #[test]
     fn selection_replacement_and_unicode_positions_are_safe() {
         let mut text = "Aα📷Z".to_string();

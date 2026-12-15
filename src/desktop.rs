@@ -46,7 +46,7 @@ use shadowroom::{
     duplicates::{ScanPhase, ScanStage},
     indexer::Drive,
     ingest::Phase,
-    media::{ColorStatus, MediaPipeline, PreviewKind},
+    media::{ColorStatus, DisplayAdmissionError, MediaPipeline, PreviewKind, PreviewLookup},
     model::{ColorLabel, FOLDER_TREE_SCOPE, Flag, Photo, PhotoDecision},
     service::{GroupSlot, IoCommand, IoEvent, JobState, PhotoSlot, start_desktop_io},
     settings::{INTERFACE_FONTS, Settings},
@@ -181,6 +181,37 @@ enum ViewMode {
     /// Every frame of the current burst side by side.
     Survey,
 }
+impl ViewMode {
+    /// The grid paints its own thumbnails. Survey chooses a tier per cell.
+    /// Zoom retained for a return to Review must never request full pixels here.
+    fn navigation_kind(self, zoom: bool, histogram: bool) -> Option<PreviewKind> {
+        match self {
+            Self::Grid | Self::Survey => histogram.then_some(PreviewKind::Fit),
+            Self::Loupe | Self::Compare => Some(if zoom {
+                PreviewKind::Full
+            } else {
+                PreviewKind::Fit
+            }),
+        }
+    }
+    fn read_ahead_distances(self, zoom: bool) -> &'static [isize] {
+        match self {
+            Self::Survey | Self::Grid => &[],
+            Self::Loupe | Self::Compare if zoom => &[1, -1],
+            Self::Loupe | Self::Compare => &[1, -1, 2],
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PreviewTarget {
+    mode: ViewMode,
+    photo: Option<i64>,
+    reference: Option<i64>,
+    kind: Option<PreviewKind>,
+    budget: usize,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 enum PreferencesSection {
     #[default]
@@ -358,7 +389,7 @@ struct PaletteCache {
     matches: Vec<usize>,
     query: Option<String>,
     grouping: String,
-    availability: [bool; 11],
+    availability: ([bool; 11], u64),
     revision: u64,
 }
 
@@ -537,16 +568,15 @@ fn palette_category_rank(detail: &str) -> usize {
         .unwrap_or(ORDER.len())
 }
 
-#[derive(Clone, PartialEq, Eq)]
+/// Duplicate scanning admits local photos only. Retain just their file
+/// identities so a remote replacement can never validate an old result.
 struct SourceIdentity {
-    source: shadowroom::model::PhotoSource,
     primary: (PathBuf, i64, u64),
     companion: Option<(PathBuf, i64, u64)>,
 }
-impl From<&Photo> for SourceIdentity {
-    fn from(p: &Photo) -> Self {
+impl SourceIdentity {
+    fn local(p: &Photo) -> Self {
         Self {
-            source: p.source.clone(),
             primary: (p.path.clone(), p.modified_at, p.size_bytes),
             companion: p.companion_path.as_ref().map(|path| {
                 (
@@ -557,6 +587,60 @@ impl From<&Photo> for SourceIdentity {
             }),
         }
     }
+
+    fn matches(&self, p: &Photo) -> bool {
+        !p.is_remote()
+            && self.primary.0 == p.path
+            && self.primary.1 == p.modified_at
+            && self.primary.2 == p.size_bytes
+            && match (&self.companion, &p.companion_path) {
+                (None, None) => true,
+                (Some((path, mtime, size)), Some(current)) => {
+                    path == current
+                        && *mtime == p.companion_modified_at
+                        && *size == p.companion_size_bytes
+                }
+                _ => false,
+            }
+    }
+}
+
+fn duplicate_sources_for(
+    photos: &[Photo],
+    index: &HashMap<i64, usize>,
+    ids: &[i64],
+) -> std::result::Result<HashMap<i64, SourceIdentity>, String> {
+    let mut sources = HashMap::with_capacity(if ids.is_empty() {
+        photos.len()
+    } else {
+        ids.len().min(photos.len())
+    });
+    let mut include = |photo: &Photo| -> std::result::Result<(), String> {
+        if !photo.trashed {
+            photo
+                .require_local("Duplicate scanning")
+                .map_err(|e| e.to_string())?;
+            sources
+                .entry(photo.id)
+                .or_insert_with(|| SourceIdentity::local(photo));
+        }
+        Ok(())
+    };
+    if ids.is_empty() {
+        for photo in photos {
+            include(photo)?;
+        }
+    } else {
+        for id in ids {
+            let photo = index
+                .get(id)
+                .and_then(|&i| photos.get(i))
+                .filter(|photo| photo.id == *id)
+                .ok_or("Unknown photograph in duplicate scan")?;
+            include(photo)?;
+        }
+    }
+    Ok(sources)
 }
 
 // Convert the existing bounded crossbeam request channel into an async wake-up
@@ -756,16 +840,21 @@ struct BurstIndex {
 }
 impl BurstIndex {
     fn new(groups: &[Vec<i64>], photos: &[Photo], index: &HashMap<i64, usize>) -> Self {
-        let mut result = Self::default();
+        let mut result = Self {
+            picks: vec![0; groups.len()],
+            ..Self::default()
+        };
         for (g, ids) in groups.iter().enumerate() {
+            // Visual analysis starts with many singletons. They have no
+            // burst slot and never participate in the unresolved filter.
+            if ids.len() <= 1 {
+                continue;
+            }
             let picks = ids
                 .iter()
                 .filter(|id| index.get(id).is_some_and(|&i| photos[i].flag == Flag::Pick))
                 .count();
-            result.picks.push(picks);
-            if ids.len() <= 1 {
-                continue;
-            }
+            result.picks[g] = picks;
             for (frame, &id) in ids.iter().enumerate() {
                 result.slots.insert(id, (g, frame, ids.len()));
                 if picks == 0 {
@@ -845,8 +934,54 @@ impl SurveySummary {
 }
 
 type TextureKey = (i64, u8, i64, u64);
+const MAX_DISPLAY_CONVERSIONS: usize = 12;
+
+/// Tiny EXIF thumbnails are already decoded. A bounded swizzle can put an
+/// entire first screen on the current frame instead of waiting for multiple
+/// rounds of GPU upload scheduling. All resizing and effects stay off-thread.
+#[derive(Default)]
+struct CameraDisplayBudget {
+    bytes: usize,
+    elapsed: Duration,
+}
+
+impl CameraDisplayBudget {
+    fn allows(&self, bytes: usize) -> bool {
+        bytes <= 256 * 1024
+            && self.bytes + bytes <= 4 * 1024 * 1024
+            && self.elapsed < Duration::from_micros(600)
+    }
+}
+
+/// One selection per frame. Heapify the cold candidates once and visit only
+/// enough of the oldest entries to cover the byte shortfall.
+fn texture_victims(
+    entries: impl Iterator<Item = (TextureKey, u64, usize)>,
+    visible: &HashSet<TextureKey>,
+    mut reclaim: usize,
+) -> Vec<TextureKey> {
+    use std::cmp::Reverse;
+    let mut cold: std::collections::BinaryHeap<_> = entries
+        .filter(|(key, _, _)| !visible.contains(key))
+        .map(|(key, tick, bytes)| Reverse((tick, key, bytes)))
+        .collect();
+    let mut victims = Vec::new();
+    while reclaim > 0 {
+        let Some(Reverse((_, key, bytes))) = cold.pop() else {
+            break;
+        };
+        victims.push(key);
+        reclaim = reclaim.saturating_sub(bytes);
+    }
+    victims
+}
+
+// The fourth tier is reserved for the Import grid's provisional EXIF image.
+// Never let it mask an ordinary thumbnail or become a loupe's final image.
+const IMPORT_CAMERA_TIER: u8 = 3;
 #[derive(Clone)]
 struct TextureSource {
+    camera_thumbnail: bool,
     embedded_raw: bool,
     rendered_raw: bool,
     note: Option<String>,
@@ -974,7 +1109,7 @@ impl DeferredSave {
 struct PollWake {
     idle: Cell<bool>,
     kicked: Cell<bool>,
-    waker: RefCell<Option<Waker>>,
+    ready: shadowroom::service::UiWake,
     active_until: Cell<Option<Instant>>,
 }
 impl PollWake {
@@ -982,9 +1117,7 @@ impl PollWake {
         self.active_until.set(Some(Instant::now() + INPUT_GRACE));
         if self.idle.get() {
             self.kicked.set(true);
-            if let Some(waker) = self.waker.borrow_mut().take() {
-                waker.wake();
-            }
+            self.ready.notify();
         }
     }
     fn recently_active(&self) -> bool {
@@ -995,18 +1128,25 @@ impl PollWake {
     async fn sleep(&self, idle: bool) {
         self.idle.set(idle);
         self.kicked.set(false);
+        let start = Instant::now();
         let mut timer = std::pin::pin!(Timer::after(if idle { IDLE_POLL } else { ACTIVE_POLL }));
         std::future::poll_fn(|cx| {
-            if self.kicked.get() || timer.as_mut().poll(cx).is_ready() {
+            if self.ready.ready(cx.waker()) || timer.as_mut().poll(cx).is_ready() {
                 Poll::Ready(())
             } else {
-                *self.waker.borrow_mut() = Some(cx.waker().clone());
                 Poll::Pending
             }
         })
         .await;
         self.idle.set(false);
-        self.waker.borrow_mut().take();
+        // A card can yield dozens of tiles together. Combine completions
+        // into at most one foreground update per 8 ms during a burst.
+        if !self.kicked.get()
+            && let Some(rest) = Duration::from_millis(8).checked_sub(start.elapsed())
+        {
+            Timer::after(rest).await;
+        }
+        self.ready.begin_poll();
     }
 }
 
@@ -1245,11 +1385,11 @@ pub struct Workspace {
     survey_cache: Option<(SurveyKey, Arc<SurveySummary>)>,
     filtered: Vec<usize>,
     selected: usize,
-    multi: HashSet<i64>,
+    multi: CatalogSelection,
     selection_anchor: Option<i64>,
     review_subset: Option<HashSet<i64>>,
     review_folder: Option<String>,
-    review_selection: Option<HashSet<i64>>,
+    review_selection: Option<CatalogSelection>,
     catalog_hover: Option<i64>,
     image_context: Option<review_actions::ImageContextMenu>,
     /// Folder rename field, folder menu and rename undo (`folder_actions.rs`).
@@ -1262,7 +1402,7 @@ pub struct Workspace {
     scope: Option<String>,
     folders: Vec<(String, usize)>,
     folder_tree: folder_tree::FolderTree,
-    folder_toggles: HashSet<String>,
+    folder_toggles: folder_tree::FolderToggles,
     source_scroll: UniformListScrollHandle,
     groups: Vec<Vec<i64>>,
     group_lookup: HashMap<i64, usize>,
@@ -1284,7 +1424,7 @@ pub struct Workspace {
     /// Clipping overlay (J): blown highlights red, crushed shadows blue.
     clipping: bool,
     navigation_direction: isize,
-    preview_foreground: RefCell<Option<(Option<i64>, Option<i64>, PreviewKind, usize)>>,
+    preview_foreground: Cell<Option<PreviewTarget>>,
     inspector: bool,
     inspector_info: bool,
     rating_filter_open: bool,
@@ -1366,7 +1506,9 @@ pub struct Workspace {
     texture_bytes: usize,
     tick: u64,
     texture_inflight: HashSet<TextureKey>,
+    camera_display: CameraDisplayBudget,
     texture_retry: bool,
+    texture_pressure: usize,
     retired: Vec<Texture>,
     visible_textures: HashSet<TextureKey>,
     settings_writable: bool,
@@ -1409,6 +1551,7 @@ pub struct Workspace {
     add_host: Option<AddHostForm>,
     grid_scroll: UniformListScrollHandle,
     grid_range: Option<(usize, usize)>,
+    grid_contents_changed: bool,
     last_media: u64,
     automation: Option<AutomationServer>,
     /// The platform file chooser failed once (no portal): use the built-in picker.
@@ -1447,7 +1590,6 @@ pub struct Workspace {
     rated_counts: Option<CollectionCounts>,
     /// Bumped whenever a photo's decision changes; keys derived caches.
     decision_epoch: u64,
-    selection_summary_cache: RefCell<Option<((usize, usize, u64), SelectionSummary)>>,
     /// Cull ledger cells keyed by (decision epoch, frames, cells).
     ledger_cache: RefCell<Option<(ledger::CacheKey, Rc<ledger::Ledger>)>>,
     /// Painted ledger track (left edge, geometry) for pointer hit-testing.
@@ -1488,6 +1630,28 @@ impl PaneGeometry {
     /// Logical pixels per texture pixel at a zoom factor (1 = 100% of source).
     fn zoom_scale(&self, factor: f32) -> f32 {
         factor * self.source_scale / self.scale_factor.max(0.01)
+    }
+    /// Shared by Review and the read-only Import preview. Centre a letterboxed
+    /// axis and pan only the part that extends beyond the viewport.
+    fn image_bounds(&self, zoom: Option<f32>, pan: [f32; 2]) -> Bounds<Pixels> {
+        let scale = zoom.map_or_else(|| self.fit_scale(), |factor| self.zoom_scale(factor));
+        let image = size(
+            px(self.width as f32 * scale),
+            px(self.height as f32 * scale),
+        );
+        let position = |start: Pixels, available: Pixels, extent: Pixels, pan: f32| {
+            if extent > available {
+                start - (extent - available) * pan
+            } else {
+                start + (available - extent) / 2.
+            }
+        };
+        let bounds = self.bounds;
+        let origin = point(
+            position(bounds.origin.x, bounds.size.width, image.width, pan[0]),
+            position(bounds.origin.y, bounds.size.height, image.height, pan[1]),
+        );
+        Bounds::new(origin, image)
     }
     /// Image position (0–1 per axis) under a window point for a given scale
     /// and pan, clamped to the image.
@@ -1542,6 +1706,128 @@ struct PendingBulk {
     count: usize,
 }
 
+/// Keep both projections with their exact membership. Replacing a selection
+/// or mutating the set invalidates them even when the size and cursor stay put.
+#[derive(Default)]
+struct CatalogSelection {
+    ids: HashSet<i64>,
+    /// Only set when the entire selection is one known range of the current
+    /// view. Rebuilding the view always calls retain, invalidating this span.
+    span: Option<std::ops::Range<usize>>,
+    summary: RefCell<Option<(u64, SelectionSummary)>>,
+    plates: RefCell<Option<Rc<ledger::SelectionPlates>>>,
+}
+
+impl std::ops::Deref for CatalogSelection {
+    type Target = HashSet<i64>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.ids
+    }
+}
+
+impl std::ops::DerefMut for CatalogSelection {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.span = None;
+        *self.summary.get_mut() = None;
+        *self.plates.get_mut() = None;
+        &mut self.ids
+    }
+}
+
+impl FromIterator<i64> for CatalogSelection {
+    fn from_iter<T: IntoIterator<Item = i64>>(iter: T) -> Self {
+        Self {
+            ids: iter.into_iter().collect(),
+            ..Self::default()
+        }
+    }
+}
+
+impl CatalogSelection {
+    fn summary(
+        &self,
+        epoch: u64,
+        photos: &[Photo],
+        index: &HashMap<i64, usize>,
+    ) -> Option<SelectionSummary> {
+        if self.len() < 2 {
+            return None;
+        }
+        let mut cached = self.summary.borrow_mut();
+        if let Some((when, summary)) = &*cached
+            && *when == epoch
+        {
+            return Some(summary.clone());
+        }
+        let mut summary = SelectionSummary::default();
+        for id in &self.ids {
+            if let Some(&i) = index.get(id) {
+                summary.add(&photos[i]);
+            }
+        }
+        *cached = Some((epoch, summary.clone()));
+        Some(summary)
+    }
+
+    /// Shift selection usually moves just one edge. Update the changed
+    /// frames and their summary, including when crossing the anchor.
+    fn select_range<'a>(
+        &mut self,
+        mut next: std::ops::Range<usize>,
+        extend: bool,
+        epoch: u64,
+        photo_at: impl Fn(usize) -> &'a Photo,
+    ) {
+        if extend && !self.is_empty() {
+            if let Some(old) = &self.span
+                && old.start <= next.end
+                && next.start <= old.end
+            {
+                next = old.start.min(next.start)..old.end.max(next.end);
+            } else {
+                // Ctrl+Shift also keeps disjoint checks outside this range.
+                self.extend(next.map(|pos| photo_at(pos).id));
+                return;
+            }
+        }
+        if self.span.as_ref() == Some(&next) {
+            return;
+        }
+        let old = self.span.take().unwrap_or_else(|| {
+            self.ids.clear();
+            *self.summary.get_mut() = Some((epoch, SelectionSummary::default()));
+            0..0
+        });
+        let mut summary = self
+            .summary
+            .get_mut()
+            .as_mut()
+            .filter(|(when, _)| *when == epoch)
+            .map(|(_, summary)| summary);
+        let outside = |a: &std::ops::Range<usize>, b: &std::ops::Range<usize>| {
+            (a.start..a.end.min(b.start)).chain(a.start.max(b.end)..a.end)
+        };
+        for pos in outside(&old, &next) {
+            let photo = photo_at(pos);
+            self.ids.remove(&photo.id);
+            if let Some(s) = &mut summary {
+                s.adjust(photo, false);
+            }
+        }
+        self.ids.reserve(next.len() - self.ids.len());
+        for pos in outside(&next, &old) {
+            let photo = photo_at(pos);
+            self.ids.insert(photo.id);
+            if let Some(s) = &mut summary {
+                s.add(photo);
+            }
+        }
+        self.span = Some(next);
+        *self.plates.get_mut() = None;
+    }
+}
+
 /// Decisions of a multi-selection, for mixed-state display (CAT-10).
 #[derive(Clone, Debug, Default, PartialEq)]
 struct SelectionSummary {
@@ -1554,14 +1840,20 @@ struct SelectionSummary {
 }
 impl SelectionSummary {
     fn add(&mut self, p: &Photo) {
-        self.count += 1;
-        self.flags[match p.flag {
-            Flag::Pick => 0,
-            Flag::Reject => 1,
-            Flag::None => 2,
-        }] += 1;
-        self.ratings[usize::from(p.rating.min(5))] += 1;
-        self.labels[label_index(p.label)] += 1;
+        self.adjust(p, true);
+    }
+    fn adjust(&mut self, p: &Photo, add: bool) {
+        let bump = |n: &mut usize| if add { *n += 1 } else { *n -= 1 };
+        bump(&mut self.count);
+        bump(
+            &mut self.flags[match p.flag {
+                Flag::Pick => 0,
+                Flag::Reject => 1,
+                Flag::None => 2,
+            }],
+        );
+        bump(&mut self.ratings[usize::from(p.rating.min(5))]);
+        bump(&mut self.labels[label_index(p.label)]);
     }
     /// The flag every member shares, if any.
     fn common_flag(&self) -> Option<Flag> {
@@ -1688,9 +1980,11 @@ impl Workspace {
         } else {
             Theme::dark()
         };
-        let media = MediaPipeline::new(
+        let poll_wake = Rc::new(PollWake::default());
+        let media = MediaPipeline::with_wake(
             dirs.cache_dir().join("previews"),
             settings.memory_budget_bytes(),
+            poll_wake.ready.clone(),
         );
         media.set_disk_budget(settings.cache_budget_bytes() as u64);
         let open_folder = import.clone();
@@ -1698,6 +1992,7 @@ impl Workspace {
             dirs.data_local_dir().to_path_buf(),
             settings.clone(),
             import,
+            poll_wake.ready.clone(),
         );
         let automation = match shadowroom::automation::start_server() {
             Ok(server) => Some(server),
@@ -1737,7 +2032,6 @@ impl Workspace {
                 cx.defer(move |_| trace.handled());
             })
         });
-        let poll_wake = Rc::new(PollWake::default());
         let wake = poll_wake.clone();
         let poll = cx.spawn(async move |this, cx| {
             let mut idle = false;
@@ -1794,7 +2088,7 @@ impl Workspace {
             analysis_errors: 0,
             filtered: Vec::new(),
             selected: 0,
-            multi: HashSet::new(),
+            multi: CatalogSelection::default(),
             selection_anchor: None,
             review_subset: None,
             review_folder: None,
@@ -1807,7 +2101,7 @@ impl Workspace {
             scope: None,
             folders: Vec::new(),
             folder_tree: folder_tree::FolderTree::default(),
-            folder_toggles: HashSet::new(),
+            folder_toggles: folder_tree::FolderToggles::default(),
             source_scroll: UniformListScrollHandle::new(),
             groups: Vec::new(),
             group_lookup: HashMap::new(),
@@ -1825,7 +2119,7 @@ impl Workspace {
             shown_effects: Vec::new(),
             clipping: false,
             navigation_direction: 1,
-            preview_foreground: RefCell::new(None),
+            preview_foreground: Cell::new(None),
             inspector,
             inspector_info,
             rating_filter_open: false,
@@ -1883,7 +2177,9 @@ impl Workspace {
             texture_bytes: 0,
             tick: 0,
             texture_inflight: HashSet::new(),
+            camera_display: CameraDisplayBudget::default(),
             texture_retry: false,
+            texture_pressure: 0,
             retired: Vec::new(),
             visible_textures: HashSet::new(),
             settings_writable,
@@ -1922,6 +2218,7 @@ impl Workspace {
             add_host: None,
             grid_scroll: UniformListScrollHandle::new(),
             grid_range: None,
+            grid_contents_changed: true,
             last_media: 0,
             automation,
             native_chooser_failed: false,
@@ -1942,7 +2239,6 @@ impl Workspace {
             scope_counts: None,
             rated_counts: None,
             decision_epoch: 0,
-            selection_summary_cache: RefCell::new(None),
             ledger_cache: RefCell::new(None),
             ledger_track: Rc::new(Cell::new((0., ledger::Track::default()))),
             startup_guide: getting_started,
@@ -2087,23 +2383,8 @@ impl Workspace {
     /// Decisions across a multi-selection of two or more photos. Large
     /// selections are summarised once per selection/decision change.
     fn selection_summary(&self) -> Option<SelectionSummary> {
-        if self.multi.len() < 2 {
-            return None;
-        }
-        let key = (self.multi.len(), self.selected, self.decision_epoch);
-        if let Some((cached, summary)) = &*self.selection_summary_cache.borrow()
-            && *cached == key
-        {
-            return Some(summary.clone());
-        }
-        let mut summary = SelectionSummary::default();
-        for id in &self.multi {
-            if let Some(&i) = self.photo_index.get(id) {
-                summary.add(&self.photos[i]);
-            }
-        }
-        *self.selection_summary_cache.borrow_mut() = Some((key, summary.clone()));
-        Some(summary)
+        self.multi
+            .summary(self.decision_epoch, &self.photos, &self.photo_index)
     }
     fn selected_id(&self) -> Option<i64> {
         self.selected_photo().map(|p| p.id)
@@ -2591,11 +2872,9 @@ impl Workspace {
                     ));
                 }
                 IoEvent::DuplicateScan(mut scan) => {
-                    if self
-                        .duplicate_scan
-                        .as_ref()
-                        .is_none_or(|old| old.id <= scan.id)
-                    {
+                    if self.duplicate_scan.as_ref().is_none_or(|old| {
+                        old.id < scan.id || (old.id == scan.id && old.phase.is_active())
+                    }) {
                         if scan.phase == ScanPhase::Completed
                             && !self.duplicate_results_valid(&scan.groups)
                         {
@@ -2665,8 +2944,18 @@ impl Workspace {
                                 self.error = scan.errors.first().cloned().map(Notice::from);
                             }
                         }
+                        // Admission already removed the old rows. Progress
+                        // updates only change the status, never membership.
+                        let show_results = self.duplicates_only
+                            && scan.phase == ScanPhase::Completed
+                            && !self.duplicate_ids.is_empty();
+                        if !scan.phase.is_active() && self.duplicate_ids.is_empty() {
+                            self.duplicate_sources = HashMap::new();
+                        }
                         self.duplicate_scan = Some(scan);
-                        self.rebuild(self.selected_id());
+                        if show_results {
+                            self.rebuild(self.selected_id());
+                        }
                     }
                 }
                 IoEvent::ExportJob {
@@ -2768,9 +3057,9 @@ impl Workspace {
                     self.bursts = BurstIndex::new(&self.groups, &self.photos, &self.photo_index);
                     // A renamed folder keeps its view open under the new name.
                     self.follow_moved_folders(moved);
+                    self.invalidate_duplicate_results();
                     self.rebuild(selected);
                     self.refresh_folders();
-                    self.invalidate_duplicate_results();
                     self.retire_obsolete_textures();
                     dirty = true;
                 }
@@ -2781,9 +3070,16 @@ impl Workspace {
             .try_lock()
             .ok()
             .and_then(|mut slot| slot.take());
-        if let Some(groups) = groups {
+        // A fresh snapshot or settings epoch must publish, even if the same
+        // groups survived it. Photo changes already refreshed picks above.
+        // Never resurrect a stale result while the actor catches up to Off.
+        if let Some(groups) = groups
+            && (groups.is_empty() || self.settings.grouping_mode != "off")
+            && groups != self.groups
+        {
             self.groups = groups;
             self.survey_cache = None;
+            self.invalidate_ledger_groups();
             self.group_lookup.clear();
             for (g, ids) in self.groups.iter().enumerate() {
                 for id in ids {
@@ -2797,60 +3093,60 @@ impl Workspace {
             dirty = true;
         }
         // Only request previews for the current viewport and its immediate neighbors.
-        if self.mode != ViewMode::Grid && !self.import_ui.open {
-            self.read_ahead();
-        }
+        self.read_ahead();
         dirty |= self.poll_eyes();
-        let mut hashes = Vec::new();
-        let mut candidates: HashSet<_> = self
+        // Store accepted hashes immediately. Repeated candidates then skip
+        // themselves, without a set and a second staging vector every poll.
+        let visible = self
             .visible_textures
             .iter()
-            .filter_map(|key| self.photo_index.get(&key.0).copied())
-            .collect();
-        candidates.extend(
-            self.analysis_pending
-                .iter()
-                .filter_map(|id| self.photo_index.get(id).copied()),
-        );
-        candidates.extend(
-            (self.selected.saturating_sub(2)..(self.selected + 4).min(self.filtered.len()))
-                .map(|position| self.filtered[position]),
-        );
-        for index in candidates {
-            let photo = &self.photos[index];
-            if photo.dhash.is_none() {
-                if let Some(preview) = self.media.get_photo(photo, PreviewKind::Thumbnail) {
-                    hashes.push((index, preview.dhash));
-                }
-            }
-        }
-        for (i, hash) in hashes {
-            if self
-                .io
-                .try_send(IoCommand::Hash(self.photos[i].id, hash))
-                .is_ok()
+            .filter_map(|key| self.photo_index.get(&key.0).copied());
+        let pending = self
+            .analysis_pending
+            .iter()
+            .filter_map(|id| self.photo_index.get(id).copied());
+        let nearby = (self.selected.saturating_sub(2)
+            ..(self.selected + 4).min(self.filtered.len()))
+            .map(|position| self.filtered[position]);
+        for index in visible.chain(pending).chain(nearby) {
+            let photo = &mut self.photos[index];
+            if photo.dhash.is_none()
+                && let Some(preview) = self.media.get_photo(photo, PreviewKind::Thumbnail)
+                && self
+                    .io
+                    .try_send(IoCommand::Hash(photo.id, preview.dhash))
+                    .is_ok()
             {
-                self.photos[i].dhash = Some(hash);
-                dirty = true;
+                // Hashes are bookkeeping. Actual group or visible preview
+                // changes signal their own redraws.
+                photo.dhash = Some(preview.dhash);
             }
         }
+        let analyze = !self.import_ui.open
+            && !self.zoom
+            && matches!(self.settings.grouping_mode.as_str(), "visual" | "burst");
         self.analysis_pending.retain(|id| {
-            self.photo_index
-                .get(id)
-                .is_some_and(|&i| self.photos[i].dhash.is_none())
-        });
-        if !self.zoom && matches!(self.settings.grouping_mode.as_str(), "visual" | "burst") {
-            for id in self.analysis_pending.clone() {
-                if let Some(&i) = self.photo_index.get(&id) {
-                    let p = &self.photos[i];
-                    if self.media.photo_error(p, PreviewKind::Thumbnail).is_some() {
-                        self.analysis_pending.remove(&id);
-                        self.analysis_errors += 1;
-                    } else {
-                        self.media.request_photo(p, PreviewKind::Thumbnail);
-                    }
-                }
+            let Some(&i) = self.photo_index.get(id) else {
+                return false;
+            };
+            let photo = &self.photos[i];
+            if photo.dhash.is_some() {
+                return false;
             }
+            if analyze {
+                if self
+                    .media
+                    .photo_error(photo, PreviewKind::Thumbnail)
+                    .is_some()
+                {
+                    self.analysis_errors += 1;
+                    return false;
+                }
+                self.media.request_photo(photo, PreviewKind::Thumbnail);
+            }
+            true
+        });
+        if analyze {
             let active = self.media.stats();
             if active.queued + active.active < 3 && self.analysis_pending.len() < 2 {
                 for _ in 0..256 {
@@ -2862,14 +3158,16 @@ impl Workspace {
                     if !p.trashed && !p.is_remote() && p.dhash.is_none() {
                         self.analysis_pending.insert(p.id);
                         self.media.request_photo(p, PreviewKind::Thumbnail);
-                        dirty = true;
+                        // Only Performance preferences display the queue count.
+                        dirty |= self.preferences
+                            && self.preferences_section == PreferencesSection::Performance;
                         break;
                     }
                 }
             }
         }
         let stats = self.media.stats();
-        let completed = stats.decoded + stats.disk_hits + stats.errors;
+        let completed = stats.decoded + stats.camera_thumbnails + stats.disk_hits + stats.errors;
         if completed != self.last_media {
             self.last_media = completed;
             dirty = true;
@@ -2950,6 +3248,9 @@ impl Workspace {
         p.rating >= self.min_rating && self.accepts_ignoring_rating(p)
     }
     fn accepts_ignoring_rating(&self, p: &Photo) -> bool {
+        self.scope.as_ref().is_none_or(|s| p.matches_scope(s)) && self.matches_collection(p)
+    }
+    fn matches_collection(&self, p: &Photo) -> bool {
         self.filter.accepts(p)
             && (self.mode == ViewMode::Grid
                 || self.review_folder != self.scope
@@ -2958,7 +3259,6 @@ impl Workspace {
                     .as_ref()
                     .is_none_or(|ids| ids.contains(&p.id)))
             && (!self.duplicates_only || self.duplicate_ids.contains(&p.id))
-            && self.scope.as_ref().is_none_or(|s| p.matches_scope(s))
             && self.label_filter.is_none_or(|l| p.label == l)
             && (!self.bursts_only || self.bursts.unresolved.contains(&p.id))
             && (!self.eyes.only || self.eyes.closed.contains(&p.id))
@@ -2979,6 +3279,7 @@ impl Workspace {
     }
     fn rebuild(&mut self, keep: Option<i64>) {
         self.survey_cache = None;
+        self.grid_contents_changed = true;
         // Reuse the allocation; positions also serve as the membership set.
         let mut filtered = std::mem::take(&mut self.filtered);
         filtered.clear();
@@ -2987,15 +3288,19 @@ impl Workspace {
         let mut scoped = self.scope.as_ref().map(|_| CollectionCounts::default());
         let mut rated = (self.min_rating > 0).then(CollectionCounts::default);
         filtered.extend(self.photos.iter().enumerate().filter_map(|(i, p)| {
-            if self.scope.as_ref().is_none_or(|s| p.matches_scope(s)) {
-                if let Some(counts) = &mut scoped {
-                    counts.adjust(Decision::from(p), true);
-                }
-                if let Some(counts) = rated.as_mut().filter(|_| p.rating >= self.min_rating) {
-                    counts.adjust(Decision::from(p), true);
-                }
+            if self.scope.as_ref().is_some_and(|s| !p.matches_scope(s)) {
+                return None;
             }
-            if !self.accepts_photo(p) {
+            if let Some(counts) = &mut scoped {
+                counts.adjust(Decision::from(p), true);
+            }
+            if p.rating < self.min_rating {
+                return None;
+            }
+            if let Some(counts) = &mut rated {
+                counts.adjust(Decision::from(p), true);
+            }
+            if !self.matches_collection(p) {
                 return None;
             }
             reviewed += usize::from(!Filter::Unrated.accepts(p));
@@ -3019,12 +3324,15 @@ impl Workspace {
         self.filtered_reviewed = reviewed;
         self.filtered = filtered;
         self.retain_selection(keep);
+        self.retain_visible_selection();
+        self.decision_membership_changed = false;
+    }
+    fn retain_visible_selection(&mut self) {
         self.multi.retain(|id| {
             self.photo_index
                 .get(id)
                 .is_some_and(|&i| self.filtered_positions[i] != usize::MAX)
         });
-        self.decision_membership_changed = false;
     }
     fn rebuild_after_decisions(&mut self, keep: Option<i64>) {
         if self.decision_membership_changed {
@@ -3057,6 +3365,7 @@ impl Workspace {
         if self.settings.grouping_mode == "off" {
             self.groups.clear();
             self.survey_cache = None;
+            self.invalidate_ledger_groups();
             self.group_lookup.clear();
             self.bursts = BurstIndex::default();
             self.analysis_pending.clear();
@@ -3085,7 +3394,11 @@ impl Workspace {
                 .get(id)
                 .and_then(|&i| self.photos.get(i))
                 .is_some_and(|photo| {
-                    self.duplicate_sources.get(id) == Some(&SourceIdentity::from(photo))
+                    photo.id == *id
+                        && self
+                            .duplicate_sources
+                            .get(id)
+                            .is_some_and(|s| s.matches(photo))
                 })
         })
     }
@@ -3101,6 +3414,7 @@ impl Workspace {
             self.duplicate_ids.clear();
             self.duplicate_lookup.clear();
             self.duplicate_slots.clear();
+            self.duplicate_sources = HashMap::new();
             self.announce_action(
                 "Duplicate results changed · scan again",
                 Tone::Warning,
@@ -3108,86 +3422,84 @@ impl Workspace {
                 Cmd::ScanDuplicates,
                 "",
             );
-            self.rebuild(self.selected_id());
         }
     }
     fn request_preview(&self, photo: &Photo, kind: PreviewKind) {
+        if self.needs_preview(photo, kind) {
+            self.media.request_photo(photo, kind);
+        }
+    }
+    fn needs_preview(&self, photo: &Photo, kind: PreviewKind) -> bool {
         // The inspector also needs CPU preview data for histogram/details, even
         // when the corresponding GPU texture survived eviction of that data.
         let inspector_photo = self.inspector
             && !self.focus_mode
             && self.review_photo().is_some_and(|p| p.id == photo.id);
-        if inspector_photo
+        inspector_photo
             || (kind == PreviewKind::Thumbnail && photo.dhash.is_none())
             || !self.has_texture(photo, kind)
-        {
-            self.media.request_photo(photo, kind);
-        }
     }
     fn read_ahead(&self) {
-        for position in
-            self.selected.saturating_sub(2)..(self.selected + 5).min(self.filtered.len())
-        {
-            let p = &self.photos[self.filtered[position]];
-            self.request_preview(p, PreviewKind::Thumbnail);
+        if self.import_ui.open {
+            return;
         }
-        let kind = if self.zoom {
-            PreviewKind::Full
+        let histogram =
+            self.inspector && !self.focus_mode && self.histogram && !self.inspector_info;
+        let kind = self.mode.navigation_kind(self.zoom, histogram);
+        let reference = if self.mode == ViewMode::Compare {
+            self.reference
         } else {
-            PreviewKind::Fit
+            None
         };
-        let foreground = (
-            self.selected_id(),
-            if self.mode == ViewMode::Compare {
-                self.reference
-            } else {
-                None
-            },
+        let target = PreviewTarget {
+            mode: self.mode,
+            photo: self.selected_id(),
+            reference,
             kind,
-            self.settings.memory_budget_bytes(),
-        );
-        let retry = self.preview_foreground.replace(Some(foreground)) != Some(foreground);
-        // Enqueue far-to-near, then the current frame. The queue favors the
-        // newest request within a tier, so speculative work cannot jump ahead.
-        let distances: &[isize] = if self.zoom { &[-1, 1] } else { &[2, -1, 1] };
-        for &distance in distances {
-            let delta = distance * self.navigation_direction;
-            if let Some(position) = self.selected.checked_add_signed(delta) {
-                if let Some(&index) = self.filtered.get(position) {
-                    self.request_preview(&self.photos[index], kind);
-                }
-            }
+            budget: self.settings.memory_budget_bytes(),
+        };
+        let changed = self.preview_foreground.get() != Some(target);
+        if !changed && kind.is_none() {
+            return;
         }
-        if self.mode == ViewMode::Compare {
-            if let Some(p) = self
-                .reference
-                .and_then(|id| self.photo_index.get(&id).map(|&i| &self.photos[i]))
+        let keep_grid = self.mode == ViewMode::Grid;
+        let current = self
+            .selected_photo()
+            .into_iter()
+            .chain(reference.and_then(|id| self.photo_index.get(&id).map(|&i| &self.photos[i])))
+            .filter_map(|p| Some((p, kind?)))
+            .filter(|&(p, k)| self.needs_preview(p, k));
+        // An evicted speculative neighbour stays evicted until navigation
+        // changes. Refilling it on every completion can cycle at low budgets.
+        let distances = if changed {
+            self.mode.read_ahead_distances(self.zoom)
+        } else {
+            &[]
+        };
+        let ahead = distances.iter().filter_map(|distance| {
+            let pos = self
+                .selected
+                .checked_add_signed(*distance * self.navigation_direction)?;
+            let p = &self.photos[*self.filtered.get(pos)?];
+            let k = kind?;
+            (Some(p.id) != reference && self.needs_preview(p, k)).then_some((p, k))
+        });
+        if self
+            .media
+            .request_navigation(current, ahead, changed, keep_grid)
+        {
+            self.preview_foreground.set(Some(target));
+        }
+        if changed && matches!(self.mode, ViewMode::Loupe | ViewMode::Compare) {
+            // Filmstrip fallbacks go behind the current photos and their neighbours.
+            for position in
+                self.selected.saturating_sub(2)..(self.selected + 5).min(self.filtered.len())
             {
-                if retry {
-                    self.media.retry_photo_memory_error(p, kind);
-                }
                 self.request_preview(
-                    p,
-                    if self.zoom {
-                        PreviewKind::Full
-                    } else {
-                        PreviewKind::Fit
-                    },
+                    &self.photos[self.filtered[position]],
+                    PreviewKind::Thumbnail,
                 );
             }
-        }
-        if let Some(p) = self.selected_photo() {
-            if retry {
-                self.media.retry_photo_memory_error(p, kind);
-            }
-            self.request_preview(
-                p,
-                if self.zoom {
-                    PreviewKind::Full
-                } else {
-                    PreviewKind::Fit
-                },
-            );
         }
     }
     /// Moves through the view; at either end a notice says so, since a held
@@ -3223,8 +3535,6 @@ impl Workspace {
         if self.filtered.is_empty() {
             return;
         }
-        self.media.cancel_pending();
-        self.navigation_direction = delta.signum();
         let len = self.filtered.len();
         let mut target = self.selected.saturating_add_signed(delta).min(len - 1);
         // Compare never shows the reference against itself: step over it.
@@ -3239,6 +3549,9 @@ impl Workspace {
             } else {
                 self.selected
             };
+        }
+        if target != self.selected {
+            self.navigation_direction = delta.signum();
         }
         self.selected = target;
         self.multi.clear();
@@ -3265,19 +3578,18 @@ impl Workspace {
         if position >= self.filtered.len() {
             return;
         }
-        self.media.cancel_pending();
         if range {
             let anchor = self
                 .selection_anchor
                 .and_then(|id| self.visible_position(id))
                 .unwrap_or(self.selected);
             self.selection_anchor = self.filtered.get(anchor).map(|&i| self.photos[i].id);
-            if !extend {
-                self.multi.clear();
-            }
-            for pos in anchor.min(position)..=anchor.max(position) {
-                self.multi.insert(self.photos[self.filtered[pos]].id);
-            }
+            self.multi.select_range(
+                anchor.min(position)..anchor.max(position) + 1,
+                extend,
+                self.decision_epoch,
+                |pos| &self.photos[self.filtered[pos]],
+            );
         } else if extend {
             if self.multi.is_empty() {
                 if let Some(id) = self.selected_id() {
@@ -3556,20 +3868,8 @@ impl Workspace {
         {
             return Err("A duplicate scan is already running".into());
         }
-        if ids.iter().any(|id| !self.photo_index.contains_key(id)) {
-            return Err("Unknown photograph in duplicate scan".into());
-        }
-        for photo in self
-            .photos
-            .iter()
-            .filter(|p| !p.trashed && (ids.is_empty() || ids.contains(&p.id)))
-        {
-            photo
-                .require_local("Duplicate scanning")
-                .map_err(|e| e.to_string())?;
-        }
+        let sources = duplicate_sources_for(&self.photos, &self.photo_index, &ids)?;
         let id = self.next_job_id + 1;
-        let requested: HashSet<_> = ids.iter().copied().collect();
         if !self.enqueue(IoCommand::ScanDuplicates { id, ids }) {
             return Err(self.error.as_ref().map_or_else(
                 || "Duplicate scan was not admitted".into(),
@@ -3577,16 +3877,10 @@ impl Workspace {
             ));
         }
         self.next_job_id = id;
-        self.duplicate_sources = self
-            .photos
-            .iter()
-            .filter(|p| !p.trashed && (requested.is_empty() || requested.contains(&p.id)))
-            .map(|p| (p.id, SourceIdentity::from(p)))
-            .collect();
+        self.duplicate_sources = sources;
         self.duplicate_ids.clear();
         self.duplicate_lookup.clear();
         self.duplicate_slots.clear();
-        self.rebuild(self.selected_id());
         self.duplicate_scan = Some(shadowroom::duplicates::DuplicateScanState {
             id,
             phase: ScanPhase::Queued,
@@ -3933,9 +4227,6 @@ impl Workspace {
                 if let Err(error) = self.start_duplicate_scan(ids) {
                     self.error = Some(error.into());
                 } else {
-                    self.duplicate_ids.clear();
-                    self.duplicate_lookup.clear();
-                    self.duplicate_slots.clear();
                     self.duplicates_only = true;
                     self.label_filter = None;
                     self.bursts_only = false;
@@ -4206,8 +4497,8 @@ impl Workspace {
                 } else if self.pending_bulk.take().is_some() {
                     self.announce("Batch decision cancelled", Tone::Info);
                 } else if self.import_ui.open {
-                    // Import is a tab, not a dialog: once its field, menu or
-                    // question is answered, Escape has nothing to close.
+                    // Escape leaves a preview but keeps the Import tab open.
+                    self.close_ingest_loupe();
                 } else if self.mode == ViewMode::Grid && self.multi.len() > 1 {
                     // Escape steps out of modes one at a time: a batch
                     // selection collapses to the outlined photo first…
@@ -4747,7 +5038,12 @@ impl Workspace {
             }
             Cmd::AllSelect => {
                 if self.mode == ViewMode::Grid {
-                    self.multi = self.filtered.iter().map(|&i| self.photos[i].id).collect();
+                    self.multi.select_range(
+                        0..self.filtered.len(),
+                        false,
+                        self.decision_epoch,
+                        |pos| &self.photos[self.filtered[pos]],
+                    );
                     self.announce(
                         format!("Selected {}", plural(self.multi.len(), "photo", "photos")),
                         Tone::Info,
@@ -5652,6 +5948,9 @@ impl Workspace {
             self.import_ui.job_here(),
             self.review_subset.is_some(),
         ];
+        // Catalog rebuilds and trash/restore decisions can change search
+        // results under the same query, even when the photo count is unchanged.
+        let availability = (availability, self.decision_epoch);
         let mut cell = self.palette_cache.borrow_mut();
         if cell.as_ref().is_none_or(|cache| {
             cache.availability != availability
@@ -6114,19 +6413,101 @@ fn thumb_rating(rating: u8) -> &'static str {
     const COMPACT: [&str; 6] = ["", "★1", "★2", "★3", "★4", "★5"];
     COMPACT[usize::from(rating.min(5))]
 }
+
+/// GPUI measures row zero twice, including when the viewport is far down the
+/// list. Single-row render calls are real for a short grid or small viewport.
+/// The list sets its actual bounds before asking us to render visible items.
+fn grid_measurement(
+    range: &std::ops::Range<usize>,
+    rows: usize,
+    row_height: f32,
+    handle: &UniformListScrollHandle,
+) -> bool {
+    if rows <= 1 || *range != (0..1) {
+        return false;
+    }
+    let scroll = handle.0.borrow();
+    scroll
+        .last_item_size
+        .is_none_or(|size| size.item.height - scroll.base_handle.offset().y > px(row_height))
+}
 /// Inner cell of a thumbnail badge plate (glyph or label chip); the plate
 /// adds 2 px of scrim around it, keeping badges 18 px tall.
 const BADGE_CELL: f32 = 14.;
+const THUMBNAIL_EDGE: u32 = 384;
 /// Thumbnail-preview dimensions for a larger preview, or `None` when it is
 /// already no larger (`PreviewKind::Thumbnail` decodes to a 384 px long edge).
 fn thumbnail_size(width: u32, height: u32) -> Option<(u32, u32)> {
-    const EDGE: u32 = 384;
     let long = width.max(height);
-    (long > EDGE).then(|| {
-        let scale =
-            |side: u32| ((side as u64 * EDGE as u64 + long as u64 / 2) / long as u64).max(1) as u32;
+    (long > THUMBNAIL_EDGE).then(|| {
+        let scale = |side: u32| {
+            ((side as u64 * THUMBNAIL_EDGE as u64 + long as u64 / 2) / long as u64).max(1) as u32
+        };
         (scale(width), scale(height))
     })
+}
+
+/// Build the one reserved BGRA display buffer directly from a borrowed preview.
+/// No full-size scratch allocation, even for a Full → thumbnail fallback.
+fn display_bgra(
+    rgba: &[u8],
+    source_width: u32,
+    source_height: u32,
+    shrink: Option<(u32, u32)>,
+) -> Vec<u8> {
+    let (pixels, tail) = rgba.as_chunks::<4>();
+    debug_assert!(tail.is_empty());
+    debug_assert_eq!(pixels.len(), source_width as usize * source_height as usize);
+    let Some((width, height)) = shrink else {
+        // Swapping red and blue as packed words lets LLVM vectorize this
+        // single pass. Green and alpha retain their original byte positions.
+        return pixels
+            .iter()
+            .map(|&pixel| {
+                let value = u32::from_le_bytes(pixel);
+                ((value & 0xff00_ff00) | (value.rotate_left(16) & 0x00ff_00ff)).to_le_bytes()
+            })
+            .collect::<Vec<_>>()
+            .into_flattened();
+    };
+    // Same pixel blocks and rounding as image::imageops::thumbnail when
+    // shrinking both axes. Compute horizontal bounds once and read each
+    // block as contiguous RGBA rows, emitting its average directly in BGRA.
+    fn span(index: u32, scale: f32, length: u32) -> (usize, usize) {
+        let left = index as f32 * scale;
+        let first = (left.ceil() as u32).min(length - 1);
+        let end = ((left + scale).ceil() as u32).clamp(first + 1, length);
+        (first as usize, end as usize)
+    }
+    debug_assert_eq!(shrink, thumbnail_size(source_width, source_height));
+    let dx = source_width as f32 / width as f32;
+    let dy = source_height as f32 / height as f32;
+    let mut columns = [(0, 0); THUMBNAIL_EDGE as usize];
+    let columns = &mut columns[..width as usize];
+    for (x, column) in columns.iter_mut().enumerate() {
+        *column = span(x as u32, dx, source_width);
+    }
+    let mut output = Vec::with_capacity((width * height) as usize);
+    for y in 0..height {
+        let (top, bottom) = span(y, dy, source_height);
+        for &(left, right) in columns.iter() {
+            // The long edge always has 384 blocks, so even a 160 MP image
+            // fits comfortably in u32 accumulators.
+            let n = ((bottom - top) * (right - left)) as u32;
+            let mut sums = [n / 2; 4];
+            for row in top..bottom {
+                let start = row * source_width as usize;
+                for pixel in &pixels[start + left..start + right] {
+                    for (sum, &value) in sums.iter_mut().zip(pixel) {
+                        *sum += u32::from(value);
+                    }
+                }
+            }
+            let [r, g, b, a] = sums.map(|sum| (sum / n) as u8);
+            output.push([b, g, r, a]);
+        }
+    }
+    output.into_flattened()
 }
 
 fn preview_mtime(p: &Photo) -> i64 {
@@ -7087,7 +7468,6 @@ impl Workspace {
     fn open_catalog_folder(&mut self, scope: String, cx: &mut gpui::Context<Self>) {
         self.scope_folder(scope);
         if self.mode == ViewMode::Grid {
-            self.media.cancel_pending();
             self.read_ahead();
         } else {
             self.change_photo_view(ViewMode::Grid, false, cx);
@@ -7708,22 +8088,20 @@ impl Workspace {
         element.into_any_element()
     }
 
-    fn source_sidebar(&self, cx: &gpui::Context<Self>) -> AnyElement {
-        let rows = self.source_rows().len();
-        let height = (rows as f32 * ui::ROW_HEIGHT).min((self.workspace_size.1 * 0.62).max(82.));
-        let cursor = self.library_cursor_id();
+    fn source_sidebar(&self, cursor: Option<ElementId>, cx: &gpui::Context<Self>) -> AnyElement {
+        let rows = self.source_projection();
+        let height =
+            (rows.len() as f32 * ui::ROW_HEIGHT).min((self.workspace_size.1 * 0.62).max(82.));
         let list = uniform_list(
             "catalog-sources",
-            rows,
+            rows.len(),
             cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                let rows = this.source_rows();
-                rows[range]
-                    .iter()
+                rows.range(&this.folder_tree, &this.remote_hosts, range)
                     .map(|row| {
                         div()
                             .h(px(ui::ROW_HEIGHT))
                             .w_full()
-                            .child(this.source_sidebar_row(row, cursor.as_ref(), cx))
+                            .child(this.source_sidebar_row(&row, cursor.as_ref(), cx))
                     })
                     .collect::<Vec<_>>()
             }),
@@ -8057,7 +8435,7 @@ impl Workspace {
             .bg(self.panel())
             .border_r_1()
             .border_color(self.border())
-            .child(self.source_sidebar(cx))
+            .child(self.source_sidebar(cursor, cx))
             .child(body)
             .into_any_element()
     }
@@ -8441,27 +8819,21 @@ impl Workspace {
             .contains_key(&(p.id, tier + effect, mtime, size))
             || (tier == 1 && self.textures.contains_key(&(p.id, 2 + effect, mtime, size)))
     }
-    fn trim_display_cache(&mut self) {
+    fn trim_display_cache(&mut self, window: &mut Window) {
         let budget = (self.settings.memory_budget_bytes() / 3).max(32 * 1024 * 1024);
-        if self.texture_bytes <= budget {
+        let reclaim = std::mem::take(&mut self.texture_pressure)
+            .max(self.texture_bytes.saturating_sub(budget));
+        if reclaim == 0 {
             return;
         }
-        let mut candidates: Vec<_> = self
+        let entries = self
             .textures
             .iter()
-            .filter(|(key, _)| !self.visible_textures.contains(key))
-            .map(|(&key, texture)| (texture.tick, key))
-            .collect();
-        candidates.sort_unstable_by_key(|&(tick, _)| tick);
-        for (_, key) in candidates {
-            if self.texture_bytes <= budget {
-                break;
-            }
+            .map(|(&key, texture)| (key, texture.tick, texture.bytes));
+        for key in texture_victims(entries, &self.visible_textures, reclaim) {
             if let Some(texture) = self.textures.remove(&key) {
                 self.texture_bytes -= texture.bytes;
-                self.retired.push(texture);
-                // A following frame drops the renderer's image and reservation.
-                self.texture_retry = true;
+                let _ = window.drop_image(texture.image);
             }
         }
     }
@@ -8509,9 +8881,11 @@ impl Workspace {
         let mut fallback = None;
         // Peaking and clipping copies are separate cache entries (effect bits).
         let effect = self.display_effect(wanted);
-        let style = self.peaking_style();
         let search_max = if desired == 1 { 2 } else { desired };
-        for k in (0..=search_max).rev() {
+        for k in (0..=search_max)
+            .rev()
+            .chain((p.id < 0).then_some(IMPORT_CAMERA_TIER))
+        {
             let key = (p.id, k + effect, mtime, size);
             if let Some(texture) = self.textures.get_mut(&key) {
                 self.tick += 1;
@@ -8528,7 +8902,7 @@ impl Workspace {
                 if desired > 0 {
                     self.remember_effect(p.id, effect);
                 }
-                if k >= desired {
+                if k >= desired && k != IMPORT_CAMERA_TIER {
                     return fallback;
                 }
                 break;
@@ -8559,16 +8933,21 @@ impl Workspace {
                 }
             }
         }
-        let available = if wanted == PreviewKind::Fit {
-            // A full JPEG can satisfy Fit without decoding it again.
-            self.media.best_photo(p)
+        let lookup = if wanted == PreviewKind::Thumbnail {
+            self.media.grid_thumbnail(p, p.id < 0 && fallback.is_none())
         } else {
-            self.media
-                .get_photo(p, wanted)
-                .or_else(|| self.media.best_photo(p))
+            self.media.review_preview(p)
         };
-        let Some(preview) = available else {
-            return fallback;
+        let (preview, camera_thumbnail) = match lookup {
+            PreviewLookup::Busy => {
+                self.texture_retry = true;
+                return fallback;
+            }
+            PreviewLookup::Missing => return fallback,
+            PreviewLookup::Ready {
+                preview,
+                camera_thumbnail,
+            } => (preview, camera_thumbnail),
         };
         // A thumbnail slot (grid, filmstrip) whose thumbnail has left the
         // preview cache falls back to a larger decoded preview. Its texture is
@@ -8579,6 +8958,7 @@ impl Workspace {
             .then(|| thumbnail_size(preview.width, preview.height))
             .flatten();
         let k = match preview.kind {
+            _ if camera_thumbnail => IMPORT_CAMERA_TIER,
             _ if shrink.is_some() => 0,
             PreviewKind::Thumbnail => 0,
             PreviewKind::Fit => 1,
@@ -8598,17 +8978,28 @@ impl Workspace {
                 texture.color_status.clone(),
             ));
         }
-        if self.texture_inflight.len() >= 12 || self.texture_inflight.contains(&key) {
+        if self.texture_inflight.contains(&key) {
             return fallback;
         }
         let (width, height) = shrink.unwrap_or((preview.width, preview.height));
         let bytes = width as usize * height as usize * 4;
+        let immediate = camera_thumbnail
+            && shrink.is_none()
+            && effect == 0
+            && self.camera_display.allows(bytes);
+        if !immediate && self.texture_inflight.len() >= MAX_DISPLAY_CONVERSIONS {
+            // Every old conversion can become stale after a scan or jump.
+            // Their discarded completions need not otherwise redraw the grid.
+            self.texture_retry = true;
+            return fallback;
+        }
         let kind = if shrink.is_some() {
             PreviewKind::Thumbnail
         } else {
             preview.kind
         };
         let source = TextureSource {
+            camera_thumbnail,
             embedded_raw: preview.embedded_raw,
             rendered_raw: preview.rendered_raw,
             note: preview.rendering_note.clone(),
@@ -8616,29 +9007,21 @@ impl Workspace {
             height: preview.source_height,
         };
         let color_status = preview.color_status.clone();
-        let Some(reservation) = self.media.reserve_display_bytes(bytes) else {
-            // Admission is nonblocking: None can mean brief mutex contention.
-            // Release old nonvisible textures and retry on the next 50ms poll;
-            // only the decoder can report a definite image/budget failure.
-            self.texture_retry = true;
-            if let Some(old) = self
-                .textures
-                .iter()
-                .filter(|(key, _)| !self.visible_textures.contains(key))
-                .min_by_key(|(_, texture)| texture.tick)
-                .map(|(key, _)| *key)
-            {
-                if let Some(texture) = self.textures.remove(&old) {
-                    self.texture_bytes -= texture.bytes;
-                    self.retired.push(texture);
+        let reservation = match self.media.try_reserve_display_bytes(bytes) {
+            Ok(reservation) => reservation,
+            Err(DisplayAdmissionError::TooLarge) => return fallback,
+            Err(error) => {
+                self.texture_retry = true;
+                if let DisplayAdmissionError::Shortfall(shortfall) = error {
+                    self.texture_pressure = self.texture_pressure.saturating_add(shortfall);
                 }
+                return fallback;
             }
-            return fallback;
         };
         // Clipping stripes are sized for how this copy is shown: fitted to
         // the photo area (a pane of it in Compare), or a zoomed full preview
         // at the zoom factor of the original (R5-review-06).
-        let stripe = {
+        let overlays = (effect != 0).then(|| {
             let (area_w, area_h) = self.center_size;
             let area_w = if self.mode == ViewMode::Compare {
                 area_w / 2.
@@ -8651,37 +9034,54 @@ impl Workspace {
             } else {
                 fit.min(1.)
             };
-            shadowroom::peaking::stripe_period(shown)
-        };
-        self.texture_inflight.insert(key);
-        let task = cx.background_executor().spawn(async move {
-            let mut bgra = if shrink.is_some() {
-                let full =
-                    image::RgbaImage::from_raw(preview.width, preview.height, preview.rgba.clone())
-                        .expect("validated preview dimensions");
-                image::imageops::thumbnail(&full, width, height).into_raw()
-            } else {
-                preview.rgba.clone()
-            };
-            for pixel in bgra.chunks_exact_mut(4) {
-                pixel.swap(0, 2);
-            }
-            Self::paint_effects(
-                effect,
-                style,
-                &preview.rgba,
-                &mut bgra,
-                width,
-                height,
-                stripe,
-            );
-            let buffer = image::RgbaImage::from_raw(width, height, bgra)
-                .expect("validated preview dimensions");
             (
-                Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])),
-                reservation,
+                self.peaking_style(),
+                shadowroom::peaking::stripe_period(shown),
             )
         });
+        let convert = move || {
+            let mut bgra = display_bgra(&preview.rgba, preview.width, preview.height, shrink);
+            if let Some((style, stripe)) = overlays {
+                Self::paint_effects(
+                    effect,
+                    style,
+                    &preview.rgba,
+                    &mut bgra,
+                    width,
+                    height,
+                    stripe,
+                );
+            }
+            let buffer = image::RgbaImage::from_raw(width, height, bgra)
+                .expect("validated preview dimensions");
+            Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]))
+        };
+        if immediate {
+            let start = Instant::now();
+            let image = convert();
+            self.camera_display.bytes += bytes;
+            self.camera_display.elapsed += start.elapsed();
+            self.texture_bytes += bytes;
+            self.textures.insert(
+                key,
+                Texture {
+                    image: image.clone(),
+                    bytes,
+                    tick: self.tick,
+                    width,
+                    height,
+                    kind,
+                    source: source.clone(),
+                    color_status: color_status.clone(),
+                    _reservation: reservation,
+                },
+            );
+            return Some((image, width, height, source, kind, color_status));
+        }
+        self.texture_inflight.insert(key);
+        let task = cx
+            .background_executor()
+            .spawn(async move { (convert(), reservation) });
         cx.spawn(async move |this, cx| {
             let (image, reservation) = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -8700,6 +9100,19 @@ impl Workspace {
                 if !valid {
                     return;
                 }
+                if key.0 < 0 {
+                    if camera_thumbnail && this.textures.contains_key(&(key.0, 0, key.2, key.3)) {
+                        return;
+                    }
+                    if key.1 == 0
+                        && let Some(old) =
+                            this.textures
+                                .remove(&(key.0, IMPORT_CAMERA_TIER, key.2, key.3))
+                    {
+                        this.texture_bytes -= old.bytes;
+                        this.retired.push(old);
+                    }
+                }
                 this.texture_bytes += bytes;
                 this.tick += 1;
                 this.textures.insert(
@@ -8716,25 +9129,6 @@ impl Workspace {
                         _reservation: reservation,
                     },
                 );
-                let budget = (this.settings.memory_budget_bytes() / 3).max(32 * 1024 * 1024);
-                if this.texture_bytes > budget && this.textures.len() > 1 {
-                    let mut candidates: Vec<_> = this
-                        .textures
-                        .iter()
-                        .filter(|(key, _)| !this.visible_textures.contains(key))
-                        .map(|(&key, texture)| (texture.tick, key))
-                        .collect();
-                    candidates.sort_unstable_by_key(|&(tick, _)| tick);
-                    for (_, key) in candidates {
-                        if this.texture_bytes <= budget || this.textures.len() <= 1 {
-                            break;
-                        }
-                        if let Some(texture) = this.textures.remove(&key) {
-                            this.texture_bytes -= texture.bytes;
-                            this.retired.push(texture);
-                        }
-                    }
-                }
                 cx.notify();
             });
         })
@@ -8889,49 +9283,24 @@ impl Workspace {
                     move |bounds, window, _| {
                         measured.set(bounds.size);
                         let mut panes = geometry.get();
-                        panes[if reference { 0 } else { 1 }] = PaneGeometry {
+                        let pane = PaneGeometry {
                             bounds,
                             width: w,
                             height: h,
                             source_scale,
                             scale_factor: window.scale_factor(),
                         };
+                        panes[if reference { 0 } else { 1 }] = pane;
                         geometry.set(panes);
                         let mut scales = fit_scales.get();
-                        scales[if reference { 0 } else { 1 }] = (f32::from(bounds.size.width)
-                            / w as f32)
-                            .min(f32::from(bounds.size.height) / h as f32)
-                            * window.scale_factor()
-                            / source_scale;
+                        scales[if reference { 0 } else { 1 }] =
+                            pane.fit_scale() * pane.scale_factor / source_scale;
                         fit_scales.set(scales);
+                        pane
                     },
-                    move |bounds, (), window, _cx| {
-                        let scale = if inspect {
-                            zoom_factor * source_scale / window.scale_factor()
-                        } else {
-                            (f32::from(bounds.size.width) / w as f32)
-                                .min(f32::from(bounds.size.height) / h as f32)
-                        };
-                        let image_size = size(px(w as f32 * scale), px(h as f32 * scale));
-                        let position =
-                            |start: Pixels, available: Pixels, image: Pixels, pan: f32| {
-                                if image > available {
-                                    start - (image - available) * pan
-                                } else {
-                                    start + (available - image) / 2.
-                                }
-                            };
-                        let origin = point(
-                            position(bounds.origin.x, bounds.size.width, image_size.width, pan[0]),
-                            position(
-                                bounds.origin.y,
-                                bounds.size.height,
-                                image_size.height,
-                                pan[1],
-                            ),
-                        );
+                    move |_, pane, window, _cx| {
                         let _ = window.paint_image(
-                            Bounds::new(origin, image_size),
+                            pane.image_bounds(inspect.then_some(zoom_factor), pan),
                             Corners::default(),
                             image.clone(),
                             0,
@@ -9246,10 +9615,25 @@ impl Workspace {
             "photo-grid",
             rows,
             cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                if grid_measurement(&range, rows, row_height, &this.grid_scroll) {
+                    return vec![div().h(px(row_height)).w_full()];
+                }
                 let visible = (range.start, range.end);
-                if this.grid_range != Some(visible) {
+                let requests = this
+                    .filtered
+                    .get(range.start * cols..(range.end * cols).min(this.filtered.len()))
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|&index| &this.photos[index])
+                    .filter(|photo| this.needs_preview(photo, PreviewKind::Thumbnail));
+                if this.media.request_catalog_thumbnails(
+                    requests,
+                    this.grid_contents_changed || this.grid_range != Some(visible),
+                ) {
+                    this.grid_contents_changed = false;
                     this.grid_range = Some(visible);
-                    this.media.cancel_pending();
+                } else {
+                    this.texture_retry = true;
                 }
                 range
                     .map(|row| {
@@ -9268,7 +9652,6 @@ impl Workspace {
                             let position = row * cols + col;
                             if let Some(&index) = this.filtered.get(position) {
                                 let photo = &this.photos[index];
-                                this.request_preview(photo, PreviewKind::Thumbnail);
                                 let selected =
                                     position == this.selected || this.multi.contains(&photo.id);
                                 // Hover follows the pointer state the app tracks, so
@@ -11565,7 +11948,11 @@ impl Workspace {
     }
     fn api_cache(&self) -> Value {
         let s = self.media.stats();
-        json!({"queued":s.queued,"active":s.active,"memory_bytes":s.memory_bytes,"memory_budget_bytes":s.memory_budget_bytes,"texture_cpu_bytes":self.texture_bytes,"gpu_pixel_bytes_estimate":self.texture_bytes,"source_reads":s.source_reads,"memory_hits":s.memory_hits,"disk_hits":s.disk_hits,"decoded":s.decoded,"errors":s.errors,"recent_errors":self.media.recent_errors(),"disk_bytes":s.disk_bytes,"inflight_bytes":s.inflight_bytes,"retired_bytes":s.retired_bytes,"display_bytes":s.display_bytes,"peak_estimated_bytes":s.peak_estimated_bytes,"disk_writes":s.disk_writes,"persistence_dropped":s.persistence_dropped})
+        let (tiles, ready, refined) = self.ingest_thumbnail_counts();
+        json!({
+            "import_tiles":tiles, "import_tiles_ready":ready, "import_tiles_refined":refined,
+            "camera_thumbnails":s.camera_thumbnails,"camera_thumbnail_bytes":s.camera_thumbnail_bytes,
+            "queued":s.queued,"active":s.active,"memory_bytes":s.memory_bytes,"memory_budget_bytes":s.memory_budget_bytes,"texture_cpu_bytes":self.texture_bytes,"gpu_pixel_bytes_estimate":self.texture_bytes,"source_reads":s.source_reads,"memory_hits":s.memory_hits,"disk_hits":s.disk_hits,"decoded":s.decoded,"errors":s.errors,"recent_errors":self.media.recent_errors(),"disk_bytes":s.disk_bytes,"inflight_bytes":s.inflight_bytes,"retired_bytes":s.retired_bytes,"display_bytes":s.display_bytes,"peak_estimated_bytes":s.peak_estimated_bytes,"disk_writes":s.disk_writes,"persistence_dropped":s.persistence_dropped})
     }
     fn update_settings(&mut self, patch: &Value) -> std::result::Result<Value, String> {
         if !self.settings_writable {
@@ -11880,7 +12267,11 @@ impl Workspace {
                     } else {
                         Vec::new()
                     };
+                    let clear_results = self.duplicates_only && !self.duplicate_ids.is_empty();
                     let id = self.start_duplicate_scan(ids)?;
+                    if clear_results {
+                        self.rebuild(self.selected_id());
+                    }
                     cx.notify();
                     return Ok(
                         json!({"accepted":true,"job_id":id,"state":"queued","originals_untouched":true}),
@@ -13772,6 +14163,7 @@ impl Workspace {
             let _ = window.drop_image(texture.image);
         }
         self.visible_textures.clear();
+        self.camera_display = CameraDisplayBudget::default();
         let viewport = window.viewport_size();
         let (mut width, mut height) = (f32::from(viewport.width), f32::from(viewport.height));
         if let Decorations::Client { tiling } = window.window_decorations() {
@@ -13928,6 +14320,17 @@ impl Workspace {
             }
         } else {
             self.last_grid_cols = 0;
+            self.grid_range = None;
+        }
+        if self.import_ui.open && self.preview_foreground.get().is_some() {
+            if self
+                .media
+                .request_navigation(std::iter::empty(), std::iter::empty(), true, true)
+            {
+                self.preview_foreground.set(None);
+            } else {
+                self.texture_retry = true;
+            }
         }
         if self.mode != ViewMode::Compare || self.reference.is_none() {
             let mut panes = self.pane_geometry.get();
@@ -14171,7 +14574,10 @@ impl Workspace {
         }
         // The quit prompt or Preferences on top owns keyboard focus (R2-a11y-01).
         self.claim_dialog_focus(window, cx);
-        self.trim_display_cache();
+        // Uniform lists add their visible textures later in prepaint. Wait
+        // for the entire draw before deciding what can leave the atlas.
+        // Hard byte reservations are still acquired before each allocation.
+        cx.defer_in(window, |this, window, _| this.trim_display_cache(window));
         if self.feedback.animating.take() {
             window.request_animation_frame();
         }
@@ -14422,11 +14828,141 @@ mod ui_tests {
     }
 
     #[test]
+    fn only_review_and_compare_prefetch_large_neighbours() {
+        use super::PreviewKind;
+        for zoom in [false, true] {
+            assert_eq!(ViewMode::Grid.navigation_kind(zoom, false), None);
+            assert_eq!(
+                ViewMode::Grid.navigation_kind(zoom, true),
+                Some(PreviewKind::Fit)
+            );
+            assert_eq!(
+                ViewMode::Survey.navigation_kind(zoom, true),
+                Some(PreviewKind::Fit)
+            );
+            assert_eq!(ViewMode::Survey.navigation_kind(zoom, false), None);
+            assert!(ViewMode::Survey.read_ahead_distances(zoom).is_empty());
+            assert!(ViewMode::Grid.read_ahead_distances(zoom).is_empty());
+            for mode in [ViewMode::Compare, ViewMode::Loupe] {
+                let kind = if zoom {
+                    PreviewKind::Full
+                } else {
+                    PreviewKind::Fit
+                };
+                assert_eq!(mode.navigation_kind(zoom, false), Some(kind));
+                assert_eq!(mode.read_ahead_distances(zoom).first(), Some(&1));
+            }
+        }
+    }
+
+    #[test]
+    fn grid_measurements_do_not_replace_visible_rows_or_hide_small_viewports() {
+        let scroll = gpui::UniformListScrollHandle::new();
+        let probe = |range, rows| super::grid_measurement(&range, rows, 184., &scroll);
+        assert!(probe(0..1, 100));
+        assert!(!probe(0..1, 1));
+        scroll.0.borrow_mut().last_item_size = Some(gpui::ItemSize {
+            item: gpui::size(px(1000.), px(820.)),
+            contents: gpui::size(px(1000.), px(18400.)),
+        });
+        assert!(probe(0..1, 100));
+        assert!(!probe(0..5, 100));
+        scroll
+            .0
+            .borrow_mut()
+            .last_item_size
+            .as_mut()
+            .unwrap()
+            .item
+            .height = px(184.);
+        assert!(!probe(0..1, 100));
+        scroll
+            .0
+            .borrow()
+            .base_handle
+            .set_offset(point(px(0.), px(-1840.)));
+        assert!(probe(0..1, 100));
+        assert!(!probe(10..11, 100));
+        assert!(!probe(99..100, 100));
+    }
+
+    #[test]
+    fn inline_camera_uploads_obey_per_image_and_per_frame_limits() {
+        let mut budget = super::CameraDisplayBudget::default();
+        assert!(budget.allows(256 * 1024));
+        assert!(!budget.allows(256 * 1024 + 1));
+        budget.bytes = 4 * 1024 * 1024 - 4;
+        assert!(budget.allows(4));
+        assert!(!budget.allows(8));
+        budget.elapsed = std::time::Duration::from_micros(600);
+        assert!(!budget.allows(4));
+        assert!(super::CameraDisplayBudget::default().allows(4));
+    }
+
+    #[test]
     fn thumbnail_fallbacks_scale_to_the_thumbnail_edge() {
         assert_eq!(thumbnail_size(2000, 1333), Some((384, 256)));
         assert_eq!(thumbnail_size(1333, 2000), Some((256, 384)));
         assert_eq!(thumbnail_size(384, 200), None);
         assert_eq!(thumbnail_size(1, 5000), Some((1, 384)));
+    }
+
+    #[test]
+    fn display_pixels_match_the_rgba_reference_at_native_and_thumbnail_sizes() {
+        for (width, height) in [
+            (1, 1),
+            (160, 120),
+            (385, 384),
+            (1025, 769),
+            (711, 1235),
+            (1, 5000),
+            (4097, 2),
+        ] {
+            let image = image::RgbaImage::from_fn(width, height, |x, y| {
+                image::Rgba([
+                    (x * 17 + y * 3) as u8,
+                    (x * 11 + y * 43) as u8,
+                    (x * 7 + y * 97) as u8,
+                    (x * 127 + y * 19) as u8,
+                ])
+            });
+            for shrink in [None, thumbnail_size(width, height)] {
+                let mut expected = match shrink {
+                    Some((w, h)) => image::imageops::thumbnail(&image, w, h).into_raw(),
+                    None => image.as_raw().clone(),
+                };
+                for pixel in expected.chunks_exact_mut(4) {
+                    pixel.swap(0, 2);
+                }
+                let actual = super::display_bgra(image.as_raw(), width, height, shrink);
+                assert!(actual == expected, "{width}x{height} to {shrink:?}");
+                assert_eq!(actual.capacity(), expected.len());
+            }
+        }
+    }
+
+    #[test]
+    fn display_eviction_preserves_late_grid_cells_and_progressive_fallbacks() {
+        let provisional = (-1, super::IMPORT_CAMERA_TIER, 7, 100);
+        let final_tile = (-1, 0, 7, 100);
+        let loupe = (2, 2, 8, 200);
+        let cold = (3, 0, 9, 300);
+        let recent = (4, 1, 9, 400);
+        let entries = [
+            (recent, 5, 96),
+            (provisional, 1, 12),
+            (loupe, 2, 256),
+            (cold, 4, 16),
+            (final_tile, 3, 24),
+        ];
+        let mut visible = HashSet::from([loupe]);
+        // Import publishes both tiers later, during lazy row prepaint.
+        visible.extend([provisional, final_tile]);
+        let victims = |bytes| super::texture_victims(entries.into_iter(), &visible, bytes);
+        assert!(victims(0).is_empty());
+        assert_eq!(victims(16), [cold]);
+        assert_eq!(victims(17), [cold, recent]);
+        assert_eq!(victims(usize::MAX), [cold, recent]);
     }
     use gpui::Keystroke;
     use gpui::{point, px};
@@ -14883,6 +15419,33 @@ mod ui_tests {
     }
 
     #[test]
+    fn worker_wakes_latch_early_results_and_coalesce_bursts() {
+        let ready = shadowroom::service::UiWake::default();
+        let (waker, woke) = test_waker();
+        ready.notify();
+        assert!(ready.ready(&waker));
+        assert!(woke.try_recv().is_err());
+        ready.begin_poll();
+        assert!(!ready.ready(&waker));
+        let producer = ready.clone();
+        std::thread::spawn(move || {
+            for _ in 0..128 {
+                producer.notify();
+            }
+        })
+        .join()
+        .unwrap();
+        assert_eq!(woke.try_iter().count(), 1);
+        assert!(ready.ready(&waker));
+        ready.begin_poll();
+        // A completion racing the drain must still trigger the next poll.
+        ready.notify();
+        assert!(ready.ready(&waker));
+        ready.begin_poll();
+        assert!(!ready.ready(&waker));
+    }
+
+    #[test]
     fn automation_inbox_wakes_without_timer_and_preserves_fifo() {
         let (send, recv) = crossbeam_channel::bounded(4);
         let inbox = UiInbox::new(recv).unwrap();
@@ -15111,6 +15674,10 @@ mod ui_tests {
             ),
             ("import_tab.rs", include_str!("desktop/import_tab.rs")),
             ("ingest_ui.rs", include_str!("desktop/ingest_ui.rs")),
+            (
+                "ingest_ui/loupe.rs",
+                include_str!("desktop/ingest_ui/loupe.rs"),
+            ),
             ("layout.rs", include_str!("desktop/layout.rs")),
             ("ledger.rs", include_str!("desktop/ledger.rs")),
             ("loupe_aids.rs", include_str!("desktop/loupe_aids.rs")),
@@ -15347,6 +15914,104 @@ mod ui_tests {
         assert!((after[0] - u[0]).abs() < 1e-3 && (after[1] - u[1]).abs() < 1e-3);
         // A smaller-than-pane image stays centred.
         assert_eq!(g.pan_for([0.9, 0.9], [0., 0.], 0.1), [0.5, 0.5]);
+    }
+
+    #[test]
+    fn selection_summary_tracks_membership_even_at_the_same_size_and_cursor() {
+        let mut photos = sample_photos();
+        let index = photos.iter().enumerate().map(|(i, p)| (p.id, i)).collect();
+        let mut selected: super::CatalogSelection = [1, 13].into_iter().collect();
+        let first = selected.summary(1, &photos, &index).unwrap();
+        assert_eq!(first.common_flag(), Some(Flag::Pick));
+        assert_eq!(first.common_rating(), Some(1));
+        assert_eq!(first.common_label(), Some(ColorLabel::Red));
+
+        selected.remove(&1);
+        selected.insert(2);
+        let mixed = selected.summary(1, &photos, &index).unwrap();
+        assert_eq!(mixed.common_flag(), None);
+        assert_eq!(mixed.common_rating(), None);
+        assert_eq!(mixed.common_label(), None);
+
+        photos[2].flag = Flag::Pick;
+        photos[2].rating = 1;
+        photos[2].label = ColorLabel::Red;
+        assert_eq!(selected.summary(2, &photos, &index), Some(first));
+    }
+
+    #[test]
+    fn selection_range_updates_only_changed_edges_and_preserves_disjoint_checks() {
+        let photos = sample_photos();
+        let index = photos.iter().enumerate().map(|(i, p)| (p.id, i)).collect();
+        let mut selected = super::CatalogSelection::default();
+        for (range, visits) in [(2..91, 89), (2..92, 1), (2..92, 0), (2..90, 2), (0..3, 89)] {
+            let seen = std::cell::Cell::new(0);
+            selected.select_range(range.clone(), false, 1, |i| {
+                seen.set(seen.get() + 1);
+                &photos[i]
+            });
+            assert_eq!(seen.get(), visits);
+            let mut expected = SelectionSummary::default();
+            for photo in &photos[range.clone()] {
+                expected.add(photo);
+                assert!(selected.contains(&photo.id));
+            }
+            assert_eq!(selected.len(), range.len());
+            assert_eq!(selected.summary(1, &photos, &index), Some(expected));
+        }
+        selected.select_range(2..5, true, 1, |i| &photos[i]);
+        assert_eq!(selected.span, Some(0..5));
+        selected.select_range(8..10, true, 1, |i| &photos[i]);
+        assert_eq!(selected.ids, HashSet::from([0, 1, 2, 3, 4, 8, 9]));
+        assert!(selected.span.is_none());
+        selected.select_range(3..5, false, 1, |i| &photos[i]);
+        assert_eq!(selected.ids, HashSet::from([3, 4]));
+        // A view rebuild can reorder frames even if no IDs were removed.
+        selected.retain(|_| true);
+        selected.select_range(3..5, false, 2, |i| &photos[10 - i]);
+        assert_eq!(selected.ids, HashSet::from([6, 7]));
+    }
+
+    #[test]
+    fn duplicate_scan_checks_only_requested_sources_and_detects_replacements() {
+        use super::duplicate_sources_for;
+        use shadowroom::model::{PhotoSource, RemoteSource};
+
+        let mut photos = sample_photos();
+        let index = photos.iter().enumerate().map(|(i, p)| (p.id, i)).collect();
+        photos[1].path = "photo.orf".into();
+        photos[1].companion_path = Some("photo.jpg".into());
+        photos[2].source = PhotoSource::Remote(RemoteSource {
+            device_id: "device".into(),
+            root_id: "root".into(),
+            volume_id: "volume".into(),
+            relative_path: "remote.jpg".into(),
+            size_bytes: 1,
+            modified_at: 2,
+            companion_path: None,
+            companion_size_bytes: 0,
+            companion_modified_at: 0,
+            available: true,
+        });
+        assert!(duplicate_sources_for(&photos, &index, &[]).is_err());
+        assert!(duplicate_sources_for(&photos, &index, &[1, 2]).is_err());
+        assert!(duplicate_sources_for(&photos, &index, &[999]).is_err());
+        let sources = duplicate_sources_for(&photos, &index, &[0, 1, 1]).unwrap();
+        assert_eq!(sources.len(), 1); // 0 is in the catalog Trash.
+        let saved = &sources[&1];
+        assert!(saved.matches(&photos[1]));
+        let mut changed = photos[1].clone();
+        changed.companion_modified_at += 1;
+        assert!(!saved.matches(&changed));
+        changed = photos[1].clone();
+        changed.path = "replacement.orf".into();
+        assert!(!saved.matches(&changed));
+        changed = photos[1].clone();
+        changed.source = photos[2].source.clone();
+        assert!(!saved.matches(&changed));
+        photos[2].trashed = true;
+        let all = duplicate_sources_for(&photos, &index, &[]).unwrap();
+        assert_eq!(all.len(), photos.iter().filter(|p| !p.trashed).count());
     }
 
     #[test]

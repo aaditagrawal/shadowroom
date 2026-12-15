@@ -20,6 +20,27 @@ layout, contrast, and quit behavior, see [Human interface review](HUMAN_INTERFAC
 | The media filter and **New** work together. A session with 243 photos and one video says **243 photos and 1 video**. A RAW+JPEG pair counts once. Sidecars and video proxies follow their primary. | People often copy one media type first. A total labelled as photos conceals the video. | Switch filters, uncheck a session, then return to **All media**. Hidden checks must survive. Verify the copied files as well as the count. |
 | Keep the job code close at hand on the shoot. Save reusable naming, presets and video destinations through **Preferences → Import**. | A job code changes with the shoot. A naming convention can span years. A second save-defaults action was easy to miss. | Apply, restart, and scan again. The template and video destination must survive. A new session starts without a job code. Cancel must leave the old defaults intact. |
 
+## Import preview, correction and numbering · 15 December 2026
+
+- A photographer should be able to check focus before committing to a copy.
+  Double-click or Enter opens one source photo. Clicking a detail zooms
+  there. Escape restores the grid, filters and checks. See the
+  [native preview test](../scripts/native-import-loupe.py).
+- A job code belongs to the approved import. Double-click selects a word
+  and triple-click selects the whole field. Starting a job keeps that code on its copies and clears it
+  for the next shoot. A queued job cannot pick up subsequent edits.
+- After a wrong destination is removed from disk, **New** should reflect
+  the missing primary without requiring another source scan. A surviving
+  backup alone does not exclude the photo. Keep explicit marks and
+  verified copies on inaccessible drives. See the
+  [native reimport test](../scripts/native-import-new.py).
+- People who label several cards from one day and people correcting a
+  deleted shoot need different numbering. Keep the existing **Continue**
+  default. Offer **Start at 1** for each capture day of each new import.
+  Show the choice beside the example so an unexpected number can be
+  explained and changed before copying. Check both with the
+  [native preferences test](../scripts/native-import-preferences.py).
+
 ## Review of the 0.2.4 workflow
 
 The following implementation decisions support the requests above. They can

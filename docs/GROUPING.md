@@ -33,16 +33,22 @@ Groups and their members are returned in input order, with every input photograp
 
 The pure grouping function borrows the photo array and allocates indices, union-find state, and ID groups. It does not clone image pixels or load files. Sorting costs O(n log n); the comparison stage examines at most n × k candidate neighbors, with near-constant amortized union-find operations. Additional memory is O(n). There is no whole-catalog quadratic image comparison.
 
-The service runs grouping on a dedicated worker, using only ID, timestamps, folder, camera, and hash fields. Replaceable snapshots and generation checks prevent obsolete results from overwriting newer work. Notifications coalesce for at most 350 ms from the first wake; continuous hash notifications do not extend that deadline. Each pass still recomputes groups for the current compact snapshot: this is bounded candidate work per pass, not an incremental sorted-tree algorithm. An already-running pass finishes before its obsolete result is discarded. The coalescing bound is not a guarantee of total completion latency under CPU contention or repeated snapshot replacement. Hashes arrive from the preview pipeline rather than from an extra full-image decode in the indexer. Provisional Burst groups can split as visual evidence arrives; Visual groups appear as hashes become available. This is an approximate culling aid: dHash can confuse similar coarse patterns and does not establish that photographs are identical.
+The service runs grouping on a dedicated worker. Each new catalog snapshot or grouping configuration gets an initial result, including an empty result when grouping is turned off. An older computation can finish, but the worker discards its result if the catalog or settings have changed. Notifications coalesce for up to 350 ms from the first wake. The computation and UI update take additional time.
+
+In Burst and Visual modes, the worker splits each sorted stream wherever the time gap exceeds the configured limit. As preview hashes arrive, it recomputes only the affected runs of two or more photographs. A continuous shoot can still require a pass over the whole stream. If the groups and member order stay the same, the worker retains the new hashes and skips copying all the groups to the UI. Off and Time modes retain incoming hashes for later use without regrouping. The desktop also skips rebuilding its group indexes when a fresh result matches the current groups.
+
+The preview pipeline provides the hashes without a separate full-image decode in the indexer. Provisional Burst groups can split as visual evidence arrives, and Visual groups appear as hashes become available. Similar coarse patterns can produce similar dHashes, so a match alone cannot establish that photographs are identical.
 
 Hashes are also persisted as rebuildable metadata in the local SQLite catalog. The actor coalesces updates by photo ID and commits batches when 32 hashes are pending or 300 ms has elapsed; durability barriers flush pending hashes as well. Hash-only writes preserve rating, flag, and color-label columns. A reopened unchanged catalog can therefore group using its existing hashes without decoding those photographs again. New or refreshed source metadata may require new preview hashes. Originals receive no hash/cache writes.
 
 ## Verification
 
-Run the grouping regressions with:
+Run the grouping regressions and the optional worker benchmark with the project’s development script.
 
 ```sh
-cargo test --locked --no-default-features --lib grouping
+scripts/dev.sh test-core --lib group
+scripts/dev.sh test-core --test grouping_arrival_order --test image_analysis
+scripts/dev.sh test-core --lib bench_group_publication -- --ignored --nocapture --test-threads=1
 ```
 
-Existing grouping tests cover temporal chains and input order, camera separation, missing hashes, threshold behavior, representative drift, unknown-hash bridging, long-shoot span limits, equal-timestamp size limits, and completeness for 20,000 dense records. Service tests cover replacing obsolete grouping work and applying hashes off the UI thread. After the bounded-coalescing change, the targeted `--lib group` run passed 10/10 tests (98 total tests discovered); its new continuous-wake regression injects a monotonic clock and an always-ready receiver, verifying shrinking waits and termination without scheduler-dependent elapsed-time assertions. These are core correctness tests; native library timing and memory measurements are documented separately in `BENCHMARK.md`.
+Randomized tests compare incremental results and change detection against a full recomputation. Service tests exercise mode changes, catalog replacements, unchanged batches, new group membership, and the coalescing deadline. The benchmark processes 194 batches of 32 hashes on 6,208 synthetic photos whose bursts stay intact. It compares copying all groups after every batch with copying only changed results. It excludes setup, the coalescing wait, decoding, and UI rendering.

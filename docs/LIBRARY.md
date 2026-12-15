@@ -135,15 +135,17 @@ history (BLAKE3 hash, then filename, size and capture time, then
 filename/size/mtime across time zones; see [Import](INGEST.md)). The history
 only vouches for files that still exist:
 
-- **A record counts only while one of its imported copies (library or backup)
-  still exists.** If you delete an imported folder, or the photos in it, those
-  photos are new again on the next card scan and the default "new only"
-  selection copies them back. The reasoning: what you see in the library folder
-  is what you have; a hidden log should not stop you importing photos you no
-  longer have.
-- Copies that cannot be checked, on a backup or library drive that is not
-  connected, still count, so reinserting a card while the backup drive is away
-  does not duplicate the import.
+- **New** checks for the primary photo or video at its recorded library
+  location. If you move a shoot to the system Trash or delete it from disk,
+  its files are checked again in the open Import view. You can correct the job
+  code and import them again without rescanning the card. A backup, sidecar or
+  companion JPEG alone does not hide a missing primary. A primary that still
+  exists from another import continues to count.
+- A library drive that is offline or inaccessible still counts. Shadowroom
+  keeps the import history and checks the location again when you return to
+  Import. Restoring a file to that location takes it back out of **New**.
+- **In-app Trash** leaves the files on disk. Use **Undo** or **Restore** in
+  Trash to put them back in the catalog.
 - An explicit **Mark as imported** copies nothing and always counts.
 - A photo that was imported and then *moved or renamed* in a file manager is
   "gone" from its recorded location and therefore new again. Duplicate

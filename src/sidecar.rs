@@ -8,6 +8,7 @@
 use crate::model::{ColorLabel, Flag, PhotoDecision};
 use anyhow::{Context, Result, bail};
 use std::{
+    borrow::Cow,
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -58,13 +59,20 @@ pub fn sidecar_path(photo: &Path) -> Option<PathBuf> {
 /// `IMG_0001.XMP` (as some cameras and Windows tools write it) is the same
 /// sidecar on case-sensitive filesystems, never a reason to create another.
 pub fn locate(sidecar: &Path) -> PathBuf {
-    if fs::symlink_metadata(sidecar).is_err() {
-        let upper = sidecar.with_extension("XMP");
-        if fs::symlink_metadata(&upper).is_ok() {
-            return upper;
-        }
+    locate_with_metadata(sidecar).0.into_owned()
+}
+
+/// The metadata used to choose the spelling also identifies that version.
+/// A non-regular lowercase entry still takes precedence over an uppercase one.
+pub(crate) fn locate_with_metadata(sidecar: &Path) -> (Cow<'_, Path>, Option<fs::Metadata>) {
+    if let Ok(metadata) = fs::symlink_metadata(sidecar) {
+        return (Cow::Borrowed(sidecar), Some(metadata));
     }
-    sidecar.to_path_buf()
+    let upper = sidecar.with_extension("XMP");
+    if let Ok(metadata) = fs::symlink_metadata(&upper) {
+        return (Cow::Owned(upper), Some(metadata));
+    }
+    (Cow::Borrowed(sidecar), None)
 }
 
 pub fn is_sidecar_name(path: &Path) -> bool {
@@ -278,6 +286,29 @@ mod tests {
         assert_eq!(rejected.decision.rating, None);
         // A prefix of another name is not the field.
         assert_eq!(parse(r#"<a myxmp:Rating="3"/>"#).decision.rating, None);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn lowercase_symlink_still_blocks_the_uppercase_alternative() {
+        let dir = tempfile::tempdir().unwrap();
+        let lower = dir.path().join("photo.xmp");
+        let upper = dir.path().join("photo.XMP");
+        let target = dir.path().join("other");
+        fs::write(&target, b"untouched").unwrap();
+        std::os::unix::fs::symlink(&target, &lower).unwrap();
+        if upper.exists() {
+            // A case-insensitive filesystem has just one name.
+            return;
+        }
+        fs::write(&upper, b"also untouched").unwrap();
+        let (path, metadata) = locate_with_metadata(&lower);
+        assert_eq!(path.as_ref(), lower.as_path());
+        assert!(metadata.unwrap().is_symlink());
+        let error = write(&path, &decision(5, Flag::Pick, ColorLabel::Red, false)).unwrap_err();
+        assert!(error.is::<NotOwned>());
+        assert_eq!(fs::read(target).unwrap(), b"untouched");
+        assert_eq!(fs::read(upper).unwrap(), b"also untouched");
     }
 
     #[test]

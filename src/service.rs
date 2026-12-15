@@ -18,6 +18,47 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// One coalescing wake-up for all producers of visible work. Data stays in
+/// the existing channels and slots. A completion before the desktop starts
+/// waiting is latched, and no worker holds this lock while waking GPUI.
+#[derive(Default, Clone)]
+pub struct UiWake(Arc<Mutex<WakeState>>);
+
+#[derive(Default)]
+struct WakeState {
+    pending: bool,
+    waiter: Option<std::task::Waker>,
+}
+
+impl UiWake {
+    pub fn notify(&self) {
+        let waiter = {
+            let mut state = self.0.lock().unwrap();
+            state.pending = true;
+            state.waiter.take()
+        };
+        if let Some(waiter) = waiter {
+            waiter.wake();
+        }
+    }
+    /// The desktop runs one poll task. Registering and checking for a
+    /// completion must be atomic with respect to all the producers.
+    pub fn ready(&self, waker: &std::task::Waker) -> bool {
+        let mut state = self.0.lock().unwrap();
+        if state.pending {
+            true
+        } else {
+            state.waiter = Some(waker.clone());
+            false
+        }
+    }
+    /// Called *before* draining. Work arriving during the drain wakes the
+    /// next wait, even if it raced with a timer firing.
+    pub fn begin_poll(&self) {
+        *self.0.lock().unwrap() = WakeState::default();
+    }
+}
+
 /// Pending photo changes for the UI; see [`crate::snapshot`].
 pub type PhotoSlot = Arc<Mutex<Option<PhotoDelta>>>;
 pub type GroupSlot = Arc<Mutex<Option<Vec<Vec<i64>>>>>;
@@ -39,8 +80,9 @@ pub enum IoCommand {
     IngestScan(PathBuf),
     IngestScanFolders(Vec<PathBuf>),
     IngestScanCard(PathBuf),
+    IngestRefreshSeen,
     IngestPlan(crate::ingest::IngestOptions),
-    IngestStart,
+    IngestStart(Arc<crate::ingest::worker::PlanSummary>),
     IngestPause,
     IngestResume,
     IngestCancel,
@@ -201,6 +243,7 @@ pub fn start_desktop_io(
     data: PathBuf,
     initial: Settings,
     import: Option<PathBuf>,
+    ready: UiWake,
 ) -> (Sender<IoCommand>, Receiver<IoEvent>, PhotoSlot, GroupSlot) {
     spawn_catalog(
         data,
@@ -209,6 +252,7 @@ pub fn start_desktop_io(
         Arc::new(ExportPlan::execute),
         Arc::new(Settings::save_default),
         true,
+        ready,
     )
 }
 
@@ -219,7 +263,15 @@ fn start_io_with_exporter(
     exporter: Exporter,
     preferences: PreferenceWriter,
 ) -> (Sender<IoCommand>, Receiver<IoEvent>, PhotoSlot, GroupSlot) {
-    spawn_catalog(data, initial, import, exporter, preferences, false)
+    spawn_catalog(
+        data,
+        initial,
+        import,
+        exporter,
+        preferences,
+        false,
+        UiWake::default(),
+    )
 }
 
 fn spawn_catalog(
@@ -229,6 +281,7 @@ fn spawn_catalog(
     exporter: Exporter,
     preferences: PreferenceWriter,
     library: bool,
+    ready: UiWake,
 ) -> (Sender<IoCommand>, Receiver<IoEvent>, PhotoSlot, GroupSlot) {
     let (commands, incoming) = bounded(COMMAND_CAPACITY);
     // Only reliable lightweight acknowledgements/errors can exceed the telemetry
@@ -252,6 +305,7 @@ fn spawn_catalog(
                 exporter,
                 preferences,
                 library,
+                ready,
             )
         })
         .expect("Start catalog worker");
@@ -276,6 +330,7 @@ fn run_catalog(
     exporter: Exporter,
     preferences_writer: PreferenceWriter,
     reconcile_library: bool,
+    ready: UiWake,
 ) {
     let catalog = match Catalog::open(&data.join("catalog.sqlite3")) {
         Ok(catalog) => catalog,
@@ -304,8 +359,20 @@ fn run_catalog(
             None
         }
     };
-    let ingest =
-        crate::ingest::worker::Worker::start(catalog.clone(), events.clone(), remote_changed);
+    let ingest = crate::ingest::worker::Worker::start_with_wake(
+        catalog.clone(),
+        events.clone(),
+        remote_changed,
+        ready.clone(),
+    );
+    let refresh_seen = |removed| {
+        if let Err(error) = ingest.send(crate::ingest::worker::Command::RefreshSeen(removed)) {
+            reliable(
+                &events,
+                IoEvent::Error(format!("Refresh imported photos: {error:#}")),
+            );
+        }
+    };
     settings.normalize();
     let (exports, export_work) = bounded::<ExportRequest>(1);
     let (export_finished, export_completions) = unbounded::<()>();
@@ -364,7 +431,7 @@ fn run_catalog(
         })
         .expect("Start export worker");
 
-    let grouping = GroupWorker::start(groups, options(&settings));
+    let grouping = GroupWorker::start_with_wake(groups, options(&settings), ready.clone());
     let (drive_stop, drive_cancelled) = bounded::<()>(1);
     let drive_slot = Arc::new(Mutex::new(None));
     let drive_output = drive_slot.clone();
@@ -383,6 +450,7 @@ fn run_catalog(
 
     let mut snapshots = SnapshotBuilder::default();
     publish(&mut snapshots, &catalog, &photos, &grouping, &events);
+    ready.notify();
     let mut last_snapshot = Instant::now();
     let mut pending_settings = None;
     let mut settings_at = Instant::now();
@@ -505,7 +573,7 @@ fn run_catalog(
                 | IoCommand::IngestScanCard(_)
                 | IoCommand::IngestScanFolders(_)
                 | IoCommand::IngestPlan(_)
-                | IoCommand::IngestStart
+                | IoCommand::IngestStart(_)
                 | IoCommand::IngestPause
                 | IoCommand::IngestResume
                 | IoCommand::IngestCancel
@@ -521,7 +589,7 @@ fn run_catalog(
                         IoCommand::IngestScanCard(path) => Ingest::ScanCard { path, auto: None },
                         IoCommand::IngestScanFolders(paths) => Ingest::ScanFolders(paths),
                         IoCommand::IngestPlan(options) => Ingest::Plan(options),
-                        IoCommand::IngestStart => Ingest::Start,
+                        IoCommand::IngestStart(plan) => Ingest::StartReviewed(plan),
                         IoCommand::IngestPause => Ingest::Pause,
                         IoCommand::IngestResume => Ingest::Resume,
                         IoCommand::IngestCancel => Ingest::Cancel,
@@ -544,6 +612,7 @@ fn run_catalog(
                         );
                     }
                 }
+                IoCommand::IngestRefreshSeen => refresh_seen(None),
                 IoCommand::Import(path) => {
                     if !roots.contains(&path) {
                         roots.push_back(path);
@@ -661,11 +730,9 @@ fn run_catalog(
                         Ok(()) => plan.execute(),
                         Err(error) => plan.failure_report(format!("No files changed: {error:#}")),
                     };
-                    let removed = report.removed_paths();
+                    let removed = report.removed_catalog_paths();
                     if !removed.is_empty() {
-                        if let Err(error) =
-                            catalog.reconcile_deleted_files(&report.removed_catalog_paths())
-                        {
+                        if let Err(error) = catalog.reconcile_deleted_files(&removed) {
                             report.catalog_error = Some(format!(
                                 "Files were removed, but catalog reconciliation failed: {error:#}. Refresh the source folder before continuing."
                             ));
@@ -675,6 +742,9 @@ fn run_catalog(
                         if let Some(delta) = take(&photos) {
                             snapshots.withdraw(&delta);
                         }
+                        // Include partial successes. The worker rechecks actual
+                        // destinations without rereading the source card.
+                        refresh_seen(Some(removed));
                         refresh_needed = true;
                         last_snapshot = Instant::now() - SNAPSHOT_INTERVAL;
                     }
@@ -876,6 +946,7 @@ fn run_catalog(
                 }
                 IoCommand::Refresh => {
                     refresh_needed = true;
+                    refresh_seen(None);
                     last_snapshot = Instant::now() - SNAPSHOT_INTERVAL;
                 }
                 IoCommand::Reconcile => reconcile_requested = true,
@@ -1144,6 +1215,7 @@ fn run_catalog(
                     &pending_hashes,
                 );
             }
+            ready.notify();
             last_snapshot = Instant::now();
             index_dirty = false;
             refresh_needed = false;
@@ -1159,6 +1231,7 @@ fn run_catalog(
                 &events,
                 &pending_hashes,
             );
+            ready.notify();
             last_snapshot = Instant::now();
             index_dirty = false;
             refresh_needed = false;
@@ -1177,10 +1250,14 @@ fn run_catalog(
         }
         // Import jobs index their own output, so reconciliation waits for them.
         if job.is_none() && roots.is_empty() && shutdown.is_empty() && !ingest.is_busy() {
+            let mut recheck_imports = false;
             if reconcile_requested
                 && reconcile_at.is_none_or(|at| at.elapsed() >= RECONCILE_INTERVAL)
             {
                 reconcile_requested = false;
+                // After launch, focus and mount changes can reveal removals
+                // or restorations on destinations outside the watched roots.
+                recheck_imports = reconcile_at.is_some();
                 reconcile_at = Some(Instant::now());
                 let library = if reconcile_library {
                     settings.ingest_library_root.clone()
@@ -1227,7 +1304,11 @@ fn run_catalog(
                     ),
                 }
             }
-            for root in watcher.take_settled(&library_roots) {
+            let changed = watcher.take_settled(&library_roots);
+            if recheck_imports || !changed.is_empty() {
+                refresh_seen(None);
+            }
+            for root in changed {
                 if !reconcile_queue.contains(&root) {
                     reconcile_queue.push_back(root);
                 }
@@ -1534,6 +1615,66 @@ struct GroupWorker {
     output: GroupSlot,
 }
 
+/// Owned solely by the grouping thread. A hash-only pass can refine the
+/// cache without allocating a catalog-sized result or replacing the slot.
+#[derive(Default)]
+struct GroupState {
+    epoch: Option<u64>,
+    photos: Vec<Photo>,
+    positions: HashMap<i64, usize>,
+    cache: Option<(GroupingOptions, GroupingCache)>,
+}
+
+impl GroupState {
+    fn apply(
+        &mut self,
+        epoch: u64,
+        replacement: Option<Vec<Photo>>,
+        hashes: HashMap<i64, u64>,
+        options: GroupingOptions,
+    ) -> Option<Vec<Vec<i64>>> {
+        // A new epoch withdrew any pending result, so always supply its own
+        // first result, including an empty catalog or a switch to Off.
+        let fresh = self.epoch.replace(epoch) != Some(epoch);
+        if let Some(photos) = replacement {
+            self.positions = crate::snapshot::positions(&photos);
+            self.photos = photos;
+            self.cache = None;
+        }
+        // Retain hashes even in Off and Time. Switching to a visual mode
+        // must see all analysis completed since the last catalog snapshot.
+        for (&id, &hash) in &hashes {
+            if let Some(&i) = self.positions.get(&id) {
+                self.photos[i].dhash = Some(hash);
+            }
+        }
+        match options.mode {
+            GroupingMode::Off | GroupingMode::Time => {
+                self.cache = None;
+                fresh.then(|| {
+                    if options.mode == GroupingMode::Off {
+                        Vec::new()
+                    } else {
+                        crate::grouping::group_photos(&self.photos, options)
+                    }
+                })
+            }
+            GroupingMode::Visual | GroupingMode::Burst => {
+                if let Some((key, cache)) = &mut self.cache
+                    && *key == options
+                {
+                    let changes = cache.apply_hashes(hashes);
+                    return (fresh || changes.groups).then(|| cache.groups());
+                }
+                let cache = GroupingCache::new(&self.photos, options);
+                let groups = cache.groups();
+                self.cache = Some((options, cache));
+                Some(groups)
+            }
+        }
+    }
+}
+
 /// Coalesce only until an absolute deadline: a steady stream of preview hashes
 /// must not postpone provisional time-based groups until the whole scan ends.
 fn wait_for_group_batch(
@@ -1551,7 +1692,11 @@ fn wait_for_group_batch(
 }
 
 impl GroupWorker {
+    #[cfg(test)]
     fn start(output: GroupSlot, options: GroupingOptions) -> Self {
+        Self::start_with_wake(output, options, UiWake::default())
+    }
+    fn start_with_wake(output: GroupSlot, options: GroupingOptions, ready: UiWake) -> Self {
         let input = Arc::new(Mutex::new(GroupInput {
             epoch: 0,
             photos: None,
@@ -1564,11 +1709,7 @@ impl GroupWorker {
         thread::Builder::new()
             .name("shadowroom-grouping".into())
             .spawn(move || {
-                let mut photos = Vec::<Photo>::new();
-                let mut positions = HashMap::new();
-                // Incremental grouping: hash batches only recompute affected
-                // components. Rebuilt on snapshot or option changes.
-                let mut cache: Option<(GroupingCache, (GroupingMode, u64, u32, usize))> = None;
+                let mut state = GroupState::default();
                 while receive.recv().is_ok() {
                     let deadline = Instant::now() + GROUP_DEBOUNCE;
                     if !wait_for_group_batch(
@@ -1586,42 +1727,21 @@ impl GroupWorker {
                             next.options,
                         )
                     };
-                    if let Some(replacement) = replacement {
-                        photos = replacement;
-                        positions = photos.iter().enumerate().map(|(i, p)| (p.id, i)).collect();
-                        cache = None;
-                    }
-                    let mut updates = Vec::with_capacity(hashes.len());
-                    for (id, hash) in hashes {
-                        if let Some(&position) = positions.get(&id) {
-                            photos[position].dhash = Some(hash);
-                            updates.push((id, hash));
-                        }
-                    }
-                    let key = (
-                        options.mode,
-                        options.gap_ms,
-                        options.hamming_distance,
-                        options.max_neighbors,
-                    );
-                    if cache.as_ref().is_some_and(|(_, k)| *k != key) {
-                        cache = None;
-                    }
-                    let groups = if options.mode == GroupingMode::Off {
-                        cache = None;
-                        Vec::new()
-                    } else if let Some((grouping, _)) = cache.as_mut() {
-                        grouping.update_hashes(updates);
-                        grouping.groups()
-                    } else {
-                        let grouping = GroupingCache::new(&photos, options);
-                        let groups = grouping.groups();
-                        cache = Some((grouping, key));
-                        groups
+                    let Some(groups) = state.apply(epoch, replacement, hashes, options) else {
+                        // Leave an unconsumed provisional result available.
+                        continue;
                     };
                     let current = work.lock().unwrap_or_else(|p| p.into_inner());
                     if epoch == current.epoch {
-                        replace(&result, groups);
+                        let old = result
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .replace(groups);
+                        // Release both locks before waking the UI or freeing
+                        // the old partition. The next update can proceed.
+                        drop(current);
+                        ready.notify();
+                        drop(old);
                     }
                 }
             })
@@ -2462,9 +2582,102 @@ mod tests {
         ));
     }
     #[test]
+    fn grouping_skips_unchanged_hash_batches_and_preserves_epoch_results() {
+        let photos = || {
+            [10, 20, 30]
+                .map(|id| Photo {
+                    id,
+                    modified_at: if id == 30 { 20_000 } else { id },
+                    ..Default::default()
+                })
+                .to_vec()
+        };
+        let mut state = GroupState::default();
+        let opts = |mode| GroupingOptions {
+            mode,
+            hamming_distance: 0,
+            ..Default::default()
+        };
+        let burst = opts(GroupingMode::Burst);
+        let visual = opts(GroupingMode::Visual);
+        let time = opts(GroupingMode::Time);
+        let off = opts(GroupingMode::Off);
+        let together = || Some(vec![vec![10, 20], vec![30]]);
+        let singles = || Some(vec![vec![10], vec![20], vec![30]]);
+        let none = HashMap::new;
+        assert_eq!(state.apply(1, Some(photos()), none(), burst), together());
+        // No changes to membership for a provisional burst, an isolated
+        // photo, a repeat, an unknown ID or an extra coalesced wake.
+        for update in [(10, 0), (30, 1), (10, 0), (999, 0)] {
+            assert_eq!(state.apply(1, None, [update].into(), burst), None);
+        }
+        assert_eq!(state.apply(1, None, none(), burst), None);
+        // The first hash above must still affect the next comparison.
+        assert_eq!(state.apply(1, None, [(20, 1)].into(), burst), singles());
+        assert_eq!(state.apply(1, None, [(20, 0)].into(), burst), together());
+        // Explicit regroup withdrew the old result, even with equal options.
+        assert_eq!(state.apply(2, None, none(), burst), together());
+        assert_eq!(state.apply(3, None, none(), off), Some(vec![]));
+        assert_eq!(state.apply(3, None, [(10, 2)].into(), off), None);
+        assert_eq!(state.apply(4, None, none(), time), together());
+        assert_eq!(state.apply(4, None, [(20, 2)].into(), time), None);
+        assert_eq!(state.apply(5, None, none(), visual), together());
+        // A replacement discards previous hash evidence, even for reused IDs.
+        assert_eq!(state.apply(6, Some(photos()), none(), visual), singles());
+        assert_eq!(state.apply(6, None, [(10, 7)].into(), visual), None);
+        assert_eq!(state.apply(6, None, [(20, 7)].into(), visual), together());
+        assert_eq!(state.apply(7, Some(vec![]), none(), visual), Some(vec![]));
+        assert_eq!(state.apply(7, None, [(20, 5)].into(), visual), None);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_group_publication() {
+        // Isolate result materialization from setup, debounce, and UI work.
+        // Adjacent photos are similar, so the provisional bursts all survive.
+        let options = GroupingOptions {
+            mode: GroupingMode::Burst,
+            ..Default::default()
+        };
+        let photos: Vec<_> = (0..6208)
+            .map(|id| Photo {
+                id,
+                captured_at: Some((id / 8) * 15_000 + (id % 8) * 120),
+                ..Default::default()
+            })
+            .collect();
+        for always_publish in [true, false] {
+            let mut state = GroupState::default();
+            let initial = state
+                .apply(1, Some(photos.clone()), HashMap::new(), options)
+                .unwrap();
+            assert_eq!(initial.len(), photos.len() / 8);
+            let mut published = 0;
+            let start = Instant::now();
+            for batch in photos.chunks(32) {
+                let hashes = batch.iter().map(|p| (p.id, (p.id / 8) as u64)).collect();
+                let result = state
+                    .apply(1, None, hashes, options)
+                    .or_else(|| always_publish.then(|| state.cache.as_ref().unwrap().1.groups()));
+                if std::hint::black_box(result).is_some() {
+                    published += 1;
+                }
+            }
+            let elapsed = start.elapsed();
+            let batches = photos.len().div_ceil(32);
+            assert_eq!(published, if always_publish { batches } else { 0 });
+            eprintln!(
+                "{published}/{batches} results in {elapsed:?}, {:?} per batch",
+                elapsed / batches as u32
+            );
+        }
+    }
+
+    #[test]
     fn grouping_replaces_obsolete_work_and_applies_hashes_off_ui_thread() {
         let output: GroupSlot = Arc::new(Mutex::new(None));
-        let grouping = GroupWorker::start(
+        let ready = UiWake::default();
+        let grouping = GroupWorker::start_with_wake(
             output.clone(),
             GroupingOptions {
                 mode: GroupingMode::Visual,
@@ -2472,6 +2685,7 @@ mod tests {
                 hamming_distance: 0,
                 ..GroupingOptions::default()
             },
+            ready.clone(),
         );
         grouping.photos(vec![Photo {
             id: 100,
@@ -2490,14 +2704,11 @@ mod tests {
         grouping.hash(1, 0);
         grouping.hash(2, 0);
         let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            if let Some(groups) = take(&output) {
-                assert_eq!(groups, vec![vec![1, 2]]);
-                break;
-            }
-            assert!(Instant::now() < deadline, "grouping did not complete");
+        while !ready.ready(std::task::Waker::noop()) {
+            assert!(Instant::now() < deadline, "grouping did not wake the UI");
             thread::sleep(Duration::from_millis(10));
         }
+        assert_eq!(take(&output), Some(vec![vec![1, 2]]));
     }
 
     #[test]

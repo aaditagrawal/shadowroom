@@ -11,7 +11,7 @@ pub enum GroupingMode {
     Visual,
     Burst,
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GroupingOptions {
     pub mode: GroupingMode,
     pub gap_ms: u64,
@@ -247,6 +247,13 @@ struct CachedComponent {
     groups: Vec<(usize, Vec<i64>)>,
     dirty: bool,
 }
+
+/// A new visual hash can leave all provisional bursts exactly as they were.
+#[derive(Default)]
+pub(crate) struct GroupingChanges {
+    hashes: bool,
+    pub(crate) groups: bool,
+}
 /// Persistent grouping for a stable photo snapshot and fixed options. Hash
 /// batches only recompute affected time-connected components; no re-sort or
 /// scan of unrelated photos. Recreate after snapshot/order/options changes.
@@ -303,12 +310,9 @@ impl GroupingCache {
         }
         cache
     }
-    fn recompute(&mut self, index: usize) {
+    fn recompute(&mut self, index: usize) -> bool {
         let component = &mut self.components[index];
-        for (head, _) in &component.groups {
-            self.heads[*head] = None;
-        }
-        component.groups = if self.options.mode == GroupingMode::Off {
+        let next = if self.options.mode == GroupingMode::Off || component.nodes.len() == 1 {
             component
                 .nodes
                 .iter()
@@ -321,35 +325,55 @@ impl GroupingCache {
                 self.options,
             )
         };
+        // Compare just the affected component, including heads and member
+        // order. Its new hashes still matter for every subsequent update.
+        if next == component.groups {
+            return false;
+        }
+        for (head, _) in &component.groups {
+            self.heads[*head] = None;
+        }
+        component.groups = next;
         for (group, (head, _)) in component.groups.iter().enumerate() {
             self.heads[*head] = Some((index, group));
         }
+        true
     }
     /// Returns whether any known photo's hash changed. Repeated/unknown updates
     /// do no grouping work; multiple changes in a component are coalesced.
     pub fn update_hashes(&mut self, hashes: impl IntoIterator<Item = (i64, u64)>) -> bool {
-        let mut changed = false;
+        self.apply_hashes(hashes).hashes
+    }
+    /// The worker only needs to clone the entire partition if a component
+    /// changed membership. Keep update_hashes' public hash-change contract.
+    pub(crate) fn apply_hashes(
+        &mut self,
+        hashes: impl IntoIterator<Item = (i64, u64)>,
+    ) -> GroupingChanges {
+        let mut changed = GroupingChanges::default();
         for (id, hash) in hashes {
             if let Some(&(component, position)) = self.positions.get(&id) {
-                let node = &mut self.components[component].nodes[position];
+                let entry = &mut self.components[component];
+                let node = &mut entry.nodes[position];
                 if node.hash != Some(hash) {
                     node.hash = Some(hash);
-                    changed = true;
-                    if matches!(
-                        self.options.mode,
-                        GroupingMode::Visual | GroupingMode::Burst
-                    ) {
-                        if !self.components[component].dirty {
-                            self.components[component].dirty = true;
-                            self.dirty_components.push(component);
-                        }
+                    changed.hashes = true;
+                    if entry.nodes.len() > 1
+                        && !entry.dirty
+                        && matches!(
+                            self.options.mode,
+                            GroupingMode::Visual | GroupingMode::Burst
+                        )
+                    {
+                        entry.dirty = true;
+                        self.dirty_components.push(component);
                     }
                 }
             }
         }
         while let Some(component) = self.dirty_components.pop() {
             self.components[component].dirty = false;
-            self.recompute(component);
+            changed.groups |= self.recompute(component);
         }
         changed
     }
@@ -553,8 +577,11 @@ mod tests {
                             changes.push((photos[i].id, hash));
                         }
                     }
-                    cache.update_hashes(changes.iter().copied());
-                    assert_eq!(cache.groups(), reference_group_photos(&photos, options));
+                    let before = cache.groups();
+                    let update = cache.apply_hashes(changes.iter().copied());
+                    let expected = reference_group_photos(&photos, options);
+                    assert_eq!(update.groups, before != expected);
+                    assert_eq!(cache.groups(), expected);
                     assert!(!cache.update_hashes(changes.into_iter().rev().take(1)));
                 }
             }

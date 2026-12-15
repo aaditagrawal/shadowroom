@@ -5,15 +5,15 @@ use crate::{
     model::{PhotoDecision, PhotoSource},
 };
 use anyhow::Result;
-use rusqlite::{Connection, params};
+use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
 };
 
-pub(crate) fn migrate(connection: &Connection) -> Result<()> {
-    connection.execute_batch("BEGIN IMMEDIATE;
+pub(crate) fn migrate(connection: &Transaction<'_>) -> Result<()> {
+    connection.execute_batch("
         CREATE TABLE IF NOT EXISTS ingest_log(
           id INTEGER PRIMARY KEY, source_volume TEXT NOT NULL, source_relative TEXT NOT NULL,
           original_filename TEXT NOT NULL, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL,
@@ -27,11 +27,10 @@ pub(crate) fn migrate(connection: &Connection) -> Result<()> {
           id TEXT PRIMARY KEY, started INTEGER NOT NULL, finished INTEGER, source TEXT NOT NULL,
           options TEXT NOT NULL, counts TEXT NOT NULL, bytes INTEGER NOT NULL DEFAULT 0,
           errors TEXT NOT NULL, verification TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS ingest_sequences(key TEXT PRIMARY KEY,value INTEGER NOT NULL CHECK(value>=0));
-        COMMIT;")?;
+        CREATE TABLE IF NOT EXISTS ingest_sequences(key TEXT PRIMARY KEY,value INTEGER NOT NULL CHECK(value>=0));")?;
     Ok(())
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SeenRecord {
     pub record_id: i64,
     pub imported_at: i64,
@@ -109,95 +108,88 @@ impl Catalog {
     /// Strongest available match wins. Hash mismatch never downgrades to metadata.
     /// Timezone matching checks every candidate; it does not use LIMIT 1 before the predicate.
     ///
-    /// The history only vouches for files that still exist: a record whose
-    /// every imported copy (library and backups) was deleted from disk does
-    /// not count, so deleting an imported folder makes its photos new again.
-    /// Copies on a drive that is not connected still count (they cannot be
-    /// checked), as do explicit "mark as imported" records, which copied
-    /// nothing. See docs/LIBRARY.md.
+    /// The first destination is the primary library file, matching the first
+    /// source file and content hash. A surviving sidecar, JPEG companion or
+    /// backup cannot hide a missing primary. Explicit marks and temporarily
+    /// unavailable drives still count. See docs/LIBRARY.md.
     pub fn ingest_seen(&self, group: &IngestGroup) -> Result<Option<SeenRecord>> {
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Catalog lock poisoned"))?;
-        let read = |row: &rusqlite::Row<'_>| -> rusqlite::Result<Option<SeenRecord>> {
-            let parse = |column: usize| -> rusqlite::Result<Vec<PathBuf>> {
-                let text: String = row.get(column)?;
-                Ok(serde_json::from_str(&text).unwrap_or_default())
-            };
-            let destinations = parse(1)?;
-            let backups = parse(4)?;
-            let mut copies = destinations.iter().chain(&backups);
-            let alive = destinations.is_empty() && backups.is_empty()
-                || copies.any(|path| !crate::library::verifiably_missing(path));
-            if !alive {
-                return Ok(None);
-            }
-            Ok(Some(SeenRecord {
-                record_id: row.get(3)?,
-                imported_at: row.get(0)?,
-                destination: destinations
-                    .iter()
-                    .find(|path| path.exists())
-                    .or(destinations.first())
-                    .cloned(),
-                job_id: row.get(2)?,
-                matched_by: String::new(),
-            }))
-        };
-        let first = |sql: &str, args: &[&dyn rusqlite::ToSql]| -> Result<Option<SeenRecord>> {
-            let mut statement = connection.prepare_cached(sql)?;
-            let mut rows = statement.query(args)?;
-            while let Some(row) = rows.next()? {
-                if let Some(found) = read(row)? {
-                    return Ok(Some(found));
-                }
-            }
-            Ok(None)
-        };
-        if let Some(hash) = &group.content_hash {
-            let mut found = first(
-                "SELECT imported_at,destinations,job_id,id,backups FROM ingest_log WHERE content_hash=?1 ORDER BY imported_at DESC",
-                &[hash],
-            )?;
-            if let Some(found) = &mut found {
-                found.matched_by = "hash".into();
-            }
-            return Ok(found);
-        }
-        if group.capture_kind != "mtime" {
-            let mut found = first(
-                "SELECT imported_at,destinations,job_id,id,backups FROM ingest_log WHERE original_filename=?1 AND size=?2 AND capture_ms=?3 AND capture_kind<>'mtime' ORDER BY imported_at DESC",
+        self.ingest_match(group, || {})
+    }
+    /// Remember missing matches so an open scan can notice a file restored
+    /// from Trash without querying history again for every new photo.
+    pub(super) fn ingest_match(
+        &self,
+        group: &IngestGroup,
+        mut missing: impl FnMut(),
+    ) -> Result<Option<SeenRecord>> {
+        const DAY: i64 = 86_400_000_000_000;
+        const QUARTER: i64 = 900_000_000_000;
+        // Both metadata tests share the (original_filename, size) index
+        // prefix. Check them in one lookup per group, ranking exact capture
+        // ahead of a timezone match, even when the latter was imported later.
+        const METADATA: &str = "SELECT id,imported_at,json_extract(destinations,'$[0]'),job_id,
+            coalesce(capture_ms=?3 AND capture_kind<>'mtime',0) AS exact_capture
+            FROM ingest_log WHERE original_filename=?1 AND size=?2
+            AND ((capture_ms=?3 AND capture_kind<>'mtime') OR
+                 (mtime_ns BETWEEN ?4 AND ?5 AND ((mtime_ns-?6) % ?7)=0))
+            ORDER BY exact_capture DESC,imported_at DESC,id DESC";
+        const HASH: &str = "SELECT id,imported_at,json_extract(destinations,'$[0]'),job_id,0
+            FROM ingest_log WHERE content_hash=?1 ORDER BY imported_at DESC,id DESC";
+        let capture = (group.capture_kind != "mtime").then_some(group.capture_ms);
+        let mtime = group.primary.mtime_ns;
+        let (sql, args): (_, &[&dyn rusqlite::ToSql]) = match &group.content_hash {
+            Some(hash) => (HASH, &[hash]),
+            None => (
+                METADATA,
                 &[
                     &group.photo.filename,
                     &group.primary.size,
-                    &group.capture_ms,
+                    &capture,
+                    &mtime.saturating_sub(DAY),
+                    &mtime.saturating_add(DAY),
+                    &mtime,
+                    &QUARTER,
                 ],
-            )?;
-            if let Some(found) = &mut found {
-                found.matched_by = "capture".into();
+            ),
+        };
+        // Do not hold the shared SQLite connection while touching a
+        // potentially slow or disconnected filesystem.
+        let candidates = {
+            let connection = self
+                .connection
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Catalog lock poisoned"))?;
+            let mut statement = connection.prepare_cached(sql)?;
+            statement
+                .query_map(args, |row| {
+                    let matched_by = if group.content_hash.is_some() {
+                        "hash"
+                    } else if row.get::<_, bool>(4)? {
+                        "capture"
+                    } else {
+                        "mtime_timezone"
+                    };
+                    Ok(SeenRecord {
+                        record_id: row.get(0)?,
+                        imported_at: row.get(1)?,
+                        destination: row.get::<_, Option<String>>(2)?.map(PathBuf::from),
+                        job_id: row.get(3)?,
+                        matched_by: matched_by.into(),
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        Ok(candidates.into_iter().find(|candidate| {
+            if candidate
+                .destination
+                .as_deref()
+                .is_some_and(crate::library::verifiably_missing)
+            {
+                missing();
+                return false;
             }
-            if found.is_some() {
-                return Ok(found);
-            }
-        }
-        const DAY: i64 = 86_400_000_000_000;
-        const QUARTER: i64 = 900_000_000_000;
-        let mut found = first(
-            "SELECT imported_at,destinations,job_id,id,backups FROM ingest_log WHERE original_filename=?1 AND size=?2 AND mtime_ns BETWEEN ?3 AND ?4 AND ((mtime_ns-?5) % ?6)=0 ORDER BY imported_at DESC",
-            &[
-                &group.photo.filename,
-                &group.primary.size,
-                &group.primary.mtime_ns.saturating_sub(DAY),
-                &group.primary.mtime_ns.saturating_add(DAY),
-                &group.primary.mtime_ns,
-                &QUARTER,
-            ],
-        )?;
-        if let Some(found) = &mut found {
-            found.matched_by = "mtime_timezone".into();
-        }
-        Ok(found)
+            true
+        }))
     }
     pub fn ingest_previous(&self, group: &IngestGroup) -> Result<Option<ImportRecord>> {
         let Some(seen) = self.ingest_seen(group)? else {
@@ -213,6 +205,23 @@ impl Catalog {
             |row| row.get(0),
         )?;
         Ok(Some(serde_json::from_str(&data)?))
+    }
+    /// Read only the job code, folder template and file template. A job's
+    /// selected_ids can contain every photo on the card. Missing, malformed
+    /// or legacy options provide no evidence of a changed naming intent.
+    pub(super) fn ingest_job_naming(&self, job: &str) -> Result<Option<[String; 3]>> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Catalog lock poisoned"))?;
+        let projected: Option<String> = connection
+            .prepare_cached(
+                "SELECT json_extract(options, '$.job_code', '$.folder_template', '$.file_template')
+                 FROM ingest_jobs WHERE id=?1 AND json_valid(options)",
+            )?
+            .query_row([job], |row| row.get(0))
+            .optional()?;
+        Ok(projected.and_then(|fields| serde_json::from_str(&fields).ok()))
     }
     pub fn ingest_source_decisions(
         &self,

@@ -39,6 +39,8 @@ done
 "$engine" run --rm --security-opt label=disable -v "$work/rpm/RPMS/x86_64:/artifacts:ro" \
     "$runtime_image" bash -euo pipefail -c '
         dnf -y --setopt=install_weak_deps=False --setopt=max_parallel_downloads=12 install /artifacts/shadowroom-[0-9]*.x86_64.rpm
+        rpm -q turbojpeg
+        rpm -V turbojpeg
         shadowroom --help
         shadowroom-remote --version
         rpm -q --requires shadowroom

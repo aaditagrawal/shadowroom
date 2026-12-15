@@ -4,6 +4,20 @@ use super::*;
 use shadowroom::ingest::{IngestGroup, IngestOptions, SequenceState, SourceFile, naming};
 use std::path::Path;
 
+pub(super) fn uses_daily_number(folder: &str, file: &str) -> bool {
+    [folder, file]
+        .into_iter()
+        .any(|template| template.contains("{seq_day}") || template.contains("{seq_day:"))
+}
+
+fn daily_number_help(restart: bool) -> &'static str {
+    if restart {
+        "Each new import starts at 1 for each capture day. Photos and videos share a counter."
+    } else {
+        "Photos and videos share a counter across imports. Earlier imports still count after you delete the files."
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Destination {
     Library,
@@ -47,6 +61,7 @@ pub(super) enum Action {
     RouteVideos(bool),
     ExportVideos(bool),
     IncludeVideos(bool),
+    RestartDaySequence(bool),
     SkipExisting(bool),
     Preset(String, String),
     TogglePreset,
@@ -312,6 +327,7 @@ impl Workspace {
                 s.export_video_folder = if subfolder { "Videos/" } else { "" }.into()
             }
             Action::IncludeVideos(include) => s.ingest_include_videos = include,
+            Action::RestartDaySequence(restart) => s.ingest_restart_day_sequence = restart,
             Action::SkipExisting(skip) => {
                 s.ingest_collision = if skip { "skip" } else { "suffix" }.into()
             }
@@ -472,6 +488,8 @@ impl Workspace {
                 .tooltip(self.tip(&preview.to_string_lossy(), "")),
             );
         }
+        let option =
+            |label: &str, action, active| (label.to_owned(), Cmd::ImportPreference(action), active);
         let mut body = div()
             .flex()
             .flex_col()
@@ -490,37 +508,58 @@ impl Workspace {
                     .child(div().w(px(164.)).child("Filename template"))
                     .child(self.import_input(Field::File, window, cx)),
             );
+        let daily = uses_daily_number(&s.ingest_folder_template, &s.ingest_file_template);
         let (color, preview) = match example(s) {
+            Ok(path) if daily && !s.ingest_restart_day_sequence => (
+                self.muted(),
+                format!("Example for a new capture day with job code Trip · {path}"),
+            ),
             Ok(path) => (self.muted(), format!("Example with job code Trip · {path}")),
             Err(error) => (self.c("error", "#d46a6a"), error.to_string()),
         };
-        body = body
-            .child(
-                div()
-                    .text_size(ui::font(ui::text::LABEL))
-                    .text_color(color)
-                    .whitespace_normal()
-                    .child(preview),
-            )
-            .child(
-                row()
-                    .child(button(
-                        "pref-name-tokens",
-                        if draft.import.tokens {
-                            "Hide tokens"
-                        } else {
-                            "Insert token…"
-                        },
-                        Action::Tokens,
-                        draft.import.tokens,
-                    ))
-                    .child(button(
-                        "pref-name-preset",
-                        "Name this preset…",
-                        Action::TogglePreset,
-                        draft.import.naming,
-                    )),
+        body = body.child(
+            div()
+                .text_size(ui::font(ui::text::LABEL))
+                .text_color(color)
+                .whitespace_normal()
+                .child(preview),
+        );
+        if daily {
+            let restart = s.ingest_restart_day_sequence;
+            let controls = self.pref_choices(
+                "pref-day-sequence",
+                [
+                    option("Continue", Action::RestartDaySequence(false), !restart),
+                    option("Start at 1", Action::RestartDaySequence(true), restart),
+                ],
+                false,
+                window,
+                cx,
             );
+            body = body.child(self.highlight_preference(
+                "ingest_restart_day_sequence",
+                self.preference_row("Daily numbering", daily_number_help(restart), controls),
+            ));
+        }
+        body = body.child(
+            row()
+                .child(button(
+                    "pref-name-tokens",
+                    if draft.import.tokens {
+                        "Hide tokens"
+                    } else {
+                        "Insert token…"
+                    },
+                    Action::Tokens,
+                    draft.import.tokens,
+                ))
+                .child(button(
+                    "pref-name-preset",
+                    "Name this preset…",
+                    Action::TogglePreset,
+                    draft.import.naming,
+                )),
+        );
         if draft.import.tokens {
             body = body.child(self.import_tokens(draft.import.target, window, cx));
         }
@@ -588,8 +627,6 @@ impl Workspace {
             ),
         );
         let separate = draft.import.separate;
-        let option =
-            |label: &str, action, active| (label.to_owned(), Cmd::ImportPreference(action), active);
         body = body.child(self.preference_row(
             "Videos go to",
             "The same naming templates apply to imported videos.",
@@ -739,8 +776,27 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{Destination, Field, Settings, example, preferences::Draft};
+    use super::{Destination, Field, Settings, example, preferences::Draft, uses_daily_number};
     use std::path::Path;
+
+    #[test]
+    fn daily_numbering_is_available_for_folder_and_filename_tokens() {
+        assert!(uses_daily_number("{date}/{seq_day}", "{original}"));
+        assert!(uses_daily_number("", "{date}_{time}_{seq_day:4}"));
+        assert!(!uses_daily_number("{seq_session:3}", "{seq_stored:5}"));
+        assert!(!uses_daily_number("seq_day", "{original}"));
+        let base = Settings::default();
+        let mut draft = Draft::new(&base, &[]);
+        draft.settings.ingest_restart_day_sequence = true;
+        assert_eq!(draft.changed_count(), 1);
+        assert_eq!(draft.patch()["ingest_restart_day_sequence"], true);
+        assert_eq!(
+            super::preferences::choice_group("ingest_restart_day_sequence"),
+            Some("pref-day-sequence")
+        );
+        drop(draft);
+        assert!(!base.ingest_restart_day_sequence);
+    }
 
     #[test]
     fn import_destinations_templates_and_presets_stay_in_the_draft() {

@@ -88,9 +88,13 @@ impl Catalog {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
         }
-        let connection = Connection::open(path).context("Open local photo catalog")?;
-        connection.busy_timeout(std::time::Duration::from_secs(5))?;
-        connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA mmap_size=268435456;
+        let mut db = Connection::open(path).context("Open local photo catalog")?;
+        db.busy_timeout(std::time::Duration::from_secs(5))?;
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA mmap_size=268435456;")?;
+        // A new library pays for just one FULL-synchronous commit. A failed
+        // upgrade leaves the previous schema and decisions intact.
+        let connection = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        connection.execute_batch("
           CREATE TABLE IF NOT EXISTS photos (
             id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, modified_at INTEGER NOT NULL,
             size_bytes INTEGER NOT NULL, rating INTEGER NOT NULL DEFAULT 0 CHECK(rating BETWEEN 0 AND 5),
@@ -101,31 +105,22 @@ impl Catalog {
         // An independent decision column preserves Trash through metadata refresh
         // and in-place JPEG→RAW promotion. Old catalogs migrate without rewriting
         // metadata blobs or retiring IDs.
-        let has_trash = {
-            let mut columns = connection.prepare("PRAGMA table_info(photos)")?;
-            let names = columns.query_map([], |row| row.get::<_, String>(1))?;
-            names
-                .collect::<rusqlite::Result<Vec<_>>>()?
-                .iter()
-                .any(|name| name == "trashed")
-        };
-        if !has_trash {
-            connection.execute_batch("ALTER TABLE photos ADD COLUMN trashed INTEGER NOT NULL DEFAULT 0 CHECK(trashed IN (0,1));")?;
-        }
-        // Add source columns independently of the metadata JSON. Existing IDs,
-        // path uniqueness and decisions remain untouched during migration.
         let columns = connection
             .prepare("PRAGMA table_info(photos)")?
             .query_map([], |r| r.get::<_, String>(1))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        if !columns.iter().any(|c| c == "trashed") {
+            connection.execute_batch("ALTER TABLE photos ADD COLUMN trashed INTEGER NOT NULL DEFAULT 0 CHECK(trashed IN (0,1));")?;
+        }
+        // Add source columns independently of the metadata JSON. Existing IDs,
+        // path uniqueness and decisions remain untouched during migration.
         if !columns.iter().any(|c| c == "source_device") {
-            connection.execute_batch("BEGIN IMMEDIATE;
+            connection.execute_batch("
                 ALTER TABLE photos ADD COLUMN source_device TEXT;
                 ALTER TABLE photos ADD COLUMN source_root TEXT;
                 ALTER TABLE photos ADD COLUMN source_volume TEXT;
                 ALTER TABLE photos ADD COLUMN source_relative TEXT;
-                CREATE UNIQUE INDEX photos_remote_identity ON photos(source_device,source_root,source_volume,source_relative) WHERE source_device IS NOT NULL;
-                COMMIT;")?;
+                CREATE UNIQUE INDEX photos_remote_identity ON photos(source_device,source_root,source_volume,source_relative) WHERE source_device IS NOT NULL;")?;
         }
         // A catalog-wide counter stamps every metadata write, so snapshots
         // reparse only rows whose `data` changed. Triggers live in the file:
@@ -158,15 +153,14 @@ impl Catalog {
             connection.execute_batch("ALTER TABLE remote_cursors ADD COLUMN history TEXT;")?;
         }
         connection.execute_batch("CREATE TABLE IF NOT EXISTS exact_hashes(path TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,sample TEXT NOT NULL,full_hash TEXT);")?;
-        // Finds the record a photo continues after its folder was renamed
-        // outside Shadowroom (folders::renamed_record).
-        connection.execute_batch("CREATE INDEX IF NOT EXISTS photos_moved ON photos(size_bytes,modified_at) WHERE source_device IS NULL;")?;
+        crate::folders::migrate(&connection)?;
         crate::ingest::store::migrate(&connection)?;
         library::migrate(&connection)?;
+        connection.commit()?;
         Ok(Self {
             ingest_lock: Arc::new(Mutex::new(())),
             library: Arc::default(),
-            connection: Arc::new(Mutex::new(connection)),
+            connection: Arc::new(Mutex::new(db)),
             path: path.to_path_buf(),
         })
     }
@@ -2490,6 +2484,31 @@ mod tests {
         let reopened = Catalog::open(&db).unwrap();
         assert_eq!(PhotoDecision::from(&reopened.photos().unwrap()[0]), rated);
     }
+    #[test]
+    fn a_late_schema_error_rolls_back_the_entire_upgrade() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("catalog.db");
+        let old = Connection::open(&path).unwrap();
+        // Simulate an incompatible table discovered late in setup.
+        old.execute_batch(
+            "CREATE TABLE ingest_log(legacy TEXT); INSERT INTO ingest_log VALUES('keep');",
+        )
+        .unwrap();
+        assert!(Catalog::open(&path).is_err());
+        let names = old
+            .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(names, ["ingest_log"]);
+        let legacy: String = old
+            .query_row("SELECT legacy FROM ingest_log", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(legacy, "keep");
+    }
+
     #[test]
     fn old_catalog_migrates_trash_and_reindex_exports_preserve_the_decision() {
         let directory = tempfile::tempdir().unwrap();

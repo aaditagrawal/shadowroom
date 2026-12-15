@@ -76,7 +76,7 @@ fn guide_sections() -> Vec<(&'static str, String)> {
         (
             "1. Open or import photos",
             format!(
-                "{folder} ({}) scans one or more folders together, including subfolders. {import} ({}) scans a mounted card. Choose Photos or Videos to filter the review. Set naming and video folders in {settings} → Import. Press J for this shoot’s job code. Check the destination and click Import to copy and verify. {open} ({}) lets you review a folder in place without copying. Use Import Picks from This Card to copy just your picks.",
+                "{folder} ({}) scans one or more folders together, including subfolders. {import} ({}) scans a mounted card. Choose Photos or Videos to filter the review. Double-click a tile or press Enter to preview it. Z zooms in and Esc returns to the grid. Set naming and video folders in {settings} → Import. Press J for this shoot’s job code. Check the destination and click Import to copy and verify. {open} ({}) lets you review a folder in place without copying. Use Import Picks from This Card to copy just your picks.",
                 shortcut("⌘I"),
                 shortcut("⌘⇧I"),
                 shortcut("⌘O"),
@@ -113,6 +113,12 @@ fn guide_sections() -> Vec<(&'static str, String)> {
         (
             "Time groups",
             "The import Gap value is the maximum time between consecutive captures in one time group. A larger gap combines more photos. A dash means some photos in that group or day are selected; a check means all are selected.".into(),
+        ),
+        (
+            "Daily numbering",
+            format!(
+                "Use {{seq_day:4}} in a filename or folder template in {settings} → Import. Continue counts photos and videos from earlier imports, even if you deleted their files. Start at 1 numbers each capture day from 1 on every new import. Day begins sets the rollover time. Dates in names and the timeline still follow the calendar."
+            ),
         ),
         (
             "Color labels",

@@ -278,8 +278,8 @@ def exercise(args, root, report):
 
         s.wait_for(palette_result_visible, 10, "visible filtered reset palette result")
         key("Return")
-        s.require(
-            not run.state()["overlays"]["palette"], "Palette command did not execute"
+        s.wait_for(
+            lambda: not run.state()["overlays"]["palette"], 3, "reset palette command"
         )
         expect(a, 0, "None", "Purple", "Reset palette command failed")
         s.require(run.state()["selected_id"] == a, "Palette reset auto-advanced")

@@ -309,40 +309,50 @@ impl Catalog {
                 .connection
                 .lock()
                 .map_err(|_| anyhow::anyhow!("Catalog lock poisoned"))?;
-            let states = load_states(&connection, &lower, &upper)?;
             let mut statement = connection.prepare_cached(
-                "SELECT path,id,rating,flag,label,trashed FROM photos WHERE source_device IS NULL AND path>=?1 AND path<?2",
+                "SELECT p.path,p.id,p.rating,p.flag,p.label,p.trashed,x.stamp,x.decision
+                 FROM photos p LEFT JOIN xmp_state x ON x.path=p.path
+                 WHERE p.source_device IS NULL AND p.path>=?1 AND p.path<?2
+                 ORDER BY p.path",
             )?;
-            let rows = statement
-                .query_map(params![lower, upper], |row| {
-                    Ok((
-                        PathBuf::from(row.get::<_, String>(0)?),
-                        decision_from_row(row, 1)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let mut stems: HashMap<PathBuf, usize> = HashMap::new();
-            for (path, _) in &rows {
-                if let Some(sidecar) = sidecar::sidecar_path(path) {
-                    *stems.entry(sidecar).or_default() += 1;
-                }
-            }
-            let mut states = states;
-            rows.into_iter()
-                .filter(|(path, _)| seen.contains(path))
-                .map(|(path, decision)| {
-                    let sidecar = sidecar::sidecar_path(&path)
-                        .filter(|sidecar| stems.get(sidecar) == Some(&1))
-                        .map(|sidecar| sidecar::locate(&sidecar));
-                    let state = states.remove(&path);
-                    Work {
+            let mut rows = statement.query(params![lower, upper])?;
+            let mut work = Vec::with_capacity(seen.len());
+            // Compute each sidecar name once. Even an unseen sibling makes
+            // the name ambiguous. Leave the filesystem outside the DB lock.
+            let mut stems = HashMap::with_capacity(seen.len());
+            while let Some(row) = rows.next()? {
+                let path = PathBuf::from(row.get::<_, String>(0)?);
+                let decision = decision_from_row(row, 1)?;
+                let Some(name) = sidecar::sidecar_path(&path) else {
+                    continue;
+                };
+                let std::collections::hash_map::Entry::Vacant(entry) =
+                    stems.entry(name).and_modify(|index| *index = None)
+                else {
+                    continue;
+                };
+                if seen.contains(&path) {
+                    entry.insert(Some(work.len()));
+                    let state = match row.get::<_, Option<String>>(6)? {
+                        Some(stamp) => Some((stamp, row.get(7)?)),
+                        None => None,
+                    };
+                    work.push(Work {
                         path,
                         decision,
-                        sidecar,
+                        sidecar: None,
                         state,
-                    }
-                })
-                .collect::<Vec<_>>()
+                    });
+                } else {
+                    entry.insert(None);
+                }
+            }
+            for (name, index) in stems {
+                if let Some(i) = index {
+                    work[i].sidecar = Some(name);
+                }
+            }
+            work
         };
         self.apply_sidecar_work(work, true)
     }
@@ -375,40 +385,80 @@ impl Catalog {
             .lock()
             .map_err(|_| anyhow::anyhow!("Catalog lock poisoned"))?;
         let transaction = connection.transaction()?;
-        store_outcomes(&transaction, &work, outcomes, &mut sync)?;
+        if work.len() >= 32
+            && outcomes.iter().all(|outcome| {
+                matches!(outcome, Outcome::Store {stamp, decision, wrote: false}
+                if stamp.is_empty() && !sidecar::has_decision(decision))
+            })
+        {
+            // The first scan of an untouched shoot records one identical
+            // marker per photo. Keep one transaction and bound each binding.
+            let mut store = transaction.prepare_cached(
+                "INSERT INTO xmp_state(path,stamp,decision)
+                 SELECT value,'',?2 FROM json_each(?1) WHERE 1
+                 ON CONFLICT(path) DO UPDATE SET stamp=excluded.stamp,decision=excluded.decision",
+            )?;
+            let empty = encode(&work[0].decision);
+            for chunk in work.chunks(256) {
+                let paths: Vec<_> = chunk.iter().map(|item| &item.path).collect();
+                store.execute(params![serde_json::to_string(&paths)?, empty])?;
+            }
+        } else {
+            store_outcomes(&transaction, &work, outcomes, &mut sync)?;
+        }
         transaction.commit()?;
         Ok(sync)
     }
 
     fn outcomes(&self, work: &[Work], scan: bool) -> (Vec<Outcome>, SidecarSync) {
         let mut sync = SidecarSync::default();
-        let outcomes = work
-            .iter()
-            .map(|item| {
+        let mut outcomes = Vec::with_capacity(work.len());
+        for folder in work.chunk_by(|a, b| a.path.parent() == b.path.parent()) {
+            if scan && pristine_without_sidecars(folder) {
+                // Keep the empty stamp as a durable sync marker. It distinguishes
+                // a later failed decision write from a pre-XMP catalog decision.
+                outcomes.extend(folder.iter().map(|item| {
+                    if item.sidecar.is_some() && item.state.is_none() {
+                        Outcome::Store {
+                            stamp: String::new(),
+                            decision: item.decision,
+                            wrote: false,
+                        }
+                    } else {
+                        Outcome::Keep
+                    }
+                }));
+                continue;
+            }
+            for item in folder {
                 let outcome = self.sidecar_outcome(item, scan);
                 match &outcome {
                     Outcome::Apply { .. } => sync.applied += 1,
                     Outcome::Failed => sync.failed += 1,
                     _ => {}
                 }
-                outcome
-            })
-            .collect();
+                outcomes.push(outcome);
+            }
+        }
         (outcomes, sync)
     }
 
     /// The sync rule for one photo; performs the sidecar read or write.
     fn sidecar_outcome(&self, item: &Work, scan: bool) -> Outcome {
-        let Some(path) = &item.sidecar else {
+        let Some(candidate) = &item.sidecar else {
             return Outcome::Keep;
         };
+        let (path, metadata) = sidecar::locate_with_metadata(candidate);
+        let path = path.as_ref();
         let stored = |stamp: String, decision: PhotoDecision| Outcome::Store {
             stamp,
             decision,
             wrote: false,
         };
         let decision = item.decision;
-        let current = sidecar::current_stamp(path);
+        let current = metadata
+            .filter(fs::Metadata::is_file)
+            .map(|m| sidecar::stamp(&m));
         let in_sync = item.state.as_ref().is_some_and(|(stamp, _)| {
             Some(stamp) == current.as_ref() || (stamp.is_empty() && current.is_none())
         });
@@ -476,20 +526,43 @@ impl Catalog {
     }
 }
 
-fn load_states(
-    connection: &Connection,
-    lower: &str,
-    upper: &str,
-) -> Result<HashMap<PathBuf, (String, String)>> {
-    let mut statement = connection
-        .prepare_cached("SELECT path,stamp,decision FROM xmp_state WHERE path>=?1 AND path<?2")?;
-    let rows = statement.query_map(params![lower, upper], |row| {
-        Ok((
-            PathBuf::from(row.get::<_, String>(0)?),
-            (row.get(1)?, row.get(2)?),
-        ))
-    })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+/// One fresh listing beats two negative metadata lookups per photo in a
+/// large, untouched shoot. Never infer absence from a partial directory,
+/// an error, or the presence of any XMP spelling. Bound the work for a
+/// small selection in a large folder and never cache across scans.
+fn pristine_without_sidecars(folder: &[Work]) -> bool {
+    if folder.len() < 32
+        || folder
+            .iter()
+            .any(|item| sidecar::has_decision(&item.decision))
+    {
+        return false;
+    }
+    let empty = encode(&folder[0].decision);
+    if folder.iter().any(|item| {
+        item.state
+            .as_ref()
+            .is_some_and(|(stamp, prior)| !stamp.is_empty() || *prior != empty)
+    }) {
+        return false;
+    }
+    let Some(parent) = folder[0].path.parent() else {
+        return false;
+    };
+    let Ok(entries) = fs::read_dir(parent) else {
+        return false;
+    };
+    for (index, entry) in entries.enumerate() {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        if index >= folder.len().saturating_mul(2)
+            || sidecar::is_sidecar_name(Path::new(&entry.file_name()))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// The photos to mirror after a decision change, read in the caller's
@@ -522,25 +595,23 @@ fn write_work(connection: &Connection, ids: &[i64]) -> Result<Vec<Work>> {
         };
         // Another original with the same stem in the folder would share the
         // sidecar name; such photos keep decisions in the catalog only.
-        let sidecar = sidecar::sidecar_path(&path)
-            .filter(|sidecar| {
-                let Some(prefix) = sidecar.to_str().and_then(|s| s.strip_suffix("xmp")) else {
-                    return false;
-                };
-                let upper = format!("{}/", prefix.trim_end_matches('.'));
-                siblings
-                    .query_map(params![prefix, upper], |row| row.get::<_, String>(0))
-                    .map(|rows| {
-                        rows.filter_map(|row| row.ok())
-                            .filter(|other| {
-                                sidecar::sidecar_path(Path::new(other)).as_ref() == Some(sidecar)
-                            })
-                            .count()
-                            == 1
-                    })
-                    .unwrap_or(false)
-            })
-            .map(|sidecar| sidecar::locate(&sidecar));
+        let sidecar = sidecar::sidecar_path(&path).filter(|sidecar| {
+            let Some(prefix) = sidecar.to_str().and_then(|s| s.strip_suffix("xmp")) else {
+                return false;
+            };
+            let upper = format!("{}/", prefix.trim_end_matches('.'));
+            siblings
+                .query_map(params![prefix, upper], |row| row.get::<_, String>(0))
+                .map(|rows| {
+                    rows.filter_map(|row| row.ok())
+                        .filter(|other| {
+                            sidecar::sidecar_path(Path::new(other)).as_ref() == Some(sidecar)
+                        })
+                        .count()
+                        == 1
+                })
+                .unwrap_or(false)
+        });
         let state = state
             .query_row([path.to_string_lossy()], |row| {
                 Ok((row.get(0)?, row.get(1)?))
@@ -597,4 +668,225 @@ fn store_outcomes(
         ])?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Photo;
+
+    fn shoot(dir: &Path, count: usize) -> (Catalog, PathBuf, HashSet<PathBuf>) {
+        let catalog = Catalog::open(&dir.join("catalog.db")).unwrap();
+        let root = dir.join("library");
+        let photos: Vec<_> = (0..count)
+            .map(|i| {
+                let folder = root.join(format!("shoot-{:03}", i / 100));
+                if i % 100 == 0 {
+                    fs::create_dir_all(&folder).unwrap();
+                }
+                let filename = format!("frame-{i:05}.ORF");
+                let path = folder.join(&filename);
+                fs::write(&path, []).unwrap();
+                Photo {
+                    path,
+                    filename,
+                    folder: folder.to_string_lossy().into_owned(),
+                    ..Default::default()
+                }
+            })
+            .collect();
+        catalog.upsert_photos(&photos).unwrap();
+        let seen = photos.into_iter().map(|p| p.path).collect();
+        (catalog, root, seen)
+    }
+
+    #[test]
+    fn pristine_scan_preserves_external_edits_after_a_failed_write_and_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let (catalog, root, seen) = shoot(dir.path(), 100);
+        let sync = || catalog.sync_sidecars_under(&root, &seen).unwrap();
+        assert_eq!(sync(), SidecarSync::default());
+        let changes = || catalog.connection.lock().unwrap().total_changes();
+        let before = changes();
+        assert_eq!(sync(), SidecarSync::default());
+        assert_eq!(changes(), before);
+        let folder = root.join("shoot-000");
+        let photo = || {
+            catalog
+                .photos()
+                .unwrap()
+                .into_iter()
+                .find(|p| p.filename == "frame-00001.ORF")
+                .unwrap()
+        };
+        let mut decision = PhotoDecision::from(&photo());
+        decision.rating = 5;
+        // The database commits, but the removed folder prevents XMP creation.
+        let offline = root.join("offline");
+        fs::rename(&folder, &offline).unwrap();
+        catalog.set_decisions(&[decision]).unwrap();
+        assert_eq!(photo().rating, 5);
+        fs::rename(offline, &folder).unwrap();
+        let upper = folder.join("frame-00001.XMP");
+        let lower = folder.join("frame-00001.xmp");
+        let foreign = r#"<rdf:Description xmp:Rating="3" xmp:Label="Red"/>"#;
+        fs::write(&upper, foreign).unwrap();
+        assert_eq!(sync().applied, 1);
+        assert_eq!(photo().rating, 3);
+        decision.rating = 4;
+        catalog.set_decisions(&[decision]).unwrap();
+        assert_eq!(fs::read_to_string(&upper).unwrap(), foreign);
+        assert_eq!(sync().applied, 0);
+        assert_eq!(photo().rating, 4);
+        fs::remove_file(&upper).unwrap();
+        assert_eq!(sync().written, 0);
+        assert_eq!(sync().written, 0);
+        assert!(!upper.exists() && !lower.exists());
+        decision.rating = 2;
+        catalog.set_decisions(&[decision]).unwrap();
+        let written = sidecar::read(&lower).unwrap();
+        assert!(written.owned);
+        assert_eq!(written.decision.rating, Some(2));
+    }
+
+    #[test]
+    fn pristine_scan_finds_new_uppercase_xmp_and_honours_read_only_media() {
+        let dir = tempfile::tempdir().unwrap();
+        let (catalog, root, seen) = shoot(dir.path(), 40);
+        let sync = || catalog.sync_sidecars_under(&root, &seen).unwrap();
+        assert_eq!(sync(), SidecarSync::default());
+        let folder = root.join("shoot-000");
+        let upper = folder.join("frame-00000.XMP");
+        let original = PhotoDecision {
+            id: 0,
+            rating: 1,
+            flag: Flag::Pick,
+            label: ColorLabel::Green,
+            trashed: false,
+        };
+        sidecar::write(&upper, &original).unwrap();
+        assert_eq!(sync().applied, 1);
+        let mut decision = PhotoDecision::from(
+            &catalog
+                .photos()
+                .unwrap()
+                .into_iter()
+                .find(|p| p.filename == "frame-00000.ORF")
+                .unwrap(),
+        );
+        assert_eq!(decision.rating, 1);
+        catalog.set_sidecar_read_only(vec![folder.clone()]);
+        decision.rating = 2;
+        catalog.set_decisions(&[decision]).unwrap();
+        assert_eq!(sidecar::read(&upper).unwrap().decision.rating, Some(1));
+        catalog.set_sidecar_read_only(Vec::new());
+        decision.rating = 3;
+        catalog.set_decisions(&[decision]).unwrap();
+        assert_eq!(sidecar::read(&upper).unwrap().decision.rating, Some(3));
+        let names: Vec<_> = fs::read_dir(&folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| sidecar::is_sidecar_name(Path::new(name)))
+            .collect();
+        assert_eq!(names, [upper.file_name().unwrap()]);
+    }
+
+    #[test]
+    fn pristine_scan_counts_unseen_siblings_and_migrates_only_unambiguous_decisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let (catalog, root, seen) = shoot(dir.path(), 100);
+        let folder = root.join("shoot-000");
+        // One sibling sorts before its seen original and the other after.
+        for filename in ["frame-00000.TIF", "frame-00001.DNG"] {
+            let path = folder.join(filename);
+            fs::write(&path, []).unwrap();
+            catalog
+                .upsert_photos(&[Photo {
+                    path,
+                    filename: filename.into(),
+                    ..Default::default()
+                }])
+                .unwrap();
+        }
+        let sync = || catalog.sync_sidecars_under(&root, &seen).unwrap();
+        assert_eq!(sync(), SidecarSync::default());
+        {
+            let db = catalog.connection.lock().unwrap();
+            let markers: usize = db
+                .query_row("SELECT count(*) FROM xmp_state", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(markers, 98);
+            db.execute("DELETE FROM xmp_state", []).unwrap();
+            db.execute(
+                "UPDATE photos SET rating=4 WHERE path=?1",
+                [folder.join("frame-00002.ORF").to_string_lossy()],
+            )
+            .unwrap();
+        }
+        for n in [0, 1] {
+            fs::write(
+                folder.join(format!("frame-{n:05}.xmp")),
+                r#"<x xmp:Rating="5"/>"#,
+            )
+            .unwrap();
+        }
+        let result = sync();
+        assert_eq!((result.applied, result.written), (0, 1));
+        assert_eq!(
+            sidecar::read(&folder.join("frame-00002.xmp"))
+                .unwrap()
+                .decision
+                .rating,
+            Some(4)
+        );
+    }
+
+    #[test]
+    fn pristine_sync_rolls_back_every_marker_on_a_late_database_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (catalog, root, seen) = shoot(dir.path(), 300);
+        catalog.connection.lock().unwrap().execute_batch(
+            "CREATE TRIGGER reject_state BEFORE INSERT ON xmp_state
+             WHEN NEW.path LIKE '%frame-00290.ORF' BEGIN SELECT RAISE(ABORT,'late marker failure'); END;"
+        ).unwrap();
+        let error = catalog.sync_sidecars_under(&root, &seen).unwrap_err();
+        assert!(error.to_string().contains("late marker failure"));
+        let markers: usize = catalog
+            .connection
+            .lock()
+            .unwrap()
+            .query_row("SELECT count(*) FROM xmp_state", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(markers, 0);
+    }
+
+    #[test]
+    #[ignore = "10k sidecar sync workload"]
+    fn bench_absent_sidecars() {
+        let dir = tempfile::tempdir_in(
+            std::env::var_os("SHADOWROOM_INDEX_BENCH_DIR").unwrap_or_else(|| "/tmp".into()),
+        )
+        .unwrap();
+        let (catalog, root, seen) = shoot(dir.path(), 10_000);
+        for pass in 0..8 {
+            if pass < 3 {
+                catalog
+                    .connection
+                    .lock()
+                    .unwrap()
+                    .execute("DELETE FROM xmp_state", [])
+                    .unwrap();
+            }
+            let changes = || catalog.connection.lock().unwrap().total_changes();
+            let before = changes();
+            let start = std::time::Instant::now();
+            let sync = catalog.sync_sidecars_under(&root, &seen).unwrap();
+            let elapsed = start.elapsed();
+            assert_eq!(sync, SidecarSync::default());
+            eprintln!(
+                "BENCH sidecars 10000 pass={pass} elapsed={elapsed:?} writes={}",
+                changes() - before
+            );
+        }
+    }
 }

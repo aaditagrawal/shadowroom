@@ -98,10 +98,9 @@ impl Workspace {
         peaking_style_of(&self.settings)
     }
 
-    /// Effect bits of the display copy wanted for `kind`; thumbnails never
-    /// carry an overlay.
+    /// Thumbnails and Import previews never carry Review's overlays.
     pub(super) fn display_effect(&self, kind: PreviewKind) -> u8 {
-        if kind == PreviewKind::Thumbnail {
+        if kind == PreviewKind::Thumbnail || self.import_ui.open {
             return 0;
         }
         let mut effect = 0;

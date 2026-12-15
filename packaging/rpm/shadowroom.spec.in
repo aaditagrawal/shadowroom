@@ -33,6 +33,8 @@ BuildRequires:  pkgconfig(lcms2)
 # Match the bindings shipped with the locked libsqlite3-sys crate.
 BuildRequires:  pkgconfig(sqlite3) >= 3.50.2
 Requires:       sqlite-libs%{?_isa} >= 3.50.2
+# Scaled JPEG previews load the TurboJPEG 3.1 API at runtime.
+Requires:       turbojpeg%{?_isa} >= 3.1
 Requires:       vulkan-loader
 Requires:       fontconfig
 Requires:       xdg-utils

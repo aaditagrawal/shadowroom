@@ -46,6 +46,8 @@ pub struct Settings {
     pub ingest_backup_roots: Vec<PathBuf>,
     pub ingest_job_codes: Vec<String>,
     pub ingest_day_start_hour: u8,
+    /// Start {seq_day} at 1 for each capture day in each new import.
+    pub ingest_restart_day_sequence: bool,
     pub ingest_collision: String,
     pub ingest_time_group_minutes: u32,
     pub eject_after_ingest: bool,
@@ -113,6 +115,7 @@ impl Default for Settings {
             ingest_backup_roots: Vec::new(),
             ingest_job_codes: Vec::new(),
             ingest_day_start_hour: 3,
+            ingest_restart_day_sequence: false,
             ingest_collision: "suffix".into(),
             ingest_time_group_minutes: 60,
             eject_after_ingest: false,
@@ -339,6 +342,18 @@ fn atomic_write_with_sync(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn daily_numbering_continues_for_existing_profiles_and_saves_the_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, br#"{"ingest_file_template":"{seq_day:4}"}"#).unwrap();
+        let mut settings = Settings::load(&path).unwrap();
+        assert!(!settings.ingest_restart_day_sequence);
+        settings.ingest_restart_day_sequence = true;
+        settings.save(&path).unwrap();
+        assert!(Settings::load(&path).unwrap().ingest_restart_day_sequence);
+    }
+
     #[test]
     fn older_preferences_default_to_system_trash_and_preserve_explicit_in_app_choice() {
         let dir = tempfile::tempdir().unwrap();

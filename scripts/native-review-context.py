@@ -119,7 +119,9 @@ def exercise(args, root, report):
 
     def action(label):
         menu = run.state()["image_context"]
-        item = next(item for item in menu["actions"] if item["label"] == label)
+        actions = {item["label"]: item for item in menu["actions"]}
+        s.require(label in actions, f"Missing {label} in {list(actions)}")
+        item = actions[label]
         move(item["x"], item["y"])
         xd("click", 1)
         s.wait_for(lambda: run.state()["image_context"] is None, 3, "menu action")
@@ -214,19 +216,28 @@ def exercise(args, root, report):
         current = run.state()["selected_id"]
         move(600, 260)
         xd("click", 3)
-        s.wait_for(
+        menu = s.wait_for(
             lambda: run.state()["image_context"], 3, "subset Review context menu"
         )
-        action("Show in review")
-        expect_full(current, "Context Show in review did not leave the existing subset")
+        s.require(
+            all(item["label"] != "Open in Review" for item in menu["actions"]),
+            "Review offered to open itself",
+        )
+        action("Survey")
+        state = run.state()
+        s.require(
+            state["view"] == "survey"
+            and state["filtered_count"] == 12
+            and state["review_subset"] is None
+            and state["selected_id"] == current,
+            "Context Survey did not expand the Review subset at the current photo",
+        )
         grid()
         s.require(
             set(run.state()["selection"]) == set(subset),
             "Leaving a Review subset discarded the saved Catalog selection",
         )
-        record(
-            "Context Show in review expands an existing subset without losing its Catalog selection"
-        )
+        record("Survey expands a Review subset without losing its Catalog selection")
 
         c.call("select", {"ids": subset})
         hover(2)
@@ -247,11 +258,11 @@ def exercise(args, root, report):
         labels = {item["label"] for item in menu["actions"]}
         s.require(
             {
-                "Show in folder",
-                "Show in review",
-                "Survey burst",
+                "Show in Files",
+                "Open in Review",
+                "Survey",
                 "Move to Trash…",
-                "Permanently delete…",
+                "Delete Permanently…",
             }
             <= labels,
             "Required image actions missing",
@@ -289,8 +300,9 @@ def exercise(args, root, report):
         )
         context(1)
         key("Down")
+        key("Up")
         key("Return")
-        expect_full(ids[1], "Context Show in review opened a subset")
+        expect_full(ids[1], "Open in Review opened a subset")
         grid()
         s.require(
             set(run.state()["selection"]) == set(ids[:2]),
@@ -328,7 +340,7 @@ def exercise(args, root, report):
         c.call("group", {"mode": "time", "gap_ms": 2000})
         s.wait_for(lambda: run.state()["groups"], 5, "time grouping")
         context(1)
-        action("Survey burst")
+        action("Survey Burst")
         s.require(
             run.state()["view"] == "survey" and run.state()["filtered_count"] == 12,
             "Survey context action failed",

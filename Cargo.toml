@@ -1,6 +1,6 @@
 [package]
 name = "shadowroom"
-version = "0.2.6"
+version = "0.2.7"
 edition = "2024"
 description = "A fast, keyboard-first, non-destructive photo culling workspace"
 license = "Apache-2.0"
@@ -11,7 +11,7 @@ categories = ["multimedia::images", "gui"]
 
 [features]
 default = ["desktop", "native-color", "native-codecs"]
-desktop = ["dep:gpui", "dep:ashpd"]
+desktop = ["dep:gpui", "dep:ashpd", "dep:unicode-segmentation"]
 # Load packaged/system LibRaw and Linux libheif for full codec coverage.
 native-codecs = ["dep:libloading"]
 # Optional established ICC backend for comparison and unsupported Rust profiles.
@@ -52,6 +52,7 @@ tiff = "0.11.3"
 # statvfs for preflight filesystem capacity.
 libc = "0.2"
 gpui = { version = "0.2.2", optional = true }
+unicode-segmentation = { version = "1.13.3", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 heifer = { version = "=0.2.0", optional = true }

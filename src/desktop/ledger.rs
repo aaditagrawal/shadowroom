@@ -90,14 +90,41 @@ pub(super) struct Ledger {
     pub picks: usize,
     pub rejects: usize,
     pub reviewed: usize,
+    painted: RefCell<Option<Rc<PaintedMarks>>>,
+}
+
+/// Cursor, selection, and theme changes leave mark geometry intact. A canvas
+/// holds only this projection, so it never forces a copy of the decision ledger.
+#[derive(Debug, PartialEq)]
+struct PaintedMarks {
+    track: Track,
+    quads: Vec<(f32, f32, Mark)>,
+    notches: Vec<f32>,
 }
 
 impl Ledger {
+    fn painted_marks(&self, track: Track) -> Rc<PaintedMarks> {
+        let mut cached = self.painted.borrow_mut();
+        if let Some(marks) = &*cached
+            && marks.track == track
+        {
+            return marks.clone();
+        }
+        let marks = Rc::new(PaintedMarks {
+            track,
+            quads: quads(self, track),
+            notches: notches(self, track),
+        });
+        *cached = Some(marks.clone());
+        marks
+    }
+
     /// One frame's mark changed in place (same view, same order).
     pub(super) fn update(&mut self, frame: usize, before: Mark, after: Mark) {
         if before == after || frame >= self.frames || self.cells.is_empty() {
             return;
         }
+        *self.painted.get_mut() = None;
         for (mark, delta) in [(before, -1isize), (after, 1)] {
             match mark {
                 Mark::Pick => self.picks = self.picks.saturating_add_signed(delta),
@@ -381,39 +408,74 @@ pub(super) fn selection_quads(
     out
 }
 
-impl Workspace {
-    /// Positions of the selected frames in view order: the multi-selection,
-    /// or just the current frame. Cost is bounded by the smaller of the
-    /// selection and the view.
-    pub(super) fn selected_positions(&self) -> Vec<usize> {
-        let frames = self.filtered.len();
-        if frames == 0 {
-            return Vec::new();
+/// The selection owns this projection. Membership changes and view rebuilds
+/// drop it, while the cursor or a resize can change the projection alone.
+pub(super) struct SelectionPlates {
+    key: (Track, usize, usize, usize),
+    quads: Vec<(f32, f32)>,
+    count: usize,
+}
+
+impl CatalogSelection {
+    fn selection_plates(
+        &self,
+        track: Track,
+        frames: usize,
+        cells: usize,
+        current: usize,
+        id_at: impl Fn(usize) -> i64,
+        visible_position: impl Fn(i64) -> Option<usize>,
+    ) -> Rc<SelectionPlates> {
+        let key = (track, frames, cells, current);
+        let mut cache = self.plates.borrow_mut();
+        if let Some(plates) = &*cache
+            && plates.key == key
+        {
+            return plates.clone();
         }
-        let current = self.selected.min(frames - 1);
-        if self.multi.len() < 2 {
-            return vec![current];
-        }
-        if self.multi.len() >= frames / 4 {
-            return self
-                .filtered
+        let runs = if frames == 0 {
+            Vec::new()
+        } else if self.len() < 2 {
+            vec![(current, current + 1)]
+        } else if let Some(span) = &self.span
+            && span.contains(&current)
+        {
+            vec![(span.start, span.end)]
+        } else if self.len() >= frames / 4 {
+            selection_runs((0..frames).filter(|&pos| pos == current || self.contains(&id_at(pos))))
+        } else {
+            let mut positions: Vec<_> = self
                 .iter()
-                .enumerate()
-                .filter(|&(position, &i)| {
-                    position == current || self.multi.contains(&self.photos[i].id)
-                })
-                .map(|(position, _)| position)
+                .copied()
+                .filter_map(visible_position)
+                .chain([current])
                 .collect();
+            positions.sort_unstable();
+            selection_runs(positions)
+        };
+        let count = runs.iter().map(|(start, end)| end - start).sum();
+        let plates = Rc::new(SelectionPlates {
+            key,
+            quads: selection_quads(&runs, track, frames, cells),
+            count,
+        });
+        *cache = Some(plates.clone());
+        plates
+    }
+}
+
+impl Workspace {
+    /// Group publication can change breaks without changing any decisions
+    /// or the visible order. Bucketed tracks never draw those breaks.
+    pub(super) fn invalidate_ledger_groups(&mut self) {
+        let cached = self.ledger_cache.get_mut();
+        if !self.duplicates_only
+            && cached
+                .as_ref()
+                .is_some_and(|((_, frames, cells), _)| frames == cells)
+        {
+            *cached = None;
         }
-        let mut positions: Vec<usize> = self
-            .multi
-            .iter()
-            .filter_map(|&id| self.visible_position(id))
-            .chain([current])
-            .collect();
-        positions.sort_unstable();
-        positions.dedup();
-        positions
     }
 
     /// Neutral plate behind selected frames, on the track and the filmstrip
@@ -592,15 +654,17 @@ impl Workspace {
         let accent = self.accent();
         let bracket_color = self.muted();
         let geometry = self.ledger_track.clone();
-        let painted = ledger.clone();
+        let painted = ledger.painted_marks(track);
         let bracket = window.map(|(start, end)| track.span(start, end, frames, ledger.cells.len()));
-        let selected = self.selected_positions();
-        let selection = selection_quads(
-            &selection_runs(selected.iter().copied()),
+        let selection = self.multi.selection_plates(
             track,
             frames,
             ledger.cells.len(),
+            current,
+            |pos| self.photos[self.filtered[pos]].id,
+            |id| self.visible_position(id),
         );
+        let selected = selection.count;
         let plate = self.selection_plate(surface);
         let track = canvas(
             move |bounds, _, _| {
@@ -621,12 +685,11 @@ impl Workspace {
                 // Selected frames sit on a neutral plate; the rail crossing it
                 // is knocked out to the surface so unreviewed frames still
                 // read as a line, and decided marks paint over it as usual.
-                for &(x, w) in &selection {
+                for &(x, w) in &selection.quads {
                     quad(window, x, -1., w, TRACK + 2., plate);
                     quad(window, x, RAIL, w, 1., surface);
                 }
-                let in_selection = |x: f32| selection.iter().any(|&(x0, w)| x >= x0 && x < x0 + w);
-                for (x, w, mark) in quads(&painted, track) {
+                for &(x, w, mark) in &painted.quads {
                     // The rail under it already draws an unreviewed cell.
                     if mark == Mark::Unreviewed {
                         continue;
@@ -634,8 +697,17 @@ impl Workspace {
                     let (y, h) = mark.rows();
                     quad(window, x, y, w, h, colors[mark as usize]);
                 }
-                for x in notches(&painted, track) {
-                    let (gap, line) = if in_selection(x) {
+                // Both lists are ordered. Walk the plates once even when
+                // a scattered selection intersects hundreds of notches.
+                let mut plates = selection.quads.iter().peekable();
+                for &x in &painted.notches {
+                    while plates
+                        .peek()
+                        .is_some_and(|&&(left, width)| left + width <= x)
+                    {
+                        plates.next();
+                    }
+                    let (gap, line) = if plates.peek().is_some_and(|&&(left, _)| left <= x) {
                         (plate, surface)
                     } else {
                         (surface, colors[0])
@@ -656,8 +728,8 @@ impl Workspace {
                         quad(window, x, y + h - 1., serif, 1., bracket_color);
                     }
                 }
-                if painted.frames > 0 {
-                    let (x, w) = track.playhead(current, painted.frames);
+                if frames > 0 {
+                    let (x, w) = track.playhead(current, frames);
                     // A 1 px knockout keeps the playhead distinct from the
                     // tick under it (accent on pick green is ~1:1 in light).
                     quad(window, x - 1., 0., w + 2., TRACK, surface);
@@ -666,8 +738,8 @@ impl Workspace {
             },
         )
         .size_full();
-        let selected_count = if selected.len() > 1 {
-            format!(" · {} selected", copy::count(selected.len()))
+        let selected_count = if selected > 1 {
+            format!(" · {} selected", copy::count(selected))
         } else {
             String::new()
         };
@@ -791,6 +863,67 @@ mod tests {
     }
 
     #[test]
+    fn selection_projection_reuses_dense_membership_until_mutation_or_resize() {
+        use super::CatalogSelection;
+        use std::rc::Rc;
+
+        let mut selected: CatalogSelection = (0..100).step_by(2).collect();
+        let track = Track::free(1_000., 100);
+        let project = |selection: &CatalogSelection, track| {
+            selection.selection_plates(track, 100, 100, 98, |i| i as i64, |_| unreachable!())
+        };
+        let dense = project(&selected, track);
+        assert_eq!(dense.count, 50);
+        let cached = selected.selection_plates(
+            track,
+            100,
+            100,
+            98,
+            |_| panic!("rescanned the view"),
+            |_| unreachable!(),
+        );
+        assert!(Rc::ptr_eq(&dense, &cached));
+        selected.remove(&0);
+        selected.insert(1);
+        let changed = project(&selected, track);
+        assert_eq!(changed.count, 50);
+        assert_ne!(dense.quads, changed.quads);
+        let resized = project(&selected, Track::free(800., 100));
+        assert_ne!(changed.quads, resized.quads);
+        let outside =
+            selected.selection_plates(track, 100, 100, 99, |i| i as i64, |_| unreachable!());
+        assert_eq!(outside.count, 51);
+    }
+
+    #[test]
+    fn selection_projection_uses_a_single_known_range_without_visiting_frames() {
+        let photos: Vec<_> = (0..100)
+            .map(|id| Photo {
+                id,
+                ..Photo::default()
+            })
+            .collect();
+        let mut selected = super::CatalogSelection::default();
+        let track = Track::free(1_000., photos.len());
+        for end in [80, 81, 79] {
+            selected.select_range(10..end, false, 0, |i| &photos[i]);
+            let projected = selected.selection_plates(
+                track,
+                100,
+                100,
+                end - 1,
+                |_| unreachable!(),
+                |_| unreachable!(),
+            );
+            assert_eq!(projected.count, end - 10);
+            assert_eq!(
+                projected.quads,
+                selection_quads(&[(10, end)], track, 100, 100)
+            );
+        }
+    }
+
+    #[test]
     fn selection_plates_band_across_filmstrip_gaps() {
         // Over the filmstrip: frames 1..4 form one band from the start of
         // frame 1 to the end of frame 3, crossing the 8 px gaps between them.
@@ -874,6 +1007,24 @@ mod tests {
                 assert_eq!(ledger, build(frames, cells, |i| marks[i], |_| None));
             }
         }
+    }
+
+    #[test]
+    fn ledger_paint_tracks_decision_and_geometry_changes_without_repainting_unchanged_marks() {
+        use std::rc::Rc;
+
+        let mut ledger = build(2_000, 450, |_| Mark::Pick, |_| None);
+        let track = Track::free(900., 2_000);
+        let first = ledger.painted_marks(track);
+        assert!(first.notches.is_empty());
+        assert!(Rc::ptr_eq(&first, &ledger.painted_marks(track)));
+        ledger.update(1_234, Mark::Pick, Mark::Unreviewed);
+        let changed = ledger.painted_marks(track);
+        assert_eq!(changed.notches.len(), 1);
+        assert_eq!(changed.notches, notches(&ledger, track));
+        assert_eq!(changed.quads, quads(&ledger, track));
+        let resized = ledger.painted_marks(Track::free(800., 2_000));
+        assert_ne!(changed.quads, resized.quads);
     }
 
     #[test]

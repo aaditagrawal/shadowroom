@@ -85,12 +85,31 @@ def main():
 
     def type_text(value):
         xd("type", "--clearmodifiers", "--delay", 25, value)
+        # Wait for the UI thread to process this burst before clicking the
+        # next control. Software rendering on a busy test host can lag input.
+        run.state()
         time.sleep(0.2)
 
     def click(x, y):
         xd("mousemove", "--window", window, x, y)
         xd("click", 1)
+        run.state()
         time.sleep(0.2)
+
+    def replace_job(value):
+        # The second word of "Old shoot 0123" at the default text size.
+        xd("mousemove", "--window", window, 1044, 207)
+        xd("click", "--repeat", 2, "--delay", 65, 1)
+        s.wait_for(lambda: layout()["active_field"] == 3, 5, "Job code focus")
+        type_text("Autumn")
+        s.require(
+            layout()["active_text"] == "Old Autumn 0123", "Double-click missed word"
+        )
+        # Blank space to the right of the text must also select the full field.
+        xd("mousemove", "--window", window, 1210, 207)
+        xd("click", "--repeat", 3, "--delay", 65, 1)
+        type_text(value)
+        s.require(layout()["active_text"] == value, "Triple-click missed full job code")
 
     def capture(name):
         time.sleep(0.3)
@@ -163,7 +182,8 @@ def main():
         plan(243, 0)
         s.require(len(layout()["selected_ids"]) == 243, "hidden photo checks changed")
         key("j")
-        type_text("Trip")
+        type_text("Old shoot 0123")
+        replace_job("Trip")
         key("Return")
         s.wait_for(
             lambda: (p := status()["plan"]) and p["options"]["job_code"] == "Trip",
@@ -237,6 +257,15 @@ def main():
         )
         click(571, 111)
         plan(0, 1)
+        key("j")
+        type_text("Old shoot 0123")
+        key("Return")
+        replace_job("Island")
+        s.wait_for(
+            lambda: (p := status()["plan"]) and p["options"]["job_code"] == "Island",
+            8,
+            "second job code",
+        )
         key("ctrl+Return")
         s.wait_for(
             lambda: status()["progress"]["phase"] == "completed",
@@ -248,9 +277,20 @@ def main():
             copied = list((library / "Clips" / "Shots").rglob("*." + suffix))
             s.require(
                 len(copied) == 1
+                and copied[0].stem == "Island-Video"
                 and s.digest(copied[0]) == files[card / ("Video." + suffix)][0],
                 "bad video or proxy copy",
             )
+        key("j")
+        s.require(layout()["active_text"] == "", "Job code leaked to next shoot")
+        key("Return")
+        s.require(
+            run.client.call("settings_get")["ingest_job_codes"][0] == "Island",
+            "Job code missing from recent choices",
+        )
+        print(
+            "PASS double-click word, triple-click all, approved filenames and fresh Job code"
+        )
         click(322, 111)
         s.wait_for(
             lambda: layout()["new_only"] and layout()["shown"] == 0, 6, "no new videos"
@@ -265,6 +305,64 @@ def main():
         print(
             "PASS restart, media filters, timeline, verified proxy copy and original bytes"
         )
+        # A separately routed video and its proxy consumed one daily number.
+        # Changing the choice must refresh this scan without changing checks.
+        click(509, 111)
+        plan(243, 0)
+        checked = layout()["selected_ids"]
+
+        def naming():
+            key("ctrl+k")
+            type_text("Import Settings")
+            key("Return")
+            s.wait_for(
+                lambda: run.state()["overlays"]["preferences"], 5, "naming options"
+            )
+
+        def daily_plan(restart, prefix):
+            def ready():
+                p = status()["plan"]
+                return (
+                    p
+                    and p["options"]["restart_day_sequence"] == restart
+                    and Path(p["example"]).name.startswith(prefix)
+                )
+
+            s.wait_for(ready, 10, f"daily naming preview {prefix}")
+            s.require(
+                layout()["selected_ids"] == checked, "daily numbering changed checks"
+            )
+
+        naming()
+        key("ctrl+a")
+        type_text("{seq_day:4}-{original}")
+        key("ctrl+s", "Escape")
+        daily_plan(False, "0002-")
+        # The link below the live example should focus the choice directly.
+        click(1120, 688)
+        s.wait_for(
+            lambda: run.state()["overlays"]["preferences"], 5, "daily numbering link"
+        )
+        key("Right")
+        capture("daily-numbering")
+        s.require(
+            not run.client.call("settings_get")["ingest_restart_day_sequence"],
+            "daily numbering leaked from the draft",
+        )
+        key("ctrl+s", "Escape")
+        daily_plan(True, "0001-")
+        naming()
+        key("Tab", "Left")
+        click(730, 745)
+        s.wait_for(
+            lambda: not run.state()["overlays"]["preferences"], 5, "cancel numbering"
+        )
+        daily_plan(True, "0001-")
+        s.require(
+            run.client.call("settings_get")["ingest_restart_day_sequence"],
+            "Cancel changed daily numbering",
+        )
+        print("PASS Continue, Start at 1, active naming preview and Cancel")
         # At 390px the status and footer actions need two
         # rows. Exercise the actual button and a fresh draft at that size.
         xd("windowsize", "--sync", window, 390, 570)

@@ -1,4 +1,8 @@
 //! Bounded, asynchronous photo decoding. The render thread only touches memory.
+mod import_thumbnail;
+#[cfg(all(target_os = "linux", feature = "native-codecs"))]
+mod turbojpeg;
+use import_thumbnail::try_import_camera_thumbnail;
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     fs::{self, File},
@@ -26,22 +30,33 @@ const CACHE_MAGIC: &[u8; 8] = b"SHDWRM10";
 /// Stable identity for every build choice that can alter preview pixels or
 /// provenance. Bump CACHE_VERSION when changing rendering without a release.
 pub(crate) fn rendering_namespace() -> String {
+    #[cfg(all(target_os = "linux", feature = "native-codecs"))]
+    let turbo = turbojpeg::available();
+    #[cfg(not(all(target_os = "linux", feature = "native-codecs")))]
+    let turbo = false;
     rendering_namespace_for(
         cfg!(feature = "native-color"),
         cfg!(feature = "native-codecs"),
         cfg!(feature = "rust-heif"),
+        turbo,
     )
 }
 
-fn rendering_namespace_for(native_color: bool, native_codecs: bool, rust_heif: bool) -> String {
+fn rendering_namespace_for(
+    native_color: bool,
+    native_codecs: bool,
+    rust_heif: bool,
+    turbo: bool,
+) -> String {
     format!(
-        "previews-v{CACHE_VERSION}-{}-{}-{}-icc-{}-native-{}-rust-heif-{}",
+        "previews-v{CACHE_VERSION}-{}-{}-{}-icc-{}-native-{}-rust-heif-{}-turbo-{}",
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
         std::env::consts::ARCH,
         if native_color { "lcms" } else { "moxcms" },
         u8::from(native_codecs),
         u8::from(rust_heif),
+        u8::from(turbo),
     )
 }
 
@@ -125,6 +140,33 @@ impl Preview {
     }
 }
 
+/// A render-thread lookup must distinguish a busy cache (retry next frame)
+/// from an absent image (wait for a worker to publish it).
+pub enum PreviewLookup {
+    Busy,
+    Missing,
+    Ready {
+        preview: Arc<Preview>,
+        camera_thumbnail: bool,
+    },
+}
+
+impl PreviewLookup {
+    fn ready(self) -> Option<Arc<Preview>> {
+        match self {
+            Self::Ready { preview, .. } => Some(preview),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lookup {
+    AtLeast,
+    Import,
+    Best,
+}
+
 #[derive(Clone, Debug)]
 pub struct MediaError {
     pub message: String,
@@ -153,6 +195,8 @@ pub struct MediaStats {
     pub disk_hits: u64,
     pub source_reads: u64,
     pub decoded: u64,
+    pub camera_thumbnails: u64,
+    pub camera_thumbnail_bytes: u64,
     pub dropped_requests: u64,
     pub errors: u64,
     pub disk_bytes: u64,
@@ -214,12 +258,47 @@ fn photo_key(photo: &crate::model::Photo, kind: PreviewKind) -> Key {
 struct Key {
     source: SourceKey,
     kind: PreviewKind,
+    /// A transient EXIF thumbnail is never a source of catalog pixels, hashes,
+    /// a disk cache entry, or a substitute for the normal 384 px thumbnail.
+    camera_thumbnail: bool,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum GridPass {
+    Other,
+    Refine,
+    Ahead,
+    Import,
+    Catalog,
+}
+
+impl GridPass {
+    fn is_import(self) -> bool {
+        matches!(self, Self::Refine | Self::Ahead | Self::Import)
+    }
+}
+
 #[derive(Clone)]
 struct Task {
     key: Key,
     generation: u64,
     sequence: u64,
+    grid: GridPass,
+}
+impl Task {
+    fn priority(&self) -> (u8, GridPass, u64) {
+        (self.key.kind.priority(), self.grid, self.sequence)
+    }
+
+    fn grid_jpeg(&self, budget: usize) -> bool {
+        let source = &self.key.source;
+        self.grid != GridPass::Other
+            && self.key.kind == PreviewKind::Thumbnail
+            && source.remote.is_none()
+            && budget >= 128 * 1024 * 1024
+            && (1..=(budget / 8).min(32 * 1024 * 1024) as u64).contains(&source.size)
+            && import_thumbnail::is_jpeg(&source.path)
+    }
 }
 struct Entry<T> {
     value: T,
@@ -316,6 +395,66 @@ impl State {
     fn tick(&mut self) -> u64 {
         self.clock = self.clock.wrapping_add(1);
         self.clock
+    }
+
+    fn enqueue(&mut self, mut key: Key, generation: u64, grid: GridPass) -> bool {
+        if self.satisfying_kind(&mut key).is_some()
+            || self.errors.contains_key(&key)
+            || self.pending.contains_key(&key)
+        {
+            return false;
+        }
+        if self.queue.len() >= QUEUE_CAPACITY {
+            let (index, lowest) = self
+                .queue
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, task)| task.priority())
+                .expect("full queue");
+            self.stats.dropped_requests += 1;
+            if (lowest.key.kind.priority(), lowest.grid) > (key.kind.priority(), grid) {
+                return false;
+            }
+            let evicted = self.queue.swap_remove(index);
+            self.pending.remove(&evicted.key);
+        }
+        let sequence = self.tick();
+        self.pending.insert(key.clone(), generation);
+        self.queue.push(Task {
+            key,
+            generation,
+            sequence,
+            grid,
+        });
+        true
+    }
+
+    /// Replace just the unstarted grid work. Finishing a running decode is
+    /// useful on a small scroll, and its revision key protects a later scan.
+    /// Never discard queued persistence, loupe or background analysis work.
+    fn clear_grid_queue(&mut self) {
+        self.queue.retain(|task| {
+            if task.grid == GridPass::Other {
+                return true;
+            }
+            self.pending.remove(&task.key);
+            false
+        });
+    }
+
+    /// Reorder only the unstarted Fit/Full requests. In-flight work is still
+    /// keyed by the source revision and can satisfy the next selection.
+    /// Preserve background analysis, writes and a grid that is still on screen.
+    fn begin_navigation(&mut self, keep_grid: bool) {
+        self.queue.retain(|task| {
+            if task.key.kind == PreviewKind::Thumbnail
+                && (keep_grid || task.grid == GridPass::Other)
+            {
+                return true;
+            }
+            self.pending.remove(&task.key);
+            false
+        });
     }
 
     fn store_preview(&mut self, key: Key, value: Arc<Preview>, fresh: bool) {
@@ -705,13 +844,22 @@ impl State {
 
     /// Callers settle released display memory first (`settle_display`), so a
     /// just-dropped display copy cannot make this publication fail.
-    fn insert_preview(&mut self, key: Key, preview: Arc<Preview>) -> bool {
+    fn insert_preview(&mut self, mut key: Key, preview: Arc<Preview>) -> bool {
         let bytes = preview.byte_len();
         if let Some(old) = self.remove_preview(&key) {
             self.release_preview(old, NO_WAITER);
         }
         if !self.evict_for(bytes) {
             return false;
+        }
+        if key.kind == PreviewKind::Thumbnail && !key.camera_thumbnail {
+            // Refinement replaces the temporary entry, even when a Fit or
+            // Full decode produced the real thumbnail while the grid waited.
+            key.camera_thumbnail = true;
+            if let Some(camera) = self.remove_preview(&key) {
+                self.release_preview(camera, NO_WAITER);
+            }
+            key.camera_thumbnail = false;
         }
         self.errors.remove(&key);
         self.store_preview(key, preview, false);
@@ -772,8 +920,11 @@ struct DiskState {
 
 struct Shared {
     state: Mutex<State>,
+    ready: crate::service::UiWake,
     remote: OnceLock<Arc<RemotePreviewProvider>>,
     wake: Condvar,
+    grid_wake: Condvar,
+    grid_workers: OnceLock<()>,
     stop: AtomicBool,
     generation: AtomicU64,
     cancel_requested: AtomicBool,
@@ -792,6 +943,12 @@ struct Shared {
 pub struct DisplayReservation {
     shared: Arc<Shared>,
     bytes: usize,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum DisplayAdmissionError {
+    Busy,
+    Shortfall(usize),
+    TooLarge,
 }
 impl DisplayReservation {
     pub fn bytes(&self) -> usize {
@@ -820,7 +977,15 @@ pub struct MediaPipeline {
 
 impl MediaPipeline {
     pub fn new(cache_dir: PathBuf, memory_budget_bytes: usize) -> Self {
+        Self::with_wake(cache_dir, memory_budget_bytes, Default::default())
+    }
+    pub fn with_wake(
+        cache_dir: PathBuf,
+        memory_budget_bytes: usize,
+        ready: crate::service::UiWake,
+    ) -> Self {
         let shared = Arc::new(Shared {
+            ready,
             state: Mutex::new(State {
                 queue: Vec::with_capacity(QUEUE_CAPACITY),
                 pending: HashMap::new(),
@@ -844,6 +1009,8 @@ impl MediaPipeline {
             }),
             remote: OnceLock::new(),
             wake: Condvar::new(),
+            grid_wake: Condvar::new(),
+            grid_workers: OnceLock::new(),
             stop: AtomicBool::new(false),
             generation: AtomicU64::new(0),
             cancel_requested: AtomicBool::new(false),
@@ -863,7 +1030,7 @@ impl MediaPipeline {
             let worker = shared.clone();
             let _ = thread::Builder::new()
                 .name(format!("shadowroom-media-{index}"))
-                .spawn(move || worker_loop(worker));
+                .spawn(move || worker_loop(worker, false));
         }
         let persist = shared.clone();
         if thread::Builder::new()
@@ -891,45 +1058,108 @@ impl MediaPipeline {
     ) {
         self.request_key(make_key(path, modified_at, size_bytes, kind));
     }
-    fn request_key(&self, mut key: Key) {
-        let kind = key.kind;
+    fn request_key(&self, key: Key) {
         let Ok(mut state) = self.shared.state.try_lock() else {
             return;
         };
         apply_cancellation(&self.shared, &mut state);
-        if state.satisfying_kind(&mut key).is_some()
-            || state.errors.contains_key(&key)
-            || state.pending.contains_key(&key)
-        {
-            return;
+        let generation = self.shared.generation.load(Ordering::Relaxed);
+        if state.enqueue(key, generation, GridPass::Other) {
+            drop(state);
+            self.shared.wake.notify_all();
         }
-        if state.queue.len() >= QUEUE_CAPACITY {
-            let lowest = state
-                .queue
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, t)| (t.key.kind.priority(), t.sequence))
-                .map(|(i, t)| (i, t.key.kind.priority()));
-            if let Some((index, priority)) = lowest {
-                if priority > kind.priority() {
-                    state.stats.dropped_requests += 1;
-                    return;
-                }
-                let evicted = state.queue.swap_remove(index);
-                state.pending.remove(&evicted.key);
-                state.stats.dropped_requests += 1;
+    }
+
+    /// Submit the visible Import cells in display order, then a short run of
+    /// adjacent cells. All keys are prepared before taking the worker lock.
+    /// A busy worker never blocks the UI, which retries on its next frame.
+    pub fn request_import_thumbnails<'a>(
+        &self,
+        visible: impl Iterator<Item = &'a crate::model::Photo>,
+        ahead: impl Iterator<Item = &'a crate::model::Photo>,
+        viewport_changed: bool,
+    ) -> bool {
+        let requests: Vec<_> = visible
+            .map(|p| (p, GridPass::Import))
+            .chain(ahead.map(|p| (p, GridPass::Ahead)))
+            .take(QUEUE_CAPACITY)
+            .map(|(photo, pass)| (self.photo_key(photo, PreviewKind::Thumbnail), pass))
+            .collect();
+        self.request_grid_thumbnails(requests, viewport_changed)
+    }
+
+    pub fn request_catalog_thumbnails<'a>(
+        &self,
+        visible: impl Iterator<Item = &'a crate::model::Photo>,
+        viewport_changed: bool,
+    ) -> bool {
+        let requests = visible
+            .map(|photo| {
+                (
+                    self.photo_key(photo, PreviewKind::Thumbnail),
+                    GridPass::Catalog,
+                )
+            })
+            .collect();
+        self.request_grid_thumbnails(requests, viewport_changed)
+    }
+
+    fn request_grid_thumbnails(
+        &self,
+        requests: Vec<(Key, GridPass)>,
+        viewport_changed: bool,
+    ) -> bool {
+        if requests.is_empty() && !viewport_changed {
+            return true;
+        }
+        let Ok(mut state) = self.shared.state.try_lock() else {
+            return false;
+        };
+        apply_cancellation(&self.shared, &mut state);
+        if viewport_changed {
+            if requests.first().is_some_and(|(_, pass)| pass.is_import()) {
+                // Returning from the Import loupe gives the grid both workers.
+                state.begin_navigation(false);
+            } else {
+                state.clear_grid_queue();
             }
         }
-        let sequence = state.tick();
         let generation = self.shared.generation.load(Ordering::Relaxed);
-        state.pending.insert(key.clone(), generation);
-        state.queue.push(Task {
-            key,
-            generation,
-            sequence,
-        });
+        let mut queued = false;
+        // The newest task wins within a tier. Refine only visible previews,
+        // after the other visible tiles have had their first chance to paint.
+        for (mut key, mut pass) in requests.into_iter().rev() {
+            if pass != GridPass::Catalog {
+                key.camera_thumbnail = true;
+                if state.previews.contains_key(&key) {
+                    if pass == GridPass::Ahead {
+                        continue;
+                    }
+                    pass = GridPass::Refine;
+                }
+                key.camera_thumbnail = false;
+            }
+            queued |= state.enqueue(key, generation, pass);
+        }
         drop(state);
-        self.shared.wake.notify_all();
+        if queued {
+            self.shared.wake.notify_all();
+            self.shared.grid_wake.notify_all();
+        }
+        true
+    }
+
+    /// Probe all usable tiers under one lock. Import alone opts into a
+    /// provisional EXIF thumbnail while waiting for a regular preview.
+    pub fn grid_thumbnail(&self, photo: &crate::model::Photo, allow_camera: bool) -> PreviewLookup {
+        self.lookup(
+            self.photo_key(photo, PreviewKind::Thumbnail),
+            if allow_camera {
+                Lookup::Import
+            } else {
+                Lookup::AtLeast
+            },
+        )
     }
 
     pub fn get(&self, path: &Path, modified_at: i64, kind: PreviewKind) -> Option<Arc<Preview>> {
@@ -945,11 +1175,31 @@ impl MediaPipeline {
     ) -> Option<Arc<Preview>> {
         self.get_key(make_key(path, modified_at, size_bytes, kind))
     }
-    fn get_key(&self, mut key: Key) -> Option<Arc<Preview>> {
-        let mut state = self.shared.state.try_lock().ok()?;
+    fn get_key(&self, key: Key) -> Option<Arc<Preview>> {
+        self.lookup(key, Lookup::AtLeast).ready()
+    }
+    fn lookup(&self, mut key: Key, policy: Lookup) -> PreviewLookup {
+        let Ok(mut state) = self.shared.state.try_lock() else {
+            return PreviewLookup::Busy;
+        };
         let touched = state.tick();
-        key.kind = state.satisfying_kind(&mut key)?;
-        let entry = state.previews.get_mut(&key)?;
+        if policy == Lookup::Best {
+            for kind in [PreviewKind::Full, PreviewKind::Fit, PreviewKind::Thumbnail] {
+                key.kind = kind;
+                if state.previews.contains_key(&key) {
+                    break;
+                }
+            }
+        } else if let Some(kind) = state.satisfying_kind(&mut key) {
+            key.kind = kind;
+        } else if policy == Lookup::Import {
+            key.camera_thumbnail = true;
+        } else {
+            return PreviewLookup::Missing;
+        }
+        let Some(entry) = state.previews.get_mut(&key) else {
+            return PreviewLookup::Missing;
+        };
         entry.touched = touched;
         // Only the first display of a fresh entry makes it evictable, which is
         // the one transition a blocked reservation waits for. Repeat hits (every
@@ -961,7 +1211,10 @@ impl MediaPipeline {
         if became_evictable {
             self.shared.wake.notify_all();
         }
-        Some(preview)
+        PreviewLookup::Ready {
+            preview,
+            camera_thumbnail: key.camera_thumbnail,
+        }
     }
 
     /// Carries persisted previews to photos' new paths after their folder was
@@ -984,27 +1237,17 @@ impl MediaPipeline {
         modified_at: i64,
         size_bytes: u64,
     ) -> Option<Arc<Preview>> {
-        self.best_key(make_key(path, modified_at, size_bytes, PreviewKind::Full))
+        self.lookup(
+            make_key(path, modified_at, size_bytes, PreviewKind::Full),
+            Lookup::Best,
+        )
+        .ready()
     }
-    fn best_key(&self, mut key: Key) -> Option<Arc<Preview>> {
-        let mut state = self.shared.state.try_lock().ok()?;
-        let touched = state.tick();
-        for kind in [PreviewKind::Full, PreviewKind::Fit, PreviewKind::Thumbnail] {
-            key.kind = kind;
-            key.source.sensor_raw = false;
-            if let Some(entry) = state.previews.get_mut(&key) {
-                entry.touched = touched;
-                let became_evictable = std::mem::replace(&mut entry.fresh, false);
-                let preview = entry.value.clone();
-                state.stats.memory_hits += 1;
-                drop(state);
-                if became_evictable {
-                    self.shared.wake.notify_all();
-                }
-                return Some(preview);
-            }
-        }
-        None
+
+    /// One lock and one remote identity lookup, including the thumbnail
+    /// fallback. Busy must schedule another frame even after the final decode.
+    pub fn review_preview(&self, photo: &crate::model::Photo) -> PreviewLookup {
+        self.lookup(self.photo_key(photo, PreviewKind::Full), Lookup::Best)
     }
 
     pub fn error(&self, path: &Path, modified_at: i64, kind: PreviewKind) -> Option<MediaError> {
@@ -1044,6 +1287,52 @@ impl MediaPipeline {
     pub fn request_photo(&self, photo: &crate::model::Photo, kind: PreviewKind) {
         self.request_key(self.photo_key(photo, kind));
     }
+
+    /// Submit current, pinned and neighbouring photos together, most useful
+    /// first. A rapid direction change can promote a queued neighbour without
+    /// discarding an in-flight decode or invalidating the whole cache.
+    pub fn request_navigation<'a>(
+        &self,
+        foreground: impl Iterator<Item = (&'a crate::model::Photo, PreviewKind)>,
+        ahead: impl Iterator<Item = (&'a crate::model::Photo, PreviewKind)>,
+        changed: bool,
+        keep_grid: bool,
+    ) -> bool {
+        let requests: Vec<_> = foreground
+            .map(|(p, k)| (self.photo_key(p, k), true))
+            .chain(ahead.map(|(p, k)| (self.photo_key(p, k), false)))
+            .take(QUEUE_CAPACITY)
+            .collect();
+        if !changed && requests.is_empty() {
+            return true;
+        }
+        let Ok(mut state) = self.shared.state.try_lock() else {
+            return false;
+        };
+        apply_cancellation(&self.shared, &mut state);
+        if changed {
+            state.begin_navigation(keep_grid);
+        }
+        let generation = self.shared.generation.load(Ordering::Relaxed);
+        let mut queued = false;
+        for (key, visible) in requests.into_iter().rev() {
+            if changed
+                && visible
+                && state
+                    .errors
+                    .get(&key)
+                    .is_some_and(|e| e.message.to_ascii_lowercase().contains("memory"))
+            {
+                state.errors.remove(&key);
+            }
+            queued |= state.enqueue(key, generation, GridPass::Other);
+        }
+        drop(state);
+        if queued || changed {
+            self.shared.wake.notify_all();
+        }
+        true
+    }
     pub fn get_photo(
         &self,
         photo: &crate::model::Photo,
@@ -1052,9 +1341,7 @@ impl MediaPipeline {
         self.get_key(self.photo_key(photo, kind))
     }
     pub fn best_photo(&self, photo: &crate::model::Photo) -> Option<Arc<Preview>> {
-        [PreviewKind::Full, PreviewKind::Fit, PreviewKind::Thumbnail]
-            .into_iter()
-            .find_map(|kind| self.get_photo(photo, kind))
+        self.review_preview(photo).ready()
     }
     pub fn photo_error(
         &self,
@@ -1129,7 +1416,8 @@ impl MediaPipeline {
         self.request_with_size(path, modified_at, size_bytes, kind);
     }
 
-    /// Cancel queued work on folder/selection changes. Active codecs finish but stale results are discarded.
+    /// Invalidate all outstanding work. Normal navigation uses the more
+    /// selective request_navigation and grid APIs instead.
     pub fn cancel_pending(&self) {
         self.shared.cancel_requested.store(true, Ordering::Release);
         if let Ok(mut state) = self.shared.state.try_lock() {
@@ -1180,15 +1468,33 @@ impl MediaPipeline {
     /// Acquire before allocating an external CPU display copy. None means the
     /// shared budget cannot currently admit it; retry only when usage changes.
     pub fn reserve_display_bytes(&self, bytes: usize) -> Option<DisplayReservation> {
-        let mut state = self.shared.state.try_lock().ok()?;
+        self.try_reserve_display_bytes(bytes).ok()
+    }
+
+    /// A busy worker is no reason to evict display textures. On true memory
+    /// pressure, report how much of this request couldn't fit.
+    pub fn try_reserve_display_bytes(
+        &self,
+        bytes: usize,
+    ) -> Result<DisplayReservation, DisplayAdmissionError> {
+        let mut state = self
+            .shared
+            .state
+            .try_lock()
+            .map_err(|_| DisplayAdmissionError::Busy)?;
         settle_display(&self.shared, &mut state);
+        if bytes > state.budget {
+            return Err(DisplayAdmissionError::TooLarge);
+        }
         if !state.evict_with_persistence(bytes) {
-            return None;
+            return Err(DisplayAdmissionError::Shortfall(
+                state.excess(bytes).min(bytes),
+            ));
         }
         state.inflight += bytes;
         state.display += bytes;
         state.observe_peak();
-        Some(DisplayReservation {
+        Ok(DisplayReservation {
             shared: self.shared.clone(),
             bytes,
         })
@@ -1217,6 +1523,7 @@ impl MediaPipeline {
         // Set under the mutex for the same lost-wakeup reason as in Drop.
         self.shared.stop.store(true, Ordering::Relaxed);
         self.shared.wake.notify_all();
+        self.shared.grid_wake.notify_all();
         while !state.persister_done {
             let now = std::time::Instant::now();
             if now >= deadline {
@@ -1243,6 +1550,7 @@ impl Drop for MediaPipeline {
         // mutex only guards short bookkeeping, never decode or I/O.
         drop(self.shared.state.lock());
         self.shared.wake.notify_all();
+        self.shared.grid_wake.notify_all();
         // Do not join codecs on the render thread. Their Shared storage lives until they exit.
     }
 }
@@ -1257,33 +1565,62 @@ fn make_key(path: &Path, modified: i64, size: u64, kind: PreviewKind) -> Key {
             size,
         },
         kind,
+        camera_thumbnail: false,
     }
 }
 
-fn worker_loop(shared: Arc<Shared>) {
+/// Only start extra threads on a worker, after a batch of local JPEGs arrives.
+/// Limit thumbnail parallelism to half the logical CPUs (six at most). The
+/// original two workers remain solely responsible for heavy and remote jobs.
+fn start_grid_workers(shared: &Arc<Shared>) {
+    shared.grid_workers.get_or_init(|| {
+        let workers = thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 6));
+        for index in 2..workers {
+            let worker = shared.clone();
+            let _ = thread::Builder::new()
+                .name(format!("shadowroom-grid-{index}"))
+                .spawn(move || worker_loop(worker, true));
+        }
+    });
+}
+
+fn worker_loop(shared: Arc<Shared>, grid_only: bool) {
+    let wake = if grid_only {
+        &shared.grid_wake
+    } else {
+        &shared.wake
+    };
     loop {
-        let task = {
+        let (task, start_helpers) = {
             let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            apply_cancellation(&shared, &mut state);
-            while state.queue.is_empty() && !shared.stop.load(Ordering::Relaxed) {
-                state = shared.wake.wait(state).unwrap_or_else(|e| e.into_inner());
+            loop {
                 apply_cancellation(&shared, &mut state);
+                if shared.stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                let next = state
+                    .queue
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, task)| !grid_only || task.grid_jpeg(state.budget))
+                    .max_by_key(|(_, task)| task.priority())
+                    .map(|(index, _)| index);
+                if let Some(index) = next {
+                    let task = state.queue.swap_remove(index);
+                    state.stats.active += 1;
+                    let start_helpers = !grid_only
+                        && state.queue.len() >= 2
+                        && shared.grid_workers.get().is_none()
+                        && task.grid_jpeg(state.budget);
+                    break (task, start_helpers);
+                }
+                state = wake.wait(state).unwrap_or_else(|e| e.into_inner());
             }
-            if shared.stop.load(Ordering::Relaxed) {
-                return;
-            }
-            let index = state
-                .queue
-                .iter()
-                .enumerate()
-                .max_by_key(|(_, t)| (t.key.kind.priority(), t.sequence))
-                .unwrap()
-                .0;
-            let task = state.queue.swap_remove(index);
-            state.stats.active += 1;
-            task
         };
-        let result = process_task(&shared, &task);
+        if start_helpers {
+            start_grid_workers(&shared);
+        }
+        let result = process_task(&shared, &task, grid_only);
         let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.pending.get(&task.key) == Some(&task.generation) {
             state.pending.remove(&task.key);
@@ -1296,6 +1633,8 @@ fn worker_loop(shared: Arc<Shared>) {
         if let Err(error) = result {
             state.record_error(task.key, format!("{error:#}"));
         }
+        drop(state);
+        shared.ready.notify();
     }
 }
 
@@ -1417,7 +1756,7 @@ fn reserve_while(
     }
 }
 
-fn process_task(shared: &Arc<Shared>, task: &Task) -> Result<()> {
+fn process_task(shared: &Arc<Shared>, task: &Task, grid_only: bool) -> Result<()> {
     if !current(shared, task) {
         return Ok(());
     }
@@ -1439,7 +1778,9 @@ fn process_task(shared: &Arc<Shared>, task: &Task) -> Result<()> {
         fit_task.key.kind = PreviewKind::Fit;
         let fit_pending =
             shared.state.lock().unwrap().pending.get(&fit_task.key) == Some(&task.generation);
-        if fit_pending && process_source_task(shared, &fit_task).is_ok() {
+        // A helper must leave Fit to its regular worker. The next grid
+        // request can still recover a thumbnail after a Fit admission error.
+        if fit_pending && (grid_only || process_source_task(shared, &fit_task).is_ok()) {
             return Ok(());
         }
         // A large Fit can fail admission while a scaled thumbnail fits. Keep
@@ -1453,9 +1794,16 @@ fn process_source_task(shared: &Arc<Shared>, task: &Task) -> Result<()> {
     if !current(shared, task) {
         return Ok(());
     }
-    if shared.state.lock().unwrap().satisfying(&task.key).is_some() {
-        return Ok(());
-    }
+    let transient_source = {
+        let state = shared.state.lock().unwrap();
+        if state.satisfying(&task.key).is_some() {
+            return Ok(());
+        }
+        task.grid.is_import()
+            && task.key.kind == PreviewKind::Thumbnail
+            && import_thumbnail::is_jpeg(&task.key.source.path)
+            && !state.sources.contains_key(&task.key.source)
+    };
     if let Some(remote) = &task.key.source.remote {
         return process_remote_task(shared, task, remote);
     }
@@ -1481,6 +1829,12 @@ fn process_source_task(shared: &Arc<Shared>, task: &Task) -> Result<()> {
         }
     }
     if !current(shared, task) {
+        return Ok(());
+    }
+    if task.key.kind == PreviewKind::Thumbnail
+        && matches!(task.grid, GridPass::Import | GridPass::Ahead)
+        && try_import_camera_thumbnail(shared, task)
+    {
         return Ok(());
     }
     let bytes = source_bytes(shared, &task.key.source, task)?;
@@ -1536,12 +1890,25 @@ fn process_source_task(shared: &Arc<Shared>, task: &Task) -> Result<()> {
         }
         settle_display(shared, &mut state);
         state.stats.decoded += 1;
+        // A grid of 42 camera JPEGs can retain hundreds of MiB of compressed
+        // originals. Keep the small reusable previews and any source the
+        // loupe already cached or requested, release the rest on completion.
+        if transient_source
+            && !state
+                .pending
+                .keys()
+                .any(|key| key.kind != PreviewKind::Thumbnail && key.source == task.key.source)
+            && let Some(entry) = state.remove_source(&task.key.source)
+        {
+            state.release_source(entry, NO_WAITER);
+        }
         for preview in previews {
             let mut source = task.key.source.clone();
             source.sensor_raw = false;
             let key = Key {
                 source,
                 kind: preview.kind,
+                camera_thumbnail: false,
             };
             let preview = Arc::new(preview);
             permit.transfer(&mut state, preview.byte_len());
@@ -1629,6 +1996,7 @@ fn process_remote_task(
         let key = Key {
             source,
             kind: preview.kind,
+            camera_thumbnail: false,
         };
         let bytes = preview.byte_len();
         permit.transfer(&mut state, bytes);
@@ -1845,6 +2213,10 @@ fn jpeg_decode_dimensions(
 }
 
 fn metadata_working_bytes(encoded: &[u8]) -> usize {
+    inspect_metadata(encoded, |_, _| {})
+}
+
+fn inspect_metadata(encoded: &[u8], mut segment: impl FnMut(u8, &[u8])) -> usize {
     if !encoded.starts_with(&[0xff, 0xd8]) {
         return 16 * 1024 * 1024;
     }
@@ -1879,6 +2251,7 @@ fn metadata_working_bytes(encoded: &[u8]) -> usize {
         if marker == 0xe1 || marker == 0xe2 || marker == 0xed {
             metadata = metadata.saturating_add(length);
         }
+        segment(marker, &encoded[cursor + 2..cursor + length]);
         cursor += length;
         if marker == 0xda {
             // ICC/EXIF/Photoshop APP segments can occur between scans or
@@ -2361,12 +2734,22 @@ fn decode_pixels(
             jpeg_decoder::PixelFormat::RGB24 | jpeg_decoder::PixelFormat::L8
         ) {
             let (width, height) = jpeg_decode_dimensions(&mut decoder, &original, kind)?;
-            let working = width as usize * height as usize * 12
-                + jpeg_coefficient_bytes(&original)
-                + metadata_working_bytes(bytes);
+            #[cfg(all(target_os = "linux", feature = "native-codecs"))]
+            let (metadata, native) = turbojpeg::inspect(bytes, original);
+            #[cfg(not(all(target_os = "linux", feature = "native-codecs")))]
+            let metadata = metadata_working_bytes(bytes);
+            let working = (width as usize * height as usize * 12)
+                .saturating_add(jpeg_coefficient_bytes(&original))
+                .saturating_add(metadata);
             if working > budget {
                 bail!("JPEG working memory exceeds the configured memory budget");
             }
+            #[cfg(all(target_os = "linux", feature = "native-codecs"))]
+            let data = match native.and_then(|source| source.decode(kind, width, height)) {
+                Some(data) => data,
+                None => decoder.decode()?,
+            };
+            #[cfg(not(all(target_os = "linux", feature = "native-codecs")))]
             let data = decoder.decode()?;
             let info = decoder.info().unwrap();
             let image = match info.pixel_format {
@@ -2380,8 +2763,8 @@ fn decode_pixels(
                 ),
                 _ => unreachable!(),
             };
-            // APP2 chunks may follow SOF or occur between progressive scans.
-            // read_info() stops at SOF, so assemble ICC only after decode.
+            // APP2 chunks after SOF require the Rust decoder to finish all
+            // scans. Earlier chunks are already available from read_info().
             return Ok((
                 image,
                 decoder.icc_profile(),
@@ -3266,11 +3649,14 @@ mod tests {
         for native_color in [false, true] {
             for native_codecs in [false, true] {
                 for rust_heif in [false, true] {
-                    assert!(namespaces.insert(rendering_namespace_for(
-                        native_color,
-                        native_codecs,
-                        rust_heif
-                    )));
+                    for turbo in [false, true] {
+                        assert!(namespaces.insert(rendering_namespace_for(
+                            native_color,
+                            native_codecs,
+                            rust_heif,
+                            turbo,
+                        )));
+                    }
                 }
             }
         }
@@ -4053,7 +4439,9 @@ mod tests {
                     key: key.clone(),
                     generation,
                     sequence: 1,
+                    grid: GridPass::Other,
                 },
+                false,
             )
             .unwrap();
             let state = pipeline.shared.state.lock().unwrap();
@@ -4755,7 +5143,7 @@ mod tests {
         drop(guards);
     }
 
-    fn jpeg(width: u32, height: u32) -> Vec<u8> {
+    pub(super) fn jpeg(width: u32, height: u32) -> Vec<u8> {
         let image = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
             width,
             height,
@@ -5253,6 +5641,7 @@ mod tests {
             key: key.clone(),
             generation: 0,
             sequence: 0,
+            grid: GridPass::Other,
         };
         let shared = pipeline.shared.clone();
         let (send, receive) = std::sync::mpsc::channel();
@@ -5294,6 +5683,7 @@ mod tests {
                     ),
                     generation: 0,
                     sequence: index,
+                    grid: GridPass::Other,
                 };
                 let prefix = reserve(&shared, &task, 60 * 1024 * 1024).unwrap();
                 barrier.wait();
@@ -5393,8 +5783,9 @@ mod tests {
                 key: key.clone(),
                 generation: 0,
                 sequence: 0,
+                grid: GridPass::Other,
             };
-            process_task(&pipeline.shared, &task).unwrap();
+            process_task(&pipeline.shared, &task, false).unwrap();
             let actual = pipeline
                 .shared
                 .state
@@ -5427,7 +5818,24 @@ mod tests {
             thread::yield_now();
         };
         assert!(pipeline.reserve_display_bytes(500_000).is_none());
+        for (bytes, expected) in [
+            (500_000, DisplayAdmissionError::Shortfall(100_000)),
+            (1_000_001, DisplayAdmissionError::TooLarge),
+        ] {
+            loop {
+                let error = pipeline.try_reserve_display_bytes(bytes).unwrap_err();
+                if error != DisplayAdmissionError::Busy {
+                    assert_eq!(error, expected);
+                    break;
+                }
+                thread::yield_now();
+            }
+        }
         let state = pipeline.shared.state.lock().unwrap();
+        assert_eq!(
+            pipeline.try_reserve_display_bytes(1).unwrap_err(),
+            DisplayAdmissionError::Busy
+        );
         assert_eq!(state.display, 600_000);
         drop(display);
         assert_eq!(
@@ -5715,6 +6123,81 @@ mod tests {
     }
 
     #[test]
+    fn review_lookup_reports_contention_and_prefers_the_sharpest_cached_preview() {
+        let temp = tempfile::tempdir().unwrap();
+        let pipeline = MediaPipeline::new(temp.path().into(), 16 * 1024 * 1024);
+        let photo = crate::model::Photo {
+            path: "frame.jpg".into(),
+            ..Default::default()
+        };
+        let lookup = || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                match pipeline.review_preview(&photo) {
+                    PreviewLookup::Busy => {
+                        assert!(std::time::Instant::now() < deadline);
+                        thread::yield_now();
+                    }
+                    result => return result,
+                }
+            }
+        };
+        assert!(matches!(lookup(), PreviewLookup::Missing));
+        for kind in [PreviewKind::Thumbnail, PreviewKind::Fit, PreviewKind::Full] {
+            let mut state = pipeline.shared.state.lock().unwrap();
+            assert!(matches!(
+                pipeline.review_preview(&photo),
+                PreviewLookup::Busy
+            ));
+            let image = tiny_preview();
+            assert!(state.insert_preview(photo_key(&photo, kind), image.clone()));
+            drop(state);
+            assert!(Arc::ptr_eq(&lookup().ready().unwrap(), &image));
+        }
+    }
+
+    #[test]
+    fn navigation_keeps_active_work_persistence_and_visible_grid() {
+        let temp = tempfile::tempdir().unwrap();
+        let pipeline = MediaPipeline::new(temp.path().into(), 16 * 1024 * 1024);
+        let mut state = pipeline.shared.state.lock().unwrap();
+        let make = |i, kind| Key {
+            kind,
+            ..tiny_key(i)
+        };
+        let active = make(0, PreviewKind::Fit);
+        let queued = make(1, PreviewKind::Fit);
+        let previous = make(2, PreviewKind::Full);
+        let task = Task {
+            key: active.clone(),
+            generation: 0,
+            sequence: 0,
+            grid: GridPass::Other,
+        };
+        state.pending.insert(active.clone(), 0);
+        state.stats.active = 1;
+        enqueue_persist(&mut state, &task, tiny_key(3), tiny_preview());
+        assert!(state.enqueue(queued.clone(), 0, GridPass::Other));
+        assert!(state.enqueue(previous.clone(), 0, GridPass::Other));
+        assert!(state.enqueue(tiny_key(4), 0, GridPass::Catalog));
+        assert!(state.enqueue(tiny_key(5), 0, GridPass::Other));
+        state.begin_navigation(true);
+        assert!(state.pending.contains_key(&tiny_key(4)));
+        assert!(!state.pending.contains_key(&previous));
+        assert!(!state.enqueue(active.clone(), 0, GridPass::Other));
+        assert!(state.enqueue(queued.clone(), 0, GridPass::Other));
+        state.begin_navigation(false);
+        assert!(!state.pending.contains_key(&tiny_key(4)));
+        assert!(state.pending.contains_key(&tiny_key(5)));
+        assert_eq!(state.persist.len(), 1);
+        assert!(current(&pipeline.shared, &task));
+        state.stats.active = 0;
+        state.pending.clear();
+        state.queue.clear();
+        state.persist.clear();
+    }
+
+    #[test]
     fn unsatisfiable_admission_keeps_cache_and_persistence_queue() {
         let entry = tiny_preview().byte_len();
         let temp = tempfile::tempdir().unwrap();
@@ -5726,6 +6209,7 @@ mod tests {
             key: tiny_key(0),
             generation: 0,
             sequence: 0,
+            grid: GridPass::Other,
         };
         for index in 0..4 {
             let preview = tiny_preview();
@@ -5936,6 +6420,7 @@ mod tests {
                 key: key.clone(),
                 generation: 0,
                 sequence: 0,
+                grid: GridPass::Other,
             };
             enqueue_persist(&mut state, &task, key.clone(), preview);
         }

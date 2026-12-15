@@ -5,6 +5,8 @@ use shadowroom::ingest::{
 };
 use std::time::Instant;
 
+mod loupe;
+
 /// A row of the Import timeline: a day header, or one of its sessions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum TimelineRow {
@@ -46,6 +48,7 @@ enum ImportPanel {
 }
 
 const IMPORT_RESIZE_HANDLE: f32 = space::SM;
+const IMPORT_ROW_HEIGHT: f32 = 184.;
 
 /// Source scan lifecycle of the Import view.
 ///
@@ -165,8 +168,12 @@ impl IngestCell {
         // Badge only what differs from a plain still.
         let badge = if group.kind == "video" {
             Some("VIDEO")
-        } else if group.companion.is_some() {
-            Some("RAW+JPEG")
+        } else if let Some(companion) = &group.companion {
+            Some(if shadowroom::heif::is_heif(&companion.path) {
+                "RAW+HEIF"
+            } else {
+                "RAW+JPEG"
+            })
         } else {
             None
         };
@@ -226,6 +233,7 @@ pub(super) struct ImportUi {
     pub items: Vec<IngestGroup>,
     pub selected: HashSet<usize>,
     focused: Option<usize>,
+    loupe: Option<loupe::ImportLoupe>,
     anchor: Option<usize>,
     /// The import set when a Shift range began, and whether the range
     /// includes (the anchor's state); shrinking the range restores the base.
@@ -267,7 +275,8 @@ pub(super) struct ImportUi {
     /// (`;`-separated) and the video folder (`VIDEO_FIELD`).
     pub fields: [String; 6],
     pub active_field: Option<usize>,
-    pub dirty_at: Option<Instant>,
+    /// Replan on the next tick except while coalescing a burst of typing.
+    plan_due: Option<Instant>,
     pub plan: Option<Arc<PlanSummary>>,
     pub progress: Progress,
     pub history: Arc<Value>,
@@ -278,6 +287,7 @@ pub(super) struct ImportUi {
     pub scroll: UniformListScrollHandle,
     pub timeline_scroll: UniformListScrollHandle,
     pub range: Option<(usize, usize)>,
+    thumbnail_columns: usize,
     pub menu: Option<IngestMenu>,
     menu_index: usize,
     /// A click outside an open menu closes it; the same press must not reopen it.
@@ -302,7 +312,7 @@ pub(super) struct ImportUi {
     failed: HashMap<usize, SharedString>,
     /// "Retry failed" for a card not on screen: rescan it, then check exactly
     /// these source files (by path relative to the source) and start.
-    retry_sources: Option<(PathBuf, HashSet<PathBuf>)>,
+    retry_sources: Option<(PathBuf, HashSet<PathBuf>, String)>,
     /// An action waiting for its inline second click (Cancel, Mark as imported).
     confirm: Option<(IngestConfirm, Instant)>,
     /// Keyboard choice in an open confirmation: the safe button (Tab/arrows
@@ -360,6 +370,8 @@ pub(super) enum IngestConfirm {
 /// The last job's result, in the panel: what is safe, what is left.
 #[derive(Clone, Debug)]
 pub(super) struct Outcome {
+    /// The job that produced this result, independent of the next shoot's field.
+    job_code: String,
     /// The card or first folder the job read.
     source: PathBuf,
     additional_sources: Vec<PathBuf>,
@@ -432,6 +444,7 @@ impl ImportUi {
             items: Vec::new(),
             selected: HashSet::new(),
             focused: None,
+            loupe: None,
             anchor: None,
             range_base: None,
             lookup: HashMap::new(),
@@ -458,7 +471,7 @@ impl ImportUi {
             options,
             fields,
             active_field: None,
-            dirty_at: None,
+            plan_due: None,
             plan: None,
             progress: Progress::default(),
             history: Arc::new(json!({})),
@@ -469,6 +482,7 @@ impl ImportUi {
             scroll: UniformListScrollHandle::new(),
             timeline_scroll: UniformListScrollHandle::new(),
             range: None,
+            thumbnail_columns: 0,
             menu: None,
             menu_index: 0,
             menu_dismissed: None,
@@ -556,6 +570,7 @@ impl ImportUi {
         self.items.clear();
         self.selected.clear();
         self.focused = None;
+        self.loupe = None;
         self.anchor = None;
         self.range_base = None;
         self.lookup.clear();
@@ -638,7 +653,13 @@ impl ImportUi {
         self.visible = (0..self.items.len())
             .filter(|&index| self.shown(&self.items[index]))
             .collect();
-        self.timeline = if self.new_only || self.media != ImportMedia::All {
+        // A running job can remove the displayed photo from New.
+        if self.loupe.is_some() && self.focused_position().is_none() {
+            self.loupe = None;
+        }
+        // New on a fresh card (or Photos on an all-stills shoot) already
+        // includes every group. Avoid a second lookup per item in that case.
+        self.timeline = if self.visible.len() != self.items.len() {
             self.timeline_full
                 .iter()
                 .filter_map(|session| {
@@ -854,6 +875,10 @@ impl ImportUi {
             self.options.day_start_hour = after.ingest_day_start_hour;
             changed = true;
         }
+        if before.ingest_restart_day_sequence != after.ingest_restart_day_sequence {
+            self.options.restart_day_sequence = after.ingest_restart_day_sequence;
+            changed = true;
+        }
         if before.ingest_time_group_minutes != after.ingest_time_group_minutes
             && let Some(scan) = &self.scan
         {
@@ -963,8 +988,10 @@ impl ImportUi {
     }
     /// The current tile's visible position, if it is shown.
     fn focused_position(&self) -> Option<usize> {
-        self.focused
-            .and_then(|id| self.visible.iter().position(|&i| self.items[i].id == id))
+        // Both append and reshow keep the visible item indices in scan order.
+        self.visible
+            .binary_search(self.lookup.get(&self.focused?)?)
+            .ok()
     }
     /// Space: include or leave out the current tile (the first one if none).
     fn toggle_focused(&mut self) -> Option<usize> {
@@ -1007,6 +1034,60 @@ impl ImportUi {
         );
         Some(target)
     }
+    /// Follow verified library changes without replacing the scan, moving
+    /// the user's focus or resetting unrelated checks. A newly missing copy
+    /// gets the same default check as a fresh scan. A restored copy loses it.
+    fn seen_changed(&mut self, groups: Vec<(usize, Option<ingest::store::SeenRecord>)>) {
+        let mut changed = false;
+        let mut lost_last_copy = false;
+        for (id, seen) in groups {
+            let Some(&index) = self.lookup.get(&id) else {
+                continue;
+            };
+            let group = &mut self.items[index];
+            if group.seen == seen {
+                continue;
+            }
+            changed = true;
+            lost_last_copy |= self.progress.phase == Phase::Completed
+                && group
+                    .seen
+                    .as_ref()
+                    .is_some_and(|s| s.job_id == self.progress.job_id);
+            self.recent.remove(&id);
+            if group.seen.is_some() != seen.is_some() {
+                let video = usize::from(group.kind == "video");
+                if seen.is_none() {
+                    self.new_count += 1;
+                    self.new_videos += video;
+                    self.selected.insert(id);
+                } else {
+                    self.new_count -= 1;
+                    self.new_videos -= video;
+                    self.selected.remove(&id);
+                }
+            }
+            group.seen = seen;
+            self.cells[index] = IngestCell::new(group, &self.previews[index]);
+        }
+        if changed {
+            // Keep the verified job in History, but retire its live "Safe to
+            // eject" badge and shortcuts into a now-incomplete destination.
+            if lost_last_copy {
+                self.done_source = None;
+                self.last_root = None;
+                if self.outcome.as_ref().is_some_and(|o| !o.needs_attention()) {
+                    self.outcome = None;
+                }
+            }
+            self.range_base = None;
+            self.range = None;
+            self.dismiss_confirmation();
+            self.reshow();
+            self.recount();
+            self.changed();
+        }
+    }
     /// Groups recorded as imported, by a finished job or by Mark as imported.
     /// Only those groups change; every other checkbox keeps the user's choice.
     fn committed(&mut self, committed: Vec<(usize, ingest::store::SeenRecord)>) {
@@ -1038,20 +1119,31 @@ impl ImportUi {
             self.changed();
         }
     }
-    /// Finish a streamed scan without resetting choices made on early batches.
-    /// Batches can be omitted under backpressure, so unseen groups still use
-    /// the scanner's default selection.
+    /// Batches contain complete groups with stable IDs. The scanner only adjusts
+    /// capture times and sorts before returning. Move each tile into that order
+    /// in place, keeping its checks, focus, preview ID and already painted pixels.
+    /// A batch dropped under backpressure still gets the scanner's defaults.
     fn scanned(&mut self, scan: Arc<Scan>, time_group_minutes: u32) {
-        let shown = std::mem::take(&mut self.lookup);
-        let selected = std::mem::take(&mut self.selected);
-        self.clear_items();
-        for group in &scan.groups {
-            let mut group = group.clone();
-            if shown.contains_key(&group.id) {
-                group.selected = selected.contains(&group.id);
+        for (index, group) in scan.groups.iter().enumerate() {
+            let from = if let Some(&from) = self.lookup.get(&group.id) {
+                from
+            } else {
+                self.append(group.clone());
+                self.items.len() - 1
+            };
+            if from != index {
+                self.items.swap(index, from);
+                self.previews.swap(index, from);
+                self.cells.swap(index, from);
+                for i in [index, from] {
+                    self.lookup.insert(self.items[i].id, i);
+                    self.photo_lookup.insert(self.previews[i].id, i);
+                }
             }
-            self.append(group);
+            self.items[index].capture_ms = group.capture_ms;
+            self.items[index].selected = self.selected.contains(&group.id);
         }
+        self.range = None;
         self.set_timeline(ingest::timeline(&scan, time_group_minutes));
         self.source = scan.source.clone();
         self.scan = Some(scan);
@@ -1062,10 +1154,64 @@ impl ImportUi {
         self.changed();
     }
     fn changed(&mut self) {
+        // Never auto-start a retry after the photographer edits its selection
+        // or names while the worker is planning it.
+        self.start_when_planned = false;
         self.expected_plan = None;
         self.plan = None;
-        self.dirty_at = Some(Instant::now());
+        self.plan_due = Some(Instant::now());
         self.error = None;
+    }
+    fn edited_field(&mut self) {
+        self.changed();
+        self.plan_due = Some(Instant::now() + Duration::from_millis(75));
+    }
+    /// Only a response to the current manual request can satisfy Retry.
+    /// Automatic card imports can show their own preview while they run.
+    fn receive_plan(&mut self, summary: Arc<PlanSummary>, automatic: bool) -> bool {
+        let plan = &summary.plan;
+        if self.scanning()
+            || self.source != plan.source
+            || self.additional_sources() != plan.additional_sources
+        {
+            return false;
+        }
+        if automatic {
+            if !self.active() || self.expected_plan.is_some() || self.start_when_planned {
+                return false;
+            }
+        } else if self.expected_plan.as_ref() != Some(&plan.options) {
+            return false;
+        }
+        self.error = summary.error.clone();
+        let startable = summary.ready && !plan.groups.is_empty();
+        self.plan = Some(summary);
+        !automatic && std::mem::take(&mut self.start_when_planned) && startable
+    }
+    /// The worker accepted these names, even if the job is waiting in the
+    /// queue. A late acknowledgement must leave a newer shoot or edit alone.
+    /// Return whether the list of recent job codes needs saving.
+    fn accepted_job(&mut self, approved: &Arc<PlanSummary>, recent: &mut Vec<String>) -> bool {
+        if self.plan.as_ref().is_some_and(|p| Arc::ptr_eq(p, approved)) {
+            self.outcome = None;
+            self.failed.clear();
+            if self.active_field == Some(3) {
+                self.active_field = None;
+            }
+            if !self.fields[3].is_empty() {
+                self.fields[3].clear();
+                self.options.job_code.clear();
+                self.changed();
+            }
+        }
+        let code = approved.plan.options.job_code.trim();
+        if code.is_empty() || recent.first().is_some_and(|c| c == code) {
+            return false;
+        }
+        recent.retain(|c| c != code);
+        recent.insert(0, code.to_owned());
+        recent.truncate(20);
+        true
     }
     fn options(&mut self) -> IngestOptions {
         self.options.library_root = PathBuf::from(self.fields[0].trim());
@@ -1281,6 +1427,7 @@ impl ImportUi {
         self.error = None;
         self.menu = None;
         self.confirm = None;
+        self.loupe = None;
         self.start_when_planned = false;
         self.expected_plan = None;
         self.scan_state = ScanState::Scanning;
@@ -1344,7 +1491,7 @@ impl ImportUi {
     }
     /// Checks exactly `ids` (the photos that failed) and starts once their
     /// plan is ready; verified photos are never copied again.
-    fn retry_select(&mut self, ids: Vec<usize>) {
+    fn retry_select(&mut self, ids: Vec<usize>, job_code: String) {
         // An explicit retry must include failures hidden by a later filter.
         self.set_filters(false, ImportMedia::All);
         self.selected.clear();
@@ -1359,16 +1506,19 @@ impl ImportUi {
         self.outcome = None;
         self.details_open = false;
         self.changed();
-        self.start_when_planned = self.import_len() > 0;
+        if self.import_len() > 0 {
+            self.fields[3] = job_code;
+            self.start_when_planned = true;
+        }
     }
     /// A scan finished: a pending "Retry failed" picks its photos, and a
     /// result kept for this card finds its failed tiles in the new scan.
     fn attach_outcome(&mut self) {
-        if let Some((source, wanted)) = self.retry_sources.take()
+        if let Some((source, wanted, job_code)) = self.retry_sources.take()
             && source == self.source
         {
             let ids = self.groups_for_sources(&wanted);
-            self.retry_select(ids);
+            self.retry_select(ids, job_code);
             return;
         }
         let volume = self.uuid_at(&self.source);
@@ -1447,6 +1597,10 @@ fn history_outcome(job: &Value) -> Option<Outcome> {
         return None;
     }
     Some(Outcome {
+        job_code: job["options"]["job_code"]
+            .as_str()
+            .unwrap_or_default()
+            .into(),
         source: PathBuf::from(job["source"].as_str()?),
         additional_sources: serde_json::from_value(job["counts"]["additional_sources"].clone())
             .unwrap_or_default(),
@@ -1492,7 +1646,7 @@ impl Workspace {
                 return;
             }
             self.import_ui.open = true;
-            self.import_ui.retry_select(ids);
+            self.import_ui.retry_select(ids, outcome.job_code.clone());
             return;
         }
         if wanted.is_empty() {
@@ -1535,7 +1689,7 @@ impl Workspace {
             .retain(|o| o.source != outcome.source);
         // A folder import may have selected a mount root and included files
         // outside DCIM. Only the recorded failed paths will be checked.
-        self.import_ui.retry_sources = Some((location.clone(), wanted));
+        self.import_ui.retry_sources = Some((location.clone(), wanted, outcome.job_code.clone()));
         self.scan_import_folders(
             std::iter::once(location)
                 .chain(outcome.additional_sources.iter().cloned())
@@ -1622,6 +1776,7 @@ impl Workspace {
             "panel":match page.panel { ImportPanel::Photos => "grid", ImportPanel::Timeline => "timeline", ImportPanel::Destination => "destination" },
             "resizing":page.resizing.is_some(), "columns":self.ingest_columns(), "selected_ids":page.selected,
             "focused_id":page.focused, "active_field":page.active_field,
+            "preview":self.ingest_loupe_state(),
             "active_text":page.active_field.map(|i| &page.fields[i]),
             "scroll_offset":f32::from(page.scroll.0.borrow().base_handle.offset().y), "visible_rows":page.range,
             "media":match page.media { ImportMedia::All => "all", ImportMedia::Photos => "photos", ImportMedia::Videos => "videos" },
@@ -1766,9 +1921,23 @@ impl Workspace {
                 self.import_ui.error = None;
             }
             Event::Busy(path) => self.scan_refused(path),
+            Event::QueuedSource(path) => {
+                if self.import_ui.scan_refused(&path) {
+                    self.announce(
+                        "A folder in this selection is already queued for import",
+                        Tone::Info,
+                    );
+                }
+            }
             Event::Batch(groups) => {
+                let first_visible = self.import_ui.visible.is_empty();
                 for group in groups {
                     self.import_ui.append(group);
+                }
+                // Let workers use the time until the next layout. The actual
+                // viewport will reconcile any changed sort order after scanning.
+                if first_visible && !self.import_ui.visible.is_empty() {
+                    self.preload_import_page(false);
                 }
             }
             Event::Scanned(scan) => {
@@ -1777,19 +1946,21 @@ impl Workspace {
                 self.import_ui.attach_outcome();
             }
             Event::Plan(plan) => {
-                if self.import_ui.expected_plan.as_ref() == Some(&plan.plan.options)
-                    || (self.settings.ingest_on_insert == "auto" && self.import_ui.active())
+                if self.import_ui.receive_plan(plan, false)
+                    && let Err(error) = self.ingest_api("ingest_start", &json!({}))
                 {
-                    self.import_ui.error = plan.error.clone();
-                    let startable = plan.ready && !plan.plan.groups.is_empty();
-                    self.import_ui.plan = Some(plan);
-                    // Retry failed: the failed photos' plan is the one to run.
-                    if std::mem::take(&mut self.import_ui.start_when_planned)
-                        && startable
-                        && let Err(error) = self.ingest_api("ingest_start", &json!({}))
-                    {
-                        self.error = Some(error.into());
-                    }
+                    self.error = Some(error.into());
+                }
+            }
+            Event::AutomaticPlan(plan) => {
+                self.import_ui.receive_plan(plan, true);
+            }
+            Event::Accepted(approved) => {
+                if self
+                    .import_ui
+                    .accepted_job(&approved, &mut self.settings.ingest_job_codes)
+                {
+                    self.save_settings();
                 }
             }
             Event::Control(progress) => self.import_ui.acknowledge_control(progress),
@@ -1847,6 +2018,7 @@ impl Workspace {
                     let mut outcome = match p.phase {
                         Phase::Completed => Outcome {
                             source,
+                            job_code: p.job_code.clone(),
                             additional_sources: p.additional_sources.clone(),
                             tone: Tone::Success,
                             text: copy::import_result(p),
@@ -1863,6 +2035,7 @@ impl Workspace {
                         },
                         Phase::Cancelled if skipped => Outcome {
                             source,
+                            job_code: p.job_code.clone(),
                             additional_sources: p.additional_sources.clone(),
                             tone: Tone::Info,
                             text: copy::import_skipped(p),
@@ -1879,6 +2052,7 @@ impl Workspace {
                         },
                         Phase::Cancelled => Outcome {
                             source,
+                            job_code: p.job_code.clone(),
                             additional_sources: p.additional_sources.clone(),
                             tone: Tone::Info,
                             text: if remaining > 0 {
@@ -1903,6 +2077,7 @@ impl Workspace {
                         },
                         _ => Outcome {
                             source,
+                            job_code: p.job_code.clone(),
                             additional_sources: p.additional_sources.clone(),
                             tone: Tone::Warning,
                             text: copy::import_result(p),
@@ -1965,7 +2140,7 @@ impl Workspace {
                         // Committed groups left the selection; plan what remains.
                         if ui.plan.is_none() {
                             ui.expected_plan = None;
-                            ui.dirty_at = Some(Instant::now());
+                            ui.plan_due = Some(Instant::now());
                         }
                     } else if outcome.needs_attention() {
                         // Another card is on screen: keep this card's result
@@ -2060,6 +2235,16 @@ impl Workspace {
                     self.import_ui.committed(groups);
                 }
             }
+            Event::SeenChanged { source, groups } => {
+                if self
+                    .import_ui
+                    .scan
+                    .as_ref()
+                    .is_some_and(|s| s.source == source)
+                {
+                    self.import_ui.seen_changed(groups);
+                }
+            }
             Event::Marked(count) => self.announce(
                 format!(
                     "Marked {} as imported · source unchanged",
@@ -2087,23 +2272,28 @@ impl Workspace {
         }
         self.palette_revision = self.palette_revision.wrapping_add(1);
     }
-    /// Debounced replanning. Returns whether the view must repaint.
+    /// Respect the decision save barrier before issuing one up-to-date plan.
     pub(super) fn ingest_tick(&mut self) -> bool {
         if self.outbox.is_empty()
             && self.awaiting == 0
             && self.unsaved.is_empty()
             && !self.import_ui.scanning()
             && !self.import_ui.job_here()
+            && !self.import_ui.queued(&self.import_ui.source)
             && self
                 .import_ui
-                .dirty_at
-                .is_some_and(|at| at.elapsed() >= Duration::from_millis(300))
+                .plan_due
+                .is_some_and(|due| Instant::now() >= due)
             && self.import_ui.scan.is_some()
         {
-            self.import_ui.dirty_at = None;
+            self.import_ui.plan_due = None;
             let options = self.import_ui.options();
             self.import_ui.expected_plan = Some(options.clone());
-            self.enqueue(IoCommand::IngestPlan(options));
+            if !self.enqueue(IoCommand::IngestPlan(options)) {
+                self.import_ui.expected_plan = None;
+                self.import_ui.error = Some("Plan was not queued".into());
+                return true;
+            }
         }
         false
     }
@@ -2178,7 +2368,7 @@ impl Workspace {
                     options.video_folder.clone(),
                 ];
                 self.import_ui.plan = None;
-                self.import_ui.dirty_at = None;
+                self.import_ui.plan_due = None;
                 self.import_ui.error = None;
                 if !self.enqueue(IoCommand::IngestPlan(options)) {
                     return Err("Plan was not queued".into());
@@ -2194,18 +2384,17 @@ impl Workspace {
                 if self.import_ui.active() && self.import_ui.queued(&self.import_ui.source) {
                     return Err("This source is already queued".into());
                 }
-                if !self
+                let reviewed = self
                     .import_ui
                     .plan
                     .as_ref()
-                    .is_some_and(|p| p.ready && !p.plan.groups.is_empty())
-                {
-                    return Err("A valid nonempty import plan is required".into());
-                }
+                    .filter(|p| p.ready && !p.plan.groups.is_empty())
+                    .cloned()
+                    .ok_or("A valid nonempty import plan is required")?;
                 if self.import_ui.active() {
                     // Another card copies: the worker queues this one behind it
                     // and reports the queue; the running job's progress stays.
-                    if !self.enqueue(IoCommand::IngestStart) {
+                    if !self.enqueue(IoCommand::IngestStart(reviewed)) {
                         return Err("Import was not queued".into());
                     }
                     return Ok(json!({"accepted":true,"queued":true,"poll":"ingest_status"}));
@@ -2216,8 +2405,7 @@ impl Workspace {
                     additional_sources: self.import_ui.additional_sources().to_vec(),
                     ..Default::default()
                 };
-                self.import_ui.failed.clear();
-                if !self.enqueue(IoCommand::IngestStart) {
+                if !self.enqueue(IoCommand::IngestStart(reviewed)) {
                     self.import_ui.progress.phase = Phase::Failed;
                     return Err("Import was not queued".into());
                 }
@@ -2299,6 +2487,14 @@ impl Workspace {
         Ok(json!({"accepted":true,"poll":"ingest_status"}))
     }
     pub(super) fn ingest_action(&mut self, action: &str, cx: &mut gpui::Context<Self>) {
+        if let Some(action) = action.strip_prefix("preview:") {
+            self.ingest_loupe_action(action);
+            cx.notify();
+            return;
+        }
+        if action != "show" && self.import_ui.loupe.is_some() {
+            self.close_ingest_loupe();
+        }
         match action {
             "show" => {
                 // History is a separate page; Show always returns to the panel.
@@ -2314,6 +2510,12 @@ impl Workspace {
                     return;
                 }
                 self.close_preferences();
+                if !self.import_ui.open
+                    && self.import_ui.scan.is_some()
+                    && !self.import_ui.job_here()
+                {
+                    self.enqueue(IoCommand::IngestRefreshSeen);
+                }
                 self.import_ui.open = true;
                 if !self.import_ui.job_here() {
                     self.import_ui.changed();
@@ -2531,8 +2733,18 @@ impl Workspace {
                 }
             }
             "remaining" => {
-                self.import_ui.outcome = None;
-                self.ingest_action("start", cx);
+                // Continuing this job reuses its names, unless a new code
+                // was explicitly entered. Wait for the matching plan.
+                let code = self.import_ui.outcome.take().map(|o| o.job_code);
+                if let Some(code) =
+                    code.filter(|c| !c.is_empty() && self.import_ui.fields[3].is_empty())
+                {
+                    self.import_ui.fields[3] = code;
+                    self.import_ui.changed();
+                    self.import_ui.start_when_planned = true;
+                } else {
+                    self.ingest_action("start", cx);
+                }
             }
             "dismiss_outcome" => self.import_ui.outcome = None,
             "focus_job" => {
@@ -2577,24 +2789,9 @@ impl Workspace {
                 self.save_settings();
             }
             "start" => {
-                self.import_ui.outcome = None;
                 self.import_ui.confirm = None;
                 if let Err(error) = self.ingest_api("ingest_start", &json!({})) {
                     self.error = Some(error.into());
-                } else {
-                    let code = self.import_ui.fields[3].trim();
-                    if !code.is_empty()
-                        && self
-                            .settings
-                            .ingest_job_codes
-                            .first()
-                            .is_none_or(|c| c != code)
-                    {
-                        self.settings.ingest_job_codes.retain(|c| c != code);
-                        self.settings.ingest_job_codes.insert(0, code.to_owned());
-                        self.settings.ingest_job_codes.truncate(20);
-                        self.save_settings();
-                    }
                 }
             }
             "pause" if !self.import_ui.active() => {
@@ -2781,7 +2978,7 @@ impl Workspace {
                 .text_edit
                 .key(&mut self.import_ui.fields[field], event, cx)
             {
-                self.import_ui.changed();
+                self.import_ui.edited_field();
             }
             cx.notify();
         } else {
@@ -2789,7 +2986,12 @@ impl Workspace {
             let m = event.keystroke.modifiers;
             let primary = m.control || m.platform;
             let plain = !primary && !m.alt;
-            if primary && key == "enter" {
+            if self.import_ui.loupe.is_some() && self.ingest_loupe_key(event) {
+                cx.notify();
+            } else if plain && !m.shift && key == "enter" && !event.is_held {
+                self.ingest_loupe_action("open");
+                cx.notify();
+            } else if primary && key == "enter" {
                 if !self.import_ui.job_here() {
                     self.ingest_action("start", cx);
                 }
@@ -2797,6 +2999,7 @@ impl Workspace {
                 self.ingest_action("all", cx);
             } else if plain && key == "tab" {
                 // Tab moves from the grid into the fields (Job code first).
+                self.close_ingest_loupe();
                 let field = if m.shift {
                     FIELD_ORDER[FIELD_ORDER.len() - 1]
                 } else {
@@ -2824,6 +3027,14 @@ impl Workspace {
                 let Some(target) = self.import_ui.navigate(key, columns, m.shift) else {
                     return true;
                 };
+                if matches!(key, "home" | "end")
+                    && self
+                        .import_ui
+                        .range
+                        .is_none_or(|(start, end)| !(start..end).contains(&(target / columns)))
+                {
+                    self.preload_import_page(key == "end");
+                }
                 self.import_ui
                     .scroll
                     .scroll_to_item(target / columns, ScrollStrategy::Center);
@@ -2836,17 +3047,32 @@ impl Workspace {
     fn shared_tip(
         &self,
         label: SharedString,
+        preview: bool,
     ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
         let tip = Tip {
             label,
-            keys: SharedString::default(),
+            keys: if preview {
+                "Enter".into()
+            } else {
+                SharedString::default()
+            },
             font: self.settings.interface_font.clone().into(),
             fg: self.text(),
             muted: self.muted(),
             bg: self.c("elevated_surface.background", "#1b1b1b"),
             border: self.c("border.variant", "#333333"),
         };
-        move |_, cx| cx.new(|_| tip.clone()).into()
+        // Format only when the pointer dwells, not once per tile per frame.
+        move |_, cx| {
+            cx.new(|_| {
+                let mut tip = tip.clone();
+                if preview {
+                    tip.label = format!("{}\nDouble-click to preview", tip.label).into();
+                }
+                tip
+            })
+            .into()
+        }
     }
     /// One row of the Import timeline. A day header carries the fold toggle,
     /// the day's checkbox and total; its sessions sit indented on a guide
@@ -3012,6 +3238,66 @@ impl Workspace {
     fn ingest_columns(&self) -> usize {
         self.ingest_layout().columns()
     }
+
+    /// A fresh scan and a jump to either end have predictable visible rows.
+    /// Limit speculative work to one screen. Never read an inserted card's
+    /// previews behind the active Catalog or a source hidden by a filter.
+    fn preload_import_page(&self, end: bool) {
+        let page = &self.import_ui;
+        if !page.open || page.show_history || page.loupe.is_some() {
+            return;
+        }
+        let columns = self.ingest_columns();
+        let rows = page.visible.len().div_ceil(columns);
+        let on_screen = (self.center_size.1 / IMPORT_ROW_HEIGHT)
+            .ceil()
+            .clamp(1., 12.) as usize;
+        let start = if end {
+            rows.saturating_sub(on_screen)
+        } else {
+            0
+        };
+        let missing = page
+            .visible
+            .iter()
+            .skip(start * columns)
+            .take(on_screen * columns)
+            .filter_map(|&index| {
+                let p = &page.previews[index];
+                (page.cells[index].has_preview && !self.has_texture(p, PreviewKind::Thumbnail))
+                    .then_some(p)
+            });
+        // Nonblocking. The normal grid pass handles contention and refinement.
+        self.media
+            .request_import_thumbnails(missing, std::iter::empty(), true);
+    }
+    /// Visible cells with an image source, a resident image, and a finished
+    /// thumbnail. Count textures, since a completed decode can still be
+    /// waiting for its display copy and an offscreen prefetch isn't visible.
+    pub(super) fn ingest_thumbnail_counts(&self) -> (usize, usize, usize) {
+        let page = &self.import_ui;
+        let Some((start, end)) = page.range.filter(|_| page.open && page.loupe.is_none()) else {
+            return (0, 0, 0);
+        };
+        let mut total = 0;
+        let mut ready = 0;
+        let mut refined = 0;
+        let columns = page.thumbnail_columns;
+        for pos in start * columns..(end * columns).min(page.visible.len()) {
+            let index = page.visible[pos];
+            if !page.cells[index].has_preview {
+                continue;
+            }
+            total += 1;
+            let photo = &page.previews[index];
+            let (mtime, size) = (preview_mtime(photo), preview_size(photo));
+            let resident = |tier| self.textures.contains_key(&(photo.id, tier, mtime, size));
+            let final_image = resident(0);
+            refined += usize::from(final_image);
+            ready += usize::from(final_image || resident(IMPORT_CAMERA_TIER));
+        }
+        (total, ready, refined)
+    }
     fn ingest_grid(&self, cx: &mut gpui::Context<Self>) -> AnyElement {
         let columns = self.ingest_columns();
         let rows = self.import_ui.visible.len().div_ceil(columns);
@@ -3046,17 +3332,20 @@ impl Workspace {
             "ingest-grid",
             rows,
             cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                if this.import_ui.range != Some((range.start, range.end)) {
-                    this.import_ui.range = Some((range.start, range.end));
-                    this.media.cancel_pending();
+                if grid_measurement(&range, rows, IMPORT_ROW_HEIGHT, &this.import_ui.scroll) {
+                    return vec![div().h(px(IMPORT_ROW_HEIGHT)).w_full()];
                 }
+                let viewport = (range.start, range.end);
+                let changed = this.import_ui.range != Some(viewport)
+                    || this.import_ui.thumbnail_columns != columns;
+                let mut missing = Vec::new();
                 // Lend the previews out, like the catalog grid: texture_photo needs
                 // `&mut self` but never reads them synchronously.
                 let previews = std::mem::take(&mut this.import_ui.previews);
                 let rows = range
                     .map(|row| {
                         let mut line = div()
-                            .h(px(184.))
+                            .h(px(IMPORT_ROW_HEIGHT))
                             .w_full()
                             .flex()
                             .gap(px(space::SM))
@@ -3069,8 +3358,12 @@ impl Workspace {
                                 let selected = this.import_ui.selected.contains(&cell.id);
                                 let texture = if cell.has_preview {
                                     let photo = &previews[index];
-                                    this.request_preview(photo, PreviewKind::Thumbnail);
-                                    this.texture_photo(photo, PreviewKind::Thumbnail, cx)
+                                    let texture =
+                                        this.texture_photo(photo, PreviewKind::Thumbnail, cx);
+                                    if texture.as_ref().is_none_or(|t| t.3.camera_thumbnail) {
+                                        missing.push(index);
+                                    }
+                                    texture
                                 } else {
                                     None
                                 };
@@ -3134,7 +3427,7 @@ impl Workspace {
                                             .text_size(ui::font(ui::text::MICRO))
                                             .child(icon("warning", ink).size(px(12.)))
                                             .child("Failed")
-                                            .tooltip(this.shared_tip(error)),
+                                            .tooltip(this.shared_tip(error, false)),
                                     );
                                 } else if recent {
                                     image = image.child(
@@ -3192,7 +3485,7 @@ impl Workspace {
                                         })
                                         .when(cell.seen && !recent, |s| s.opacity(0.45))
                                         .cursor_pointer()
-                                        .tooltip(this.shared_tip(cell.tip))
+                                        .tooltip(this.shared_tip(cell.tip, true))
                                         .child(
                                             image.when(!selected && !cell.seen, |s| s.opacity(0.6)),
                                         )
@@ -3278,6 +3571,9 @@ impl Workspace {
                                                         GridPick::Focus
                                                     },
                                                 );
+                                                if event.click_count() == 2 && !m.modified() {
+                                                    this.ingest_loupe_action("open");
+                                                }
                                                 cx.notify();
                                             },
                                         )),
@@ -3289,6 +3585,34 @@ impl Workspace {
                         line
                     })
                     .collect();
+                if changed || !missing.is_empty() {
+                    // Read ahead by at most two rows, only in the direction of
+                    // travel. A viewport change drops unstarted grid work while
+                    // active decodes and writes for the same source can finish.
+                    let up = this.import_ui.range.is_some_and(|old| viewport.0 < old.0);
+                    let ahead = (0..if changed { columns * 2 } else { 0 }).filter_map(|offset| {
+                        let position = if up {
+                            (viewport.0 * columns).checked_sub(offset + 1)?
+                        } else {
+                            viewport.1 * columns + offset
+                        };
+                        let index = *this.import_ui.visible.get(position)?;
+                        let photo = &previews[index];
+                        (this.import_ui.cells[index].has_preview
+                            && !this.has_texture(photo, PreviewKind::Thumbnail))
+                        .then_some(photo)
+                    });
+                    if this.media.request_import_thumbnails(
+                        missing.iter().map(|&index| &previews[index]),
+                        ahead,
+                        changed,
+                    ) {
+                        this.import_ui.range = Some(viewport);
+                        this.import_ui.thumbnail_columns = columns;
+                    } else {
+                        this.texture_retry = true;
+                    }
+                }
                 this.import_ui.previews = previews;
                 rows
             }),
@@ -3415,6 +3739,7 @@ impl Workspace {
     fn ingest_field(&self, n: usize, label: &str, cx: &gpui::Context<Self>) -> Div {
         let active = self.import_ui.active_field == Some(n);
         let text = &self.import_ui.fields[n];
+        let hit = (n == 3).then(text_input::FieldHit::default);
         div()
             .flex()
             .flex_col()
@@ -3455,12 +3780,20 @@ impl Workspace {
                             _ => "",
                         },
                         active,
+                        hit.clone(),
                     ))
                     .tooltip(self.tip(text, ""))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                         this.import_ui.menu = None;
                         this.import_ui.active_field = Some(n);
-                        this.text_edit.focus(&this.import_ui.fields[n]);
+                        let text = &this.import_ui.fields[n];
+                        if let Some(hit) = &hit {
+                            this.text_edit.click(text, hit, event);
+                        } else if event.click_count() >= 2 {
+                            this.text_edit.select_all(text);
+                        } else {
+                            this.text_edit.focus(text);
+                        }
                         cx.notify();
                     })),
             )
@@ -3919,6 +4252,38 @@ impl Workspace {
                 })
                 .tooltip(self.tip(&example, "")),
         );
+        if import_preferences::uses_daily_number(
+            &self.import_ui.fields[1],
+            &self.import_ui.fields[2],
+        ) {
+            let restart = options.restart_day_sequence;
+            // An automation plan can supply a temporary template that isn't
+            // present in the Preferences draft. Reveal the template in that case.
+            let key = if import_preferences::uses_daily_number(
+                &self.settings.ingest_folder_template,
+                &self.settings.ingest_file_template,
+            ) {
+                "ingest_restart_day_sequence"
+            } else {
+                "ingest_file_template"
+            };
+            panel = panel.child(
+                self.compact_button(
+                    "ingest-day-sequence",
+                    if restart {
+                        "Daily numbering · Start at 1…"
+                    } else {
+                        "Daily numbering · Continue…"
+                    },
+                    "",
+                    Cmd::RevealPreference(key),
+                    false,
+                    cx,
+                )
+                .text_size(ui::font(ui::text::LABEL))
+                .text_color(self.muted()),
+            );
+        }
         let selection = SELECTIONS
             .iter()
             .find(|(value, _)| *value == options.selection)
@@ -4179,7 +4544,12 @@ impl Workspace {
             .child(checks)
             .into_any_element()
     }
-    pub(super) fn ingest_view(&self, cx: &mut gpui::Context<Self>) -> AnyElement {
+    pub(super) fn ingest_view(&mut self, cx: &mut gpui::Context<Self>) -> AnyElement {
+        if self.import_ui.loupe.is_some()
+            && let Some(position) = self.import_ui.focused_position()
+        {
+            return self.ingest_loupe(position, cx);
+        }
         if self.import_ui.show_history {
             let history = self.import_ui.history.clone();
             let loaded = history["jobs"].is_array();
@@ -4531,6 +4901,9 @@ impl Workspace {
                                     ),
                                 ),
                         )
+                        .when(!self.import_ui.visible.is_empty(), |s| {
+                            s.child(self.ingest_preview_button(cx))
+                        })
                         .child(folder_button())
                         .when(!split_controls, |s| {
                             s.child(self.ingest_selection_controls(cx))
@@ -5805,7 +6178,7 @@ impl Workspace {
             .child(self.preference_row(
                 "Day begins",
                 &format!(
-                    "Photos taken before {:02}:00 count as the previous day in folder names and the timeline",
+                    "Daily numbering rolls over at {:02}:00. Dates in filenames, folders and the timeline follow the calendar.",
                     settings.ingest_day_start_hour
                 ),
                 day.into_any_element(),
@@ -6304,6 +6677,7 @@ mod responsive_tests {
             broken.primary.path.display()
         );
         let outcome = Outcome {
+            job_code: "Hike".into(),
             source: source.clone(),
             additional_sources: Vec::new(),
             tone: Tone::Warning,
@@ -6341,11 +6715,12 @@ mod responsive_tests {
         let wanted: HashSet<PathBuf> =
             std::iter::once(source_relative(&broken.primary.path, &source)).collect();
         assert_eq!(wanted.iter().next().unwrap(), Path::new("03.png"));
-        state.retry_sources = Some((source.clone(), wanted));
+        state.retry_sources = Some((source.clone(), wanted, "Hike".into()));
         state.attach_outcome();
         assert_eq!(state.selected, HashSet::from([broken.id]));
         assert_eq!((state.photos, state.videos), (1, 0));
         assert!(state.start_when_planned);
+        assert_eq!(state.options().job_code, "Hike");
         assert!(state.outcome.is_none());
         assert!(state.retry_sources.is_none());
     }
@@ -6499,6 +6874,31 @@ mod responsive_tests {
     }
 
     #[test]
+    fn daily_numbering_change_replans_only_the_unapproved_shoot() {
+        let before = shadowroom::settings::Settings::default();
+        let mut state = import_fixture();
+        state.fields[2] = "{date}_{seq_day:4}".into();
+        state.fields[3] = "Trip".into();
+        state.toggle(state.items[0].id);
+        let approved = state.options();
+        state.expected_plan = Some(approved.clone());
+        state.plan_due = None;
+        let mut after = before.clone();
+        after.ingest_restart_day_sequence = true;
+        state.update_defaults(&before, &after);
+        assert!(state.expected_plan.is_none());
+        assert!(state.plan_due.is_some());
+        let next = state.options();
+        assert!(next.restart_day_sequence);
+        assert!(!approved.restart_day_sequence);
+        assert_eq!(next.selected_ids, approved.selected_ids);
+        assert_eq!(next.job_code, approved.job_code);
+        assert_eq!(next.file_template, approved.file_template);
+        state.update_defaults(&after, &before);
+        assert_eq!(state.options(), approved);
+    }
+
+    #[test]
     fn applying_import_preferences_keeps_the_current_shoot() {
         let before = shadowroom::settings::Settings::default();
         let mut state = import_fixture();
@@ -6521,7 +6921,104 @@ mod responsive_tests {
         assert_eq!(plan.video_folder, "Clips/");
         assert_eq!((plan.selection.as_str(), plan.min_rating), ("rated", 3));
         assert_eq!(checked, state.selected);
-        assert!(state.dirty_at.is_some());
+        assert!(state.plan_due.is_some());
+    }
+
+    fn reviewed_job(state: &mut ImportUi) -> std::sync::Arc<super::PlanSummary> {
+        let scan = ingest::Scan {
+            groups: state.items.clone(),
+            ..Default::default()
+        };
+        let options = state.options();
+        state.expected_plan = Some(options.clone());
+        let approved = std::sync::Arc::new(super::PlanSummary {
+            plan: ingest::plan(&scan, options, Default::default()).unwrap(),
+            space: Vec::new(),
+            ready: true,
+            error: None,
+        });
+        state.plan = Some(approved.clone());
+        approved
+    }
+
+    #[test]
+    fn stale_plan_during_a_copy_cannot_replace_edits_or_start_a_retry() {
+        use super::{Phase, Progress};
+        let mut state = import_fixture();
+        state.progress = Progress {
+            phase: Phase::Copying,
+            source: Some("/other-card".into()),
+            ..Default::default()
+        };
+        state.fields[3] = "Old".into();
+        let old = reviewed_job(&mut state);
+        state.fields[3] = "New".into();
+        state.edited_field();
+        assert!(!state.receive_plan(old.clone(), false));
+        assert!(state.plan.is_none());
+        state.retry_select(vec![state.items[0].id], "New".into());
+        let next = reviewed_job(&mut state);
+        state.plan = None;
+        assert!(!state.receive_plan(old, false));
+        assert!(!state.receive_plan(next.clone(), true));
+        assert!(state.plan.is_none());
+        assert!(state.start_when_planned);
+        assert!(state.receive_plan(next.clone(), false));
+        assert!(!state.start_when_planned);
+        assert!(std::sync::Arc::ptr_eq(state.plan.as_ref().unwrap(), &next));
+        state.changed();
+        assert!(!state.receive_plan(next.clone(), true));
+        assert!(std::sync::Arc::ptr_eq(state.plan.as_ref().unwrap(), &next));
+    }
+
+    #[test]
+    fn accepted_job_preserves_later_edits_and_remembers_only_the_approved_code() {
+        let mut state = import_fixture();
+        state.fields[3] = " First ".into();
+        let first = reviewed_job(&mut state);
+        state.fields[3] = "Second".into();
+        state.active_field = Some(3);
+        state.edited_field();
+        let next = reviewed_job(&mut state);
+        let mut recent = vec!["Other".into(), "First".into()];
+        assert!(state.accepted_job(&first, &mut recent));
+        assert_eq!(recent, ["First", "Other"]);
+        assert_eq!(state.fields[3], "Second");
+        assert_eq!(state.options.job_code, "Second");
+        assert_eq!(state.active_field, Some(3));
+        assert!(std::sync::Arc::ptr_eq(state.plan.as_ref().unwrap(), &next));
+        assert!(!state.accepted_job(&first, &mut recent));
+    }
+
+    #[test]
+    fn accepted_job_clears_only_the_next_shoot_and_explicit_retry_keeps_its_name() {
+        let mut state = import_fixture();
+        state.fields[3] = "Oléron – 風".into();
+        state.active_field = Some(3);
+        let approved = reviewed_job(&mut state);
+        let selected = state.selected.clone();
+        let mut recent = Vec::new();
+        assert!(state.accepted_job(&approved, &mut recent));
+        assert_eq!(recent, ["Oléron – 風"]);
+        assert_eq!(approved.plan.options.job_code, "Oléron – 風");
+        assert_eq!(state.active_field, None);
+        assert_eq!(state.fields[3], "");
+        assert_eq!(state.options.job_code, "");
+        assert!(state.expected_plan.is_none());
+        assert_eq!(state.options().job_code, "");
+        assert_eq!(state.selected, selected);
+        assert!(state.plan_due.unwrap() <= std::time::Instant::now());
+        state.retry_select(
+            vec![state.items[0].id],
+            approved.plan.options.job_code.clone(),
+        );
+        assert!(state.start_when_planned);
+        assert_eq!(state.options().job_code, "Oléron – 風");
+        state.edited_field();
+        assert!(
+            !state.start_when_planned,
+            "manual edits cancel retry auto-start"
+        );
     }
 
     #[test]
@@ -6622,7 +7119,7 @@ mod responsive_tests {
         assert!(state.cells[4].seen && state.cells[4].seen_label.is_some());
         assert!(!state.cells[3].seen);
         assert!(!state.visible.contains(&4));
-        assert!(state.dirty_at.is_some(), "a mark must trigger a replan");
+        assert!(state.plan_due.is_some(), "a mark must trigger a replan");
     }
 
     #[test]
@@ -6700,9 +7197,70 @@ mod responsive_tests {
         page.set_new_only(false);
         assert_eq!((page.shown_len(), page.import_len()), (1, 0));
         page.set_filters(false, Photos);
-        page.retry_select(vec![clip_id]);
+        page.retry_select(vec![clip_id], String::new());
         assert_eq!(page.import_ids(), [clip_id]);
         assert!(page.start_when_planned);
+    }
+
+    #[test]
+    fn new_filter_restores_deleted_photos_to_the_same_session_and_plan() {
+        use super::ImportMedia::{All, Videos};
+        use super::TimelineRow::Day;
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("card");
+        std::fs::create_dir(&source).unwrap();
+        for name in ["A.ORF", "A.JPG", "B.MOV", "C.JPG"] {
+            std::fs::write(source.join(name), name).unwrap();
+        }
+        let catalog = shadowroom::catalog::Catalog::open(&temp.path().join("catalog.db")).unwrap();
+        let scan = ingest::scan(&source, &catalog, |_| {}, &ingest::Control::default()).unwrap();
+        let pair = scan
+            .groups
+            .iter()
+            .find(|g| g.companion.is_some())
+            .unwrap()
+            .id;
+        let clip = scan.groups.iter().find(|g| g.kind == "video").unwrap().id;
+        let mut page = ImportUi::new(&Default::default());
+        page.scanned(std::sync::Arc::new(scan), 60);
+        page.check_shown(false);
+        let seen = ingest::store::SeenRecord {
+            record_id: 1,
+            imported_at: 0,
+            destination: Some("/library/wrong/A.ORF".into()),
+            job_id: "old".into(),
+            matched_by: "capture".into(),
+        };
+        page.committed(vec![(pair, seen.clone()), (clip, seen.clone())]);
+        page.recent.extend([pair, clip]);
+        page.progress.phase = super::Phase::Completed;
+        page.progress.job_id = seen.job_id.clone();
+        page.done_source = Some(page.source.clone());
+        page.last_root = Some("/library/wrong".into());
+        page.set_new_only(true);
+        assert_eq!((page.shown_len(), page.import_len()), (1, 0));
+        page.plan_due = None;
+        page.expected_plan = Some(page.options());
+        page.seen_changed(vec![(pair, None), (clip, None)]);
+        assert!(page.plan_due.is_some() && page.expected_plan.is_none());
+        assert_eq!((page.new_count, page.new_videos), (3, 1));
+        assert_eq!(page.timeline_row_counts(Day(0)), (2, 3));
+        assert_eq!((page.photos, page.videos), (1, 1));
+        assert!(page.recent.is_empty());
+        assert!(page.done_source.is_none() && page.last_root.is_none());
+        assert!(!page.cells[page.lookup[&pair]].seen);
+        assert_eq!(page.import_ids().len(), 2);
+        assert!(page.included(pair) && page.included(clip));
+        page.set_filters(true, Videos);
+        assert_eq!(page.options().selected_ids, Some(vec![clip]));
+        page.seen_changed(vec![(clip, Some(seen.clone()))]);
+        assert!(page.visible.is_empty() && page.timeline.is_empty());
+        assert_eq!((page.new_count, page.new_videos), (2, 0));
+        page.set_filters(true, All);
+        assert_eq!(page.import_ids(), [pair]);
+        page.seen_changed(vec![(pair, Some(seen))]);
+        assert_eq!(page.timeline_row_counts(Day(0)), (0, 1));
+        assert!(page.import_ids().is_empty());
     }
 
     #[test]
@@ -6737,7 +7295,7 @@ mod responsive_tests {
         assert_eq!(state.photos, 9);
         let all_bytes = state.bytes;
         state.plan = None;
-        state.dirty_at = None;
+        state.plan_due = None;
 
         state.set_new_only(true);
         // The session with nothing new is gone; the others count new only.
@@ -6765,7 +7323,7 @@ mod responsive_tests {
             !state.included(ids[0]),
             "imported photos never import under New"
         );
-        assert!(state.dirty_at.is_some(), "switching must replan");
+        assert!(state.plan_due.is_some(), "switching must replan");
         // Uncheck All / Check All touch only the shown photos.
         state.check_shown(false);
         assert_eq!((state.import_len(), state.photos, state.bytes), (0, 0, 0));
@@ -6834,6 +7392,77 @@ mod responsive_tests {
     }
 
     #[test]
+    fn import_loupe_follows_the_filtered_groups_and_preserves_hidden_checks() {
+        let mut page = import_fixture();
+        let hidden = page.items[2].id;
+        let shown = page.items[3].id;
+        let seen = ingest::store::SeenRecord {
+            record_id: 1,
+            imported_at: 0,
+            destination: None,
+            job_id: String::new(),
+            matched_by: String::new(),
+        };
+        page.committed(vec![(hidden, seen.clone())]);
+        page.toggle(hidden);
+        page.set_new_only(true);
+        let before = page.selected.clone();
+        page.preview_focused(1);
+        assert_eq!(page.focused_position(), Some(1));
+        page.preview_navigate("right");
+        assert_eq!(page.focused, Some(shown));
+        assert_eq!(page.selected, before);
+        page.toggle_focused();
+        assert!(!page.selected.contains(&shown));
+        assert!(page.selected.contains(&hidden));
+        page.preview_navigate("end");
+        page.preview_navigate("right");
+        assert_eq!(page.focused_position(), Some(page.shown_len() - 1));
+        let last = page.focused.unwrap();
+        page.committed(vec![(last, seen)]);
+        assert!(page.loupe.is_none(), "New no longer shows that source");
+        page.clear_items();
+        page.preview_focused(0);
+        assert!(page.loupe.is_none());
+    }
+
+    #[test]
+    fn import_loupe_keeps_the_source_and_texture_ids_when_streamed_tiles_are_sorted() {
+        let mut groups = import_fixture().items;
+        let mut page = ImportUi::new(&Default::default());
+        // Delivered out of capture-time order, with omitted batches in between.
+        for i in [8, 10, 5, 1] {
+            page.append(groups[i].clone());
+        }
+        let focused = groups[10].id;
+        let preview_id = page.previews[1].id;
+        page.preview_focused(1);
+        page.toggle_focused();
+        groups[10].capture_ms += 1;
+        let scan = std::sync::Arc::new(ingest::Scan {
+            groups,
+            ..Default::default()
+        });
+        page.scanned(scan.clone(), 60);
+        assert!(page.loupe.is_some());
+        assert_eq!(page.focused, Some(focused));
+        assert_eq!(page.focused_position(), Some(10));
+        assert_eq!(page.previews[10].id, preview_id);
+        assert!(!page.selected.contains(&focused));
+        assert_eq!(page.import_len(), scan.groups.len() - 1);
+        for (i, group) in scan.groups.iter().enumerate() {
+            assert_eq!(page.items[i].capture_ms, group.capture_ms);
+            assert_eq!(page.items[i].id, group.id);
+            assert_eq!(page.cells[i].id, group.id);
+            assert_eq!(page.previews[i].path, group.photo.path);
+            assert_eq!(page.lookup[&group.id], i);
+            assert_eq!(page.photo_lookup[&page.previews[i].id], i);
+        }
+        page.clear_items();
+        assert!(page.loupe.is_none());
+    }
+
+    #[test]
     fn completing_a_scan_preserves_choices_from_batches_and_defaults_unseen_groups() {
         let fixture = import_fixture();
         let mut groups = fixture.items;
@@ -6863,7 +7492,7 @@ mod responsive_tests {
         );
         assert_eq!(state.cells.len(), state.items.len());
         assert!(!state.scanning());
-        assert!(state.dirty_at.is_some());
+        assert!(state.plan_due.is_some());
     }
 
     #[test]

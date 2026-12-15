@@ -48,9 +48,11 @@ starts a background scan by default. Click **Show Import** to see it. The tab
 shows the number of new photos until you view them, import them or remove the
 card. Automatic import opens the tab on the job it starts.
 
-The scanner lists files and reads bounded EXIF headers. Visible thumbnails load
-asynchronously, including sensor fallback for a RAW without a usable companion
-or embedded preview. See [Media](MEDIA.md) for format limits. Videos have a
+The scanner lists files and reads bounded EXIF headers. For supported JPEGs,
+including companions, Import can show the camera's small embedded thumbnail
+while decoding a sharper preview. It loads visible items before nearby rows.
+A RAW without a usable companion or embedded preview can use sensor fallback.
+See [Media](MEDIA.md) for format limits. Videos have a
 filename, size, Video badge and THM preview when available. Video playback and
 culling are outside this feature.
 
@@ -89,6 +91,13 @@ Shift-click and Shift+Arrow give the range from the anchor the anchor's state
 it. The grid and timeline have draggable scrollbars for reaching distant rows
 directly.
 
+Double-click a tile or press **Enter** on the current photo to preview it
+before copying. Click a detail or press **Z** for 100%, drag to pan, and use
+**+** or **−** to zoom. Press **Z** again to fit the photo. The arrow keys
+move through the filtered items. **Space** toggles the current check and
+**Esc** returns to the grid at that item. Previewing leaves the originals
+untouched and adds nothing to the catalog.
+
 ### Set up naming once
 
 Open **Preferences → Import**, click **Naming & destinations…** in the right
@@ -113,11 +122,23 @@ A copy already running or queued keeps the plan you approved.
 
 ### Set up this shoot
 
-Press **J** to enter a job code. Import offers up to five recent codes.
+Press **J** to enter a job code. Double-click a word to replace it or
+triple-click anywhere in the field to select the entire code. Starting or
+queuing an import clears the field for the next shoot.
+The approved job keeps its code, including when you retry failed items.
+Import offers up to five recent codes.
 You can change the library and add backup folders for this shoot in the right
 column. Type a semicolon between backup paths or use **+ Add backup folder…**.
 Each destination shows the space needed and how much will remain. Use the × on
 a backup row to remove it. The example uses your selected files.
+
+If you used the wrong code, first check where your copies are. After
+**Move Photos to Trash…** removes the library files, they reappear under
+**New** on the open source. A backup alone does not hide them. A Reject
+or a catalog Trash flag leaves the files on disk. You can also keep the
+old copies, choose **All**, check the items again and enter a different
+code. When the template uses that code to change the destination, Import
+creates a new set of copies. Existing files keep their names and contents.
 
 **Options** lets you limit the checked items to picks, everything except
 rejects, or a minimum rating. You can include or skip videos and choose
@@ -183,13 +204,36 @@ Default folder: `{YYYY}/{YYYY}-{MM}-{DD}{_job}`. Default filename: `{original}`.
 | `{camera}`, `{make}`, `{serial}`, `{lens}`, `{iso}` | Available bounded EXIF metadata; missing values expand to empty text |
 | `{job}`, `{_job}` | Job code; optional job code prefixed by `_` |
 | `{seq_session:4}` | Successful new group number in this execution, padded to four digits |
-| `{seq_day:3}` | Persistent group count for the capture day, padded to three digits |
+| `{seq_day:3}` | [Number within the capture day](#daily-numbering), padded to three digits |
 | `{seq_stored:5}` | Persistent catalog-wide successful group count, padded to five digits |
 | `{letter}` | `a`…`z`, `aa`… for consecutive groups captured in the same second |
 
-Sequence widths are optional, or 1–18 when specified. The day starts at 03:00 by default: a 02:30 capture counts toward the previous day. Explicit EXIF offsets restore the camera's own wall clock for naming. Offsetless EXIF remains wall time; comparing EXIF with mtime infers UTC/local device clock behavior within two minutes. Unknown capture times use mtime with a visible warning. Inferred local clocks also guide mtime-only naming; inference never fabricates an EXIF offset.
+Sequence widths are optional. A specified width must be between 1 and 18. The daily number rolls over at 03:00 by default, so a 02:30 capture counts toward the previous day. Explicit EXIF offsets restore the camera's own wall clock for naming. Offsetless EXIF remains wall time; comparing EXIF with mtime infers UTC/local device clock behavior within two minutes. Unknown capture times use mtime with a visible warning. Inferred local clocks also guide mtime-only naming; inference never fabricates an EXIF offset.
 
 Names use a conservative portable policy: illegal/control characters and whitespace become separators, repeated separators collapse, leading/trailing separators/dots are removed, reserved DOS names are escaped, and components are capped at 180 UTF-8 bytes before their media/sidecar suffix. Absolute templates, traversal and unknown tokens are rejected. A collision on any media file, sidecar or backup applies a common `-1`, `-2`, … suffix to the whole group, or skips the group under Skip policy. Identical existing files are verified and recorded without replacement or advancing sequence counters.
+
+### Daily numbering
+
+When either template uses `{seq_day}` or a padded form such as `{seq_day:4}`,
+click **Daily numbering** beside the destination example or open
+**Preferences → Import**.
+
+- **Continue** is the default. It carries a day's count across cards,
+  sessions and destinations. A RAW+JPEG pair consumes one number. A video
+  consumes one too, even in a separate video folder. Earlier imports count
+  even if they used original filenames or their files were later deleted.
+- **Start at 1** begins each capture day at `0001` in each new import with
+  `{seq_day:4}`. Use this to redo a shoot or give separate jobs independent
+  numbers. It leaves the catalog history and `{seq_stored}` intact.
+
+For example, after copying 20 photos and one video, the next import for
+that day starts at `0022` with **Continue** or `0001` with **Start at 1**.
+Choose **Apply & Close** and check the destination example. Existing files
+remain protected by the chosen suffix or skip policy.
+
+**Day begins** sets the rollover for the daily number. Set it to **00**
+for midnight. Dates in filenames, folders and the timeline always follow
+the capture calendar date.
 
 ## Rename photos already in the catalog
 
@@ -199,7 +243,7 @@ Existing files are never replaced: a taken name gets the whole group a determini
 
 ## Backup and verification
 
-Each source file is read once by a sequential reader. Bounded 1 MiB chunks fan out to independent primary/backup writers through four-chunk queues. Every destination uses an exclusive destination-local staging file; the worker hashes the source stream, preserves mtime, and rereads every primary and backup to compare BLAKE3 and byte size. Destination verification runs concurrently. Linux uses `renameat2(RENAME_NOREPLACE)`, macOS uses `renamex_np(RENAME_EXCL)`, and unsupported kernels use an exclusive hard-link fallback. Publication checks that each new final name refers to the verified staging file; an existing file is verified by content. All output files and destination directories are synced before the catalog commit. Existing files, directories and symlinks are never replaced.
+Each source file is read once by a sequential reader. For files up to 1 MiB the reader writes the primary directly while backup writers run in parallel. Larger files feed independent primary and backup writers through bounded queues of 1 MiB chunks. Every destination uses an exclusive destination-local staging file; the worker hashes the source stream, preserves mtime, and rereads every primary and backup to compare BLAKE3 and byte size. Destination verification runs concurrently. Linux uses `renameat2(RENAME_NOREPLACE)`, macOS uses `renamex_np(RENAME_EXCL)`, and unsupported kernels use an exclusive hard-link fallback. Publication checks that each new final name refers to the verified staging file; an existing file is verified by content. All output files and destination directories are synced before the catalog commit. Existing files, directories and symlinks are never replaced.
 
 The producer stops at the initial source-size bound plus one detection byte;
 growth is an error before extra bytes are queued to any writer. Destination

@@ -166,6 +166,10 @@ impl Workspace {
         self.rating_filter_open = false;
         self.catalog_hover = None;
         let keep = self.selected_id();
+        let was_subset = self.mode != ViewMode::Grid
+            && self.review_folder == self.scope
+            && self.review_subset.is_some();
+        let mut restored_selection = false;
         if self.mode == ViewMode::Grid && mode != ViewMode::Grid {
             self.review_subset =
                 (selected_subset && self.multi.len() > 1).then(|| self.multi.clone());
@@ -175,6 +179,7 @@ impl Workspace {
             if self.review_folder == self.scope {
                 if let Some(ids) = self.review_selection.take() {
                     self.multi = ids;
+                    restored_selection = true;
                 }
             } else {
                 self.review_selection = None;
@@ -182,7 +187,17 @@ impl Workspace {
             self.review_subset = None;
         }
         self.mode = mode;
-        self.rebuild(keep);
+        // Switching presentation does not change filters or sort order.
+        // Only entering/leaving a selection subset changes membership.
+        let is_subset = mode != ViewMode::Grid
+            && self.review_folder == self.scope
+            && self.review_subset.is_some();
+        if was_subset != is_subset || self.decision_membership_changed {
+            self.rebuild(keep);
+        } else if restored_selection {
+            // Ratings, folder contents or filters may have changed in Review.
+            self.retain_visible_selection();
+        }
         if self.review_subset.is_some()
             && self
                 .reference
@@ -212,7 +227,6 @@ impl Workspace {
         }
         self.settings.view_mode = format!("{mode:?}").to_lowercase();
         self.save_settings();
-        self.media.cancel_pending();
         self.read_ahead();
     }
 
@@ -314,7 +328,9 @@ impl Workspace {
             ImageAction::Review | ImageAction::Survey => {
                 // Explicit image actions always open the complete collection.
                 // Enter/L on a multi-selection are the subset-review gesture.
-                self.review_subset = None;
+                if self.review_subset.take().is_some() {
+                    self.rebuild(Some(menu.photo_id));
+                }
                 if let Some(position) = self.visible_position(menu.photo_id) {
                     self.selected = position;
                     self.reference_focus = false;

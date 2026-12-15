@@ -35,7 +35,11 @@ integer resizer. Native-depth gray-alpha/RGBA TIFF and JPEG XL paths share the s
 alpha rule. Filtering remains in the existing encoded color space; this change
 does not introduce linear-light resampling or HDR output.
 
-Two workers consume a bounded queue of 160 requests. Fit views have first priority,
+Two general workers consume a bounded queue of 160 requests. A backlog of
+local JPEG grid thumbnails can bring total parallelism up to half the
+available CPUs, with a minimum of two and maximum of six. Extra workers
+handle only eligible local thumbnails with at least 128 MiB of preview budget.
+Fit views have first priority,
 full views second, and thumbnails third. New foreground work can displace an older
 thumbnail when the queue fills; an equal-priority request replaces the oldest queued
 request. Within a priority, the newest request wins. The
@@ -52,6 +56,20 @@ reads from concurrent thumbnail/fit requests. Other originals decode concurrentl
 JPEG fit/thumbnail decoding uses reduced DCT dimensions at 1/2, 1/4, or 1/8 scale
 when possible, then resizes to the requested edge. PNG, TIFF, and WebP need a normal
 decode before resampling.
+
+Import can show an EXIF thumbnail from the first 128 KiB of a local JPEG
+before its regular thumbnail is ready. The temporary image has a separate
+cache key and stays in memory. It never supplies catalog hashes, exported
+pixels or a persistent preview. Import prioritizes visible cells over
+neighbours and replaces the temporary image as the regular preview arrives.
+To display small, decoded camera thumbnails in the current frame, GPUI can
+swap the red and blue channels directly for up to 256 KiB per image. It
+stops taking this work after 4 MiB or 600 µs in a frame. Remaining channel
+swaps, all resizing and display effects run on background workers.
+Grid scrolling and Review navigation drop obsolete queued requests while
+allowing running decodes and disk writes to finish. Moving the selection
+in Catalog only requests Fit for an active histogram. Survey chooses the
+resolution for each cell independently of the zoom retained in Review.
 
 One byte counter charges retained RGBA/histogram/source buffers, evicted buffers
 still held by external `Arc`s and source-read allocations. It also reserves
@@ -141,7 +159,14 @@ stats read returns an empty snapshot; smooth counters in the UI if desired.
 
 ## Image and color behavior
 
-JPEG, PNG, WebP and BMP use Rust image decoders. TIFF and JPEG XL have dedicated
+On Linux with native codecs, Shadowroom uses the TurboJPEG 3.1 API for
+eligible downscaled 8-bit JPEG previews. Rust still reads metadata, chooses
+the scale and checks memory limits. The Rust JPEG decoder handles Full,
+unsupported inputs and installations without a compatible TurboJPEG.
+Rendering cache keys distinguish the two configurations. Small differences
+in chroma interpolation can change preview pixels. Exports are unaffected.
+
+PNG, WebP and BMP use Rust image decoders. TIFF and JPEG XL have dedicated
 Rust paths; RAW sensor rendering uses dynamically loaded LibRaw. HEIC, HEIF and
 HIF use the platform paths below. AVIF is unsupported. Recognized RAW extensions,
 including KDC, DCR and MRW, are indexed; actual camera/variant support depends on

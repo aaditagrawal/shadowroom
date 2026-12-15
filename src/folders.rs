@@ -278,6 +278,29 @@ fn renamed_component(old: &Path, new: &Path) -> Option<(PathBuf, PathBuf)> {
     ))
 }
 
+// Derive the basename from the authoritative POSIX path, even for old rows
+// with missing or stale metadata. Quote before splitting so quotes, Unicode
+// and literal backslashes in a filename survive. Use exactly the same SQLite
+// expression in both places so the planner can use all three index keys.
+const BASENAME: &str =
+    r#"json_extract('[' || replace(json_quote(path), '/', '","') || ']', '$[#-1]')"#;
+
+pub(crate) fn migrate(transaction: &rusqlite::Transaction<'_>) -> Result<()> {
+    transaction.execute_batch(&format!(
+        "CREATE INDEX IF NOT EXISTS photos_moved_by_name
+         ON photos(size_bytes, modified_at, {BASENAME}) WHERE source_device IS NULL;
+         DROP INDEX IF EXISTS photos_moved;"
+    ))?;
+    Ok(())
+}
+
+static RENAME_CANDIDATES: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!(
+        "SELECT id,path FROM photos WHERE source_device IS NULL
+         AND size_bytes=?1 AND modified_at=?2 AND {BASENAME}=?3"
+    )
+});
+
 /// The record a newly indexed `photo` continues after its folder was renamed
 /// outside Shadowroom: one local photo with the same size and modification
 /// time whose path differs only by that folder, and whose old folder is gone.
@@ -286,10 +309,17 @@ pub(crate) fn renamed_record(
     transaction: &rusqlite::Transaction<'_>,
     photo: &crate::model::Photo,
 ) -> Result<Option<(i64, PathBuf)>> {
-    let mut statement = transaction.prepare_cached(
-        "SELECT id,path FROM photos WHERE source_device IS NULL AND size_bytes=?1 AND modified_at=?2",
-    )?;
-    let mut rows = statement.query(params![photo.size_bytes as i64, photo.modified_at])?;
+    // A folder rename cannot change the filename. A burst, export or copy
+    // can easily have thousands of photos with the same size and timestamp.
+    let Some(name) = photo.path.file_name() else {
+        return Ok(None);
+    };
+    let mut statement = transaction.prepare_cached(&RENAME_CANDIDATES)?;
+    let mut rows = statement.query(params![
+        photo.size_bytes as i64,
+        photo.modified_at,
+        name.to_string_lossy()
+    ])?;
     let mut found = None;
     while let Some(row) = rows.next()? {
         let old = PathBuf::from(row.get_ref(1)?.as_str()?);
@@ -604,6 +634,68 @@ mod tests {
                 .any(|p| p.id == find(&root.join("Elsewhere/c.jpg")).id)
         );
         assert_eq!(after.len(), 4);
+    }
+
+    #[test]
+    fn rename_lookup_uses_the_path_even_when_metadata_is_stale() {
+        let (_dir, root, catalog) = fixture();
+        let name = "a\"[🍂]\\'雪.jpg";
+        let old = root.join("Trip").join(name);
+        let new = root.join("Travel").join(name);
+        fs::create_dir_all(old.parent().unwrap()).unwrap();
+        fs::write(&old, b"abc").unwrap();
+        let mut original = photo(&old);
+        original.filename.clear();
+        catalog.upsert_photos(&[original]).unwrap();
+        let id = catalog.photos().unwrap()[0].id;
+        catalog.set_rating(id, 4).unwrap();
+        let batch = (0..1024)
+            .map(|n| photo(&root.join(format!("Trip/{n}.jpg"))))
+            .collect::<Vec<_>>();
+        catalog.upsert_photos(&batch).unwrap();
+        {
+            let db = catalog.connection.lock().unwrap();
+            let mut query = db.prepare(&RENAME_CANDIDATES).unwrap();
+            let ids = query
+                .query_map(params![3, 7, name], |row| row.get::<_, i64>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(ids, [id]);
+            // Detect a scan of all same-size, same-time candidates regardless
+            // of the query planner's human-readable EXPLAIN wording.
+            assert!(query.get_status(rusqlite::StatementStatus::VmStep) < 1024);
+        }
+        fs::rename(old.parent().unwrap(), new.parent().unwrap()).unwrap();
+        catalog.upsert_photos(&[photo(&new)]).unwrap();
+        let moved = catalog
+            .photos()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.path == new)
+            .unwrap();
+        assert_eq!((moved.id, moved.rating), (id, 4));
+    }
+
+    #[test]
+    fn ambiguous_rename_candidates_never_inherit_decisions() {
+        let (_dir, root, catalog) = fixture();
+        for folder in ["a", "b"] {
+            fs::create_dir(root.join(folder)).unwrap();
+            catalog
+                .upsert_photos(&[photo(&root.join(folder).join("1.jpg"))])
+                .unwrap();
+        }
+        for p in catalog.photos().unwrap() {
+            catalog.set_rating(p.id, 5).unwrap();
+            let folder = p.path.parent().unwrap();
+            fs::rename(folder, root.join(format!("archive-{}", p.id))).unwrap();
+        }
+        let new = root.join("c/1.jpg");
+        catalog.upsert_photos(&[photo(&new)]).unwrap();
+        let after = catalog.photos().unwrap();
+        assert_eq!(after.len(), 3);
+        assert_eq!(after.iter().find(|p| p.path == new).unwrap().rating, 0);
     }
 
     #[test]

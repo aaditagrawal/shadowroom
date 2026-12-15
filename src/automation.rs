@@ -857,6 +857,7 @@ fn build_tool_definitions() -> Vec<Value> {
         "library_root":path,"folder_template":{"type":"string","maxLength":4096},"file_template":path,
         "backup_roots":{"type":"array","items":path,"maxItems":16},"job_code":{"type":"string","maxLength":256},
         "day_start_hour":{"type":"integer","minimum":0,"maximum":23},"collision":{"type":"string","enum":["suffix","skip"]},
+        "restart_day_sequence":{"type":"boolean","description":"Start {seq_day} at 1 for each capture day in this import. Omit to use the Import preference."},
         "include_videos":{"type":"boolean"},"video_folder":{"type":"string","maxLength":4096},"selection":{"type":"string","enum":["all","picks","except_rejects","rated"]},
         "min_rating":rating,"selected_ids":{"type":"array","items":{"type":"integer","minimum":0},"maxItems":100000}
     }});
@@ -865,6 +866,7 @@ fn build_tool_definitions() -> Vec<Value> {
         "ingest_library_root":path,"ingest_folder_template":{"type":"string","maxLength":4096},"ingest_file_template":path,
         "ingest_backup_roots":{"type":"array","items":path,"maxItems":16},"ingest_job_codes":{"type":"array","items":{"type":"string"},"maxItems":20},
         "ingest_day_start_hour":{"type":"integer","minimum":0,"maximum":23},"ingest_collision":{"type":"string","enum":["suffix","skip"]},
+        "ingest_restart_day_sequence":{"type":"boolean","description":"Start {seq_day} at 1 for each capture day in each new import. The default continues across imports."},
         "ingest_time_group_minutes":{"type":"integer","minimum":1,"maximum":1440},"eject_after_ingest":{"type":"boolean"},"ingest_notify":{"type":"boolean"},
         "ingest_include_videos":{"type":"boolean"},"ingest_video_folder":{"type":"string","maxLength":4096},"export_video_folder":{"type":"string","maxLength":4096},"ingest_volumes":{"type":"object"},"ingest_presets":{"type":"object"}
     });
@@ -1503,6 +1505,19 @@ mod tests {
         assert_eq!(lines[1]["error"]["code"], -32603);
         assert_eq!(lines[2]["id"], 3);
         assert!(lines[2]["result"].is_object());
+    }
+    #[test]
+    fn daily_numbering_accepts_only_booleans_in_settings_and_plans() {
+        for (tool, root, key) in [
+            ("settings_set", "settings", "ingest_restart_day_sequence"),
+            ("ingest_plan", "options", "restart_day_sequence"),
+        ] {
+            for choice in [true, false] {
+                let args = json!({(root): {(key): choice}});
+                assert_eq!(normalize_arguments(tool, args.clone()).unwrap(), args);
+            }
+            assert!(normalize_arguments(tool, json!({(root): {(key): "false"}})).is_err());
+        }
     }
     #[test]
     fn argument_limits_and_unknown_commands_are_enforced() {
