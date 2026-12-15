@@ -1,5 +1,5 @@
 {
-  "units": "Seconds unless named bytes, CPUs or counts. Timestamps are UTC. COPR overlaps the tag job, platform workers overlap each other and Cargo is inside the build step.",
+  "units": "Seconds unless named bytes, MiB, CPUs or counts. Timestamps are UTC. COPR overlaps the tag job, platform workers overlap each other and Cargo is inside the build step. Buildroot extras are the package count and total inbound MiB DNF reports for the BuildRequires transaction.",
   "releases": [
     {
       "version": "0.2.2",
@@ -51,7 +51,9 @@
           "elapsed": 669,
           "cargo_build": 552,
           "cpu_model": "Intel(R) Xeon(R) Platinum 8488C",
-          "rust_rpm": "1.100.0-1.fc43"
+          "rust_rpm": "1.100.0-1.fc43",
+          "buildroot_extra_packages": 122,
+          "buildroot_extra_mib": 299.0
         },
         "fedora44": {
           "cpus": 4,
@@ -59,7 +61,9 @@
           "elapsed": 766,
           "cargo_build": 633,
           "cpu_model": "Intel(R) Xeon(R) Platinum 8488C",
-          "rust_rpm": "1.100.0-1.fc44"
+          "rust_rpm": "1.100.0-1.fc44",
+          "buildroot_extra_packages": 142,
+          "buildroot_extra_mib": 325.0
         },
         "fedora45": {
           "cpus": 4,
@@ -67,7 +71,9 @@
           "elapsed": 697,
           "cargo_build": 566,
           "cpu_model": "Intel(R) Xeon(R) Platinum 8488C",
-          "rust_rpm": "1.100.0-1.fc45"
+          "rust_rpm": "1.100.0-1.fc45",
+          "buildroot_extra_packages": 142,
+          "buildroot_extra_mib": 331.0
         }
       }
     },
@@ -121,7 +127,9 @@
           "elapsed": 561,
           "cargo_build": 453,
           "cpu_model": "Intel(R) Xeon(R) Platinum 8488C",
-          "rust_rpm": "1.100.0-1.fc43"
+          "rust_rpm": "1.100.0-1.fc43",
+          "buildroot_extra_packages": 122,
+          "buildroot_extra_mib": 299.0
         },
         "fedora44": {
           "cpus": 4,
@@ -129,7 +137,9 @@
           "elapsed": 627,
           "cargo_build": 497,
           "cpu_model": "Intel(R) Xeon(R) Platinum 8488C",
-          "rust_rpm": "1.100.0-1.fc44"
+          "rust_rpm": "1.100.0-1.fc44",
+          "buildroot_extra_packages": 142,
+          "buildroot_extra_mib": 325.0
         },
         "fedora45": {
           "cpus": 4,
@@ -137,7 +147,9 @@
           "elapsed": 551,
           "cargo_build": 430,
           "cpu_model": "Intel(R) Xeon(R) Platinum 8488C",
-          "rust_rpm": "1.100.0-1.fc45"
+          "rust_rpm": "1.100.0-1.fc45",
+          "buildroot_extra_packages": 142,
+          "buildroot_extra_mib": 331.0
         }
       }
     },
@@ -191,7 +203,10 @@
           "elapsed": 922,
           "cargo_build": 738,
           "cpu_model": "AMD EPYC 7302 16-Core Processor",
-          "rust_rpm": "1.100.0-1.fc43"
+          "rust_rpm": "1.100.0-1.fc43",
+          "buildroot_extra_packages": 122,
+          "buildroot_extra_mib": 299.0,
+          "signed_rpm_bytes": 22168663
         },
         "fedora44": {
           "cpus": 2,
@@ -199,7 +214,10 @@
           "elapsed": 858,
           "cargo_build": 718,
           "cpu_model": "AMD EPYC 7302 16-Core Processor",
-          "rust_rpm": "1.100.0-1.fc44"
+          "rust_rpm": "1.100.0-1.fc44",
+          "buildroot_extra_packages": 142,
+          "buildroot_extra_mib": 325.0,
+          "signed_rpm_bytes": 22189024
         },
         "fedora45": {
           "cpus": 4,
@@ -207,7 +225,89 @@
           "elapsed": 536,
           "cargo_build": 414,
           "cpu_model": "Intel(R) Xeon(R) Platinum 8488C",
-          "rust_rpm": "1.100.0-1.fc45"
+          "rust_rpm": "1.100.0-1.fc45",
+          "buildroot_extra_packages": 142,
+          "buildroot_extra_mib": 331.0,
+          "signed_rpm_bytes": 22239372
+        }
+      }
+    },
+    {
+      "version": "0.2.5",
+      "ci_seconds": 1568,
+      "between_runs_seconds": 194,
+      "main": {
+        "run": 49514121418,
+        "sha": "239861d70df2ec63c81909ccc56df3115c8f02e1",
+        "start": "2026-12-15T10:02:16Z",
+        "elapsed": 592,
+        "fedora44": {
+          "elapsed": 423,
+          "builder": 51,
+          "srpm": 18,
+          "rpm_build_install": 311,
+          "cargo_build": 275,
+          "compile_lines": 563
+        },
+        "el8": {
+          "elapsed": 573,
+          "builder": 67,
+          "build_test_codecs": 449,
+          "cargo_build": 305,
+          "compile_lines": 564
+        },
+        "ubuntu_core": {
+          "elapsed": 293,
+          "core": 87,
+          "native_media": 87,
+          "rust_media": 86
+        },
+        "macos_arm64": {
+          "elapsed": 396
+        }
+      },
+      "tag": {
+        "run": 49516502057,
+        "start": "2026-12-15T10:15:22Z",
+        "elapsed": 976
+      },
+      "copr": {
+        "build": 11493718,
+        "submitted": "2026-12-15T10:17:31Z",
+        "elapsed": 817,
+        "before_first_worker": 60,
+        "fedora43": {
+          "cpus": 2,
+          "start_offset": 60,
+          "elapsed": 757,
+          "cargo_build": 626,
+          "cpu_model": "AMD EPYC 7302 16-Core Processor",
+          "rust_rpm": "1.100.0-1.fc43",
+          "buildroot_extra_packages": 100,
+          "buildroot_extra_mib": 219.0,
+          "signed_rpm_bytes": 20196983
+        },
+        "fedora44": {
+          "cpus": 4,
+          "start_offset": 60,
+          "elapsed": 577,
+          "cargo_build": 455,
+          "cpu_model": "Intel(R) Xeon(R) Platinum 8488C",
+          "rust_rpm": "1.100.0-1.fc44",
+          "buildroot_extra_packages": 119,
+          "buildroot_extra_mib": 243.0,
+          "signed_rpm_bytes": 20122973
+        },
+        "fedora45": {
+          "cpus": 4,
+          "start_offset": 60,
+          "elapsed": 501,
+          "cargo_build": 384,
+          "cpu_model": "Intel(R) Xeon(R) Platinum 8488C",
+          "rust_rpm": "1.100.0-1.fc45",
+          "buildroot_extra_packages": 119,
+          "buildroot_extra_mib": 248.0,
+          "signed_rpm_bytes": 20158899
         }
       }
     }
