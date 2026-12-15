@@ -32,7 +32,9 @@ pub(super) fn section_for(key: &str) -> PreferencesSection {
         | "eyes_auto_detect" => PreferencesSection::Culling,
         "memory_budget_mb" | "cache_budget_mb" => PreferencesSection::Performance,
         "show_getting_started" => PreferencesSection::Help,
-        key if key.starts_with("ingest_") || key == "eject_after_ingest" => {
+        key if key.starts_with("ingest_")
+            || matches!(key, "eject_after_ingest" | "export_video_folder") =>
+        {
             PreferencesSection::Import
         }
         _ => PreferencesSection::Appearance,
@@ -46,6 +48,7 @@ pub(super) fn choice_group(key: &str) -> Option<&'static str> {
         "memory_budget_mb" => "memory",
         "cache_budget_mb" => "disk",
         "trash_mode" => "trash-mode",
+        "ingest_file_template" => "import-file",
         _ => return None,
     })
 }
@@ -54,6 +57,7 @@ pub(super) struct Draft {
     pub id: u64,
     baseline: Settings,
     pub settings: Settings,
+    pub import: super::import_preferences::Editor,
     pub themes: Vec<Theme>,
     pub imports: Vec<String>,
     pub applying: bool,
@@ -144,6 +148,13 @@ impl Workspace {
         let key = event.keystroke.key.as_str();
         let m = event.keystroke.modifiers;
         let primary = m.control || m.platform;
+        if self.preferences_section == PreferencesSection::Import
+            && !matches!(key, "tab" | "enter")
+            && !(primary && matches!(key, "s" | "pageup" | "pagedown"))
+            && self.import_preference_key(event, window, cx)
+        {
+            return;
+        }
         match key {
             "tab" | "pagedown" | "pageup" if primary && !m.alt => {
                 let back = key == "pageup" || (key == "tab" && m.shift);
@@ -168,6 +179,7 @@ impl Workspace {
             // beneath the scrim (the dock grips are tab stops too).
             "tab" if !m.alt => {
                 self.cycle_dialog_focus(FocusScope::Preferences, m.shift, window);
+                self.sync_import_focus(window);
             }
             "s" if primary && !m.shift && !m.alt => self.execute(Cmd::ApplyPreferences, window, cx),
             "left" | "up" | "right" | "down" if !primary && !m.alt => {
@@ -235,6 +247,10 @@ impl Workspace {
             if close {
                 self.close_preferences();
             }
+            return;
+        }
+        if let Err(error) = draft.validate_import_changes(&draft.baseline) {
+            self.error = Some(error.into());
             return;
         }
         draft.close_after_apply = close;
@@ -352,6 +368,7 @@ impl Draft {
         Self {
             id: rand::random(),
             baseline: settings.clone(),
+            import: super::import_preferences::Editor::new(settings),
             settings: settings.clone(),
             themes: themes.to_vec(),
             imports: Vec::new(),

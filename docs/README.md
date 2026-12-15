@@ -21,6 +21,7 @@
 | [Catalog](CATALOG.md) | Schema, metadata, pairing, and indexing |
 | [Background service](SERVICE.md) | Actors, bounded queues, and shutdown |
 | [Performance](PERFORMANCE.md) | Measured results, raw data, and reproduction |
+| [Human design decisions](DESIGN-DECISIONS.md) | Import workflows to preserve, rationale and regression checks |
 | [Human interface review](HUMAN_INTERFACE.md) | Measured design, usability and accessibility rounds, decisions, and open gaps |
 | [CI performance](CI-PERFORMANCE.md) | Actions build/cache timings and reproduction |
 | [Linux build pipeline](LINUX-BUILDS.md) | From commit to signed Fedora packages, with timings and cache behavior |

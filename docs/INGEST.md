@@ -3,9 +3,14 @@
 ## Choose a source
 
 - **Import from Folder…** (Ctrl+I, Cmd+I on macOS) opens a folder picker from
-  the sidebar, the Import tab or the command palette. It works even when a card
-  is mounted or a previous scan is on screen. Cancel keeps the previous scan
-  and its checked photos. To use a folder already in the catalog, right-click
+  the sidebar, the Import tab or the command palette, even with a card mounted.
+  Select one or more folders in the system picker. In the built-in picker,
+  tick the boxes or press Space to check the highlighted folder. Double-click
+  or press Enter to browse. Checks survive navigation, so you can add folders
+  from another location. **Clear** removes the checks. Press Ctrl/Cmd+Enter to
+  scan the checked folders together. With no checks, the highlighted folder
+  or current location is used. Cancel keeps the previous scan and its checks.
+  To use a folder already in the catalog, right-click
   its sidebar row or breadcrumb and select **Import from This Folder…**.
 - **Import from Card…** (Ctrl/Cmd+Shift+I) opens the first available card or
   asks for a folder if there is no card. Click a card under **Drives** to pick
@@ -14,8 +19,14 @@
   for review in place without copying. Its picker starts in the last opened
   folder, then tries a mounted card or Pictures.
 
-A folder scan includes the selected folder and its subfolders, even if you
-choose a drive's root. A card scan only searches `DCIM`, `PRIVATE` and
+A folder scan includes subfolders, even if you select a drive's root. If you
+pick a folder and one of its children, each file appears once. Unselected
+siblings stay out of the scan. The combined timeline, numbering, name collision
+checks and copy verification cover the whole selection. Choose library, backup
+and video destinations outside every selected folder. For a single card's
+**Cull in place first** and **Eject** actions, scan that card on its own.
+
+A card scan only searches `DCIM`, `PRIVATE` and
 `MP_ROOT`. Linux checks the device for removable media or a USB connection.
 An internal disk mounted under `/mnt`, `/media` or `/run/media` stays out of
 **Drives**. Use **Import from Folder…** to access it.
@@ -74,11 +85,45 @@ Shift-click and Shift+Arrow give the range from the anchor the anchor's state
 it. The grid and timeline have draggable scrollbars for reaching distant rows
 directly.
 
-The right-hand column is grouped into Job, Destination, Naming, Options and More. **Job code** comes first (press J to jump to it) with up to five recent codes as chips. Choose a library folder and optional backup folders (added with **+ Add backup folder…**, or typed and separated by semicolons); long paths are shortened in the middle, keeping the root and the last folders. Once planned, each destination shows what the import needs and the space left ("Needs 4.1 GB · 412 GB free on Photos-SSD (408 GB after)", naming a mounted drive or else "this disk") with a bar for the import's share, red when there is not enough space. With backups the rows are labelled Library and Backup with their paths, and a backup row has a × to remove it. **Videos go to** (Same as photos by default, or Separate folder) sends videos to a folder of their own; see [Videos in their own folder](#videos-in-their-own-folder). Under Naming, the Preset dropdown opens below its field and lists Original names, Date folders, Date+job, Date_time_sequence and saved custom presets with their templates; it shows Custom once a template is edited. Save current as a preset from the same menu (named after the job code, or “Custom”). The Example box under the templates shows a real selected file's destination. **Naming tokens** below it is folded until opened (it opens by itself while a template field is being edited): hover a token for its meaning and click it to insert it at the caret of the subfolder or filename template (the last one edited). Options holds Import (All photos, Picks, Everything except rejects, Rated photos with a minimum star rating), Videos (Include/Skip) and the name-collision policy (Add suffix/Skip). Dropdowns support Up/Down, Enter and Escape. Save as defaults also remembers destinations and the job-code MRU. **Mark selected as imported…** records the checked photos without copying them; it asks first, with the count, because marked photos start unchecked the next time the card is scanned. The question stays until it is answered: Enter activates the ringed button (the confirm button), Tab or the arrows switch to Cancel, and Escape keeps things as they are. Fields accept typing, Backspace, paste, Ctrl/Cmd+A to replace the field, Tab and Enter.
+### Set up naming once
+
+Open **Preferences → Import**, click **Naming & destinations…** in the right
+column or search for **Import Settings** with Ctrl/Cmd+K.
+
+1. Choose a preset or edit **Subfolder template** and **Filename template**.
+   Leave the subfolder blank to use the library root. The filename is a stem.
+   Shadowroom keeps the original extension.
+2. Use **Insert token…** to insert a value at the caret in the last template
+   you edited. Hover a token for its meaning. The example uses the job code
+   `Trip`. For example, `{job}-{original}` produces `Trip-IMG_0123.CR3`.
+3. Choose a library, optional verified backups and
+   [where videos go](#videos-in-their-own-folder). Set the default for including
+   videos and how to handle a name already in use.
+4. **Apply & Close** saves those choices for future launches. **Apply** or
+   Ctrl/Cmd+S saves without closing. **Cancel** discards unapplied edits.
+   Naming a preset is optional. Use **Name this preset…** only if you want
+   several conventions to switch between.
+
+Applying an edit updates the open plan without changing checks or the job code.
+A copy already running or queued keeps the plan you approved.
+
+### Set up this shoot
+
+Press **J** to enter a job code. Import offers up to five recent codes.
+You can change the library and add backup folders for this shoot in the right
+column. Type a semicolon between backup paths or use **+ Add backup folder…**.
+Each destination shows the space needed and how much will remain. Use the × on
+a backup row to remove it. The example uses your selected files.
+
+**Options** lets you limit the checked items to picks, everything except
+rejects, or a minimum rating. You can include or skip videos and choose
+whether an existing name gets a suffix or is skipped. **Mark selected as
+imported…** records the checked items without copying them. Confirm only if
+you want them to start unchecked next time. Escape keeps them as they are.
 
 The footer holds one filled button, **Import 612 photos · 48 GB**, with its own icon. It is disabled, with the reason in its tooltip, while the scan runs, nothing is checked, the plan is being checked or a problem is shown above it. Planning runs automatically a moment after any change (Refresh Import Plan in the command palette re-checks it). Next to the button the footer says where the photos go ("→ Library/2026/2026-10-26_Iceland · +1 backup"), and one line states the guarantees: copies are read back and checked, nothing on the card is changed, existing files are never overwritten.
 
-The Import view is fully keyboard operable: arrows move the current tile, Space checks or unchecks it, Tab moves into the fields (Job code first) and between them, J jumps to Job code, Enter leaves a field, and **Ctrl/Cmd+Return starts the import** from anywhere in the view. Escape in a field only leaves the field; Import is a tab, so Escape never leaves it. G, L (or E), C and S switch to the other tabs from the Import grid, as clicking a tab, a library row or a folder in the sidebar does. The command palette has Import, Start Import, Pause or Resume Import, Cancel Import and Refresh Import Plan. While Import is the current tab only its tab is underlined, and the source drive's sidebar row is marked as the current location.
+The Import view is fully keyboard operable: arrows move the current tile, Space checks or unchecks it, Tab moves into the fields (Job code first) and between them, J jumps to Job code, Enter leaves a field, and **Ctrl/Cmd+Return starts the import** from anywhere in the view. Escape in a field only leaves the field; Import is a tab, so Escape never leaves it. G, L (or E), C and S switch to the other tabs from the Import grid, as clicking a tab, a library row or a folder in the sidebar does. The command palette has Import, Import Settings, Start Import, Pause or Resume Import, Cancel Import and Refresh Import Plan. While Import is the current tab only its tab is underlined, and the source drive's sidebar row is marked as the current location.
 
 For **shoot → import → cull**, select the new shoot, start Import, and wait for all destinations to verify. While it runs the footer and the status bar read "Copying 37 of 612 · 8.4 of 48 GB · 142 MB/s · about 4 min left" over a bar weighted by bytes, so one large video never stalls it; photos already in the library (identical files, skipped) follow in muted text and failures in the error colour. Speed is a moving average of one-second windows and time left counts only time spent copying, so a pause does not distort either; "estimating…" shows for the first seconds. Pause/Resume and Cancel remain available with the pane closed. Cancel asks once, inline, and waits for the answer: **Cancel Import** (or Enter) cancels, **Keep importing** (or Escape) continues; Cancel Import in the palette opens Import with the same question. Afterwards the footer keeps the outcome, such as "Cancelled · 120 of 612 imported and verified (120 photos) · 492 still selected" with **Import Remaining**, or "Imported 600 photos, 12 videos · verified · 14 already in library". Photos and videos are counted the same way in the outcome, the status bar, the queue notice, the desktop notification and History. When the job completes, an open Import view stays on that outcome, with **Reveal** and **Cull Imported Photos**, so the summary is still there after walking away. Behind it, committed destination groups appear in Grid scoped to the imported folder, ready for picks and ratings, shown as soon as Import closes; finalization failures can still leave the job marked failed. Open Import History for durable job results and inspect the manifest for exact destination paths and BLAKE3 digests.
 
@@ -102,12 +147,20 @@ For **shoot → cull → import**, choose **Cull in place first** (or open the c
 
 ## Videos in their own folder
 
-Destination → **Videos go to** → **Separate folder** shows a **Video folder** field (with **Choose folder…**). It takes either:
+Open **Preferences → Import → Videos go to**. The default is **Same as photos**.
+Select **Separate folder**, then type a path or click **Choose…**.
 
-- a subfolder of the library, such as `Videos/`: videos land in `Library/Videos/<subfolder template>/<filename>` and every backup gets the same `Videos/` subfolder;
-- a full path, such as `~/Videos/Shadowroom` (`~/` is your home folder) or `/mnt/media/clips`: videos land in `<that folder>/<subfolder template>/<filename>`. Backups still receive every video, laid out like the photos in each backup. A full path inside the library is treated as the equivalent subfolder.
+- With `Videos/`, videos go under `Library/Videos/` and each backup includes
+  the same subfolder.
+- With a full path such as `~/Videos/Shadowroom` or `/mnt/media/clips`, videos
+  go to that folder. Backups use the same layout as the photos. A path inside
+  the library is treated as a subfolder.
 
-The subfolder and filename templates apply beneath the video folder exactly as for photos, and the copy guarantees are the same: every video is read back and checked at each destination, existing files are never overwritten (a taken name gets the group's `-1` suffix) and backups are verified too. `..`, `~user/` and a folder inside the card or inside a backup are refused. The Example box adds a "Videos: …" line with the first video's destination, the footer adds "· videos → Shadowroom", and with a full path the space rows add a **Videos** row with the videos' size and the free space on that disk (or "same disk as the library" when they share one, in which case the library row counts both). Save as defaults remembers the choice (`ingest_video_folder`; empty means Same as photos). Preferences → Import shows it, and has the matching **Exported videos** choice for Export picks (see [Export](EXPORT.md)).
+**Apply & Close** remembers the setting. Shadowroom applies both templates
+under the video folder, shows a video example and checks available space.
+It verifies every copy, including backups. It rejects `..`, `~user/` and
+destinations inside sources or backup folders. Set **Exported videos**
+separately for [Export picks](EXPORT.md).
 
 Videos are recognised by extension (MP4, MOV, M4V, MTS, M2TS, M2T, AVI, MXF, MKV, WebM, MPG/MPEG, MOD, TOD, WMV, 3GP/3G2, BRAW, CRM, R3D, INSV and standalone LRV) or, for files of 64 KiB or more whose extension says nothing, by the MIME type of their first few hundred bytes (QuickTime/MP4 `ftyp` brands other than HEIC/AVIF/CR3, AVI, Matroska, MXF, MPEG-PS and MPEG-TS/M2TS packets).
 
@@ -167,7 +220,12 @@ Group atomicity is an application commit/rollback guarantee: filesystems do not 
 
 `ingest_log` stores one group record, source volume identity (Linux UUID/label when available; label fallback elsewhere), relative source path, original name, size, nanosecond mtime, capture time/provenance, full content BLAKE3, all outputs, job and import time. Matching never requires the old mount prefix. Lookup uses a known content hash first, then exact filename/size/capture time, then filename/size/mtime with a difference no greater than 24 hours and exactly a multiple of 15 minutes. A known mismatching hash does not fall back to a weaker match. Stat-only scans normally lack a hash, so metadata matches are best-effort; copy/collision verification always checks full content. Mark as imported records explicit selected groups without copying and without consuming sequence counters.
 
-Preferences → Import exposes card insertion behavior as a choice group (Ask by default, Import automatically, Cull in place, Ignore, each described under the group), the hour the day begins (any hour in one click), opt-in automatic ejection (Off/On), desktop notifications when a job finishes or needs attention in the background (Notify when done, Off/On) and, while a card is scanned, whether discovery offers that named card (Offer/Ignore). It also shows the library path and naming templates, changed in Import. Deny suppresses automatic discovery; manual import remains available. The pane edits saved library, templates, backup roots, videos, collision policy, time gap and job codes. Settings keys are `ingest_on_insert`, `ingest_notify`, `ingest_library_root`, `ingest_folder_template`, `ingest_file_template`, `ingest_backup_roots`, `ingest_job_codes`, `ingest_day_start_hour`, `ingest_collision`, `ingest_time_group_minutes`, `eject_after_ingest`, `ingest_include_videos`, `ingest_video_folder`, `export_video_folder`, `ingest_volumes`, and `ingest_presets` (preset name → `[folder_template,file_template]`). Existing settings gain serde defaults without losing unknown fields.
+Under **Preferences → Import**, **Card handling** controls what happens when
+a card is inserted, when a new shooting day begins, automatic ejection and
+background notifications. For a scanned card, choose **Offer** or **Ignore**.
+Ignoring a card suppresses automatic discovery. You can still import manually.
+
+Settings keys are `ingest_on_insert`, `ingest_notify`, `ingest_library_root`, `ingest_folder_template`, `ingest_file_template`, `ingest_backup_roots`, `ingest_job_codes`, `ingest_day_start_hour`, `ingest_collision`, `ingest_time_group_minutes`, `eject_after_ingest`, `ingest_include_videos`, `ingest_video_folder`, `export_video_folder`, `ingest_volumes`, and `ingest_presets` (preset name → `[folder_template,file_template]`). Existing settings gain serde defaults without losing unknown fields.
 
 Eject is explicit unless `eject_after_ingest` was enabled. Linux uses `gio mount -e`; macOS uses `diskutil eject`. Only a discovered removable volume's mount root is eligible. A normal folder, including a test temp directory, returns unsupported without invoking either command. Busy/unavailable volume-manager failures are shown. No delete-from-card command exists.
 

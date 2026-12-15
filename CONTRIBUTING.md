@@ -4,6 +4,11 @@ Start with the [build guide](docs/BUILD.md) and [documentation index](docs/READM
 Keep changes focused and explain the behavior being changed, how it was checked,
 and any platform limitations.
 
+Before changing an established workflow, check the
+[human design decisions](docs/DESIGN-DECISIONS.md). If a proposed change would
+reverse one, ask for human input and record the new decision and its rationale.
+Keep the matching regression test up to date.
+
 ## Local checks
 
 For routine desktop edits, use `scripts/dev.sh check`, then
@@ -48,6 +53,8 @@ application process. Run them on an X11/Xwayland desktop with `DISPLAY` set:
 uv run --no-project python scripts/native-smoke.py --binary target/release/shadowroom
 uv run --no-project python scripts/native-extended.py \
   --binary target/release/shadowroom --agent target/release/shadowroom-remote
+uv run --no-project python scripts/native-path-picker.py --binary target/release/shadowroom
+uv run --no-project python scripts/native-import-preferences.py --binary target/release/shadowroom
 uv run --no-project python scripts/native-feedback.py \
   --binary target/release/shadowroom
 uv run --no-project python scripts/native-reset.py \

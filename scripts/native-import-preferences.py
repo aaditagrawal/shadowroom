@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""Exercise the native mixed-media Import page and persistent defaults on private X11."""
+
+import argparse
+import importlib.util
+import json
+import os
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+SPEC = importlib.util.spec_from_file_location(
+    "extended", Path(__file__).with_name("native-extended.py")
+)
+ext = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(ext)
+s = ext.smoke
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", default="target/release/shadowroom")
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args()
+    root = (
+        args.output.resolve()
+        if args.output
+        else Path(tempfile.mkdtemp(prefix="shadowroom-import-"))
+    )
+    if args.output:
+        root.mkdir(exist_ok=False, parents=True)
+    binary = Path(args.binary).resolve()
+    tool = s.xdotool_path(None)
+    s.require(
+        tool is not None and os.environ.get("DISPLAY"),
+        "Private X11 DISPLAY and xdotool required",
+    )
+    env = os.environ.copy()
+    env.pop("WAYLAND_DISPLAY", None)
+    env["SHADOWROOM_FILE_CHOOSER"] = "builtin"
+    for key in ("config", "cache", "data", "state"):
+        env[f"XDG_{key.upper()}_HOME"] = str(root / key)
+    config = root / "config/shadowroom"
+    config.mkdir(parents=True)
+    card = root / "New shoot"
+    library = root / "Library"
+    card.mkdir()
+    library.mkdir()
+    settings = config / "settings.json"
+    settings.write_text(
+        json.dumps(
+            {
+                "auto_discover_drives": False,
+                "show_getting_started": False,
+                "ingest_library_root": str(library),
+                "ingest_folder_template": "",
+                "ingest_file_template": "{original}",
+                "memory_budget_mb": 128,
+                "ingest_include_videos": True,
+            }
+        )
+    )
+    for i in range(243):
+        s.bmp(card / f"P{i:04d}.bmp", 120, 90, i % 24)
+    (card / "Video.MOV").write_bytes(b"Opaque video payload")
+    (card / "Video.LRV").write_bytes(b"Proxy payload")
+    # Keep all fixtures in a single time group even across midnight.
+    for path in card.iterdir():
+        os.utime(path, (1_780_806_645, 1_780_806_645))
+    files = {p: (s.digest(p), p.stat().st_mtime_ns) for p in card.iterdir()}
+    tenv = env.copy()
+    libraries = tool.parent.parent / "lib64"
+    if libraries.is_dir():
+        tenv["LD_LIBRARY_PATH"] = str(libraries) + ":" + tenv.get("LD_LIBRARY_PATH", "")
+
+    def xd(*args):
+        return subprocess.check_output(
+            [str(tool), *map(str, args)], text=True, env=tenv, timeout=8
+        ).strip()
+
+    def key(*keys):
+        xd("key", "--clearmodifiers", "--delay", 55, *keys)
+        time.sleep(0.2)
+
+    def type_text(value):
+        xd("type", "--clearmodifiers", "--delay", 25, value)
+        time.sleep(0.2)
+
+    def click(x, y):
+        xd("mousemove", "--window", window, x, y)
+        xd("click", 1)
+        time.sleep(0.2)
+
+    def capture(name):
+        time.sleep(0.3)
+        subprocess.run(
+            ["magick", "import", "-window", window, str(root / (name + ".png"))],
+            check=True,
+            timeout=10,
+            env=env,
+        )
+
+    def layout():
+        return run.state()["layout"]["import"]
+
+    def status():
+        return run.client.call("ingest_status", {"limit": 1})
+
+    def plan(photos, videos):
+        def ready():
+            p = status()["plan"]
+            return p if p and (p["photos"], p["videos"]) == (photos, videos) else None
+
+        return s.wait_for(ready, 12, f"plan for {photos} photos and {videos} videos")
+
+    run = ext.Run.__new__(ext.Run)
+
+    def launch(number):
+        nonlocal run
+        run = ext.Run.__new__(ext.Run)
+        ext.Run.__init__(run, binary, env, root, number)
+        own = s.wait_for(
+            lambda: xd(
+                "search", "--onlyvisible", "--pid", run.process.pid
+            ).splitlines()[0],
+            10,
+            "own window",
+        )
+        xd("windowfocus", "--sync", own)
+        # Click the controls in the native 1280x880 layout on a private display.
+        xd("windowsize", "--sync", own, 1280, 880)
+        run.client.call("ingest_scan", {"path": str(card)})
+        s.wait_for(
+            lambda: not status()["scanning"] and status()["total"] == 244,
+            20,
+            "mixed shoot",
+        )
+        plan(243, 1)
+        return own
+
+    try:
+        window = launch(1)
+        counts = layout()["time_groups"][0]
+        s.require(
+            (counts["photos"], counts["videos"], counts["total"]) == (243, 1, 244),
+            "proxy counted as a video",
+        )
+        xd("mousemove", "--window", window, 302, 225)
+        time.sleep(1)
+        capture("mixed-session")
+        click(509, 111)
+        plan(243, 0)
+        click(571, 111)
+        s.require(plan(0, 1)["files"] == 2, "missing proxy")
+        click(302, 225)
+        s.wait_for(
+            lambda: layout()["time_groups"][0]["selected"] == 0,
+            5,
+            "uncheck the visible video",
+        )
+        click(416, 111)
+        plan(243, 0)
+        s.require(len(layout()["selected_ids"]) == 243, "hidden photo checks changed")
+        key("j")
+        type_text("Trip")
+        key("Return")
+        s.wait_for(
+            lambda: (p := status()["plan"]) and p["options"]["job_code"] == "Trip",
+            8,
+            "job code",
+        )
+        click(1094, 577)
+        s.wait_for(
+            lambda: run.state()["overlays"]["preferences"], 5, "Import preferences"
+        )
+        key("ctrl+a")
+        type_text("{job}-{original}")
+        key("shift+Tab", "ctrl+a")
+        type_text("Shots/{date}")
+        click(896, 596)
+        click(455, 647)
+        key("ctrl+a")
+        type_text("Clips/")
+        capture("draft")
+        before = run.client.call("settings_get")
+        s.require(
+            before["ingest_file_template"] == "{original}"
+            and not before["ingest_video_folder"],
+            "draft leaked",
+        )
+        key("ctrl+s", "Escape")
+        s.wait_for(
+            lambda: not run.state()["overlays"]["preferences"], 5, "apply and close"
+        )
+        p = plan(243, 0)
+        s.require(
+            p["options"]["job_code"] == "Trip" and "Trip-" in p["example"],
+            "apply lost shoot or checks",
+        )
+        s.require(
+            p["options"]["folder_template"] == "Shots/{date}"
+            and p["options"]["video_folder"] == "Clips/",
+            "draft not applied",
+        )
+        key("ctrl+k")
+        type_text("Import Settings")
+        key("Return")
+        s.wait_for(
+            lambda: run.state()["overlays"]["preferences"], 5, "palette shortcut"
+        )
+        key("ctrl+a")
+        type_text("Discard")
+        click(730, 745)
+        s.wait_for(
+            lambda: not run.state()["overlays"]["preferences"], 5, "cancel draft"
+        )
+        key("ctrl+q")
+        run.finish()
+        saved = json.loads(settings.read_text())
+        s.require(
+            saved["ingest_file_template"] == "{job}-{original}"
+            and saved["ingest_video_folder"] == "Clips/",
+            "wrong defaults on disk",
+        )
+        print("PASS draft, Apply, Cancel and selection preservation")
+        window = launch(2)
+        p = plan(243, 1)
+        s.require(
+            not p["options"]["job_code"]
+            and p["options"]["file_template"] == "{job}-{original}",
+            "wrong settings after restart",
+        )
+        s.require(
+            "Clips/Shots/" in p["video_example"] and "Clips/" not in p["example"],
+            "video destination",
+        )
+        click(571, 111)
+        plan(0, 1)
+        key("ctrl+Return")
+        s.wait_for(
+            lambda: status()["progress"]["phase"] == "completed",
+            20,
+            "verified video-only copy",
+        )
+        s.require(not list(library.rglob("*.bmp")), "hidden files copied")
+        for suffix in ["MOV", "LRV"]:
+            copied = list((library / "Clips" / "Shots").rglob("*." + suffix))
+            s.require(
+                len(copied) == 1
+                and s.digest(copied[0]) == files[card / ("Video." + suffix)][0],
+                "bad video or proxy copy",
+            )
+        click(322, 111)
+        s.wait_for(
+            lambda: layout()["new_only"] and layout()["shown"] == 0, 6, "no new videos"
+        )
+        s.require(
+            all(
+                (s.digest(p), p.stat().st_mtime_ns) == before
+                for p, before in files.items()
+            ),
+            "source changed",
+        )
+        print(
+            "PASS restart, media filters, timeline, verified proxy copy and original bytes"
+        )
+        key("ctrl+k")
+        type_text("Import Settings")
+        key("Return")
+        s.wait_for(
+            lambda: run.state()["overlays"]["preferences"], 5, "focused template"
+        )
+        key("ctrl+q")
+        run.finish()
+        print("PASS Ctrl+Q from the filename field")
+        print(root)
+    finally:
+        if hasattr(run, "process") and run.process.poll() is None:
+            run.abort()
+
+
+if __name__ == "__main__":
+    main()

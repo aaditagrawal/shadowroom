@@ -82,7 +82,6 @@ enum GridPick {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum IngestMenu {
-    Preset,
     Selection,
     /// Time gap that splits the timeline into sessions.
     Gap,
@@ -267,9 +266,6 @@ pub(super) struct ImportUi {
     /// Library, subfolder template, filename template, job code, backups
     /// (`;`-separated) and the video folder (`VIDEO_FIELD`).
     pub fields: [String; 6],
-    /// "Videos go to": a folder of their own (`fields[VIDEO_FIELD]`) instead
-    /// of beside the photos. The folder text is kept while this is off.
-    pub separate_videos: bool,
     pub active_field: Option<usize>,
     pub dirty_at: Option<Instant>,
     pub plan: Option<Arc<PlanSummary>>,
@@ -286,8 +282,6 @@ pub(super) struct ImportUi {
     menu_index: usize,
     /// A click outside an open menu closes it; the same press must not reopen it.
     menu_dismissed: Option<(IngestMenu, Point<Pixels>)>,
-    /// Template field that receives a token clicked in the reference.
-    template_field: usize,
     pub expected_plan: Option<IngestOptions>,
     panel: ImportPanel,
     timeline_width: f32,
@@ -314,8 +308,6 @@ pub(super) struct ImportUi {
     /// Keyboard choice in an open confirmation: the safe button (Tab/arrows
     /// move it; Enter activates it). Off means the confirm button.
     confirm_keep: bool,
-    /// The naming token reference is open (always while a template is edited).
-    tokens_open: bool,
     /// Imports waiting for the running job (another card), in start order.
     pub queue: Vec<QueuedJob>,
     /// The card of the last job that completed: its sidebar row reads
@@ -431,10 +423,9 @@ impl ImportUi {
                 .map(|p| p.to_string_lossy())
                 .collect::<Vec<_>>()
                 .join(";"),
-            video_field_text(&options.video_folder),
+            options.video_folder.clone(),
         ];
         Self {
-            separate_videos: !options.video_folder.trim().is_empty(),
             open: false,
             scan_state: ScanState::Idle,
             scan: None,
@@ -481,7 +472,6 @@ impl ImportUi {
             menu: None,
             menu_index: 0,
             menu_dismissed: None,
-            template_field: 2,
             expected_plan: None,
             panel: ImportPanel::Photos,
             timeline_width: ui::INGEST_TIMELINE_WIDTH,
@@ -497,7 +487,6 @@ impl ImportUi {
             retry_sources: None,
             confirm: None,
             confirm_keep: false,
-            tokens_open: false,
             queue: Vec::new(),
             done_source: None,
             volumes: HashMap::new(),
@@ -812,25 +801,67 @@ impl ImportUi {
             self.timeline_rows();
         }
     }
-    pub(super) fn defaults(&mut self, settings: &Settings) {
-        let options = IngestOptions::from_settings(settings);
-        self.fields = [
-            options.library_root.to_string_lossy().into_owned(),
-            options.folder_template.clone(),
-            options.file_template.clone(),
-            String::new(),
-            options
-                .backup_roots
+    /// Merge only defaults that changed. A preference edit must not erase a
+    /// shoot's job code, destinations, filters or checks. A job already handed
+    /// to the worker owns an immutable plan.
+    pub(super) fn update_defaults(&mut self, before: &Settings, after: &Settings) {
+        let mut changed = false;
+        for (index, old, new) in [
+            (
+                0,
+                before.ingest_library_root.to_string_lossy(),
+                after.ingest_library_root.to_string_lossy(),
+            ),
+            (
+                1,
+                before.ingest_folder_template.as_str().into(),
+                after.ingest_folder_template.as_str().into(),
+            ),
+            (
+                2,
+                before.ingest_file_template.as_str().into(),
+                after.ingest_file_template.as_str().into(),
+            ),
+            (
+                VIDEO_FIELD,
+                before.ingest_video_folder.as_str().into(),
+                after.ingest_video_folder.as_str().into(),
+            ),
+        ] {
+            if old != new {
+                self.fields[index] = new.into_owned();
+                changed = true;
+            }
+        }
+        if before.ingest_backup_roots != after.ingest_backup_roots {
+            self.fields[4] = after
+                .ingest_backup_roots
                 .iter()
                 .map(|p| p.to_string_lossy())
                 .collect::<Vec<_>>()
-                .join(";"),
-            video_field_text(&options.video_folder),
-        ];
-        self.separate_videos = !options.video_folder.trim().is_empty();
-        self.options = options;
-        self.active_field = None;
-        self.changed();
+                .join(";");
+            changed = true;
+        }
+        if before.ingest_include_videos != after.ingest_include_videos {
+            self.options.include_videos = after.ingest_include_videos;
+            changed = true;
+        }
+        if before.ingest_collision != after.ingest_collision {
+            self.options.collision.clone_from(&after.ingest_collision);
+            changed = true;
+        }
+        if before.ingest_day_start_hour != after.ingest_day_start_hour {
+            self.options.day_start_hour = after.ingest_day_start_hour;
+            changed = true;
+        }
+        if before.ingest_time_group_minutes != after.ingest_time_group_minutes
+            && let Some(scan) = &self.scan
+        {
+            self.set_timeline(ingest::timeline(scan, after.ingest_time_group_minutes));
+        }
+        if changed {
+            self.changed();
+        }
     }
     fn select_count(&mut self, index: usize, add: bool) {
         let group = &self.items[index];
@@ -1047,11 +1078,7 @@ impl ImportUi {
             .filter(|p| !p.is_empty())
             .map(PathBuf::from)
             .collect();
-        self.options.video_folder = if self.separate_videos {
-            self.fields[VIDEO_FIELD].trim().to_owned()
-        } else {
-            String::new()
-        };
+        self.options.video_folder = self.fields[VIDEO_FIELD].trim().to_owned();
         // Only shown checks import: with New on, a photo already imported
         // is never copied again, even if it was checked under All.
         self.options.selected_ids = Some(self.import_ids());
@@ -2156,9 +2183,8 @@ impl Workspace {
                         .map(|p| p.to_string_lossy())
                         .collect::<Vec<_>>()
                         .join(";"),
-                    video_field_text(&options.video_folder),
+                    options.video_folder.clone(),
                 ];
-                self.import_ui.separate_videos = !options.video_folder.trim().is_empty();
                 self.import_ui.plan = None;
                 self.import_ui.dirty_at = None;
                 self.import_ui.error = None;
@@ -2433,44 +2459,6 @@ impl Workspace {
                 };
                 self.import_ui.set_filters(self.import_ui.new_only, media);
             }
-            "save_preset" => {
-                let name = if self.import_ui.fields[3].trim().is_empty() {
-                    "Custom"
-                } else {
-                    self.import_ui.fields[3].trim()
-                }
-                .to_string();
-                self.settings.ingest_presets.insert(
-                    name.clone(),
-                    (
-                        self.import_ui.fields[1].clone(),
-                        self.import_ui.fields[2].clone(),
-                    ),
-                );
-                self.import_ui.menu = None;
-                self.save_settings();
-                self.announce(format!("Saved naming preset “{name}”"), Tone::Success);
-            }
-            "videos_to:same" | "videos_to:separate" => {
-                self.import_ui.separate_videos = action == "videos_to:separate";
-                if self.import_ui.separate_videos {
-                    if self.import_ui.fields[VIDEO_FIELD].trim().is_empty() {
-                        self.import_ui.fields[VIDEO_FIELD] = "Videos/".into();
-                    }
-                } else if self.import_ui.active_field == Some(VIDEO_FIELD) {
-                    self.import_ui.active_field = None;
-                }
-                self.import_ui.changed();
-            }
-            action if action.starts_with("export_videos:") => {
-                match &action[14..] {
-                    "same" => self.settings.export_video_folder.clear(),
-                    "subfolder" => self.settings.export_video_folder = "Videos/".into(),
-                    "choose" => return self.ingest_picker(EXPORT_VIDEO_FIELD, cx),
-                    _ => return,
-                }
-                self.save_settings();
-            }
             "videos:include" | "videos:skip" => {
                 self.import_ui.options.include_videos = action == "videos:include";
                 self.import_ui.changed();
@@ -2527,21 +2515,6 @@ impl Workspace {
                     self.import_ui.changed();
                 }
             }
-            action if action.starts_with("token:") => {
-                let field = match self.import_ui.active_field {
-                    Some(field @ (1 | 2)) => field,
-                    _ => {
-                        let field = self.import_ui.template_field;
-                        self.import_ui.active_field = Some(field);
-                        self.text_edit.focus(&self.import_ui.fields[field]);
-                        field
-                    }
-                };
-                self.import_ui.template_field = field;
-                self.text_edit
-                    .insert(&mut self.import_ui.fields[field], &action[6..]);
-                self.import_ui.changed();
-            }
             "mark" => {
                 // Recording photos as imported without copying them is how a
                 // never-copied photo gets left on a card: ask once, inline.
@@ -2570,7 +2543,6 @@ impl Workspace {
                 self.ingest_action("start", cx);
             }
             "dismiss_outcome" => self.import_ui.outcome = None,
-            "tokens" => self.import_ui.tokens_open = !self.import_ui.tokens_open,
             "focus_job" => {
                 self.import_ui.menu = None;
                 self.import_ui.active_field = Some(3);
@@ -2612,29 +2584,25 @@ impl Workspace {
                 self.settings.eject_after_ingest = action == "auto_eject:on";
                 self.save_settings();
             }
-            "save" => {
-                let options = self.import_ui.options();
-                self.settings.ingest_library_root = options.library_root;
-                self.settings.ingest_folder_template = options.folder_template;
-                self.settings.ingest_file_template = options.file_template;
-                self.settings.ingest_backup_roots = options.backup_roots;
-                self.settings.ingest_include_videos = options.include_videos;
-                self.settings.ingest_video_folder = options.video_folder;
-                self.settings.ingest_collision = options.collision;
-                self.settings
-                    .ingest_job_codes
-                    .retain(|code| code != &options.job_code);
-                if !options.job_code.trim().is_empty() {
-                    self.settings.ingest_job_codes.insert(0, options.job_code);
-                }
-                self.save_settings();
-                self.announce("Import defaults saved", Tone::Success);
-            }
             "start" => {
                 self.import_ui.outcome = None;
                 self.import_ui.confirm = None;
                 if let Err(error) = self.ingest_api("ingest_start", &json!({})) {
                     self.error = Some(error.into());
+                } else {
+                    let code = self.import_ui.fields[3].trim();
+                    if !code.is_empty()
+                        && self
+                            .settings
+                            .ingest_job_codes
+                            .first()
+                            .is_none_or(|c| c != code)
+                    {
+                        self.settings.ingest_job_codes.retain(|c| c != code);
+                        self.settings.ingest_job_codes.insert(0, code.to_owned());
+                        self.settings.ingest_job_codes.truncate(20);
+                        self.save_settings();
+                    }
                 }
             }
             "pause" if !self.import_ui.active() => {
@@ -2729,26 +2697,6 @@ impl Workspace {
                     self.save_settings();
                 }
             }
-            action if action.starts_with("preset:") => {
-                if let Ok(index) = action[7..].parse::<usize>() {
-                    if let Some((_, folder, file)) = ingest::naming::PRESETS.get(index) {
-                        self.import_ui.fields[1] = folder.to_string();
-                        self.import_ui.fields[2] = file.to_string();
-                    }
-                    self.import_ui.menu = None;
-                    self.refocus_ingest_field();
-                    self.import_ui.changed();
-                }
-            }
-            action if action.starts_with("custom:") => {
-                if let Some((folder, file)) = self.settings.ingest_presets.get(&action[7..]) {
-                    self.import_ui.fields[1] = folder.clone();
-                    self.import_ui.fields[2] = file.clone();
-                    self.import_ui.menu = None;
-                    self.refocus_ingest_field();
-                    self.import_ui.changed();
-                }
-            }
             action if action.starts_with("job:") => {
                 self.import_ui.fields[3] = action[4..].to_string();
                 self.import_ui.active_field = None;
@@ -2828,10 +2776,7 @@ impl Workspace {
             let modifiers = event.keystroke.modifiers;
             let primary = modifiers.control || modifiers.platform;
             if key == "tab" {
-                let mut next = next_field(field, modifiers.shift);
-                if next == VIDEO_FIELD && !self.import_ui.separate_videos {
-                    next = next_field(next, modifiers.shift);
-                }
+                let next = next_field(field, modifiers.shift);
                 self.import_ui.active_field = Some(next);
                 self.text_edit.focus(&self.import_ui.fields[next]);
             } else if primary && key == "enter" {
@@ -2861,7 +2806,7 @@ impl Workspace {
             } else if plain && key == "tab" {
                 // Tab moves from the grid into the fields (Job code first).
                 let field = if m.shift {
-                    FIELD_ORDER[4]
+                    FIELD_ORDER[FIELD_ORDER.len() - 1]
                 } else {
                     FIELD_ORDER[0]
                 };
@@ -3429,55 +3374,8 @@ impl Workspace {
                 .unwrap_or_else(|_| path.display().to_string()),
         )
     }
-    fn ingest_preset_label(&self) -> String {
-        let (folder, file) = (&self.import_ui.fields[1], &self.import_ui.fields[2]);
-        ingest::naming::PRESETS
-            .iter()
-            .find(|(_, f, n)| f == folder && n == file)
-            .map(|(label, _, _)| label.to_string())
-            .or_else(|| {
-                self.settings
-                    .ingest_presets
-                    .iter()
-                    .find(|(_, (f, n))| f == folder && n == file)
-                    .map(|(label, _)| label.clone())
-            })
-            .unwrap_or_else(|| "Custom".into())
-    }
     fn ingest_menu_options(&self, menu: IngestMenu) -> Vec<MenuOption> {
         match menu {
-            IngestMenu::Preset => {
-                let current = self.ingest_preset_label();
-                let mut options: Vec<_> = ingest::naming::PRESETS
-                    .iter()
-                    .enumerate()
-                    .map(|(index, (label, folder, file))| MenuOption {
-                        label: label.to_string(),
-                        detail: preset_detail(folder, file),
-                        action: format!("preset:{index}"),
-                        active: current == *label,
-                    })
-                    .collect();
-                options.extend(self.settings.ingest_presets.iter().map(
-                    |(label, (folder, file))| MenuOption {
-                        label: label.clone(),
-                        detail: preset_detail(folder, file),
-                        action: format!("custom:{label}"),
-                        active: current == *label,
-                    },
-                ));
-                let name = match self.import_ui.fields[3].trim() {
-                    "" => "Custom",
-                    code => code,
-                };
-                options.push(MenuOption {
-                    label: format!("Save current as “{name}”"),
-                    detail: "Named after the job code".into(),
-                    action: "save_preset".into(),
-                    active: false,
-                });
-                options
-            }
             IngestMenu::Selection => SELECTIONS
                 .iter()
                 .map(|(value, label)| MenuOption {
@@ -3570,9 +3468,6 @@ impl Workspace {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.import_ui.menu = None;
                         this.import_ui.active_field = Some(n);
-                        if n == 1 || n == 2 {
-                            this.import_ui.template_field = n;
-                        }
                         this.text_edit.focus(&this.import_ui.fields[n]);
                         cx.notify();
                     })),
@@ -3608,7 +3503,6 @@ impl Workspace {
         let open = self.import_ui.menu == Some(menu);
         let hover = self.hover_bg();
         let id = match menu {
-            IngestMenu::Preset => "ingest-preset",
             IngestMenu::Selection => "ingest-selection",
             IngestMenu::Gap => "ingest-gap",
         };
@@ -3746,81 +3640,6 @@ impl Workspace {
             );
         }
         column
-    }
-    /// Clickable naming reference; each token inserts at the template caret.
-    fn ingest_tokens(&self, cx: &gpui::Context<Self>) -> Div {
-        let hover = self.hover_bg();
-        let target = match self.import_ui.active_field {
-            Some(field @ (1 | 2)) => field,
-            _ => self.import_ui.template_field,
-        };
-        let mut reference = div()
-            .flex()
-            .flex_col()
-            .flex_shrink_0()
-            .min_w(px(0.))
-            .px(px(space::SM))
-            .gap(px(space::XS))
-            .child(self.ingest_label(&format!(
-                "Tokens · click to insert into {}",
-                if target == 1 { "subfolder" } else { "filename" }
-            )));
-        let mut group_row: Option<(&str, Div)> = None;
-        let mut rows: Vec<(&str, Div)> = Vec::new();
-        for (index, &(group, token, meaning)) in ingest::naming::TOKENS.iter().enumerate() {
-            if group_row.as_ref().is_none_or(|(g, _)| *g != group) {
-                rows.extend(group_row.take());
-                group_row = Some((
-                    group,
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .flex()
-                        .flex_wrap()
-                        .gap(px(space::XS)),
-                ));
-            }
-            let chip = div()
-                .id(("ingest-token", index))
-                .h(px(20.))
-                .px(px(space::XS))
-                .flex()
-                .items_center()
-                .border_1()
-                .border_color(self.border())
-                .text_size(ui::font(ui::text::LABEL))
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover))
-                .tooltip(self.tip(meaning, ""))
-                .child(token)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.ingest_action(&format!("token:{token}"), cx);
-                }));
-            if let Some((_, row)) = group_row.take() {
-                group_row = Some((group, row.child(chip)));
-            }
-        }
-        rows.extend(group_row);
-        for (group, chips) in rows {
-            reference = reference.child(
-                div()
-                    .flex()
-                    .gap(px(space::XS))
-                    .child(
-                        div()
-                            .w(px(40.))
-                            .h(px(20.))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .text_size(ui::font(ui::text::LABEL))
-                            .text_color(self.muted())
-                            .child(group),
-                    )
-                    .child(chips),
-            );
-        }
-        reference
     }
     fn ingest_choice_row(
         &self,
@@ -4007,7 +3826,7 @@ impl Workspace {
             }
             job = job.child(recent);
         } else {
-            job = job.child(self.ingest_hint("Used by the {job} token · J jumps here"));
+            job = job.child(self.ingest_hint("For {job} and {_job} · J jumps here"));
         }
         let mut panel = div()
             .id("ingest-destination")
@@ -4046,60 +3865,23 @@ impl Workspace {
                         |this, cx| this.ingest_picker(4, cx),
                     )),
             );
-        let separate = self.import_ui.separate_videos;
-        panel = panel.child(self.ingest_choice_row(
-            "Videos go to",
-            "ingest-videos-to",
-            [
-                (
-                    "Same as photos".into(),
-                    Cmd::Ingest("videos_to:same".into()),
-                    !separate,
-                ),
-                (
-                    "Separate folder".into(),
-                    Cmd::Ingest("videos_to:separate".into()),
-                    separate,
-                ),
-            ],
-            cx,
-        ));
-        if separate {
-            panel = panel.child(
-                self.ingest_field(VIDEO_FIELD, "Video folder", cx)
-                    .child(self.ingest_hint(
-                        "A subfolder of the library like Videos/ (backups get it too), or a full path like ~/Videos/Shadowroom. The subfolder and filename templates still apply.",
-                    ))
-                    .child(self.ingest_link(
-                        "ingest-pick-videos",
-                        "Choose folder…",
-                        cx,
-                        |this, cx| this.ingest_picker(VIDEO_FIELD, cx),
-                    )),
-            );
-        }
         if let Some(plan) = &self.import_ui.plan {
             let labeled = plan.space.len() > 1;
             for (index, capacity) in plan.space.iter().enumerate() {
                 panel = panel.child(self.ingest_space_row(index, capacity, labeled, cx));
             }
         }
-        panel = panel
-            .child(self.ingest_heading("Naming", false))
-            .child(self.ingest_dropdown(
-                IngestMenu::Preset,
-                "Preset",
-                &self.ingest_preset_label(),
-                inner,
+        panel = panel.child(
+            self.button(
+                "ingest-preferences",
+                "Naming & destinations…",
+                "",
+                Cmd::RevealPreference("ingest_file_template"),
+                false,
                 cx,
-            ))
-            .child(self.ingest_field(1, "Subfolder template", cx).child(
-                self.ingest_hint("Use / to nest folders; empty imports into the library folder."),
-            ))
-            .child(
-                self.ingest_field(2, "Filename template", cx)
-                    .child(self.ingest_hint("The original extension is added automatically.")),
-            );
+            )
+            .border_color(self.border()),
+        );
         let example = self.import_ui.plan.as_ref().map_or_else(
             || "Shown once the import is planned".into(),
             |plan| {
@@ -4145,34 +3927,6 @@ impl Workspace {
                 })
                 .tooltip(self.tip(&example, "")),
         );
-        // The token reference stays folded unless a template is being edited.
-        let tokens_open =
-            self.import_ui.tokens_open || matches!(self.import_ui.active_field, Some(1 | 2));
-        let hover = self.text();
-        panel = panel.child(
-            div()
-                .id("ingest-tokens-toggle")
-                .flex()
-                .flex_shrink_0()
-                .items_center()
-                .gap(px(space::XS))
-                .px(px(space::SM))
-                .cursor_pointer()
-                .text_size(ui::font(ui::text::LABEL))
-                .text_color(self.muted())
-                .hover(move |s| s.text_color(hover))
-                .child(icon(
-                    if tokens_open { "down" } else { "chevron" },
-                    self.icon_muted(),
-                ))
-                .child(format!("Naming tokens ({})", ingest::naming::TOKENS.len()))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.ingest_action("tokens", cx);
-                })),
-        );
-        if tokens_open {
-            panel = panel.child(self.ingest_tokens(cx));
-        }
         let selection = SELECTIONS
             .iter()
             .find(|(value, _)| *value == options.selection)
@@ -4244,11 +3998,6 @@ impl Workspace {
             .gap(px(space::XS))
             .px(px(space::SM));
         for (action, label, tip) in [
-            (
-                "save",
-                "Save as defaults",
-                "Remember the destination, templates and options for future imports",
-            ),
             (
                 "cull",
                 "Cull in place first",
@@ -5953,64 +5702,13 @@ impl Workspace {
         footer.child(row.child(actions)).into_any_element()
     }
     fn ingest_picker(&mut self, field: usize, cx: &mut gpui::Context<Self>) {
-        if cfg!(target_os = "linux") {
-            let initial = match field {
-                4 => PathBuf::from(self.import_ui.fields[4].split(';').next().unwrap_or("")),
-                // The folder the typed text resolves to, else the library.
-                VIDEO_FIELD | EXPORT_VIDEO_FIELD => {
-                    let (text, base) = if field == VIDEO_FIELD {
-                        (
-                            self.import_ui.fields[VIDEO_FIELD].as_str(),
-                            PathBuf::from(self.import_ui.fields[0].trim()),
-                        )
-                    } else {
-                        (
-                            self.settings.export_video_folder.as_str(),
-                            directories::UserDirs::new()
-                                .and_then(|dirs| dirs.video_dir().map(Path::to_path_buf))
-                                .unwrap_or_default(),
-                        )
-                    };
-                    shadowroom::videos::resolve(text, &base, shadowroom::videos::home().as_deref())
-                        .map_or(base.clone(), |route| route.root(&base))
-                }
-                _ => PathBuf::from(&self.import_ui.fields[field]),
-            };
-            self.show_path_picker(super::folder_picker::Purpose::Ingest(field), initial, cx);
-            return;
-        }
-        let prompt = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some(
-                match field {
-                    0 => "Choose photo library",
-                    VIDEO_FIELD => "Choose folder for imported videos",
-                    EXPORT_VIDEO_FIELD => "Choose folder for exported videos",
-                    _ => "Choose verified backup destination",
-                }
-                .into(),
-            ),
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = prompt.await {
-                if let Some(path) = paths.first() {
-                    let _ = this.update(cx, |this, cx| {
-                        this.apply_ingest_path(field, path);
-                        cx.notify();
-                    });
-                }
-            }
-        })
-        .detach();
+        let initial = match field {
+            4 => PathBuf::from(self.import_ui.fields[4].split(';').next().unwrap_or("")),
+            _ => PathBuf::from(&self.import_ui.fields[field]),
+        };
+        self.show_path_picker(super::folder_picker::Purpose::Ingest(field), initial, cx);
     }
     pub(super) fn apply_ingest_path(&mut self, field: usize, path: &std::path::Path) {
-        if field == EXPORT_VIDEO_FIELD {
-            self.settings.export_video_folder = path.to_string_lossy().into_owned();
-            self.save_settings();
-            return;
-        }
         if field >= self.import_ui.fields.len() {
             return;
         }
@@ -6035,11 +5733,8 @@ impl Workspace {
         cx: &gpui::Context<Self>,
     ) -> AnyElement {
         let settings = self.preference_settings();
-        // Keyboard focus (Preferences tab order: body controls are index 2).
-        let focusable = |element: Stateful<Div>, key: &str, cmd: Cmd| {
-            self.focusable(element, key, 2, true, FocusTarget::button(cmd), window, cx)
-                .into_any_element()
-        };
+        // Register tab stops in the same order as the visible controls.
+        let defaults = self.import_defaults_view(window, cx);
         const INSERT: [(&str, &str, &str); 4] = [
             ("ask", "Ask", "Open Import for the card and wait for you."),
             (
@@ -6108,6 +5803,8 @@ impl Workspace {
         let mut body = div()
             .flex()
             .flex_col()
+            .child(defaults)
+            .child(self.section_header("Card handling".to_owned()).mt(px(space::MD)))
             .child(self.preference_row(
                 "On card insertion",
                 "What happens when a memory card or camera is connected",
@@ -6201,52 +5898,6 @@ impl Workspace {
                 ),
             ));
         }
-        let library = settings.ingest_library_root.to_string_lossy();
-        body = body
-            .child(
-                self.preference_row(
-                    "Library",
-                    &copy::middle_path(&library, 56),
-                    focusable(
-                        self.dialog_button(
-                            "pref-ingest-configure",
-                            "Change in Import…",
-                            ButtonKind::Secondary,
-                            false,
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.execute(Cmd::Ingest("show".into()), window, cx)
-                        })),
-                        "pref-ingest-configure",
-                        Cmd::Ingest("show".into()),
-                    ),
-                ),
-            )
-            .child(
-                self.preference_row(
-                    "Naming",
-                    &preset_detail(
-                        &settings.ingest_folder_template,
-                        &settings.ingest_file_template,
-                    ),
-                    div()
-                        .text_size(ui::font(ui::text::LABEL))
-                        .text_color(self.muted())
-                        .child("Set in Import → Naming")
-                        .into_any_element(),
-                ),
-            )
-            .child(
-                self.preference_row(
-                    "Imported videos",
-                    &video_folder_detail(&settings.ingest_video_folder, "library"),
-                    div()
-                        .text_size(ui::font(ui::text::LABEL))
-                        .text_color(self.muted())
-                        .child("Set in Import → Destination")
-                        .into_any_element(),
-                ),
-            );
         // Export has no options panel of its own: its video folder is here.
         let exported = settings.export_video_folder.trim();
         let own_folder = !exported.is_empty()
@@ -6262,17 +5913,19 @@ impl Workspace {
                 [
                     (
                         "With photos".to_owned(),
-                        Cmd::Ingest("export_videos:same".into()),
+                        Cmd::ImportPreference(import_preferences::Action::ExportVideos(false)),
                         exported.is_empty(),
                     ),
                     (
                         "Videos subfolder".to_owned(),
-                        Cmd::Ingest("export_videos:subfolder".into()),
+                        Cmd::ImportPreference(import_preferences::Action::ExportVideos(true)),
                         !exported.is_empty() && !own_folder,
                     ),
                     (
                         "Folder…".to_owned(),
-                        Cmd::Ingest("export_videos:choose".into()),
+                        Cmd::ImportPreference(import_preferences::Action::Choose(
+                            import_preferences::Destination::ExportVideos,
+                        )),
                         own_folder,
                     ),
                 ],
@@ -6334,14 +5987,6 @@ fn desktop_notification(summary: &str, body: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-fn preset_detail(folder: &str, file: &str) -> String {
-    if folder.is_empty() {
-        file.to_owned()
-    } else {
-        format!("{folder}/{file}")
-    }
-}
-
 fn selection_icon(selected: usize, total: usize) -> &'static str {
     if selected == 0 {
         "select"
@@ -6352,22 +5997,10 @@ fn selection_icon(selected: usize, total: usize) -> &'static str {
     }
 }
 
-/// Tab order of the destination fields: Job code (the per-shoot field)
-/// first, then library, backups and the two naming templates.
-const FIELD_ORDER: [usize; 6] = [3, 0, 4, VIDEO_FIELD, 1, 2];
-/// The import video folder's text field ("Videos go to" → Separate folder).
-pub(super) const VIDEO_FIELD: usize = 5;
-/// The folder picker's target for Preferences → Exported videos (no field).
-pub(super) const EXPORT_VIDEO_FIELD: usize = 6;
-
-/// The video folder field's text: the saved folder, else a subfolder to start from.
-fn video_field_text(folder: &str) -> String {
-    if folder.trim().is_empty() {
-        "Videos/".into()
-    } else {
-        folder.to_owned()
-    }
-}
+/// The sidebar holds only the fields people change per shoot. Keep the
+/// original field numbers for automation clients and existing keyboard users.
+const FIELD_ORDER: [usize; 3] = [3, 0, 4];
+const VIDEO_FIELD: usize = 5;
 
 /// How a "Videos go to" folder reads in Preferences.
 fn video_folder_detail(folder: &str, destination: &str) -> String {
@@ -6874,11 +6507,38 @@ mod responsive_tests {
     }
 
     #[test]
+    fn applying_import_preferences_keeps_the_current_shoot() {
+        let before = shadowroom::settings::Settings::default();
+        let mut state = import_fixture();
+        state.fields[0] = "/this-shoot".into();
+        state.fields[3] = "Trip".into();
+        state.fields[4] = "/backup".into();
+        state.options.selection = "rated".into();
+        state.options.min_rating = 3;
+        state.toggle(state.items[0].id);
+        let checked = state.selected.clone();
+        let mut after = before.clone();
+        after.ingest_file_template = "{job}-{original}".into();
+        after.ingest_video_folder = "Clips/".into();
+        state.update_defaults(&before, &after);
+        let plan = state.options();
+        assert_eq!(plan.library_root.to_str(), Some("/this-shoot"));
+        assert_eq!(plan.job_code, "Trip");
+        assert_eq!(plan.backup_roots[0].to_str(), Some("/backup"));
+        assert_eq!(plan.file_template, "{job}-{original}");
+        assert_eq!(plan.video_folder, "Clips/");
+        assert_eq!((plan.selection.as_str(), plan.min_rating), ("rated", 3));
+        assert_eq!(checked, state.selected);
+        assert!(state.dirty_at.is_some());
+    }
+
+    #[test]
     fn tab_order_starts_at_the_job_code() {
         use super::next_field;
         assert_eq!(next_field(3, false), 0);
-        assert_eq!(next_field(2, false), 3);
-        assert_eq!(next_field(3, true), 2);
+        assert_eq!(next_field(0, false), 4);
+        assert_eq!(next_field(4, false), 3);
+        assert_eq!(next_field(3, true), 4);
     }
 
     /// Data-side cost of one Import grid frame (36 visible tiles) over a 5k plan:

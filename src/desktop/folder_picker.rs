@@ -13,6 +13,7 @@ pub(super) enum Purpose {
     ImportFolder,
     Export { picks: bool, ids: Vec<i64> },
     Ingest(usize),
+    ImportSetting(u64, import_preferences::Destination),
     Theme(u64),
 }
 impl Purpose {
@@ -23,10 +24,7 @@ impl Purpose {
             Self::Export { picks: true, .. } => "Export picks",
             Self::Export { .. } => "Export XMP sidecars",
             Self::Ingest(0) => "Choose photo library",
-            Self::Ingest(super::ingest_ui::VIDEO_FIELD) => "Choose folder for imported videos",
-            Self::Ingest(super::ingest_ui::EXPORT_VIDEO_FIELD) => {
-                "Choose folder for exported videos"
-            }
+            Self::ImportSetting(_, field) => field.title(),
             Self::Ingest(_) => "Choose backup destination",
             Self::Theme(_) => "Import Zed Theme",
         }
@@ -148,7 +146,7 @@ impl Purpose {
             Self::ImportFolder => "Scan selected",
             Self::Export { picks: true, .. } => "Export Here",
             Self::Export { .. } => "Write XMP Here",
-            Self::Ingest(_) => "Choose",
+            Self::Ingest(_) | Self::ImportSetting(..) => "Choose",
             Self::Theme(_) => "Import",
         }
     }
@@ -402,6 +400,15 @@ impl Workspace {
             }
             Purpose::ImportFolder => self.scan_import_folders(paths),
             Purpose::Ingest(field) => self.apply_ingest_path(field, path),
+            Purpose::ImportSetting(id, target) => {
+                if let Some(draft) = self
+                    .preferences_draft
+                    .as_mut()
+                    .filter(|d| d.id == id && !d.applying)
+                {
+                    draft.set_import_destination(target, path);
+                }
+            }
             Purpose::Theme(id) => {
                 if let Some(draft) = self
                     .preferences_draft

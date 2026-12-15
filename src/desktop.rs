@@ -10,6 +10,7 @@ mod folder_picker;
 mod folder_tree;
 mod frame_trace;
 mod help;
+mod import_preferences;
 mod import_tab;
 mod ingest_ui;
 mod layout;
@@ -193,6 +194,7 @@ enum PreferencesSection {
 #[derive(Clone)]
 enum Cmd {
     Ingest(String),
+    ImportPreference(import_preferences::Action),
     EjectDrive(PathBuf),
     /// "Import from Card…": copy and verify into the library (Import view).
     Import,
@@ -4057,6 +4059,7 @@ impl Workspace {
                 self.enqueue(IoCommand::Remote(command));
             }
             Cmd::Ingest(action) => self.ingest_action(&action, cx),
+            Cmd::ImportPreference(action) => self.edit_import_preference(action, window, cx),
             Cmd::EjectDrive(path) => {
                 self.enqueue(IoCommand::Eject(path));
             }
@@ -5335,6 +5338,13 @@ impl Workspace {
                 Cmd::ResolveBurst,
             ),
             item(settings_noun(), "App", "⌘,", "settings", Cmd::Preferences),
+            item(
+                "Import Settings…",
+                &format!("{} · Naming, destinations and videos", settings_noun()),
+                "",
+                "settings",
+                Cmd::RevealPreference("ingest_file_template"),
+            ),
             item(
                 "Preview Memory Budget…",
                 &format!("{} · Performance", settings_noun()),
@@ -8298,7 +8308,8 @@ impl Workspace {
     fn focused_edit(&mut self) -> Option<&mut text_input::Edit> {
         // A field beneath Preferences or another overlay keeps its caret
         // for when it regains the keyboard, but must not blink meanwhile.
-        let covered = self.top_overlay().is_some();
+        let top = self.top_overlay();
+        let covered = top.is_some();
         if let Some(picker) = &mut self.folder_picker {
             return picker.focused_edit();
         }
@@ -8313,6 +8324,11 @@ impl Workspace {
         }
         if let Some(form) = &mut self.add_host {
             return Some(&mut form.edit);
+        }
+        if top == Some(Overlay::Preferences)
+            && self.preferences_section == PreferencesSection::Import
+        {
+            return self.preferences_draft.as_mut()?.import.focused_edit();
         }
         (self.import_ui.active_field.is_some() && !covered).then_some(&mut self.text_edit)
     }
@@ -11559,13 +11575,8 @@ impl Workspace {
             }
         }
         let memory_changed = next.memory_budget_mb != self.settings.memory_budget_mb;
-        let import_changed = patch
-            .as_object()
-            .is_some_and(|settings| settings.keys().any(|key| key.starts_with("ingest_")));
+        self.import_ui.update_defaults(&self.settings, &next);
         self.settings = next;
-        if import_changed && !self.import_ui.active() {
-            self.import_ui.defaults(&self.settings);
-        }
         self.theme = theme;
         self.fallback_theme = if self.theme.appearance == "light" {
             Theme::light()
@@ -12392,6 +12403,7 @@ impl Workspace {
     }
     fn preference_row(&self, label: &str, description: &str, controls: AnyElement) -> AnyElement {
         let rows = self.pref_rows.clone();
+        let stacked = self.workspace_size.0 < ui::scaled(680.);
         div()
             .relative()
             // First child, so its bounds are recorded before the controls'
@@ -12411,9 +12423,11 @@ impl Workspace {
             .items_center()
             .justify_between()
             .gap(px(space::LG))
+            .when(stacked, |s| s.flex_col().items_start().gap(px(space::XS)))
             .child(
                 div()
-                    .flex_1()
+                    .when(!stacked, |s| s.flex_1())
+                    .when(stacked, |s| s.w_full())
                     .min_w(px(0.))
                     .flex()
                     .flex_col()
@@ -12471,6 +12485,8 @@ impl Workspace {
         let group = SharedString::from(id.to_owned());
         let mut row = div()
             .flex()
+            .flex_wrap()
+            .max_w_full()
             .flex_shrink_0()
             .border_1()
             .border_color(self.border())
@@ -13084,10 +13100,16 @@ impl Workspace {
                     .collect()
             })
             .unwrap_or_default();
+        let compact_tabs = self.workspace_size.0 < ui::scaled(680.);
         let mut sections = div()
             .flex()
+            .flex_wrap()
             .flex_shrink_0()
-            .gap(px(ui::BAR_INSET))
+            .gap_x(px(if compact_tabs {
+                space::XS
+            } else {
+                ui::BAR_INSET
+            }))
             .px(px(ui::BAR_INSET))
             .border_b_1()
             .border_color(self.border());
@@ -13103,7 +13125,7 @@ impl Workspace {
                 .items_center()
                 .gap(px(space::XS))
                 .h(px(ui::CONTROL_ROW_HEIGHT))
-                .px(px(space::LG))
+                .px(px(if compact_tabs { space::SM } else { space::LG }))
                 // The active tab matches the title-bar view tabs: text plus a
                 // 2 px accent underline on the bar's hairline, no fill.
                 .border_b_2()
@@ -15047,6 +15069,10 @@ mod ui_tests {
             ("folder_picker.rs", include_str!("desktop/folder_picker.rs")),
             ("folder_tree.rs", include_str!("desktop/folder_tree.rs")),
             ("help.rs", include_str!("desktop/help.rs")),
+            (
+                "import_preferences.rs",
+                include_str!("desktop/import_preferences.rs"),
+            ),
             ("import_tab.rs", include_str!("desktop/import_tab.rs")),
             ("ingest_ui.rs", include_str!("desktop/ingest_ui.rs")),
             ("layout.rs", include_str!("desktop/layout.rs")),

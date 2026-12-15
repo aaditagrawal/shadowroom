@@ -76,7 +76,7 @@ fn guide_sections() -> Vec<(&'static str, String)> {
         (
             "1. Open or import photos",
             format!(
-                "{folder} ({}) scans the folder you choose, including its subfolders. {import} ({}) scans a mounted card. Review the selection and destination in Import, then copy and verify your photos. {open} ({}) lets you review a folder in place without copying. Use Import Picks from This Card to copy just your picks.",
+                "{folder} ({}) scans one or more folders together, including subfolders. {import} ({}) scans a mounted card. Choose Photos or Videos to filter the review. Set naming and video folders in {settings} → Import. Press J for this shoot’s job code. Check the destination and click Import to copy and verify. {open} ({}) lets you review a folder in place without copying. Use Import Picks from This Card to copy just your picks.",
                 shortcut("⌘I"),
                 shortcut("⌘⇧I"),
                 shortcut("⌘O"),
