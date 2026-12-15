@@ -19,6 +19,7 @@ compilation and distribution separately.
 | 0.2.8 | 0.714 s | 565 µs | 205 µs | 580 µs |
 | 0.2.9 | 0.663 s | 581 µs | 196 µs | 672 µs |
 | 0.2.10 | 0.663 s | 557 µs | 195 µs | 584 µs |
+| 0.2.11 | 0.662 s | 562 µs | 193 µs | 565 µs |
 
 The [catalog test](../scripts/native-benchmark.py) opens 10,000 paths in
 40 directories, hardlinked to 16 different 128 × 80 BMPs. All paths share
@@ -34,7 +35,7 @@ grouping off and automatic drive discovery off. Each grid command reports
 the median of 60 MCP round trips, including transport. A response to a rating
 accepts the decision. The test waits separately for durable storage. These
 microsecond timings exclude subsequent rendering. Startup to the first
-successful connection stayed near 156 ms across all five versions.
+successful connection stayed near 156 ms across all six versions.
 
 ### Importing from a folder or card
 
@@ -65,8 +66,31 @@ scanning continued. The full scan took 313 ms in 0.2.10 versus 244 ms in
 0.2.6. The plan was ready after 348 ms versus 604 ms. Jumping to the last
 25 tiles with End took 57 ms versus 2,100 ms. Jumping back with Home hit
 the cache, taking 45 ms versus 47 ms. Small changes approach the test's
-8 ms sampling interval. Missing EXIF remains expensive because the scanner
-looks for metadata even after the first JPEG scan has started.
+8 ms sampling interval.
+
+### Scanning JPEGs without EXIF in 0.2.11
+
+We repeated the three GPU comparisons with the signed 0.2.10 and 0.2.11
+packages. This table uses a new set of paired runs. Both builds scanned
+the same 3,337 pairs in each test. The scan time stops when the app reports
+all pairs and finishes scanning. The first screen and the final copy plan
+can appear at different times.
+
+| JPEG metadata | First screen, 0.2.10 → 0.2.11 | Scan, 0.2.10 → 0.2.11 | Settled, 0.2.10 → 0.2.11 |
+| --- | ---: | ---: | ---: |
+| EXIF and embedded thumbnail | 86 → 71 ms | 314 → 297 ms | 621 → 637 ms |
+| EXIF only | 518 → 537 ms | 245 → 262 ms | 728 → 755 ms |
+| No EXIF | 641 → 571 ms | 3,249 → 1,394 ms | 3,263 → 1,420 ms |
+
+With no EXIF, the median time to finish scanning fell by **57%**. All
+three runs of 0.2.11 finished that scan sooner than any run of 0.2.10.
+With EXIF, the changes were smaller and went in both directions.
+
+The [JPEG reader](../src/indexer.rs) now skips escaped bytes in its input
+buffer. Previously the container reader copied data into temporary buffers
+as it looked for markers. Both versions search up to 2 MiB because EXIF can
+follow the first scan inside a JPEG. A slow card can still spend substantial
+time reading those bytes.
 
 ### What reaches the window
 

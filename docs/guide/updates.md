@@ -1,4 +1,16 @@
-# Shadowroom 0.2.11
+# Shadowroom 0.2.12
+
+**Skip duplicates on a second card.** Once Deep Check finishes, **New** excludes exact copies. The timeline and planned import update together. Choose **All** to see every item again.
+
+**Select a range in Import.** Click one photo and Shift-click another, or hold Shift and press the arrows. **Space** changes the checks for that range. **Esc** collapses the selection.
+
+**Resize thumbnails.** Catalog and Import share a slider. Drag it, use the − and + buttons, or hold Ctrl and scroll over the grid.
+
+**Look ahead in the filmstrip.** Scroll the strip in Review, Compare or Survey to browse without changing the current photo. Shift+scroll steps through photos directly.
+
+**Check focus as you step through a burst.** In Review, press **Z** to zoom to 100% and use the arrow keys to move between frames. Shadowroom now gives the selected photo and your pinned reference priority over nearby photos, so a sharp preview it already loaded is less likely to turn blurry while you move. The memory limit stays the same.
+
+## Shadowroom 0.2.11
 
 **Scan JPEGs faster.** If you import pictures that lost their camera details during editing or sharing, Shadowroom spends less time looking for that information. This also helps with RAW+JPEG pairs. The improvement is automatic.
 

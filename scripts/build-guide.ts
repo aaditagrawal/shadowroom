@@ -126,12 +126,12 @@ const samples = frames.map((alt, i) => `<button type="button" class="frame" data
 // Rectangles are measured in the original 1344 × 840 captures. The outline
 // lives in the optional viewer and is never added to the image itself.
 const shots = [
-  ["import", "Choose the source", "Check the six frames and set the job code to Alps. Add a backup on another disk.", "import--pick-the-source", [1046, 151, 286, 79]],
+  ["import", "Select a range", "Three frames are highlighted. All six are checked for copying. In Import, use Space to skip those three, or Esc to keep all six.", "import--check-or-skip-a-range", [228, 771, 279, 34]],
   ["verified", "Verify the copies", "Look for Verified, then choose Cull Imported Photos to review this shoot.", "import--copy-and-verify", [1122, 710, 212, 45]],
   ["catalog", "Find the keepers", "The bottom left of each photo shows its format. Select Picks to see the frames you’ve flagged.", "review--choose-the-frames-to-review", [5, 207, 213, 33]],
   ["review", "Check the detail", "Press Z over the detail you want to see at full size. Press P to keep the frame.", "review--check-focus-and-compare-near-misses", [228, 675, 94, 39]],
   ["export-picker", "Deliver your picks", "Select an empty folder outside the library. Check that the title says two picks, then choose Export to “Delivery”.", "review--export-the-photos", [809, 673, 186, 42]],
-  ["deep-check", "Check a second card", "These renamed files match six originals. Uncheck the matches before copying anything.", "import--check-a-card-for-duplicates-before-importing", [1169, 752, 166, 52]],
+  ["deep-check", "Check a second card", "These six renamed photos match local copies. New now hides them. Use Uncheck to leave them out of All as well.", "import--check-a-card-for-duplicates-before-importing", [1169, 752, 166, 52]],
   ["duplicates", "Compare copies", "A folder scan found eight photos in four sets. Mark a Pick to tell Shadowroom which copy to keep.", "duplicates--choose-which-copies-to-keep", [739, 47, 205, 39]],
   ["keep-one", "Review the extras", "Check the four proposed removals and the Trash destination. Press Esc if you’re unsure.", "duplicates--send-the-extras-to-trash", [373, 199, 597, 69]],
 ] as const

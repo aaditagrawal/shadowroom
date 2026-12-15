@@ -409,11 +409,28 @@ impl State {
         self.clock
     }
 
-    fn enqueue(&mut self, mut key: Key, generation: u64, grid: GridPass) -> bool {
-        if self.satisfying_kind(&mut key).is_some()
-            || self.errors.contains_key(&key)
-            || self.pending.contains_key(&key)
-        {
+    fn enqueue(&mut self, key: Key, generation: u64, grid: GridPass) -> bool {
+        self.enqueue_or_promote(key, generation, grid, false)
+    }
+
+    fn enqueue_or_promote(
+        &mut self,
+        mut key: Key,
+        generation: u64,
+        grid: GridPass,
+        promote: bool,
+    ) -> bool {
+        if let Some(kind) = self.satisfying_kind(&mut key) {
+            if promote {
+                // Protect the new selection from a neighbour's decode before
+                // the UI's first lookup. Only that lookup clears freshness.
+                key.kind = kind;
+                let touched = self.tick();
+                self.previews.get_mut(&key).unwrap().touched = touched;
+            }
+            return false;
+        }
+        if self.errors.contains_key(&key) || self.pending.contains_key(&key) {
             return false;
         }
         if self.queue.len() >= QUEUE_CAPACITY {
@@ -1344,8 +1361,8 @@ impl MediaPipeline {
         let generation = self.shared.generation.load(Ordering::Relaxed);
         let mut queued = false;
         for (key, visible) in requests.into_iter().rev() {
-            if changed
-                && visible
+            let promote = changed && visible;
+            if promote
                 && state
                     .errors
                     .get(&key)
@@ -1353,7 +1370,7 @@ impl MediaPipeline {
             {
                 state.errors.remove(&key);
             }
-            queued |= state.enqueue(key, generation, GridPass::Other);
+            queued |= state.enqueue_or_promote(key, generation, GridPass::Other, promote);
         }
         drop(state);
         if queued || changed {
@@ -6233,6 +6250,53 @@ mod tests {
             drop(state);
             assert!(Arc::ptr_eq(&lookup().ready().unwrap(), &image));
         }
+    }
+
+    #[test]
+    fn navigation_promotes_prefetched_pixels_before_a_worker_can_evict_them() {
+        let temp = tempfile::tempdir().unwrap();
+        let bytes = tiny_preview().byte_len();
+        let pipeline = MediaPipeline::new(temp.path().into(), bytes * 3);
+        let photos = ["next.jpg", "pinned.jpg", "previous.jpg"].map(|path| crate::model::Photo {
+            path: path.into(),
+            ..Default::default()
+        });
+        let [next, pinned, previous] = photos.each_ref().map(|p| photo_key(p, PreviewKind::Full));
+        {
+            let mut state = pipeline.shared.state.lock().unwrap();
+            // The filmstrip and inspector touched the old selection more
+            // recently than the two photos about to enter Compare.
+            for key in [&next, &pinned, &previous] {
+                let mut image = tiny_preview();
+                Arc::get_mut(&mut image).unwrap().kind = PreviewKind::Full;
+                assert!(state.insert_preview(key.clone(), image));
+            }
+            state.mark_fresh(&pinned);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !pipeline.request_navigation(
+            [
+                (&photos[0], PreviewKind::Full),
+                (&photos[1], PreviewKind::Fit),
+            ]
+            .into_iter(),
+            std::iter::once((&photos[2], PreviewKind::Full)),
+            true,
+            false,
+        ) {
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+        let mut state = pipeline.shared.state.lock().unwrap();
+        assert!(state.queue.is_empty());
+        assert_eq!(state.stats.memory_hits, 0);
+        assert!(state.previews[&pinned].fresh);
+        assert!(state.previews[&pinned].touched > state.previews[&previous].touched);
+        // A new neighbour starts before the first display lookup.
+        assert!(state.evict_waiting(bytes, 1));
+        assert!(state.previews.contains_key(&next));
+        assert!(state.previews.contains_key(&pinned));
+        assert!(!state.previews.contains_key(&previous));
     }
 
     #[test]

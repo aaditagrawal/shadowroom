@@ -76,7 +76,7 @@ fn guide_sections() -> Vec<(&'static str, String)> {
         (
             "1. Open or import photos",
             format!(
-                "{folder} ({}) scans one or more folders together, including subfolders. {import} ({}) scans a mounted card. Choose Photos or Videos to filter the review. Double-click a tile or press Enter to preview it. Z zooms in on a photo. On a video, use Open in Player or press P to watch the original clip. Esc returns to the grid. Set naming and video folders in {settings} → Import. Press J for this shoot’s job code. Check the destination and click Import to copy and verify. {open} ({}) lets you review a folder in place without copying. Use Import Picks from This Card to copy just your picks.",
+                "{folder} ({}) scans one or more folders together, including subfolders. {import} ({}) scans a mounted card. Choose Photos or Videos. D checks for exact copies and updates New. Shift-click or use Shift+arrows to highlight a range, then press Space to change its checks. Double-click a tile or press Enter to preview it. Z zooms in on a photo. On a video, use Open in Player or press P to watch the original clip. Esc returns to the grid. Set naming and video folders in {settings} → Import. Press J for this shoot’s job code. Check the destination and click Import to copy and verify. {open} ({}) lets you review a folder in place without copying. Use Import Picks from This Card to copy just your picks.",
                 shortcut("⌘I"),
                 shortcut("⌘⇧I"),
                 shortcut("⌘O"),
@@ -88,7 +88,7 @@ fn guide_sections() -> Vec<(&'static str, String)> {
         (
             "2. Work on one set at a time",
             format!(
-                "In Catalog, Enter or L opens Review at the outlined photo; double-click opens the full folder at the photo under the pointer. Select multiple photos first to review only that set. {primary}-click adds frames; Shift-click / Shift+Arrow selects a range. G returns to Catalog; {} leaves a subset.",
+                "The slider or {primary}+scroll resizes thumbnails in Catalog and Import. In Catalog, Enter or L opens Review at the outlined photo. Double-click opens the full folder at the photo under the pointer. Select multiple photos first to review only that set. {primary}-click adds frames; Shift-click / Shift+Arrow selects a range. G returns to Catalog; {} leaves a subset.",
                 copy::SHOW_FULL_FOLDER
             ),
         ),
@@ -103,7 +103,7 @@ fn guide_sections() -> Vec<(&'static str, String)> {
         (
             "4. Inspect fine detail",
             format!(
-                "Left/Right switches frames and preserves zoom and pan. Click the photo, or press Z or Space with the pointer on it, to see 100% right there; click again or press Esc for Fit. - and = change magnification, and {primary}+scroll zooms around the pointer. Drag, scroll, {alt}+arrows or the navigator inset move the view; Home re-centres it. B pins a reference and C compares: in Compare, B keeps the better frame as the reference and brings in the next one, Shift+B swaps the panes, Tab changes the active pane and Shift+C links or unlinks their pans. F toggles focus peaking (red by default; color and sensitivity in {settings} → Culling), a detail aid rather than a focus guarantee, and J shows clipped highlights in red and shadows in blue. {alt}+1, +2 and +4 jump to 100%, 200% and 400%; {alt}+0 returns to Fit."
+                "Scroll over the filmstrip to look ahead. Shift+scroll or Left/Right switches frames and preserves zoom and pan. Click the photo, or press Z or Space with the pointer on it, to see 100% right there; click again or press Esc for Fit. - and = change magnification, and {primary}+scroll zooms around the pointer. Drag, scroll, {alt}+arrows or the navigator inset move the view; Home re-centres it. B pins a reference and C compares: in Compare, B keeps the better frame as the reference and brings in the next one, Shift+B swaps the panes, Tab changes the active pane and Shift+C links or unlinks their pans. F toggles focus peaking (red by default; color and sensitivity in {settings} → Culling), a detail aid rather than a focus guarantee, and J shows clipped highlights in red and shadows in blue. {alt}+1, +2 and +4 jump to 100%, 200% and 400%; {alt}+0 returns to Fit."
             ),
         ),
         (

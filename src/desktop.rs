@@ -5,10 +5,12 @@ mod deletion_ui;
 mod dialog;
 mod eyes_ui;
 mod feedback;
+mod filmstrip;
 mod folder_actions;
 mod folder_picker;
 mod folder_tree;
 mod frame_trace;
+mod grid_zoom;
 mod guide;
 mod help;
 mod import_preferences;
@@ -27,6 +29,7 @@ mod review_actions;
 mod scrollbar;
 mod search;
 mod text_input;
+mod thumbnail_slider;
 use anyhow::{Context as _, Result};
 use copy::plural;
 use crossbeam_channel::{Receiver, Sender};
@@ -1613,7 +1616,10 @@ pub struct Workspace {
     poll_render: bool,
     _automation_wake: Option<Task<()>>,
     _shutdown: Subscription,
-    /// Catalog thumbnail size: 0 = S, 1 = M, 2 = L (`settings.extra.grid_size`).
+    /// One scale shared by the Catalog and Import grids.
+    grid_slider: thumbnail_slider::Slider,
+    grid_wheel: filmstrip::StepWheel,
+    film: filmstrip::Filmstrip,
     grid_size: usize,
     /// Painted image geometry per pane ([reference, current]) from the last
     /// frame, so pointer zoom and keyboard pan can map screen to image.
@@ -2103,11 +2109,7 @@ impl Workspace {
             settings.extra.get("inspector_tab").and_then(Value::as_str) == Some("info");
         let updated = release == guide::Launch::Updated;
         let getting_started = updated || settings.show_getting_started;
-        let grid_size = match settings.extra.get("grid_size").and_then(Value::as_str) {
-            Some("s") => 0,
-            Some("l") => 2,
-            _ => 1,
-        };
+        let grid_size = grid_zoom::initial_step(&settings.extra);
         let mut workspace = Self {
             focus: cx.focus_handle(),
             library_resize_focus: cx.focus_handle(),
@@ -2292,6 +2294,9 @@ impl Workspace {
             _automation_wake: None,
             _shutdown: shutdown_subscription,
             grid_size,
+            grid_slider: Default::default(),
+            grid_wheel: Default::default(),
+            film: Default::default(),
             pane_geometry: Rc::new(Cell::new([PaneGeometry::default(); 2])),
             navigator_drag: None,
             navigator_seen: Instant::now(),
@@ -2651,6 +2656,7 @@ impl Workspace {
         }
     }
     fn request_quit(&mut self, cx: &mut gpui::Context<Self>) {
+        self.commit_grid_drag(None, cx);
         self.import_ui.cancel_deep_check();
         if self.deletion.executing() {
             // Keep the request: the drain loop re-enters once the report arrives.
@@ -3338,6 +3344,7 @@ impl Workspace {
         );
     }
     fn rebuild(&mut self, keep: Option<i64>) {
+        self.film.follow();
         self.survey_cache = None;
         self.grid_contents_changed = true;
         // Reuse the allocation; positions also serve as the membership set.
@@ -3618,6 +3625,7 @@ impl Workspace {
         self.announce(text, Tone::Info);
     }
     fn navigate_quietly(&mut self, delta: isize, cx: &mut gpui::Context<Self>) {
+        self.film.follow();
         self.catalog_hover = None;
         if self.filtered.is_empty() {
             return;
@@ -3665,6 +3673,7 @@ impl Workspace {
         if position >= self.filtered.len() {
             return;
         }
+        self.film.follow();
         if range {
             let anchor = self
                 .selection_anchor
@@ -4262,33 +4271,13 @@ impl Workspace {
             self.leave_import();
         }
         match cmd {
-            Cmd::GridSize(size) if size > 0 && self.grid_size_forced() => {
-                // Nothing would change: say why instead of storing a size
-                // that can't show.
-                self.announce(
-                    format!(
-                        "Larger thumbnails need a wider catalog · hide a panel ({} or {})",
-                        shortcut("⌘B"),
-                        shortcut("I")
-                    ),
-                    Tone::Info,
-                );
-            }
-            Cmd::GridSize(size) => {
-                self.grid_size = size.min(ui::GRID_SIZES.len() - 1);
-                self.settings
-                    .extra
-                    .insert("grid_size".into(), json!(["s", "m", "l"][self.grid_size]));
-                self.save_settings();
-                self.reveal_grid_row(self.selected / self.grid_cols().max(1), true);
-            }
+            Cmd::GridSize(size) => self.set_grid_size(size, true, cx),
             Cmd::GridSizeStep(step) => {
-                let size = self
-                    .grid_size_index()
-                    .saturating_add_signed(step as isize)
-                    .min(ui::GRID_SIZES.len() - 1);
-                self.execute(Cmd::GridSize(size), window, cx);
-                return;
+                self.set_grid_size(
+                    self.grid_size.saturating_add_signed(step as isize),
+                    true,
+                    cx,
+                );
             }
             Cmd::SwapPanes => {
                 if self.mode == ViewMode::Compare {
@@ -4602,9 +4591,10 @@ impl Workspace {
                 } else if self.pending_bulk.take().is_some() {
                     self.announce("Batch decision cancelled", Tone::Info);
                 } else if self.import_ui.open {
-                    // Escape leaves a report or preview but keeps Import open.
+                    // Leave a report or preview, or collapse a grid selection.
                     if !self.import_ui.leave_deep_check() {
                         self.close_ingest_loupe();
+                        self.import_ui.clear_highlight_range();
                     }
                 } else if self.mode == ViewMode::Grid && self.multi.len() > 1 {
                     // Escape steps out of modes one at a time: a batch
@@ -5545,21 +5535,21 @@ impl Workspace {
                 "Catalog",
                 "",
                 "grid",
-                Cmd::GridSize(0),
+                Cmd::GridSize(ui::GRID_SIZE_SMALL),
             ),
             item(
                 "Thumbnail Size: Medium",
                 "Catalog",
                 "",
                 "grid",
-                Cmd::GridSize(1),
+                Cmd::GridSize(ui::GRID_SIZE_DEFAULT),
             ),
             item(
                 "Thumbnail Size: Large",
                 "Catalog",
                 "",
                 "grid",
-                Cmd::GridSize(2),
+                Cmd::GridSize(ui::GRID_SIZE_LARGE),
             ),
             item(
                 "Focus Peaking",
@@ -6252,6 +6242,9 @@ impl Workspace {
                 window,
                 cx,
             );
+            return;
+        }
+        if self.thumbnail_key(key, primary, modifiers.alt, cx) {
             return;
         }
         if !self.palette && self.add_host.is_none() && self.import_tab_key(event, window, cx) {
@@ -9727,23 +9720,8 @@ impl Workspace {
             self.pans[1 - index] = self.pans[index];
         }
     }
-    /// The Catalog thumbnail size in effect: the chosen S / M / L, or S when
-    /// the centre pane is too narrow for more than two larger columns.
-    fn grid_size_index(&self) -> usize {
-        if self.grid_size_forced() {
-            0
-        } else {
-            self.grid_size.min(ui::GRID_SIZES.len() - 1)
-        }
-    }
-    /// The centre pane is too narrow for M or L: S is the only size.
-    fn grid_size_forced(&self) -> bool {
-        self.center_size.0 < ui::GRID_SMALL_CENTER
-    }
-    /// (minimum cell width, image height, row height) for the Catalog grid.
     fn grid_metrics(&self) -> (f32, f32, f32) {
-        let (cell, image) = ui::GRID_SIZES[self.grid_size_index()];
-        (cell, image, image + ui::GRID_ROW_CHROME)
+        ui::thumbnail_metrics(self.grid_size, false)
     }
     /// Columns that keep grid cells at least the chosen size wide. The
     /// scrollbar lives inside the right gutter, so both gutters are equal.
@@ -10026,7 +10004,8 @@ impl Workspace {
         .w_full()
         .min_w(px(0.))
         .into_any_element();
-        self.scrollable_list("catalog-scrollbar", &self.grid_scroll, list, cx)
+        let grid = self.scrollable_list("catalog-scrollbar", &self.grid_scroll, list, cx);
+        self.thumbnail_grid(grid, cx)
     }
     /// Burst survey: every frame of the current burst at once, so the
     /// sharpest or best-timed frame can be chosen without paging.
@@ -10676,32 +10655,9 @@ impl Workspace {
             .child(count.to_string())
     }
     fn filmstrip(&mut self, cx: &mut gpui::Context<Self>) -> AnyElement {
-        // A bounded moving window sized to the strip's width: grow outward from
-        // the selected frame while cells fit, so it is never clipped.
-        let cell_width = |_: &Photo| ui::FILM_CELL_BUDGET;
         let available = self.center_size.0 - 2. * ui::PANEL_INSET;
-        let (mut start, mut end) = (self.selected, (self.selected + 1).min(self.filtered.len()));
-        let mut used = self
-            .filtered
-            .get(self.selected)
-            .map_or(0., |&i| cell_width(&self.photos[i]));
-        for step in 0..((available / ui::FILM_CELL_BUDGET).ceil() as usize).min(128) {
-            let (grow_right, grow_left) = (end < self.filtered.len(), start > 0);
-            let right = (step % 2 == 0 && grow_right) || !grow_left;
-            let next = if right && grow_right {
-                end
-            } else if grow_left {
-                start - 1
-            } else {
-                break;
-            };
-            let width = cell_width(&self.photos[self.filtered[next]]);
-            if used + width > available {
-                break;
-            }
-            used += width;
-            if next == end { end += 1 } else { start -= 1 }
-        }
+        let (start, end) = self.filmstrip_window(available);
+        let used = (end - start) as f32 * ui::FILM_CELL_BUDGET;
         let mut strip = div()
             .relative()
             .h(px(FILMSTRIP_HEIGHT))
@@ -10905,7 +10861,8 @@ impl Workspace {
         if let Some((_, container)) = run {
             strip = strip.child(container);
         }
-        strip.into_any_element()
+        self.filmstrip_events(strip, start, end, cx)
+            .into_any_element()
     }
     /// Decision bar: flag, rate, then navigation/inspection on the right.
     fn rating_bar(&self, cx: &gpui::Context<Self>) -> AnyElement {
@@ -10980,7 +10937,7 @@ impl Workspace {
         let reviewed_text = format!("{} reviewed", copy::count(reviewed));
         let stars_width = 5. * if tight { 20. } else { ui::CONTROL_HEIGHT };
         let view_controls = if grid {
-            3. * (2. * space::SM + char_w) + 2. + gap
+            self.grid_slider_width() + gap
         } else if !zoomable {
             0.
         } else {
@@ -11026,7 +10983,15 @@ impl Workspace {
         } else {
             self.focus_slot_need(small_char, char_w)
         };
-        let stars_yield = notice_docked && base + slot_need > width;
+        // A count can be wider than the available space in a small window.
+        // Protect the thumbnail slider and Trash at the end of the bar.
+        let show_position = !grid || base + slot_need <= width;
+        let base = if show_position {
+            base
+        } else {
+            base - position.chars().count() as f32 * small_char - 2. * space::SM - gap
+        };
+        let stars_yield = (notice_docked || grid) && base + slot_need > width;
         let base = if stars_yield {
             base - stars_width - gap
         } else {
@@ -11180,28 +11145,30 @@ impl Workspace {
                     None => div().flex_1().min_w(px(0.)).into_any_element(),
                 },
             )
-            .child(
-                div()
-                    .id("review-progress")
-                    .flex()
-                    .flex_shrink_0()
-                    .items_center()
-                    .gap(px(space::SM))
-                    .px(px(space::SM))
-                    .text_size(ui::font(ui::text::LABEL))
-                    .text_color(self.muted())
-                    .child(div().text_color(self.text()).child(position))
-                    .when(progress && self.multi.len() < 2, |s| s.child(reviewed_text))
-                    .tooltip(self.tip(
-                        &format!(
-                            "{} of {} reviewed ({:.0}%)",
-                            copy::count(reviewed),
-                            copy::count(self.filtered.len()),
-                            100. * share
-                        ),
-                        "",
-                    )),
-            )
+            .when(show_position, |bar| {
+                bar.child(
+                    div()
+                        .id("review-progress")
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(space::SM))
+                        .px(px(space::SM))
+                        .text_size(ui::font(ui::text::LABEL))
+                        .text_color(self.muted())
+                        .child(div().text_color(self.text()).child(position))
+                        .when(progress && self.multi.len() < 2, |s| s.child(reviewed_text))
+                        .tooltip(self.tip(
+                            &format!(
+                                "{} of {} reviewed ({:.0}%)",
+                                copy::count(reviewed),
+                                copy::count(self.filtered.len()),
+                                100. * share
+                            ),
+                            "",
+                        )),
+                )
+            })
             .child(self.control_divider())
             .child(
                 self.toggle_button(
@@ -11339,55 +11306,6 @@ impl Workspace {
         } else {
             "Fit".into()
         }
-    }
-    /// Catalog thumbnail size: S / M / L segments in place of loupe zoom.
-    fn grid_size_control(&self, cx: &gpui::Context<Self>) -> AnyElement {
-        let effective = self.grid_size_index();
-        let mut segments = div()
-            .id("grid-size")
-            .flex()
-            .flex_shrink_0()
-            .border_1()
-            .border_color(self.group_border());
-        let forced = self.grid_size_forced();
-        for (i, label) in ui::GRID_SIZE_LABELS.into_iter().enumerate() {
-            segments = segments.child(if forced && i > 0 {
-                // M and L can't apply while the catalog is narrow: shown
-                // disabled, inert to hover and click.
-                div()
-                    .id(("grid-size", i))
-                    .flex()
-                    .flex_shrink_0()
-                    .items_center()
-                    .h(px(ui::CONTROL_HEIGHT - 2.))
-                    .px(px(space::SM))
-                    .text_size(ui::font(ui::text::BODY))
-                    .line_height(px(ui::scaled(16.)))
-                    .border_b_2()
-                    .border_color(transparent_black())
-                    .text_color(self.c("text.disabled", "#666666"))
-                    .child(label)
-            } else {
-                self.segment(
-                    ("grid-size", i),
-                    label,
-                    Cmd::GridSize(i),
-                    effective == i,
-                    cx,
-                )
-                .h(px(ui::CONTROL_HEIGHT - 2.))
-            });
-        }
-        segments
-            .tooltip(self.tip(
-                if forced {
-                    "Thumbnail size · M and L need a wider catalog · hide a panel"
-                } else {
-                    "Thumbnail size"
-                },
-                "- =",
-            ))
-            .into_any_element()
     }
     fn metadata_row(&self, name: &str, value: String) -> AnyElement {
         div()
@@ -12055,13 +11973,14 @@ impl Workspace {
         state["peaking_style"] = json!({"color": self.peaking_style().color.key(), "sensitivity": self.peaking_style().sensitivity.key()});
         state["focus_mode"] = json!(self.focus_mode);
         state["lights_out"] = json!(self.lights_out());
-        state["grid_size"] = json!(["s", "m", "l"][self.grid_size.min(2)]);
+        state["grid_size"] = json!(grid_zoom::preset(self.grid_size));
         state["pending_bulk"] = json!(self.pending_bulk.as_ref().map(|bulk| bulk.count));
         state["label_filter"] = json!(self.label_filter.map(ColorLabel::as_str));
         state["image_context"] = self.image_context_state();
         state["folder_actions"] = self.folder_actions_state();
         state["pane"] = json!({"focused":self.focused_pane().as_str(),"ring":self.pane_ring,
             "library_cursor":self.library_cursor_id().map(|id| id.to_string())});
+        state["filmstrip"] = self.film.snapshot();
         state["catalog_hover"] = json!(self.catalog_hover);
         state["fit_zoom_percent"] = json!(self.fit_scales.get()[1] * 100.);
         state["accessibility"] = json!({"text_scale":ui::text_scale(),
@@ -12076,6 +11995,11 @@ impl Workspace {
         };
         state["catalog_scroll"] = json!({"offset":f32::from(self.grid_scroll.0.borrow().base_handle.offset().y),"visible_rows":self.grid_range,"columns":self.grid_cols()});
         state["layout"] = json!({"workspace_width":self.workspace_size.0,"workspace_height":self.workspace_size.1,"center_width":self.docks.center,"photo_height":self.center_size.1,"sidebar_width":self.docks.library,"inspector_width":self.docks.inspector,"preferred_sidebar_width":self.settings.sidebar_width,"preferred_inspector_width":self.settings.inspector_width,"sidebar_visible":self.docks.library>0.,"inspector_visible":self.docks.inspector>0.,"resizing":self.dock_drag.is_some()});
+        state["layout"]["grid_size_step"] = json!(self.grid_size);
+        state["layout"]["grid_columns"] = json!(self.grid_cols());
+        state["layout"]["grid_row_height"] = json!(self.grid_metrics().2);
+        state["layout"]["thumbnail_slider"] = json!(self.grid_slider.bounds());
+        state["layout"]["thumbnail_dragging"] = json!(self.grid_slider.dragging());
         if self.import_ui.open {
             state["layout"]["import"] = self.ingest_layout_state();
         }
@@ -14257,6 +14181,8 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+        self.film.begin_frame();
+        self.grid_slider.begin_frame();
         let trace_started = self.trace.begin();
         // Input (or any repaint poll did not cause) returns poll to full speed.
         let poll_render = std::mem::take(&mut self.poll_render);
@@ -14601,12 +14527,14 @@ impl Workspace {
                 if this.trace.enabled() && event.pressed_button.is_some() {
                     this.trace.input("drag", "");
                 }
+                this.move_grid_slider(event, cx);
                 this.move_scrollbar(event, cx);
                 this.move_dock_resize(event, cx);
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(|this, event, _, cx| {
+                    this.finish_grid_slider(event, cx);
                     this.scroll_drag = None;
                     this.navigator_drag = None;
                     if this.pan_drag.release() {
@@ -14617,7 +14545,8 @@ impl Workspace {
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(|this, event, _, cx| {
+                    this.finish_grid_slider(event, cx);
                     this.scroll_drag = None;
                     this.navigator_drag = None;
                     if this.pan_drag.release() {
@@ -14742,7 +14671,10 @@ impl Workspace {
         // Uniform lists add their visible textures later in prepaint. Wait
         // for the entire draw before deciding what can leave the atlas.
         // Hard byte reservations are still acquired before each allocation.
-        cx.defer_in(window, |this, window, _| this.trim_display_cache(window));
+        cx.defer_in(window, |this, window, cx| {
+            this.finish_hidden_grid_slider(cx);
+            this.trim_display_cache(window);
+        });
         if self.feedback.animating.take() {
             window.request_animation_frame();
         }
@@ -15824,6 +15756,7 @@ mod ui_tests {
             ("culling.rs", include_str!("desktop/culling.rs")),
             ("deletion_ui.rs", include_str!("desktop/deletion_ui.rs")),
             ("feedback.rs", include_str!("desktop/feedback.rs")),
+            ("filmstrip.rs", include_str!("desktop/filmstrip.rs")),
             ("dialog.rs", include_str!("desktop/dialog.rs")),
             ("eyes_ui.rs", include_str!("desktop/eyes_ui.rs")),
             (
@@ -15832,6 +15765,7 @@ mod ui_tests {
             ),
             ("folder_picker.rs", include_str!("desktop/folder_picker.rs")),
             ("folder_tree.rs", include_str!("desktop/folder_tree.rs")),
+            ("grid_zoom.rs", include_str!("desktop/grid_zoom.rs")),
             ("guide.rs", include_str!("desktop/guide.rs")),
             ("help.rs", include_str!("desktop/help.rs")),
             (
@@ -15864,6 +15798,10 @@ mod ui_tests {
             ("scrollbar.rs", include_str!("desktop/scrollbar.rs")),
             ("search.rs", include_str!("desktop/search.rs")),
             ("text_input.rs", include_str!("desktop/text_input.rs")),
+            (
+                "thumbnail_slider.rs",
+                include_str!("desktop/thumbnail_slider.rs"),
+            ),
             ("motion.rs", include_str!("desktop/motion.rs")),
             ("panes.rs", include_str!("desktop/panes.rs")),
             (
@@ -15941,6 +15879,11 @@ mod ui_tests {
             .find("self.preferences_key(event, window, cx)")
             .expect("Preferences keyboard routing");
         assert!(quit < preferences, "Preferences keys route after quit");
+        let thumbnails = body.find("self.thumbnail_key(").expect("thumbnail sizing");
+        assert!(
+            preferences < thumbnails,
+            "Resize keys follow quit and overlays"
+        );
         let preferences_source = sources
             .iter()
             .find(|(name, _)| *name == "preferences.rs")

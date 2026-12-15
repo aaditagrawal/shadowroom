@@ -1003,6 +1003,118 @@
           }
         }
       }
+    },
+    {
+      "version": "0.2.11",
+      "ci_seconds": 1290,
+      "between_runs_seconds": 12,
+      "main": {
+        "run": 49651209956,
+        "sha": "d1c8ed4289423b78796a467f9c9d51e79e5e0d3b",
+        "start": "2026-12-15T21:25:25Z",
+        "elapsed": 356,
+        "fedora44": {
+          "elapsed": 295,
+          "builder": 33,
+          "srpm": 23,
+          "rpm_build_install": 195,
+          "cargo_build": 140,
+          "compile_lines": 1
+        },
+        "el8": {
+          "elapsed": 310,
+          "builder": 37,
+          "build_test_codecs": 179,
+          "cargo_build": 139,
+          "compile_lines": 2
+        },
+        "ubuntu_core": {
+          "elapsed": 223,
+          "core": 63,
+          "native_media": 63,
+          "rust_media": 63
+        },
+        "macos_arm64": {
+          "elapsed": 338
+        }
+      },
+      "tag": {
+        "run": 49652429187,
+        "start": "2026-12-15T21:31:33Z",
+        "elapsed": 934
+      },
+      "copr": {
+        "build": 11500518,
+        "submitted": "2026-12-15T21:33:01Z",
+        "elapsed": 818,
+        "before_first_worker": 49,
+        "fedora43": {
+          "cpus": 2,
+          "start_offset": 50,
+          "elapsed": 768,
+          "cargo_build": 638,
+          "cpu_model": "AMD EPYC 7302 16-Core Processor",
+          "rust_rpm": "1.100.0-1.fc43",
+          "buildroot_extra_packages": 100,
+          "buildroot_extra_mib": 219.0,
+          "signed_rpm_bytes": 23987895,
+          "phases": {
+            "before_remote": 7.83,
+            "vm_allocation": 6.02,
+            "remote": 737.78,
+            "mock_source": 31,
+            "mock_binary": 700,
+            "download_results": 1.58,
+            "sign": 3.15,
+            "pulp": 18.09,
+            "after_pulp": 0.24
+          }
+        },
+        "fedora44": {
+          "cpus": 4,
+          "start_offset": 49,
+          "elapsed": 571,
+          "cargo_build": 437,
+          "cpu_model": "Intel(R) Xeon(R) Platinum 8488C",
+          "rust_rpm": "1.100.0-1.fc44",
+          "buildroot_extra_packages": 119,
+          "buildroot_extra_mib": 243.0,
+          "signed_rpm_bytes": 23948523,
+          "phases": {
+            "before_remote": 7.57,
+            "vm_allocation": 6.04,
+            "remote": 541.73,
+            "mock_source": 34,
+            "mock_binary": 497,
+            "download_results": 0.81,
+            "sign": 3.5,
+            "pulp": 17.51,
+            "after_pulp": 0.36
+          }
+        },
+        "fedora45": {
+          "cpus": 2,
+          "start_offset": 50,
+          "elapsed": 738,
+          "cargo_build": 601,
+          "cpu_model": "AMD EPYC 7302 16-Core Processor",
+          "rust_rpm": "1.100.0-1.fc45",
+          "buildroot_extra_packages": 119,
+          "buildroot_extra_mib": 248.0,
+          "signed_rpm_bytes": 23975251,
+          "phases": {
+            "before_remote": 8.08,
+            "vm_allocation": 6.03,
+            "remote": 707.61,
+            "mock_source": 38,
+            "mock_binary": 662,
+            "download_results": 1.46,
+            "sign": 3.21,
+            "pulp": 17.64,
+            "after_pulp": 0.21
+          }
+        }
+      }
     }
   ],
   "initial_linux_cache_fill": {
@@ -1338,5 +1450,241 @@
       }
     }
   },
-  "phase_notes": "Backend log intervals run from the start marker to remote launch, results download, signing start, signing completion, Pulp publication and build finish. VM allocation from the first allocation marker to the assigned host is part of before_remote. Mock source and binary durations come from builder-live.log and are both inside remote. Cargo is inside mock_binary. The API and Mock round to whole seconds."
+  "phase_notes": "Backend log intervals run from the start marker to remote launch, results download, signing start, signing completion, Pulp publication and build finish. VM allocation from the first allocation marker to the assigned host is part of before_remote. Mock source and binary durations come from builder-live.log and are both inside remote. Cargo is inside mock_binary. The API and Mock round to whole seconds.",
+  "local_profile_trials_0211": {
+    "base_srpm_sha256": "98b36ed6cf1eadfbc4301afb6d51d259f75c2b5f7e3b15ceec4e4f31e474df1b",
+    "trials": [
+      {
+        "name": "current-a",
+        "profile": "current",
+        "cpus": 4,
+        "compiled": 563,
+        "cache_from": null,
+        "build_seconds": 401.961,
+        "user_seconds": 1381.506,
+        "system_seconds": 48.421,
+        "cargo_seconds": 375.56,
+        "application": {
+          "library": {
+            "start": 181.54,
+            "duration": 37.94
+          },
+          "shadowroom": {
+            "start": 219.48,
+            "duration": 156.08
+          },
+          "shadowroom-remote": {
+            "start": 219.48,
+            "duration": 40.7
+          }
+        },
+        "bytes": 23946411,
+        "payload": 72987551,
+        "desktop_bytes": 46579024,
+        "remote_bytes": 10788736,
+        "desktop_sha256": "53914feabf64ecadce8e8a234a529a759e466610d526e8991ed330926416c6f7"
+      },
+      {
+        "name": "off8-a",
+        "profile": "off8",
+        "cpus": 4,
+        "compiled": 563,
+        "cache_from": null,
+        "build_seconds": 357.488,
+        "user_seconds": 1187.584,
+        "system_seconds": 47.592,
+        "cargo_seconds": 328.91,
+        "application": {
+          "library": {
+            "start": 238.22,
+            "duration": 60.07
+          },
+          "shadowroom": {
+            "start": 298.3,
+            "duration": 30.61
+          },
+          "shadowroom-remote": {
+            "start": 298.3,
+            "duration": 2.87
+          }
+        },
+        "bytes": 24139506,
+        "payload": 77924575,
+        "desktop_bytes": 50101152,
+        "remote_bytes": 12203632,
+        "desktop_sha256": "332c07308608785a90826f3bb6d82b4955ef7a668b24401918aa5c353f9409a6"
+      },
+      {
+        "name": "local8-a",
+        "profile": "local8",
+        "cpus": 4,
+        "compiled": 563,
+        "cache_from": null,
+        "build_seconds": 423.113,
+        "user_seconds": 1453.307,
+        "system_seconds": 48.429,
+        "cargo_seconds": 396.99,
+        "application": {
+          "library": {
+            "start": 279.48,
+            "duration": 78.06
+          },
+          "shadowroom-remote": {
+            "start": 357.54,
+            "duration": 3.13
+          },
+          "shadowroom": {
+            "start": 357.54,
+            "duration": 39.45
+          }
+        },
+        "bytes": 23828543,
+        "payload": 73269007,
+        "desktop_bytes": 46825976,
+        "remote_bytes": 10823240,
+        "desktop_sha256": "6ec13e46bfb7b078b5afe077f3775c4eb890075ffbc65b148284ba9de8162731"
+      }
+    ],
+    "build": "0.2.11 verified SRPM, Fedora 44 x86_64 container without networking, Rust 1.100.0, four physical cores on an i5-10300H, opt-level 2, eight codegen units, clean Cargo target for each profile. One rpmbuild -bb per profile. Package bytes and installed payload in bytes. Cargo unit intervals can overlap.",
+    "profiles": {
+      "current": "thin",
+      "off8": "off",
+      "local8": false
+    },
+    "tests": "Seconds on the same host. One pair at a time, the recorded order within each test, four fresh profiles per package. Fedora 45 Xvfb, software Vulkan, reduced motion, warm OS file cache. Launch and index_10000 are scripts/native-benchmark.py startup and end-to-end synthetic BMP catalog import. display_12 spans import through the last Full display texture of 12 synthetic 4000 x 3000 JPEGs at 100%, private 1440 x 900 window, 8 ms polling delay, 512 MiB memory budget. Checksums and modification times unchanged. dnf_upgrade is an offline DNF upgrade from 0.2.10 in a fresh Fedora 44 container with dependencies present, excluding one warmup per build. All upgrades passed rpm -V and both CLI checks.",
+    "comparisons": [
+      {
+        "order": [
+          "current-a",
+          "off8-a",
+          "off8-a",
+          "current-a",
+          "off8-a",
+          "current-a",
+          "current-a",
+          "off8-a"
+        ],
+        "samples": {
+          "current-a": {
+            "launch": [
+              0.205484,
+              0.158132,
+              0.155604,
+              0.155626
+            ],
+            "index_10000": [
+              0.765532,
+              0.815323,
+              0.764731,
+              0.815422
+            ],
+            "display_12": [
+              3.75524,
+              3.53436,
+              3.49645,
+              3.72502
+            ],
+            "dnf_upgrade": [
+              1.045,
+              1.011,
+              1.03,
+              1.029
+            ]
+          },
+          "off8-a": {
+            "launch": [
+              0.156331,
+              0.206919,
+              0.156905,
+              0.156675
+            ],
+            "index_10000": [
+              0.612014,
+              0.765447,
+              0.714796,
+              0.715766
+            ],
+            "display_12": [
+              3.98091,
+              3.7673,
+              3.87245,
+              3.98091
+            ],
+            "dnf_upgrade": [
+              1.04,
+              1.061,
+              1.041,
+              1.05
+            ]
+          }
+        }
+      },
+      {
+        "order": [
+          "current-a",
+          "local8-a",
+          "local8-a",
+          "current-a",
+          "local8-a",
+          "current-a",
+          "current-a",
+          "local8-a"
+        ],
+        "samples": {
+          "current-a": {
+            "launch": [
+              0.119108,
+              0.156161,
+              0.205521,
+              0.155636
+            ],
+            "index_10000": [
+              0.662801,
+              0.81481,
+              0.713727,
+              0.713987
+            ],
+            "display_12": [
+              3.66254,
+              3.63647,
+              3.51835,
+              3.73355
+            ],
+            "dnf_upgrade": [
+              1.025,
+              1.054,
+              1.042,
+              1.042
+            ]
+          },
+          "local8-a": {
+            "launch": [
+              0.15708,
+              0.156415,
+              0.156548,
+              0.15624
+            ],
+            "index_10000": [
+              0.663091,
+              0.564385,
+              0.612107,
+              0.612442
+            ],
+            "display_12": [
+              3.69225,
+              3.6755,
+              3.53092,
+              3.67232
+            ],
+            "dnf_upgrade": [
+              1.058,
+              1.078,
+              1.01,
+              1.037
+            ]
+          }
+        }
+      }
+    ]
+  }
 }

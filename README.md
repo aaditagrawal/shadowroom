@@ -25,20 +25,20 @@ versions and system codecs.
 
 ### Other Linux distributions (x86_64)
 
-Download the [AppImage](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.11/Shadowroom-0.2.11-x86_64.AppImage).
+Download the [AppImage](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.12/Shadowroom-0.2.12-x86_64.AppImage).
 Run these commands in the download folder.
 
 ```sh
-chmod +x Shadowroom-0.2.11-x86_64.AppImage
-./Shadowroom-0.2.11-x86_64.AppImage
+chmod +x Shadowroom-0.2.12-x86_64.AppImage
+./Shadowroom-0.2.12-x86_64.AppImage
 ```
 
-If AppImage mounting is unavailable, download the [Linux archive](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.11/shadowroom-0.2.11-linux-x86_64.tar.gz)
+If AppImage mounting is unavailable, download the [Linux archive](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.12/shadowroom-0.2.12-linux-x86_64.tar.gz)
 and install it under `~/.local` with Python 3 available.
 
 ```sh
-tar -xzf shadowroom-0.2.11-linux-x86_64.tar.gz
-cd shadowroom-0.2.11-linux-x86_64
+tar -xzf shadowroom-0.2.12-linux-x86_64.tar.gz
+cd shadowroom-0.2.12-linux-x86_64
 ./install.sh
 ~/.local/bin/shadowroom
 ```
@@ -48,7 +48,7 @@ They include the [RAW and HEIF codecs](docs/MEDIA.md).
 
 ### macOS (Apple silicon)
 
-Download the [macOS archive](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.11/Shadowroom-0.2.11-macos-arm64.zip),
+Download the [macOS archive](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.12/Shadowroom-0.2.12-macos-arm64.zip),
 unzip it, and drag **Shadowroom.app** into **Applications**. Open Shadowroom
 from Applications. The app requires macOS 12 or later and is signed ad hoc
 without Apple notarization.
@@ -65,6 +65,8 @@ follow the [build guide](docs/BUILD.md).
 | --- | --- |
 | Install or update on Fedora, other Linux distributions or macOS | [Installation](docs/guide/install.md) |
 | Copy selected folders, set a job code or verify a backup | [Import a shoot](docs/guide/import.md) |
+| Check or skip a run of photos before copying | [Select a range](docs/guide/import.md#check-or-skip-a-range) |
+| Look ahead without changing the active photo | [Browse the filmstrip](docs/guide/review.md#browse-the-filmstrip) |
 | Find an earlier copy of a photo before importing it | [Deep Check](docs/guide/import.md#check-a-card-for-duplicates-before-importing) |
 | See video thumbnails or open a clip in your player | [Preview a video](docs/guide/import.md#preview-a-video) |
 | Check focus, compare frames and deliver the keepers | [Review and export](docs/guide/review.md) |
@@ -147,7 +149,10 @@ On macOS, use Cmd in place of Ctrl. Press **P** to pick a photo, then use
 | `B` | Pin comparison reference |
 | Space or `Z` in Review | Fit / 100% |
 | `P` in an Import video preview | Open the clip in your default player |
-| `D` in the Import grid | Compare all source photos with local copies and previous imports |
+| `D` in the Import grid | Run Deep Check and exclude exact copies from New |
+| Shift+click or Shift+arrows in Import | Highlight a range, then press Space to change its checks |
+| Cmd/Ctrl+scroll in Catalog or Import | Resize thumbnails in both grids |
+| Scroll / Shift+scroll over the filmstrip | Browse the strip / change the active photo |
 | Cmd/Ctrl+Shift+E | Export picks in the current view |
 | `+` / `−` | Increase / decrease zoom |
 | `F` / `J` | Toggle focus peaking / clipping overlay |
@@ -165,18 +170,19 @@ a hardware test.
 
 ## Performance
 
-We tested the signed **0.2.10 Fedora 45 RPM** on an Intel Core i5-10300H
+We tested the signed **0.2.11 Fedora 45 RPM** on an Intel Core i5-10300H
 with integrated graphics. These medians come from three runs with new
 catalogs and warm local files.
 
 <!-- measured-results:start -->
 | Task | Time |
 | --- | ---: |
-| Index 10,000 small, synthetic photo paths | 0.663 s |
-| Fill the first 30 Import tiles using embedded thumbnails | 69 ms |
-| Finish those previews and prepare the copy plan | 553 ms |
-| Select a photo by command | 557 µs |
-| Accept a star rating by command | 195 µs |
+| Index 10,000 small, synthetic photo paths | 0.662 s |
+| Fill the first 30 Import tiles using embedded thumbnails | 71 ms |
+| Finish those previews and prepare the copy plan | 637 ms |
+| Scan all 3,337 pairs when the JPEGs lack EXIF | 1.394 s |
+| Select a photo by command | 562 µs |
+| Accept a star rating by command | 193 µs |
 <!-- measured-results:end -->
 
 The Import test used 3,337 synthetic RAW+JPEG pairs. A card's read speed

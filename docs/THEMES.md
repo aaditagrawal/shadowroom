@@ -132,7 +132,7 @@ dialogs and the canvas alike, which is why the ghost fills are translucent.
 Selection adds a second cue: the accent bar or underline for a location, a 2 px
 text-coloured bar on a chosen segment, or full-strength text and MEDIUM weight.
 
-**Choice groups** (Preferences choices, LIN/LOG, Catalog S/M/L) keep a
+**Choice groups** (Preferences choices, LIN/LOG, media filters) keep a
 `border.variant` hairline outline by design: every segment is identified by its
 text, and a 3:1 box around each group made the chrome noisier than the photos.
 The outline is therefore decorative under WCAG 1.4.11. What must reach 3:1 is

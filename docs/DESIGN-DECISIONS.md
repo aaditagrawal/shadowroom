@@ -9,6 +9,32 @@ screenshots of personal libraries or identifying information.
 For the earlier review of the whole application, including keyboard access,
 layout, contrast, and quit behavior, see [Human interface review](HUMAN_INTERFACE.md).
 
+## Browsing, selection and duplicate checks · 16 December 2026
+
+- **Keep the active photo stable while browsing.** A scroll over the
+  filmstrip moves its window. A click chooses the frame. Arrows or
+  Shift+scroll step directly, skipping a pinned Compare reference.
+  This reduces the risk of rating a different frame after a stray scroll.
+  [Lightroom Classic](https://helpx.adobe.com/lightroom-classic/desktop/viewing-photos/view-photos.html)
+  documents separate controls for scrolling and selecting the next photo.
+  [darktable](https://docs.darktable.org/usermanual/5.8/en/overview/user-interface/filmstrip/)
+  lets you scroll the strip and double-click to open a frame. Check Review,
+  Compare and Survey with the [filmstrip test](../scripts/native-filmstrip.py).
+- **Share the thumbnail scale across grids.** Use the same slider, keys
+  and modified wheel in Catalog and Import. Individual photo zoom remains
+  independent. Verify the full range, persistence, text input and ordinary
+  scrolling with the [thumbnail size test](../scripts/native-thumbnail-size.py).
+- **Make the Import selection visible before changing checks.** Selecting
+  a range can be as simple as looking at several photos. The explicit
+  checkbox or Space action applies the same rule as a timeline row.
+  [Exercise the real keyboard and pointer](../scripts/native-import-range.py)
+  across filtered items and mixed checks.
+- **New must reflect the strongest available match.** Keep the quick scan
+  cheap. A completed Deep Check removes confirmed copies from New and the
+  plan for that filter. All retains the user's checks. Test overlapping
+  quick and exact results, renamed pairs, and changed companions with the
+  [second-card test](../scripts/native-import-new.py).
+
 ## Import and first use · 15 December 2026
 
 | What to preserve | Why it matters | How to check |

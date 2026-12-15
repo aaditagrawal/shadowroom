@@ -87,7 +87,7 @@ def exercise(browser, path, width, height, javascript=True):
     assert get("#full").bounding_box()["width"] == 1344
     get("#chapter-link").click()
     expect(get("#viewer")).not_to_be_visible()
-    expect(get("#import--pick-the-source")).to_be_visible()
+    expect(get("#import--check-or-skip-a-range")).to_be_in_viewport()
     get("#import .shot").nth(1).click()
     expect(get("#viewer-heading")).to_contain_text("Check a second card")
     page.keyboard.press("Escape")

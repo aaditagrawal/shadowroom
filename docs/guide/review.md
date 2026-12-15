@@ -8,11 +8,19 @@ Start in **Catalog**. Select a folder or choose **All photos**. If you have a lo
 
 The label at the bottom left of a Catalog thumbnail tells you which files it represents. **JPEG** and **RAW** are single files. **RAW+JPEG** or **RAW+HEIF** means a pair that shares one rating and flag. Check **Info** for the exact camera format. The count at the bottom right is the frame's position within a burst or duplicate set.
 
+To fit more photos on screen, drag the slider at the bottom toward **−**. For larger pictures, drag toward **+**. **Ctrl+scroll** over the grid or **Ctrl+plus** and **Ctrl+minus** do the same thing. This size carries over to Import. Zoom inside an individual photo stays separate.
+
 - **A whole shoot.** Double-click a photo to start there. Move between frames with the left and right arrow keys.
 - **Just a handful.** Ctrl-click individual pictures or Shift-click the ends of a range. Press **Enter** or **L** to review only the selection. Use **Show Full Folder** when you want to see the rest again.
 - **One filename.** Press **Ctrl+F** and type part of its name. This searches across the library.
 
 ![Review showing a picked, five-star photograph at Fit with a filmstrip and histogram](images/review.png)
+
+## Browse the filmstrip
+
+In Review, Compare or Survey, scroll over the thumbnails at the bottom to look ahead or back. The large photo stays put, so a rating still goes to the frame you were viewing. In Survey your selected group stays together.
+
+Click a thumbnail to switch to it. To step through frames directly, press **Left** or **Right**, or hold **Shift** while scrolling over the strip. Compare keeps the reference pinned and skips it when you step through the candidates.
 
 ## Make a first pass
 

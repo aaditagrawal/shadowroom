@@ -12,7 +12,7 @@ Import makes verified copies. If you already like where the files live, use **Ct
 
 Folder scans include subfolders. Leave the source connected while you review and copy. If you switch to another tab, **M** brings you back to Import with your checks intact.
 
-![Import showing six checked photographs in two sessions, job code Alps, the copy destination and a backup](images/import.png)
+![Import with three highlighted photos, all six checked, job code Alps, a library and a backup](images/import.png)
 
 ## Decide what happens when you insert a card
 
@@ -26,9 +26,20 @@ On Linux a card can have a filesystem ID (UUID). It lets Shadowroom remember the
 
 1. Choose **All media**, **Photos** or **Videos**. Choose **New** to hide previous imports, or **All** to include them. A RAW and its paired JPEG share one check and count as one photo.
 2. Hover over a day or session on the left to see its photo and video counts. Click the row to check or uncheck that session. A dash means some items are checked. Open **Gap** and choose a longer interval if one shoot has been split into several.
-3. Use the arrows to look around. **Space** or a tile's checkbox changes whether it will be copied. The outline alone just shows your position. **Enter** or a double-click opens a preview. Press **Z** to check focus, drag to pan and **Esc** to return.
+3. Use the **− / +** slider at the bottom to resize thumbnails. Drag the knob, press **Ctrl+plus** or **Ctrl+minus**, or hold **Ctrl** and scroll over the pictures. Catalog and Import share the size and remember it next time.
+4. Click a photo or move with the arrow keys. **Enter** or a double-click opens the preview. Press **Z** to check focus, drag to pan and **Esc** to return.
 
 **Import only copies checked items in the current filter.** Hidden items remember their checks. To copy photos and videos together, switch back to **All media** and check that **Options** allows videos. Check the count and size on the Import button.
+
+## Check or skip a range
+
+Suppose you want to skip the first three photos in the illustration. All six are checked, so starting the import now would copy six photos.
+
+1. Click the first picture. Hold **Shift** and click the third picture, or press **Shift+Right** twice. Three frames are highlighted. The checkboxes stay as they were.
+2. Press **Space**, click a checkbox in the highlight, or choose **Toggle 3 selected**. The first three checks clear. If a range contains both checked and unchecked items, the first press checks them all and the next clears them all.
+3. Press **Esc** to leave just the current photo highlighted. Check that the footer says **3 of 6 checked** before you copy.
+
+Use **Shift+Up** and **Shift+Down** to extend or shorten the range by a row. **Ctrl+click** toggles one check. **Shift+click on a checkbox** applies the first photo’s check to the range immediately. To select a range before changing any checks, click the pictures themselves.
 
 ## Check a card for duplicates before importing
 
@@ -41,6 +52,8 @@ Suppose someone copied a shoot onto a second SD card and renamed the files. The 
 5. Choose **Uncheck 6 Matches** in this example or press **U** to leave all exact matches out of this import. The button shows how many checks it will remove, including hidden ones. **Undo** or **Ctrl+Z** restores those checks. Press **Esc** to return to the grid, then check the total on **Import**.
 
 ![Deep Check matching six renamed photographs on a second card to their local copies](images/deep-check.png)
+
+**New updates as soon as the check finishes.** In this example six renamed copies disappear from **New**. If the quick scan already recognized some, each match still counts only once. The timeline, file size and import plan follow the current filter. **All** lets you see the matches again with their previous checks unless you chose to uncheck them. A **Review** result by itself never hides an item.
 
 Deep Check does not delete, copy or mark files as imported. If a drive was disconnected or files changed, reconnect it and choose **Check Again**. Rescan the source if its contents changed. Keep the card until you have verified your copies and backups. To clean up files already in your library, use [Scan for Duplicates](duplicates.md#scan-one-folder).
 

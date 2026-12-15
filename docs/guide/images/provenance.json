@@ -1,21 +1,21 @@
 {
-  "binary_sha256": "1f89ee94d4dc3c69e8a221eb56f42f8f63c2a4fd228a1bfeb83ebf45647ab99d",
-  "version": "0.2.10",
+  "binary_sha256": "f52c6ccf04ad1ad59fbb40a856bcf5b2a72fac358b71bcb86898e4f16e97448f",
+  "version": "0.2.12",
   "backend": "GPUI on Linux, X11 at 1344x840",
   "captures": [
     {
       "file": "import.png",
-      "sha256": "dc2728b9be1bb56458f631e196c65197cf385f299fe9654c421f3a76bc47cf39",
+      "sha256": "c33daba03bea8d8b011e135d4bdd632bcb106cfd3fb0c6e535ede5abbf8a972f",
       "view": "grid"
     },
     {
       "file": "verified.png",
-      "sha256": "6d6af502afe920e7285c390d02f6109fec28a9d8d57cf439967b8877a6f0db3d",
+      "sha256": "10c64dd504ee9bea0018afe82a91c1c5d979ae077feb5fd52706d40a8dca1782",
       "view": "grid"
     },
     {
       "file": "catalog.png",
-      "sha256": "c5cf0fb64479e856ff0a9b920672ee01145a1ddf13a7c7b414283ea49d2b1d45",
+      "sha256": "f064a882a4a701426f6d092da2aa89e95a509ae42e607d0d147143913fa104b3",
       "view": "grid"
     },
     {
@@ -25,22 +25,22 @@
     },
     {
       "file": "export-picker.png",
-      "sha256": "d3053b6ea99f3f3a64fab167b99823bbfd1028000cf6f97ecd48850b600f6ada",
+      "sha256": "0493bc5e884e47e0036ce446a48f62e1812739d9cb4610abc21270400de9879e",
       "view": "grid"
     },
     {
       "file": "duplicates.png",
-      "sha256": "b1d66ba8167101c7af12b27dc7e2e466074a2439484c145f848ff8e5d5923065",
+      "sha256": "aa85c2e9d24b0d0f7f6c1d8e974b9a32ee16d77a0f0c55c0357a7b8f9675726a",
       "view": "grid"
     },
     {
       "file": "keep-one.png",
-      "sha256": "261d463c0db71a1fa2938e4a6f5b6f285f6d150faec4a466790d661c1d1a7dc4",
+      "sha256": "25150d0c3fef67378101c19f7c6dd2ce33df46d237dbd93d2ab3b7535a9461db",
       "view": "grid"
     },
     {
       "file": "deep-check.png",
-      "sha256": "b65fa750536d493e59324b91cdf410083e845708bcc081db936e0ff0099d79ca",
+      "sha256": "d18f8aa391c6e8c31203558e800d65c8c561115d712e2644a472bc0fad37cb3b",
       "view": "grid"
     }
   ],

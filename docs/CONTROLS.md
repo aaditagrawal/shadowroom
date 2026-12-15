@@ -20,7 +20,9 @@ Shadowroom receives normal keyboard shortcuts from the focused application windo
 | Double-click a Catalog photo | Review the full current collection at that photo |
 | `Z` or Space | Toggle fit / 100% zoom, centred on the point under the pointer when it rests on the photo |
 | Click the photo | At Fit, 100% centred where you clicked; when zoomed, back to Fit |
-| `=` / `-` | Zoom in / out; in Catalog, larger / smaller thumbnails |
+| `=` / `-` | Zoom in / out on a photo, or resize thumbnails in the Catalog and Import grids |
+| Ctrl/Cmd+plus, Ctrl/Cmd+minus or Ctrl/Cmd+scroll over a grid | Change the shared thumbnail size |
+| Scroll / Shift+scroll over the filmstrip | Browse thumbnails / change the active frame in Review, Compare and Survey |
 | Alt/Option + `0` / `1` / `2` / `4` | Fit / 100% / 200% / 400% in Review and Compare (Alt+digit never rates) |
 | Ctrl/Cmd + scroll | Zoom in / out around the pointer; plain scroll pans while zoomed |
 | Alt/Option + arrows | Pan a zoomed photo by a third of the view |
@@ -50,7 +52,7 @@ Shadowroom receives normal keyboard shortcuts from the focused application windo
 | Shift+Delete | Open the permanent-deletion confirmation |
 | Shift+F2 | Rename Photos…: rename the selected photos (or the photo in Review) with the import naming templates; see [Import](INGEST.md#rename-photos-already-in-the-catalog) |
 
-Automatic advance has no bare-letter shortcut, so a stray key can't change how decisions move: use Shift+A or the toggle in the bottom bar (underlined while on), which also shows your position (`2 / 7`). The status bar confirms each change. When the bar is narrow it drops, in order, the **Reset** label, the reviewed count, the zoom −/+ buttons, Pin and Survey, and finally the Pick/Reject words; the keycaps, position, auto-advance and zoom stay. In Catalog the bar shows an **S / M / L** thumbnail-size control instead of loupe zoom, focus peaking, Pin and Survey; M and L are disabled while the catalog is too narrow for them (`=` then says so).
+Automatic advance has no bare-letter shortcut, so a stray key can't change how decisions move: use Shift+A or the toggle in the bottom bar (underlined while on), which also shows your position (`2 / 7`). The status bar confirms each change. When the bar is narrow it drops, in order, the **Reset** label, the reviewed count, the zoom −/+ buttons, Pin and Survey, and finally the Pick/Reject words; the keyboard shortcuts continue to work. In Catalog the bottom bar has a slider with 17 thumbnail sizes. Import uses the same slider and remembers the setting. On narrow windows, the position and stars can yield space to keep the slider and Trash accessible.
 
 The **cull ledger** is the thin track under the bar (along the filmstrip's top edge, in its own band in Catalog, or along the bottom edge in lights out). It covers every photo in the current view, not just the frames the filmstrip shows, like an account book: a hairline rail for unreviewed photos, a short grey bar on it for photos rated or labelled without a flag, green picks standing above the line and red rejects hanging below it (so the two differ by shape, not only colour), with a short blue mark at the current photo. When every frame fits in the filmstrip, each ledger cell sits over its frame; otherwise a hairline bracket on the ledger marks the frames the filmstrip shows. In larger views photos share cells and each cell shows its most common state, and a cell that still holds an unreviewed photo keeps a 1 px notch, so a skipped frame never disappears from the rail. Click or drag along the ledger to jump to that photo. The Trash has no ledger.
 
@@ -102,11 +104,12 @@ only one or two channels clip. Pressing `J` or `F` says **Preparing clipping…*
 until the overlay is on the photo, and an overlay already shown stays visible
 while a new copy is painted.
 
-Catalog and import grids support anchored Shift+Arrow and Shift-click selection;
-Ctrl/Cmd-click toggles individual frames. In the Import grid a plain click or
-arrow only moves the current tile; the checkbox, Space and Ctrl/Cmd-click check
-or uncheck a photo, Shift extends from the anchor, Tab enters the fields (Job
-code first; J jumps there) and Ctrl/Cmd+Return starts the import.
+Catalog and Import support Shift+Arrow and Shift-click selection. Import
+keeps highlights separate from checks. Space or a checkbox in a highlighted
+range checks the whole range or clears a fully checked range. Esc leaves
+only the current item highlighted. Ctrl/Cmd-click changes one check.
+Shift-clicking a checkbox applies the anchor's check state immediately.
+Tab enters the fields, J jumps to Job code and Ctrl/Cmd+Return starts the import.
 With zero or one selected photo, **Enter/L** opens Review across the current
 folder and filters, starting at the selected (outlined) photo, never at the
 photo under the pointer. With two or more selected photos, **Enter/L** freezes that

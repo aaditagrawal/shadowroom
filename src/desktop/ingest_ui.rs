@@ -75,7 +75,6 @@ enum ImportPanel {
 }
 
 const IMPORT_RESIZE_HANDLE: f32 = space::SM;
-const IMPORT_ROW_HEIGHT: f32 = 184.;
 
 /// Source scan lifecycle of the Import view.
 ///
@@ -104,10 +103,12 @@ pub(super) enum ScanState {
 enum GridPick {
     /// Plain click or arrow: move the current tile only.
     Focus,
-    /// Checkbox, Space, Ctrl/Cmd-click: include or leave out one tile.
+    /// Ctrl/Cmd-click or a checkbox outside the highlight toggles one item.
     Toggle,
-    /// Shift-click or Shift-arrow: give the range the anchor's state.
+    /// Shift-click or Shift-arrow extends the highlight without changing checks.
     Range,
+    /// Shift-click on a checkbox applies the anchor's check to the range.
+    Paint,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -166,10 +167,11 @@ impl ImportLayout {
         }
     }
 
-    fn columns(self) -> usize {
-        ((self.grid - scrollbar::WIDTH - 2. * ui::BAR_INSET + space::SM) / (180. + space::SM))
+    fn columns(self, step: usize) -> usize {
+        let cell = ui::thumbnail_metrics(step, true).0;
+        ((self.grid - scrollbar::WIDTH - 2. * ui::BAR_INSET + space::SM) / (cell + space::SM))
             .floor()
-            .clamp(1., 6.) as usize
+            .clamp(1., 64.) as usize
     }
 }
 
@@ -273,13 +275,14 @@ pub(super) struct ImportUi {
     pub scan: Option<Arc<Scan>>,
     deep: deep_check::DeepCheck,
     pub items: Vec<IngestGroup>,
+    /// Items checked for import, including checks retained behind a filter.
     pub selected: HashSet<usize>,
     focused: Option<usize>,
     loupe: Option<loupe::ImportLoupe>,
     anchor: Option<usize>,
-    /// The import set when a Shift range began, and whether the range
-    /// includes (the anchor's state); shrinking the range restores the base.
-    range_base: Option<(HashSet<usize>, bool)>,
+    /// Only the checks flipped by a Shift-checkbox gesture. A regular Shift
+    /// selection just moves the endpoints and never snapshots the import set.
+    painted: Vec<usize>,
     pub lookup: HashMap<usize, usize>,
     pub photo_lookup: HashMap<i64, usize>,
     pub previews: Vec<Photo>,
@@ -489,7 +492,7 @@ impl ImportUi {
             focused: None,
             loupe: None,
             anchor: None,
-            range_base: None,
+            painted: Vec::new(),
             lookup: HashMap::new(),
             photo_lookup: HashMap::new(),
             previews: Vec::new(),
@@ -576,7 +579,8 @@ impl ImportUi {
     }
     fn append(&mut self, group: IngestGroup) {
         let index = self.items.len();
-        if group.seen.is_none() {
+        let new = self.is_new(&group);
+        if new {
             self.new_count += 1;
         }
         let mut photo = group.photo.clone();
@@ -584,7 +588,7 @@ impl ImportUi {
         self.next_preview_id -= 1;
         if group.kind == "video" {
             self.video_count += 1;
-            self.new_videos += usize::from(group.seen.is_none());
+            self.new_videos += usize::from(new);
             if let Some(thm) = group.sidecars.iter().find(|f| {
                 f.path
                     .extension()
@@ -615,8 +619,7 @@ impl ImportUi {
         self.selected.clear();
         self.focused = None;
         self.loupe = None;
-        self.anchor = None;
-        self.range_base = None;
+        self.clear_highlight_range();
         self.lookup.clear();
         self.photo_lookup.clear();
         self.previews.clear();
@@ -637,9 +640,12 @@ impl ImportUi {
         self.bytes = 0;
         self.range = None;
     }
+    fn is_new(&self, group: &IngestGroup) -> bool {
+        group.seen.is_none() && !self.deep.exact(group.id)
+    }
     /// A hidden check is remembered but excluded from the next import.
     fn shown(&self, group: &IngestGroup) -> bool {
-        self.media.matches(group) && (!self.new_only || group.seen.is_none())
+        self.media.matches(group) && (!self.new_only || self.is_new(group))
     }
     /// Checked and shown: what Import copies and Mark as imported records.
     fn included(&self, id: usize) -> bool {
@@ -731,9 +737,12 @@ impl ImportUi {
         }
         self.new_only = new_only;
         self.media = media;
+        self.apply_filters();
+    }
+    fn apply_filters(&mut self) {
         self.start_when_planned = false;
         self.dismiss_confirmation();
-        self.range_base = None;
+        self.clear_highlight_range();
         self.range = None;
         self.reshow();
         self.recount();
@@ -753,7 +762,7 @@ impl ImportUi {
             }
         }
         self.recount();
-        self.range_base = None;
+        self.clear_highlight_range();
         self.timeline_counts();
         self.changed();
     }
@@ -850,10 +859,14 @@ impl ImportUi {
     fn toggle_timeline_row(&mut self, row: TimelineRow) -> Option<usize> {
         let ids = self.timeline_row_ids(row);
         let all = ids.iter().all(|id| self.selected.contains(id));
-        for &id in &ids {
-            if self.selected.contains(&id) == all {
-                self.toggle(id);
+        let mut changed = false;
+        for id in &ids {
+            if let Some(&index) = self.lookup.get(id) {
+                changed |= self.set_checked(index, !all);
             }
+        }
+        if changed {
+            self.changed();
         }
         ids.first().copied()
     }
@@ -951,99 +964,141 @@ impl ImportUi {
             self.bytes -= bytes;
         }
     }
+    /// Adjust counters in place. The caller invalidates the plan once per gesture.
+    fn set_checked(&mut self, index: usize, check: bool) -> bool {
+        let id = self.items[index].id;
+        let changed = if check {
+            self.selected.insert(id)
+        } else {
+            self.selected.remove(&id)
+        };
+        if !changed {
+            return false;
+        }
+        self.select_count(index, check);
+        if let Some(&(d, s)) = self.timeline_lookup.get(&id) {
+            let (day, sessions) = &mut self.timeline_selected[d];
+            if check {
+                *day += 1;
+                sessions[s] += 1;
+            } else {
+                *day -= 1;
+                sessions[s] -= 1;
+            }
+        }
+        true
+    }
     fn toggle(&mut self, id: usize) {
         if let Some(&index) = self.lookup.get(&id) {
-            let add = if self.selected.remove(&id) {
-                false
-            } else {
-                self.selected.insert(id);
-                true
-            };
-            self.select_count(index, add);
-            if let Some(&(d, s)) = self.timeline_lookup.get(&id) {
-                let (day, sessions) = &mut self.timeline_selected[d];
-                if add {
-                    *day += 1;
-                    sessions[s] += 1;
-                } else {
-                    *day -= 1;
-                    sessions[s] -= 1;
-                }
-            }
+            self.set_checked(index, !self.selected.contains(&id));
             self.changed();
         }
     }
-    /// Click/arrow handling in the Import grid. The current tile and the
-    /// import set are separate: a plain click or arrow only moves the current
-    /// tile, so looking at a photo never shrinks the import.
+    /// Both append and reshow keep visible item indices in scan order.
+    fn visible_position(&self, id: usize) -> Option<usize> {
+        self.visible.binary_search(self.lookup.get(&id)?).ok()
+    }
+    pub(super) fn focused_position(&self) -> Option<usize> {
+        self.visible_position(self.focused?)
+    }
+    pub(super) fn clear_highlight_range(&mut self) {
+        self.anchor = self.focused;
+        self.painted.clear();
+    }
+    /// Positions in the filtered grid, independent of the checkboxes.
+    fn highlighted(&self) -> std::ops::Range<usize> {
+        let Some(end) = self.focused_position() else {
+            return 0..0;
+        };
+        let start = self
+            .anchor
+            .and_then(|id| self.visible_position(id))
+            .unwrap_or(end);
+        start.min(end)..start.max(end) + 1
+    }
+    fn highlighted_ids(&self) -> Vec<usize> {
+        self.highlighted()
+            .map(|p| self.items[self.visible[p]].id)
+            .collect()
+    }
+    /// Shift-clicking a checkbox still paints the anchor's check state.
+    /// Restore only the edits made by the last such click before repainting.
+    fn paint_checks(&mut self, anchor: usize) {
+        let mut painted = std::mem::take(&mut self.painted);
+        let mut changed = !painted.is_empty();
+        for id in painted.drain(..) {
+            if let Some(&index) = self.lookup.get(&id) {
+                self.set_checked(index, !self.selected.contains(&id));
+            }
+        }
+        let check = self.selected.contains(&anchor);
+        for p in self.highlighted() {
+            let index = self.visible[p];
+            if self.set_checked(index, check) {
+                painted.push(self.items[index].id);
+                changed = true;
+            }
+        }
+        if changed {
+            self.changed();
+        }
+        self.painted = painted;
+    }
     fn select_position(&mut self, position: usize, pick: GridPick) {
         let Some(&index) = self.visible.get(position) else {
             return;
         };
         let id = self.items[index].id;
         match pick {
-            GridPick::Focus => {
-                self.anchor = Some(id);
-                self.range_base = None;
-            }
-            GridPick::Toggle => {
-                self.toggle(id);
-                self.anchor = Some(id);
-                self.range_base = None;
-            }
-            GridPick::Range => {
-                let visible_position =
-                    |id| self.visible.iter().position(|&i| self.items[i].id == id);
-                let anchor = self
-                    .anchor
-                    .and_then(visible_position)
-                    .or_else(|| self.focused.and_then(visible_position))
-                    .unwrap_or(0);
-                let anchor_id = self.items[self.visible[anchor]].id;
-                // A first Shift-click/arrow starts at the first visible photo.
-                // Keep that anchor while the range grows or shrinks; the range
-                // takes the anchor's state on top of the set as it was before.
-                self.anchor = Some(anchor_id);
-                let selected = &self.selected;
-                let (base, include) = self
-                    .range_base
-                    .get_or_insert_with(|| (selected.clone(), selected.contains(&anchor_id)))
-                    .clone();
-                let mut wanted = base;
-                for &i in &self.visible[anchor.min(position)..=anchor.max(position)] {
-                    let id = self.items[i].id;
-                    if include {
-                        wanted.insert(id);
-                    } else {
-                        wanted.remove(&id);
-                    }
-                }
-                let changes: Vec<_> = self
-                    .selected
-                    .symmetric_difference(&wanted)
-                    .copied()
-                    .collect();
-                for id in changes {
+            GridPick::Focus | GridPick::Toggle => {
+                self.focused = Some(id);
+                self.clear_highlight_range();
+                if pick == GridPick::Toggle {
                     self.toggle(id);
                 }
             }
+            GridPick::Range | GridPick::Paint => {
+                let start = self
+                    .anchor
+                    .and_then(|id| self.visible_position(id))
+                    .or_else(|| self.focused_position())
+                    .unwrap_or(0);
+                let anchor = self.items[self.visible[start]].id;
+                self.anchor = Some(anchor);
+                self.focused = Some(id);
+                if pick == GridPick::Paint {
+                    self.paint_checks(anchor);
+                } else {
+                    self.painted.clear();
+                }
+            }
         }
-        self.focused = Some(id);
     }
-    /// The current tile's visible position, if it is shown.
-    fn focused_position(&self) -> Option<usize> {
-        // Both append and reshow keep the visible item indices in scan order.
-        self.visible
-            .binary_search(self.lookup.get(&self.focused?)?)
-            .ok()
+    fn click_checkbox(&mut self, position: usize, shift: bool) {
+        if shift {
+            self.select_position(position, GridPick::Paint);
+        } else if self.highlighted().contains(&position) {
+            self.toggle_focused();
+        } else {
+            self.select_position(position, GridPick::Toggle);
+        }
     }
-    /// Space: include or leave out the current tile (the first one if none).
+    /// Space follows the same rule as a day or session checkbox. A mixed
+    /// range becomes checked. Its next toggle clears the whole range.
     fn toggle_focused(&mut self) -> Option<usize> {
-        if self.visible.is_empty() {
-            return None;
+        let position = self.focused_position().or_else(|| {
+            self.visible.first()?;
+            self.select_position(0, GridPick::Focus);
+            Some(0)
+        })?;
+        let range = self.highlighted();
+        let check = !range
+            .clone()
+            .all(|p| self.selected.contains(&self.items[self.visible[p]].id));
+        for p in range {
+            self.set_checked(self.visible[p], check);
         }
-        let position = self.focused_position().unwrap_or(0);
-        self.select_position(position, GridPick::Toggle);
+        self.changed();
         Some(position)
     }
     fn navigate(&mut self, key: &str, columns: usize, range: bool) -> Option<usize> {
@@ -1092,6 +1147,7 @@ impl ImportUi {
             if group.seen == seen {
                 continue;
             }
+            let was_exact = self.deep.forget(id);
             changed = true;
             lost_last_copy |= self.progress.phase == Phase::Completed
                 && group
@@ -1106,7 +1162,9 @@ impl ImportUi {
                     self.new_videos += video;
                     self.selected.insert(id);
                 } else {
-                    self.new_count -= 1;
+                    if !was_exact {
+                        self.new_count -= 1;
+                    }
                     self.new_videos -= video;
                     self.selected.remove(&id);
                 }
@@ -1117,7 +1175,7 @@ impl ImportUi {
         if changed {
             // Keep the verified job in History, but retire its live "Safe to
             // eject" badge and shortcuts into a now-incomplete destination.
-            self.deep.reset();
+            self.deep.history_changed();
             if lost_last_copy {
                 self.done_source = None;
                 self.last_root = None;
@@ -1125,7 +1183,7 @@ impl ImportUi {
                     self.outcome = None;
                 }
             }
-            self.range_base = None;
+            self.clear_highlight_range();
             self.range = None;
             self.dismiss_confirmation();
             self.reshow();
@@ -1136,14 +1194,15 @@ impl ImportUi {
     /// Groups recorded as imported, by a finished job or by Mark as imported.
     /// Only those groups change; every other checkbox keeps the user's choice.
     fn committed(&mut self, committed: Vec<(usize, ingest::store::SeenRecord)>) {
-        self.deep.reset();
         let job = self.job_here();
+        let mut visible_changed = false;
         for (id, seen) in committed {
             if job {
                 self.recent.insert(id);
             }
             if let Some(&index) = self.lookup.get(&id) {
-                if self.items[index].seen.is_none() {
+                if self.is_new(&self.items[index]) {
+                    visible_changed |= self.new_only && self.media.matches(&self.items[index]);
                     self.new_count = self.new_count.saturating_sub(1);
                     if self.items[index].kind == "video" {
                         self.new_videos -= 1;
@@ -1152,9 +1211,15 @@ impl ImportUi {
                 if self.selected.remove(&id) {
                     self.select_count(index, false);
                 }
+                self.deep.forget(id);
                 self.items[index].seen = Some(seen);
                 self.cells[index] = IngestCell::new(&self.items[index], &self.previews[index]);
             }
+        }
+        self.deep.history_changed();
+        if visible_changed {
+            self.clear_highlight_range();
+            self.range = None;
         }
         self.reshow();
         if job {
@@ -1190,6 +1255,7 @@ impl ImportUi {
             self.items[index].selected = self.selected.contains(&group.id);
         }
         self.range = None;
+        self.clear_highlight_range();
         self.set_timeline(ingest::timeline(&scan, time_group_minutes));
         self.source = scan.source.clone();
         self.scan = Some(scan);
@@ -1200,6 +1266,7 @@ impl ImportUi {
         self.changed();
     }
     fn changed(&mut self) {
+        self.painted.clear();
         self.deep.undo.clear();
         // Never auto-start a retry after the photographer edits its selection
         // or names while the worker is planning it.
@@ -1548,7 +1615,7 @@ impl ImportUi {
             }
         }
         self.recount();
-        self.range_base = None;
+        self.clear_highlight_range();
         self.timeline_counts();
         self.outcome = None;
         self.details_open = false;
@@ -1823,12 +1890,13 @@ impl Workspace {
             "deep_check":page.deep.status(),
             "panel":match page.panel { ImportPanel::Photos => "grid", ImportPanel::Timeline => "timeline", ImportPanel::Destination => "destination" },
             "resizing":page.resizing.is_some(), "columns":self.ingest_columns(), "selected_ids":page.selected,
-            "focused_id":page.focused, "active_field":page.active_field,
+            "focused_id":page.focused, "highlighted_ids":page.highlighted_ids(), "active_field":page.active_field,
+            "row_height":ui::thumbnail_metrics(self.grid_size, true).2,
             "preview":self.ingest_loupe_state(),
             "active_text":page.active_field.map(|i| &page.fields[i]),
             "scroll_offset":f32::from(page.scroll.0.borrow().base_handle.offset().y), "visible_rows":page.range,
             "media":match page.media { ImportMedia::All => "all", ImportMedia::Photos => "photos", ImportMedia::Videos => "videos" },
-            "new_only":page.new_only, "shown":page.shown_len(),
+            "new_only":page.new_only, "new_count":page.media.count(page.new_count, page.new_videos), "shown":page.shown_len(),
             "time_groups":sessions, "time_days":days, "timeline_rows":page.timeline_rows.len()
         })
     }
@@ -2322,7 +2390,7 @@ impl Workspace {
     }
     /// Respect the decision save barrier before issuing one up-to-date plan.
     pub(super) fn ingest_tick(&mut self) -> bool {
-        let check_changed = self.import_ui.deep.poll(&self.import_ui.selected);
+        let check_changed = self.import_ui.poll_deep_check();
         if self.outbox.is_empty()
             && self.awaiting == 0
             && self.unsaved.is_empty()
@@ -2686,6 +2754,12 @@ impl Workspace {
             }
             // Both act on the shown photos and leave hidden ones as they are.
             "all" | "none" => self.import_ui.check_shown(action == "all"),
+            "toggle_range" => {
+                self.import_ui.active_field = None;
+                if self.import_ui.highlighted().len() > 1 {
+                    self.import_ui.toggle_focused();
+                }
+            }
             action if action.starts_with("backup_remove:") => {
                 if let Ok(index) = action[14..].parse::<usize>() {
                     let mut backups: Vec<&str> = self.import_ui.fields[4]
@@ -3084,7 +3158,7 @@ impl Workspace {
                 cx.notify();
             } else if plain && !m.shift && key == "j" {
                 self.ingest_action("focus_job", cx);
-            } else if plain && !m.shift && key == "space" {
+            } else if plain && !m.shift && key == "space" && !event.is_held {
                 let columns = self.ingest_columns();
                 if let Some(target) = self.import_ui.toggle_focused() {
                     self.import_ui
@@ -3305,8 +3379,25 @@ impl Workspace {
             self.import_ui.destination_width,
         )
     }
-    fn ingest_columns(&self) -> usize {
-        self.ingest_layout().columns()
+    pub(super) fn ingest_columns(&self) -> usize {
+        self.ingest_layout().columns(self.grid_size)
+    }
+
+    fn showing_import_grid(&self) -> bool {
+        let page = &self.import_ui;
+        if !page.open || page.show_history || page.loupe.is_some() || page.deep.viewing {
+            return false;
+        }
+        let layout = self.ingest_layout();
+        (layout.timeline > 0. || page.panel != ImportPanel::Timeline)
+            && (layout.destination > 0. || page.panel != ImportPanel::Destination)
+    }
+
+    pub(super) fn ingest_grid_active(&self) -> bool {
+        self.showing_import_grid()
+            && self.import_ui.menu.is_none()
+            && self.import_ui.confirm.is_none()
+            && !self.import_ui.items.is_empty()
     }
 
     /// A fresh scan and a jump to either end have predictable visible rows.
@@ -3319,7 +3410,7 @@ impl Workspace {
         }
         let columns = self.ingest_columns();
         let rows = page.visible.len().div_ceil(columns);
-        let on_screen = (self.center_size.1 / IMPORT_ROW_HEIGHT)
+        let on_screen = (self.center_size.1 / ui::thumbnail_metrics(self.grid_size, true).2)
             .ceil()
             .clamp(1., 12.) as usize;
         let start = if end {
@@ -3366,6 +3457,7 @@ impl Workspace {
     }
     fn ingest_grid(&self, cx: &mut gpui::Context<Self>) -> AnyElement {
         let columns = self.ingest_columns();
+        let (_, image_height, row_height) = ui::thumbnail_metrics(self.grid_size, true);
         let rows = self.import_ui.visible.len().div_ceil(columns);
         if rows == 0 && !self.import_ui.scanning() && !self.import_ui.items.is_empty() {
             let message = match (self.import_ui.media, self.import_ui.new_only) {
@@ -3398,10 +3490,11 @@ impl Workspace {
             "ingest-grid",
             rows,
             cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                if grid_measurement(&range, rows, IMPORT_ROW_HEIGHT, &this.import_ui.scroll) {
-                    return vec![div().h(px(IMPORT_ROW_HEIGHT)).w_full()];
+                if grid_measurement(&range, rows, row_height, &this.import_ui.scroll) {
+                    return vec![div().h(px(row_height)).w_full()];
                 }
                 let viewport = (range.start, range.end);
+                let highlighted = this.import_ui.highlighted();
                 let changed = this.import_ui.range != Some(viewport)
                     || this.import_ui.thumbnail_columns != columns;
                 let mut missing = Vec::new();
@@ -3411,7 +3504,7 @@ impl Workspace {
                 let rows = range
                     .map(|row| {
                         let mut line = div()
-                            .h(px(IMPORT_ROW_HEIGHT))
+                            .h(px(row_height))
                             .w_full()
                             .flex()
                             .gap(px(space::SM))
@@ -3430,7 +3523,7 @@ impl Workspace {
                                 }
                                 let mut image = div()
                                     .w_full()
-                                    .h(px(120.))
+                                    .h(px(image_height))
                                     .relative()
                                     .bg(this.canvas_bg())
                                     .flex()
@@ -3536,6 +3629,7 @@ impl Workspace {
                                 let id = cell.id;
                                 let current = this.import_ui.focused == Some(id);
                                 let position = row * columns + col;
+                                let in_range = highlighted.contains(&position);
                                 line = line.child(
                                     div()
                                         .id(("ingest-item", index))
@@ -3544,15 +3638,19 @@ impl Workspace {
                                         .min_w(px(0.))
                                         .overflow_hidden()
                                         .border_1()
-                                        // A hairline either way: the checkbox, text and
-                                        // image strength say "included"; the accent marks
-                                        // only the current tile.
+                                        // Keep the check separate from the selection.
+                                        // The focused end has a second, thicker outline.
                                         .border_color(if failed.is_some() {
                                             this.c("error", "#d46a6a")
+                                        } else if in_range {
+                                            this.accent()
                                         } else {
                                             this.border()
                                         })
-                                        .when(cell.seen && !recent, |s| s.opacity(0.45))
+                                        .when(in_range, |s| s.bg(this.selected_bg()))
+                                        .when(cell.seen && !recent && !in_range, |s| {
+                                            s.opacity(0.45)
+                                        })
                                         .cursor_pointer()
                                         .tooltip(this.shared_tip(cell.tip, true))
                                         .child(
@@ -3587,13 +3685,9 @@ impl Workspace {
                                                     .on_click(cx.listener(
                                                         move |this, event: &ClickEvent, _, cx| {
                                                             this.import_ui.active_field = None;
-                                                            this.import_ui.select_position(
+                                                            this.import_ui.click_checkbox(
                                                                 position,
-                                                                if event.modifiers().shift {
-                                                                    GridPick::Range
-                                                                } else {
-                                                                    GridPick::Toggle
-                                                                },
+                                                                event.modifiers().shift,
                                                             );
                                                             cx.stop_propagation();
                                                             cx.notify();
@@ -3691,7 +3785,8 @@ impl Workspace {
         .track_scroll(self.import_ui.scroll.clone())
         .size_full()
         .into_any_element();
-        self.scrollable_list("ingest-scrollbar", &self.import_ui.scroll, list, cx)
+        let grid = self.scrollable_list("ingest-scrollbar", &self.import_ui.scroll, list, cx);
+        self.thumbnail_grid(grid, cx)
     }
     fn ingest_panel_handle(&self, panel: ImportPanel, cx: &gpui::Context<Self>) -> AnyElement {
         let hover = self.hover_bg();
@@ -6018,6 +6113,23 @@ impl Workspace {
                 summary = format!("Scanning · {} found so far", ui_state.items.len());
             }
             let blocker = self.ingest_blocker();
+            let highlighted = ui_state.highlighted().len();
+            if highlighted > 1 {
+                row = row.child(
+                    self.button(
+                        "ingest-toggle-range",
+                        &format!("Toggle {} selected", copy::count(highlighted)),
+                        "",
+                        Cmd::Ingest("toggle_range".into()),
+                        false,
+                        cx,
+                    )
+                    .tooltip(self.tip(
+                        "Check the selected items, or uncheck them if all are checked",
+                        "Space",
+                    )),
+                );
+            }
             row = row.child(
                 div()
                     .id("ingest-summary")
@@ -6142,6 +6254,9 @@ impl Workspace {
                         .tooltip(self.tip(&tip, "⌘Enter")),
                 );
             }
+        }
+        if self.showing_import_grid() {
+            row = row.child(self.grid_size_control(cx));
         }
         footer.child(row.child(actions)).into_any_element()
     }
@@ -6898,12 +7013,12 @@ mod responsive_tests {
     }
 
     #[test]
-    fn range_selection_counts_shrink_and_survive_filtered_positions() {
+    fn shift_checkbox_counts_shrink_and_survive_filtered_positions() {
         let mut state = import_fixture();
         uncheck_all(&mut state);
         let ids: Vec<_> = state.items.iter().map(|g| g.id).collect();
         state.select_position(2, GridPick::Toggle);
-        state.select_position(6, GridPick::Range);
+        state.select_position(6, GridPick::Paint);
         assert_eq!(state.selected, ids[2..=6].iter().copied().collect());
         assert_eq!(state.photos, 5);
         assert!(state.timeline_selected.iter().any(|c| c.0 > 0));
@@ -6912,11 +7027,11 @@ mod responsive_tests {
             selection_icon(n, total) == "partial"
         }));
         // Shrinking the range restores the photos that left it.
-        state.select_position(2, GridPick::Range);
+        state.select_position(2, GridPick::Paint);
         assert_eq!(state.selected, [ids[2]].into_iter().collect());
         assert_eq!(state.photos, 1);
         state.visible = vec![2, 4, 6, 8, 10];
-        state.select_position(2, GridPick::Range);
+        state.select_position(2, GridPick::Paint);
         assert_eq!(
             state.selected,
             [ids[2], ids[4], ids[6]].into_iter().collect()
@@ -6934,7 +7049,7 @@ mod responsive_tests {
         let ids: Vec<_> = state.items.iter().map(|g| g.id).collect();
         state.select_position(4, GridPick::Toggle);
         assert!(!state.selected.contains(&ids[4]));
-        state.select_position(7, GridPick::Range);
+        state.select_position(7, GridPick::Paint);
         assert_eq!(state.selected.len(), 8);
         assert!(ids[4..=7].iter().all(|id| !state.selected.contains(id)));
         assert_eq!(state.photos, 8);
@@ -6943,32 +7058,61 @@ mod responsive_tests {
     #[test]
     fn first_shift_navigation_establishes_an_anchor_and_range_reverses() {
         let mut state = import_fixture();
-        uncheck_all(&mut state);
         let ids: Vec<_> = state.items.iter().map(|g| g.id).collect();
-        // The first Shift-arrow anchors on the first photo with its state.
-        state.select_position(0, GridPick::Toggle);
+        state.plan_due = None;
         assert_eq!(state.navigate("down", 3, true), Some(3));
         assert_eq!(state.anchor, Some(ids[0]));
-        assert_eq!(state.selected, ids[..=3].iter().copied().collect());
+        assert_eq!(state.highlighted_ids(), ids[..=3]);
         assert_eq!(state.navigate("down", 3, true), Some(6));
-        assert_eq!(state.selected, ids[..=6].iter().copied().collect());
+        assert_eq!(state.highlighted_ids(), ids[..=6]);
         assert_eq!(state.navigate("up", 3, true), Some(3));
-        assert_eq!(state.selected, ids[..=3].iter().copied().collect());
-        assert_eq!(state.photos, 4);
+        assert_eq!(state.highlighted_ids(), ids[..=3]);
+        assert_eq!(state.import_ids(), ids);
+        assert!(state.plan_due.is_none());
+        assert!(state.painted.is_empty());
+        state.toggle_focused();
+        assert_eq!(state.import_ids(), ids[4..]);
+        assert_eq!(state.photos, 8);
         assert_eq!(
             state.timeline_selected.iter().map(|c| c.0).sum::<usize>(),
-            4
+            8
         );
+        assert!(state.plan_due.is_some());
         assert_eq!(state.navigate("end", 3, true), Some(11));
-        assert!(
-            (0..state.timeline_days.len())
-                .map(|d| state.timeline_row_counts(super::TimelineRow::Day(d)))
-                .all(|(n, total)| n == total)
-        );
+        assert_eq!(state.highlighted_ids(), ids);
+        assert_eq!(state.photos, 8);
+        // A mixed range checks all its items.
+        state.toggle_focused();
+        assert_eq!(state.import_ids(), ids);
+        assert!((0..state.timeline_days.len()).all(|d| {
+            let (n, total) = state.timeline_row_counts(super::TimelineRow::Day(d));
+            n == total
+        }));
         // A plain arrow ends the range without touching the import.
         assert_eq!(state.navigate("left", 3, false), Some(10));
         assert_eq!(state.photos, 12);
-        assert_eq!(state.anchor, Some(ids[10]));
+        assert_eq!(state.highlighted_ids(), [ids[10]]);
+    }
+
+    #[test]
+    fn range_crosses_anchor_and_checkbox_outside_collapses_it() {
+        let mut page = import_fixture();
+        let ids: Vec<_> = page.items.iter().map(|g| g.id).collect();
+        page.select_position(7, GridPick::Focus);
+        page.select_position(10, GridPick::Range);
+        page.select_position(3, GridPick::Range);
+        assert_eq!(page.highlighted_ids(), ids[3..=7]);
+        page.click_checkbox(5, false);
+        assert_eq!(page.focused, Some(ids[3]));
+        assert_eq!(page.highlighted_ids(), ids[3..=7]);
+        assert_eq!(page.import_ids(), [&ids[..3], &ids[8..]].concat());
+        page.click_checkbox(11, false);
+        assert_eq!(page.highlighted_ids(), [ids[11]]);
+        assert_eq!(page.import_ids(), [&ids[..3], &ids[8..11]].concat());
+        page.select_position(8, GridPick::Range);
+        page.clear_highlight_range();
+        assert_eq!(page.highlighted_ids(), [ids[8]]);
+        assert_eq!(page.photos, 6);
     }
 
     #[test]
@@ -6986,6 +7130,9 @@ mod responsive_tests {
         state.visible = vec![2, 4, 6, 8, 10];
         state.navigate("down", 2, true);
         assert_eq!(state.anchor, Some(ids[4]));
+        assert_eq!(state.highlighted_ids(), [ids[4], ids[6], ids[8]]);
+        assert_eq!(state.selected, [ids[2], ids[4]].into_iter().collect());
+        state.toggle_focused();
         assert_eq!(
             state.selected,
             [ids[2], ids[4], ids[6], ids[8]].into_iter().collect()
@@ -7645,10 +7792,13 @@ mod responsive_tests {
             for timeline in [0., 160., 1000.] {
                 for destination in [0., 304., 1000.] {
                     let layout = ImportLayout::new(width, timeline, destination);
-                    let columns = layout.columns() as f32;
-                    let cells = columns * 180. + (columns - 1.) * space::SM;
-                    assert!(cells + 2. * ui::BAR_INSET <= layout.grid);
-                    assert!((1..=6).contains(&layout.columns()));
+                    for step in 0..=ui::GRID_SIZE_MAX {
+                        let columns = layout.columns(step) as f32;
+                        let width = ui::thumbnail_metrics(step, true).0;
+                        let cells = columns * width + (columns - 1.) * space::SM;
+                        assert!(columns == 1. || cells + 2. * ui::BAR_INSET <= layout.grid);
+                        assert!((1..=64).contains(&layout.columns(step)));
+                    }
                 }
             }
         }

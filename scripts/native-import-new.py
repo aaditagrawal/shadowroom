@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reimport a shoot from the same native Import session after Catalog → Trash."""
+"""Check Import's New filter after Catalog → Trash and optional Deep Check."""
 
 import argparse
 import importlib.util
@@ -13,6 +13,8 @@ from pathlib import Path
 SPEC = importlib.util.spec_from_file_location(
     "extended", Path(__file__).with_name("native-extended.py")
 )
+if SPEC is None or SPEC.loader is None:
+    raise ImportError("Could not load native-extended.py")
 ext = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(ext)
 s = ext.smoke
@@ -73,8 +75,8 @@ def main():
     for path in card.iterdir():
         os.utime(path, (1780806645, 1780806645))
 
-    def originals():
-        return {p.name: (s.digest(p), p.stat().st_mtime_ns) for p in card.iterdir()}
+    def originals(folder=card):
+        return {p.name: (s.digest(p), p.stat().st_mtime_ns) for p in folder.iterdir()}
 
     before = originals()
     tenv = env.copy()
@@ -144,6 +146,117 @@ def main():
                 s.require(
                     s.digest(destination / code / name) == digest, f"bad {code}/{name}"
                 )
+
+    def deep_new():
+        # Only P0000 matches quick history. Both it and the renamed pair
+        # match the corrected import byte for byte. Keep an uncertain pair
+        # and a genuinely new same-size RAW in New.
+        other = root / "second-card"
+        other.mkdir()
+        stems = ("P0000", "renamed", "changed-jpeg", "distinct")
+        for index, stem in enumerate(stems):
+            for ext in ("ORF", "JPG"):
+                source = card / f"P{index:04d}.{ext}"
+                data = source.read_bytes()
+                if stem == "changed-jpeg" and ext == "JPG":
+                    data += b"camera edit"
+                if stem == "distinct" and ext == "ORF":
+                    data = data[:-1] + b"X"
+                target = other / f"{stem}.{ext}"
+                target.write_bytes(data)
+                stamp = source.stat().st_mtime_ns
+                os.utime(target, ns=(stamp, stamp))
+        snapshot = originals(other)
+
+        def verify(new_only, new_count, planned):
+            current = page()
+            shown = new_count if new_only else len(stems)
+            s.require(
+                current["new_only"] == new_only
+                and current["new_count"] == new_count
+                and current["shown"] == shown,
+                f"Expected New {new_count} with {shown} shown, got {current}",
+            )
+            s.require(set(current["selected_ids"]) == checked, "Filter changed checks")
+            sessions = current["time_groups"]
+            s.require(
+                sum(g["total"] for g in sessions) == shown
+                and sum(g["selected"] for g in sessions) == len(planned),
+                f"Stale timeline counts: {sessions}",
+            )
+            s.wait_for(
+                lambda: (
+                    (p := status()["plan"])
+                    and p["ready"]
+                    and p["photos"] == len(planned)
+                    and p["files"] == len(planned) * 2
+                    and set(p["options"]["selected_ids"]) == planned
+                ),
+                10,
+                f"plan for groups {planned}",
+            )
+
+        for active in (True, False):
+            run.client.call("ingest_scan", {"path": str(other)})
+            info = s.wait_for(
+                lambda: (
+                    (p := status())["source"] == str(other)
+                    and not p["scanning"]
+                    and p["total"] == len(stems)
+                    and p
+                ),
+                10,
+                "quick scan of second card",
+            )
+            items = {Path(i["filename"]).stem: i for i in info["items"]}
+            quick = {name for name, i in items.items() if i["seen"] is not None}
+            s.require(quick == {"P0000"}, f"Unexpected quick matches {quick}")
+            s.require(page()["deep_check"]["bytes_read"] == 0, "Stale deep report")
+            ids = {name: items[name]["id"] for name in stems}
+            checked = set(ids.values()) - {ids["P0000"]}
+            remaining = {ids["distinct"], ids["changed-jpeg"]}
+            click(262, 111)  # All
+            s.wait_for(lambda: not page()["new_only"], 5, "All before Deep Check")
+            verify(False, 3, checked)
+            if active:
+                # Explicitly check the quick match too. New must hide both
+                # checked matches and restore the exact selection under All.
+                key("ctrl+a")
+                checked.add(ids["P0000"])
+                click(322, 111)
+                s.wait_for(lambda: page()["new_only"], 5, "New before Deep Check")
+                verify(True, 3, checked - {ids["P0000"]})
+            key("d")
+            report = s.wait_for(
+                lambda: (
+                    (r := page()["deep_check"]) and (r["complete"] or r["error"]) and r
+                ),
+                15,
+                "Deep Check of second card",
+            )
+            s.require(
+                report["open"]
+                and report["checked"] == 4
+                and report["matched"] == 2
+                and report["uncertain"] == 1
+                and report["bytes_read"] > 0,
+                report,
+            )
+            key("Escape")
+            s.wait_for(lambda: not page()["deep_check"]["open"], 5, "Deep Check grid")
+            verify(active, 2, remaining if active else checked)
+            if not active:
+                click(322, 111)
+                s.wait_for(lambda: page()["new_only"], 5, "New after Deep Check")
+                verify(True, 2, remaining)
+            capture("deep-new-active" if active else "deep-new")
+            click(262, 111)
+            s.wait_for(lambda: not page()["new_only"], 5, "All after Deep Check")
+            verify(False, 2, checked)
+        s.require(originals(other) == snapshot, "Deep Check changed the second card")
+        print(
+            "PASS Deep Check updates New, deduplicates quick hits and preserves checks"
+        )
 
     run = ext.Run.__new__(ext.Run)
     try:
@@ -246,6 +359,12 @@ def main():
         s.require(
             status()["history"]["total_imported_groups"] == 2 * pairs, "history lost"
         )
+        s.wait_for(
+            lambda: (state := run.state())["total"] == pairs and not state["indexing"],
+            20,
+            "corrected shoot in Catalog",
+        )
+        deep_new()
         key("ctrl+q")
         run.finish()
         print(

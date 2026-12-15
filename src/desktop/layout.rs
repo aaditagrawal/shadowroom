@@ -319,15 +319,31 @@ pub(super) const FILM_CELL_BUDGET: f32 = FILM_WIDTH + FILM_GAP;
 pub(super) const FILM_PLATE: f32 = FILM_GAP / 2.;
 
 pub(super) const GRID_GAP: f32 = space::MD;
-/// Catalog thumbnail sizes S / M / L: (minimum cell width, image height).
-/// M is the original grid; a row adds `GRID_ROW_CHROME` (padding, burst bar,
-/// caption) to the image height.
-pub(super) const GRID_SIZES: [(f32, f32); 3] = [(144., 104.), (208., 160.), (288., 224.)];
-pub(super) const GRID_SIZE_LABELS: [&str; 3] = ["S", "M", "L"];
+/// Shared slider positions. The old S, M and L presets keep their exact sizes.
+pub(super) const GRID_SIZE_SMALL: usize = 2;
+pub(super) const GRID_SIZE_DEFAULT: usize = 8;
+pub(super) const GRID_SIZE_LARGE: usize = 14;
+pub(super) const GRID_SIZE_MAX: usize = 16;
 pub(super) const GRID_ROW_CHROME: f32 = 56.;
-/// Below this centre width the Catalog uses the small size whatever was chosen,
-/// so a laptop with both panels still shows three columns.
-pub(super) const GRID_SMALL_CENTER: f32 = 640.;
+
+/// Minimum cell width and image height. Labels and controls stay legible at
+/// every step. Import has its own original proportions and room for checks.
+pub(super) fn thumbnail_metrics(step: usize, import: bool) -> (f32, f32, f32) {
+    let distance = step.min(GRID_SIZE_MAX) as f32 - GRID_SIZE_DEFAULT as f32;
+    let (dw, dh) = if distance < 0. {
+        (64., 56.)
+    } else {
+        (80., 64.)
+    };
+    let width = 208. + distance * dw / 6.;
+    let height = 160. + distance * dh / 6.;
+    let (width, height, chrome) = if import {
+        (width * 180. / 208., height * 120. / 160., 64.)
+    } else {
+        (width, height, GRID_ROW_CHROME)
+    };
+    (width.round(), height.round(), height.round() + chrome)
+}
 
 /// How many optional controls fit, as a prefix of `optional` (most valuable
 /// first): the bar always keeps `base` and drops the lowest-value items first.

@@ -331,7 +331,7 @@ def main():
             focused["focused_id"] is not None and len(focused["selected_ids"]) == 60,
             "Moving focus changed the checked shoot",
         )
-        # Shift extends the anchor's check state. Uncheck the first frame.
+        # Browsing a range leaves checks alone until Space or a checkbox.
         key("space")
         s.require(
             len(run.state()["layout"]["import"]["selected_ids"]) == 59,
@@ -340,17 +340,31 @@ def main():
         key("shift+Down")
         imp = run.state()["layout"]["import"]
         s.require(
+            len(imp["highlighted_ids"]) == imp["columns"] + 1
+            and len(imp["selected_ids"]) == 59,
+            "Shift+Down should highlight a range without editing the import",
+        )
+        key("space")
+        s.require(
+            len(run.state()["layout"]["import"]["selected_ids"]) == 60,
+            "Space should check the mixed range",
+        )
+        key("space")
+        imp = run.state()["layout"]["import"]
+        s.require(
             len(imp["selected_ids"]) == 60 - (imp["columns"] + 1),
-            "Import Shift+Down omitted intervening frames",
+            "Space omitted an intervening frame",
         )
         s.require(
             any(g["state"] == "partial" for g in imp["time_groups"]),
             "Partially selected time group lacks an indeterminate state",
         )
         key("shift+Up")
+        shrunk = run.state()["layout"]["import"]
         s.require(
-            len(run.state()["layout"]["import"]["selected_ids"]) == 59,
-            "Import Shift+Up left stale selections",
+            shrunk["highlighted_ids"] == [focused["focused_id"]]
+            and set(shrunk["selected_ids"]) == set(imp["selected_ids"]),
+            "Shrinking an Import highlight edited the checks",
         )
         capture("partial-time-group")
         record(

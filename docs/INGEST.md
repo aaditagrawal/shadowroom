@@ -87,14 +87,16 @@ A standalone LRV counts as a video.
 same session; a larger gap starts another. Day/session checkboxes show a dash
 when only some members are checked.
 
-In the grid, the *current* tile (accent ring) and the *checked* tiles (neutral
-outline, filled checkbox) are separate. A plain click or an arrow key only moves
-the current tile, so looking at photos never changes what is imported. The
-checkbox, Space and Ctrl/Cmd-click include or leave out one photo;
-Shift-click and Shift+Arrow give the range from the anchor the anchor's state
-(checked or unchecked), and shrinking the range restores the photos that left
-it. The grid and timeline have draggable scrollbars for reaching distant rows
-directly.
+Click a photo, then Shift-click another or hold Shift and use the arrows to
+highlight a range. Only the checks determine what will be copied. Press
+Space, use **Toggle selected**, or click a checkbox in the range to check it
+all or clear a fully checked range. Esc or a plain arrow collapses the
+highlight. Ctrl/Cmd-click toggles a single item. Shift-clicking a checkbox
+immediately applies the first item's check state to the range.
+
+Drag the bottom slider or hold Ctrl/Cmd and scroll over the grid to resize
+the thumbnails. Catalog uses the same size. The grid and timeline have
+draggable scrollbars for reaching distant rows directly.
 
 Double-click a tile or press **Enter** on the current photo to preview it
 before copying. Click a detail or press **Z** for 100%, drag to pan, and use
@@ -107,8 +109,13 @@ untouched and adds nothing to the catalog.
 
 After the scan, choose **Deep Check** or press **D** in the Import grid.
 This optional check reads every still group on the selected source, including
-unchecked and hidden groups. It skips videos. The ordinary **New** filter
-continues to use import history without requiring this pass.
+unchecked and hidden groups. It skips videos. Before a check, **New** uses
+import history. Completing the check also excludes exact matches from
+**New**, counting each group only once. The active timeline, totals and
+copy plan follow the filter. **All** retains the checks. A canceled or
+failed recheck keeps the last completed results for that scan. If library
+files changed outside Shadowroom, choose **Check Again**. Rescanning the
+source starts a fresh check history.
 
 An **Exact** result requires a separate, readable local copy in the catalog
 or from a verified earlier import. A BLAKE3 comparison covers the source
