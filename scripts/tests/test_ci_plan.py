@@ -82,6 +82,10 @@ class FedoraCompileIdentity(unittest.TestCase):
         extra = "\n# Another runtime codec.\nRequires:       new-codec%{?_isa} >= 3.1\n"
         self.assertEqual(self.edited_key(self.spec, tag, extra + tag), self.original)
         self.assertEqual(
+            self.edited_key(self.spec, "Recommends:     /usr/bin/ffmpeg", ""),
+            self.original,
+        )
+        self.assertEqual(
             self.edited_key(self.build, "rpm -V turbojpeg", "rpm -V new-codec"),
             self.original,
         )
@@ -91,6 +95,7 @@ class FedoraCompileIdentity(unittest.TestCase):
             (self.spec, "BuildRequires:  gcc", "BuildRequires:  clang"),
             (self.spec, "unset LCMS2_STATIC", "export LCMS2_STATIC=1"),
             (self.spec, "Requires:       vulkan-loader", "Requires: %{some_macro}"),
+            (self.spec, "/usr/bin/ffmpeg", "/usr/bin/%{some_macro}"),
             (self.spec, "%description", "# %{some_macro}\n%description"),
             (self.spec, "%build\n", "%build\nRequires: new-codec\n"),
             (self.build, "CARGO_INCREMENTAL=0", "CARGO_INCREMENTAL=1"),

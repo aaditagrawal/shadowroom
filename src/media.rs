@@ -2,6 +2,7 @@
 mod import_thumbnail;
 #[cfg(all(target_os = "linux", feature = "native-codecs"))]
 mod turbojpeg;
+mod video;
 use import_thumbnail::try_import_camera_thumbnail;
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
@@ -268,13 +269,17 @@ enum GridPass {
     Other,
     Refine,
     Ahead,
+    ImportVideo,
     Import,
     Catalog,
 }
 
 impl GridPass {
     fn is_import(self) -> bool {
-        matches!(self, Self::Refine | Self::Ahead | Self::Import)
+        matches!(
+            self,
+            Self::Refine | Self::Ahead | Self::ImportVideo | Self::Import
+        )
     }
 }
 
@@ -1083,6 +1088,7 @@ impl MediaPipeline {
             .map(|p| (p, GridPass::Import))
             .chain(ahead.map(|p| (p, GridPass::Ahead)))
             .take(QUEUE_CAPACITY)
+            .filter_map(|(photo, pass)| video::grid_pass(photo, pass).map(|pass| (photo, pass)))
             .map(|(photo, pass)| (self.photo_key(photo, PreviewKind::Thumbnail), pass))
             .collect();
         self.request_grid_thumbnails(requests, viewport_changed)
@@ -1129,7 +1135,7 @@ impl MediaPipeline {
         // The newest task wins within a tier. Refine only visible previews,
         // after the other visible tiles have had their first chance to paint.
         for (mut key, mut pass) in requests.into_iter().rev() {
-            if pass != GridPass::Catalog {
+            if pass != GridPass::Catalog && pass != GridPass::ImportVideo {
                 key.camera_thumbnail = true;
                 if state.previews.contains_key(&key) {
                     if pass == GridPass::Ahead {
@@ -1780,7 +1786,11 @@ fn process_task(shared: &Arc<Shared>, task: &Task, grid_only: bool) -> Result<()
             shared.state.lock().unwrap().pending.get(&fit_task.key) == Some(&task.generation);
         // A helper must leave Fit to its regular worker. The next grid
         // request can still recover a thumbnail after a Fit admission error.
-        if fit_pending && (grid_only || process_source_task(shared, &fit_task).is_ok()) {
+        if fit_pending
+            && (grid_only
+                || task.grid == GridPass::ImportVideo
+                || process_source_task(shared, &fit_task).is_ok())
+        {
             return Ok(());
         }
         // A large Fit can fail admission while a scaled thumbnail fits. Keep
@@ -1831,6 +1841,10 @@ fn process_source_task(shared: &Arc<Shared>, task: &Task) -> Result<()> {
     if !current(shared, task) {
         return Ok(());
     }
+    if task.grid == GridPass::ImportVideo {
+        let (preview, permit) = video::decode(shared, task)?;
+        return publish_preview(shared, task, preview, permit, false);
+    }
     if task.key.kind == PreviewKind::Thumbnail
         && matches!(task.grid, GridPass::Import | GridPass::Ahead)
         && try_import_camera_thumbnail(shared, task)
@@ -1860,7 +1874,7 @@ fn process_source_task(shared: &Arc<Shared>, task: &Task) -> Result<()> {
         None => decode_working_bytes(&bytes, &task.key.source.path, task.key.kind)?,
     };
     drop(header_permit);
-    let mut permit = reserve(shared, task, estimate)?;
+    let permit = reserve(shared, task, estimate)?;
     let budget = shared.state.lock().unwrap().budget;
     let preview = match &inspected {
         Some(raw) => sensor_preview(raw.render(estimate.min(budget), None)?, task.key.kind),
@@ -1871,6 +1885,16 @@ fn process_source_task(shared: &Arc<Shared>, task: &Task) -> Result<()> {
             estimate.min(budget),
         )?,
     };
+    publish_preview(shared, task, preview, permit, transient_source)
+}
+
+fn publish_preview(
+    shared: &Arc<Shared>,
+    task: &Task,
+    preview: Preview,
+    mut permit: MemoryPermit,
+    transient_source: bool,
+) -> Result<()> {
     if !current(shared, task) {
         return Ok(());
     }

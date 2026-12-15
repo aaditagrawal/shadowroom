@@ -264,6 +264,7 @@ enum Cmd {
     /// Clear the error toast only; unlike Close it never closes a view.
     DismissError,
     GettingStarted,
+    UserGuide,
     StartupGuide(bool),
     Next,
     Previous,
@@ -4478,6 +4479,12 @@ impl Workspace {
                 self.palette = false;
                 self.getting_started = true;
             }
+            Cmd::UserGuide => {
+                self.palette = false;
+                cx.open_url(
+                    "https://github.com/aaditagrawal/shadowroom/blob/main/docs/guide/README.md",
+                );
+            }
             Cmd::StartupGuide(enabled) => {
                 // An explicit choice: closing the guide no longer clears it.
                 self.startup_guide = false;
@@ -5323,7 +5330,7 @@ impl Workspace {
             item(
                 copy::EXPORT_PICKS,
                 "File · picks in the current view",
-                "⇧E",
+                "⌘⇧E",
                 "export",
                 Cmd::ExportPicks,
             ),
@@ -5560,6 +5567,13 @@ impl Workspace {
                 "F1",
                 "files",
                 Cmd::GettingStarted,
+            ),
+            item(
+                "Open User Guide",
+                "Help · illustrated instructions on GitHub (opens your browser)",
+                "",
+                "files",
+                Cmd::UserGuide,
             ),
             item("Toggle Sidebar", "View", "⌘B", "panel-left", Cmd::Sidebar),
             item(
@@ -7828,7 +7842,7 @@ impl Workspace {
                                 "",
                             )
                         } else {
-                            self.tip(&format!("{label} · picks in this view"), "⇧E")
+                            self.tip(&format!("{label} · picks in this view"), "⌘⇧E")
                         })
                     }),
             );
@@ -15394,7 +15408,7 @@ mod ui_tests {
                 item(
                     "Export Picks in This View…",
                     "File",
-                    "⇧E",
+                    "⌘⇧E",
                     "export",
                     Cmd::ExportPicks,
                 ),

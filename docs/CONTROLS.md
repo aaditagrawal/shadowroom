@@ -31,7 +31,7 @@ Shadowroom receives normal keyboard shortcuts from the focused application windo
 | Shift+P | In Review or Survey: pick this frame and reject the undecided frames of its burst (Survey: of what it shows) |
 | `F` | Toggle focus peaking in Review and Compare (red by default; color and sensitivity in **Preferences → Culling**) |
 | `J` | Toggle the clipping overlay: blown highlights in magenta stripes (thin where only one or two channels clip), crushed shadows blue |
-| `F1` | Open Getting Started |
+| `F1` | Getting Started, including **Open User Guide** |
 | Ctrl+K or Cmd+K | Command palette; typing two or more characters also lists matching photos (filename) and folders, eight of each |
 | Ctrl+F or Cmd+F | Find a photo by filename across the whole library |
 | F6 / Shift+F6 | Move keyboard focus between the library, the photos and the inspector (ringed while the keyboard leads); in the library Up/Down/Home/End move a cursor and Return opens the row, in the inspector Left/Right switch Culling and Info; Escape or a click returns to the photos |
@@ -41,6 +41,8 @@ Shadowroom receives normal keyboard shortcuts from the focused application windo
 | Ctrl+O or Cmd+O | Open Folder…: cull a folder where it is; nothing is copied |
 | Ctrl+I or Cmd+I | Import from Folder… opens the source picker, even with a mounted card or another scan open |
 | Ctrl+Shift+I or Cmd+Shift+I | Import from Card… scans a mounted card, or asks for a folder when no card is available |
+| P in a video preview in Import | Open the original clip in the default video player |
+| Ctrl+Shift+E or Cmd+Shift+E | Export picks in the current view |
 | Ctrl+, or Cmd+, | Settings |
 | Ctrl+Q or Cmd+Q | Quit from any view, field, menu or dialog, Focus mode and lights out included; waits for pending saves, exports and imports, and says so (in Focus mode, in the bottom bar or above the lights-out ledger). Escape while it waits keeps Shadowroom open and lets the work continue. With unsaved decisions it asks first; a second press quits anyway from the recovery journal |
 | Escape | Keep Shadowroom open while a quit waits for writes, exports or an import; dismiss the error notice when one is showing (nothing else that press); in an Import field, leave the field; otherwise close the topmost menu or dialog (Import is a tab and stays), then cancel a held batch decision, collapse a Catalog multi-selection, return zoom to Fit, step back from lights out to Focus mode and leave Focus mode, one step per press |

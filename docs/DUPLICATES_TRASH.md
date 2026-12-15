@@ -3,9 +3,9 @@
 **Delete** defaults to the operating system's Trash. Change **Preferences →
 Culling → Trash destination** to **In-app** for the original restorable catalog
 behavior. Applying this preference does not move existing files or convert
-previous in-app Trash decisions. Ratings, flags, labels, and explicit XMP export
-continue to use the local catalog and recovery model; changing Trash mode does
-not enable automatic metadata writes.
+previous in-app Trash decisions. Ratings, flags, labels and in-app Trash
+decisions still use the [normal sidecar rules](LIBRARY.md#decisions-in-xmp-sidecars).
+See [the illustrated walkthrough](guide/duplicates.md) to compare two imports.
 
 | Action | Effect | Recovery |
 | --- | --- | --- |

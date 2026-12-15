@@ -44,8 +44,9 @@ def fedora_spec_inputs(spec):
     # Even RPM comments can expand macros. Keep the whole spec for unfamiliar
     # syntax, including anything except the conventional architecture suffix.
     runtime = re.compile(
-        rb"#[^%\\]*|(?:Requires|Recommends):[ \t]+[a-zA-Z0-9+_.-]+(?:%\{\?_isa\})?"
-        rb"(?:[ \t]+(?:>=?|<=?|=)[ \t]+[a-zA-Z0-9+_.:~-]+)?[ \t]*"
+        rb"#[^%\\]*|(?:Requires|Recommends):[ \t]+(?:/usr/bin/[a-zA-Z0-9+_-]+|"
+        rb"[a-zA-Z0-9+_.-]+(?:%\{\?_isa\})?"
+        rb"(?:[ \t]+(?:>=?|<=?|=)[ \t]+[a-zA-Z0-9+_.:~-]+)?)[ \t]*"
     )
     lines = header.splitlines(keepends=True)
     while lines and (

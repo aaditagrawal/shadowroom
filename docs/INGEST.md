@@ -52,9 +52,13 @@ The scanner lists files and reads bounded EXIF headers. For supported JPEGs,
 including companions, Import can show the camera's small embedded thumbnail
 while decoding a sharper preview. It loads visible items before nearby rows.
 A RAW without a usable companion or embedded preview can use sensor fallback.
-See [Media](MEDIA.md) for format limits. Videos have a
-filename, size, Video badge and THM preview when available. Video playback and
-culling are outside this feature.
+See [Media](MEDIA.md) for format limits. Videos have a filename, size, Video
+badge and a camera thumbnail if a usable THM is present. On Linux the grid
+and larger preview can also show a still from a supported local video using
+`/usr/bin/ffmpeg`. The app reads a frame on demand. Double-click the clip or
+press Enter, then use **Open in Player** or **P** to watch the original in
+the system player. This also works when there's no still. **Retry** asks
+Shadowroom to read the preview again. [Video troubleshooting](guide/troubleshooting.md#the-video-has-no-picture)
 
 Choose **All media**, **Photos** or **Videos** in the Import toolbar. Combine
 that with **All** or **New** to see, for example, just the videos you have yet

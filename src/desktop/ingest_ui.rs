@@ -6,6 +6,7 @@ use shadowroom::ingest::{
 use std::time::Instant;
 
 mod loupe;
+mod video;
 
 /// A row of the Import timeline: a day header, or one of its sessions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -146,6 +147,15 @@ impl ImportLayout {
     }
 }
 
+/// A movie may have a camera-generated JPEG (.THM), otherwise request a
+/// still from the original clip. Both are displayed as videos in Import.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IngestPreview {
+    Photo,
+    Thm,
+    Video,
+}
+
 /// Everything a grid tile shows that is derived from its group. Text is shared,
 /// so a visible tile costs reference-count bumps per frame instead of cloning
 /// an `IngestGroup` and a `Photo` and formatting its size, date and tooltip.
@@ -156,8 +166,7 @@ struct IngestCell {
     detail: SharedString,
     tip: SharedString,
     badge: Option<&'static str>,
-    /// Stills always have a preview; videos only when a THM substitute exists.
-    has_preview: bool,
+    source: IngestPreview,
     seen: bool,
     /// Chip on a tile imported before: "Imported 12 Oct" or "Marked imported".
     seen_label: Option<SharedString>,
@@ -219,7 +228,13 @@ impl IngestCell {
             detail: copy::fmt_bytes(group.bytes()).into(),
             tip: tip.into(),
             badge,
-            has_preview: group.kind == "photo" || preview.path != group.primary.path,
+            source: if group.kind != "video" {
+                IngestPreview::Photo
+            } else if preview.path != group.primary.path {
+                IngestPreview::Thm
+            } else {
+                IngestPreview::Video
+            },
             seen: group.seen.is_some(),
             seen_label,
         }
@@ -2986,7 +3001,7 @@ impl Workspace {
             let m = event.keystroke.modifiers;
             let primary = m.control || m.platform;
             let plain = !primary && !m.alt;
-            if self.import_ui.loupe.is_some() && self.ingest_loupe_key(event) {
+            if self.import_ui.loupe.is_some() && self.ingest_loupe_key(event, cx) {
                 cx.notify();
             } else if plain && !m.shift && key == "enter" && !event.is_held {
                 self.ingest_loupe_action("open");
@@ -3264,8 +3279,7 @@ impl Workspace {
             .take(on_screen * columns)
             .filter_map(|&index| {
                 let p = &page.previews[index];
-                (page.cells[index].has_preview && !self.has_texture(p, PreviewKind::Thumbnail))
-                    .then_some(p)
+                (!self.has_texture(p, PreviewKind::Thumbnail)).then_some(p)
             });
         // Nonblocking. The normal grid pass handles contention and refinement.
         self.media
@@ -3285,9 +3299,6 @@ impl Workspace {
         let columns = page.thumbnail_columns;
         for pos in start * columns..(end * columns).min(page.visible.len()) {
             let index = page.visible[pos];
-            if !page.cells[index].has_preview {
-                continue;
-            }
             total += 1;
             let photo = &page.previews[index];
             let (mtime, size) = (preview_mtime(photo), preview_size(photo));
@@ -3341,7 +3352,7 @@ impl Workspace {
                 let mut missing = Vec::new();
                 // Lend the previews out, like the catalog grid: texture_photo needs
                 // `&mut self` but never reads them synchronously.
-                let previews = std::mem::take(&mut this.import_ui.previews);
+                let mut previews = std::mem::take(&mut this.import_ui.previews);
                 let rows = range
                     .map(|row| {
                         let mut line = div()
@@ -3354,19 +3365,14 @@ impl Workspace {
                         for col in 0..columns {
                             if let Some(&index) = this.import_ui.visible.get(row * columns + col) {
                                 // Shared text only: no group/photo clone or formatting.
+                                let photo = &mut previews[index];
+                                this.use_video_if_thm_failed(index, photo, PreviewKind::Thumbnail);
                                 let cell = this.import_ui.cells[index].clone();
                                 let selected = this.import_ui.selected.contains(&cell.id);
-                                let texture = if cell.has_preview {
-                                    let photo = &previews[index];
-                                    let texture =
-                                        this.texture_photo(photo, PreviewKind::Thumbnail, cx);
-                                    if texture.as_ref().is_none_or(|t| t.3.camera_thumbnail) {
-                                        missing.push(index);
-                                    }
-                                    texture
-                                } else {
-                                    None
-                                };
+                                let texture = this.texture_photo(photo, PreviewKind::Thumbnail, cx);
+                                if texture.as_ref().is_none_or(|t| t.3.camera_thumbnail) {
+                                    missing.push(index);
+                                }
                                 let mut image = div()
                                     .w_full()
                                     .h(px(120.))
@@ -3384,6 +3390,8 @@ impl Workspace {
                                             .size_full()
                                             .object_fit(ObjectFit::Contain),
                                     );
+                                } else if cell.source != IngestPreview::Photo {
+                                    image = image.child(this.video_placeholder());
                                 } else {
                                     image = image.child(icon("camera", this.icon_muted()));
                                 }
@@ -3598,7 +3606,9 @@ impl Workspace {
                         };
                         let index = *this.import_ui.visible.get(position)?;
                         let photo = &previews[index];
-                        (this.import_ui.cells[index].has_preview
+                        // Decode movie frames only when visible. THM files
+                        // are ordinary small JPEGs and safe to read ahead.
+                        (this.import_ui.cells[index].source != IngestPreview::Video
                             && !this.has_texture(photo, PreviewKind::Thumbnail))
                         .then_some(photo)
                     });

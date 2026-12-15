@@ -3,7 +3,7 @@
 Shadowroom is a native photo culling app for Linux and macOS. Review a shoot,
 compare frames, flag picks, and carry your decisions into the next editor.
 
-[Install](#install) · [Get started](#get-started) · [Latest release](https://github.com/aaditagrawal/shadowroom/releases/latest) · [Documentation](docs/README.md)
+[Install](#install) · **[User guide](docs/guide/README.md)** · [Latest release](https://github.com/aaditagrawal/shadowroom/releases/latest) · [Troubleshooting](docs/guide/troubleshooting.md)
 
 ## Install
 
@@ -25,20 +25,20 @@ versions and system codecs.
 
 ### Other Linux distributions (x86_64)
 
-Download the [AppImage](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.8/Shadowroom-0.2.8-x86_64.AppImage).
+Download the [AppImage](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.9/Shadowroom-0.2.9-x86_64.AppImage).
 Run these commands in the download folder.
 
 ```sh
-chmod +x Shadowroom-0.2.8-x86_64.AppImage
-./Shadowroom-0.2.8-x86_64.AppImage
+chmod +x Shadowroom-0.2.9-x86_64.AppImage
+./Shadowroom-0.2.9-x86_64.AppImage
 ```
 
-If AppImage mounting is unavailable, download the [Linux archive](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.8/shadowroom-0.2.8-linux-x86_64.tar.gz)
+If AppImage mounting is unavailable, download the [Linux archive](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.9/shadowroom-0.2.9-linux-x86_64.tar.gz)
 and install it under `~/.local` with Python 3 available.
 
 ```sh
-tar -xzf shadowroom-0.2.8-linux-x86_64.tar.gz
-cd shadowroom-0.2.8-linux-x86_64
+tar -xzf shadowroom-0.2.9-linux-x86_64.tar.gz
+cd shadowroom-0.2.9-linux-x86_64
 ./install.sh
 ~/.local/bin/shadowroom
 ```
@@ -48,7 +48,7 @@ They include the [RAW and HEIF codecs](docs/MEDIA.md).
 
 ### macOS (Apple silicon)
 
-Download the [macOS archive](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.8/Shadowroom-0.2.8-macos-arm64.zip),
+Download the [macOS archive](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.9/Shadowroom-0.2.9-macos-arm64.zip),
 unzip it, and drag **Shadowroom.app** into **Applications**. Open Shadowroom
 from Applications. The app requires macOS 12 or later and is signed ad hoc
 without Apple notarization.
@@ -58,6 +58,18 @@ includes SHA-256 checksums and source archives. To compile Shadowroom yourself,
 follow the [build guide](docs/BUILD.md).
 
 ## Get started
+
+**[Walk through your first shoot with screenshots →](docs/guide/README.md#your-first-shoot)**
+
+| What do you want to do? | Guide |
+| --- | --- |
+| Install or update on Fedora, other Linux distributions or macOS | [Installation](docs/guide/install.md) |
+| Copy selected folders, set a job code or verify a backup | [Import a shoot](docs/guide/import.md) |
+| See video thumbnails or open a clip in your player | [Preview a video](docs/guide/import.md#preview-a-video) |
+| Check focus, compare frames and deliver the keepers | [Review and export](docs/guide/review.md) |
+| Scan one folder and keep one copy per set | [Duplicates and Trash](docs/guide/duplicates.md) |
+
+Inside Shadowroom, press **F1 → Open User Guide** or search for `user guide` with **Ctrl+K**.
 
 - **Import from Folder…** (Ctrl+I) scans the folders you choose and their
   subfolders. On KDE Plasma, tick each folder or press Space. If another
@@ -129,10 +141,12 @@ On macOS, use Cmd in place of Ctrl. Press **P** to pick a photo, then use
 | `0`–`5` | Star rating; zero clears |
 | `R` | Reset stars and pick/reject without advancing; keep color label |
 | `6` / `7` / `8` / `9` | Red / yellow / green / blue label |
-| `G` / `L` / `C` | Grid / loupe / compare |
+| `G` / `L` / `C` / `S` | Catalog / Review / Compare / Survey |
 | Enter or `L` in Catalog | Review the folder; two or more selected photos limit Review to that selection |
 | `B` | Pin comparison reference |
-| Space or `Z` | Fit / 100% |
+| Space or `Z` in Review | Fit / 100% |
+| `P` in an Import video preview | Open the clip in your default player |
+| Cmd/Ctrl+Shift+E | Export picks in the current view |
 | `+` / `−` | Increase / decrease zoom |
 | `F` / `J` | Toggle focus peaking / clipping overlay |
 | Alt+`1` / `2` / `4`, Alt+`0` | 100% / 200% / 400% zoom, Fit |
@@ -186,8 +200,11 @@ Automatic preview memory uses a quarter of physical RAM, bounded to 512 MiB–4 
 manual limits remain available in Preferences. The budget covers admitted media
 work, not total process RSS. RAW fallback support depends on LibRaw.
 
+In Import, videos can show camera thumbnails and, on Linux with FFmpeg,
+stills from supported clips. Use **Open in Player** to watch the original.
+
 Display output is **8-bit sRGB**. HDR/wide-gamut output, soft proofing, lens
-corrections, video playback, and AVIF are outside this release. See
+corrections, in-app video playback, and AVIF are outside this release. See
 [media and color behavior](docs/MEDIA.md) for exact format restrictions.
 
 ## Your catalog, your files

@@ -1,5 +1,8 @@
 # Build and install
 
+To use a packaged release, follow the [installation and update guide](guide/install.md).
+This page covers building Shadowroom from source.
+
 Shadowroom is an early release for Linux and macOS. Build with a current
 stable Rust toolchain. The desktop uses GPUI; the remote agent also runs headless.
 

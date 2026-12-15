@@ -45,6 +45,8 @@ Recommends:     glib2
 Recommends:     xdg-desktop-portal
 Recommends:     LibRaw >= 0.22
 Recommends:     libheif
+# Import can extract video frames with either Fedora's FFmpeg or an existing provider.
+Recommends:     /usr/bin/ffmpeg
 
 %description
 Shadowroom combines verified photo ingest and keyboard-first culling. Review

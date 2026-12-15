@@ -76,7 +76,7 @@ fn guide_sections() -> Vec<(&'static str, String)> {
         (
             "1. Open or import photos",
             format!(
-                "{folder} ({}) scans one or more folders together, including subfolders. {import} ({}) scans a mounted card. Choose Photos or Videos to filter the review. Double-click a tile or press Enter to preview it. Z zooms in and Esc returns to the grid. Set naming and video folders in {settings} → Import. Press J for this shoot’s job code. Check the destination and click Import to copy and verify. {open} ({}) lets you review a folder in place without copying. Use Import Picks from This Card to copy just your picks.",
+                "{folder} ({}) scans one or more folders together, including subfolders. {import} ({}) scans a mounted card. Choose Photos or Videos to filter the review. Double-click a tile or press Enter to preview it. Z zooms in on a photo. On a video, use Open in Player or press P to watch the original clip. Esc returns to the grid. Set naming and video folders in {settings} → Import. Press J for this shoot’s job code. Check the destination and click Import to copy and verify. {open} ({}) lets you review a folder in place without copying. Use Import Picks from This Card to copy just your picks.",
                 shortcut("⌘I"),
                 shortcut("⌘⇧I"),
                 shortcut("⌘O"),
@@ -151,7 +151,7 @@ fn guide_sections() -> Vec<(&'static str, String)> {
         (
             "Your files and settings",
             format!(
-                "Ratings, flags and labels are staged in the local catalog. {export} copies picked assets; {xmp} writes only to an explicit destination. {settings} stay unchanged until you apply them: Apply saves and stays open; Apply & Close saves and closes. Cancel discards unapplied changes; Esc asks before discarding.",
+                "Shadowroom saves ratings, flags and labels in the catalog. It also writes its own XMP sidecars beside writable local photos, leaving other editors’ sidecars and removable media alone. {export} copies your picks. Use {xmp} to write decisions to a separate folder. In {settings}, Apply saves and stays open. Apply & Close saves and closes. Cancel discards unapplied changes. Esc asks before discarding.",
                 export = copy::EXPORT_PICKS,
                 xmp = copy::EXPORT_XMP,
             ),
@@ -216,7 +216,26 @@ impl Workspace {
             .pb(px(space::LG))
             .border_b_1()
             .border_color(self.border())
-            .child(self.section_header("Quick keys"));
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(self.section_header("Quick keys"))
+                    .child(
+                        self.button(
+                            "guide-online",
+                            "Open User Guide",
+                            "files",
+                            Cmd::UserGuide,
+                            false,
+                            cx,
+                        )
+                        .tooltip(
+                            self.tip("Read the illustrated guide on GitHub in your browser", ""),
+                        ),
+                    ),
+            );
         for (group, hints) in quick_keys() {
             let mut hints = hints;
             if group == "App" {
@@ -379,6 +398,8 @@ mod tests {
             shortcut("⌘I")
         )));
         assert!(text.contains(&format!("{} ({})", copy::IMPORT_FROM_CARD, shortcut("⌘⇧I"))));
+        assert!(text.contains("Open in Player"));
+        assert!(text.contains("XMP sidecars"));
         for stale in [
             "Add Photos",
             "Show in folder",

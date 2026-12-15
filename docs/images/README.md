@@ -1,5 +1,13 @@
 # Documentation images
 
+The [user guide](../guide/README.md) uses separate captures of Shadowroom
+0.2.8 on Fedora at 1344 × 840. The example uses an isolated demo account
+and the six photos credited below, named `IMG_2101.JPG` through
+`IMG_2106.JPG` in that order. The screenshots show the actual windows.
+The [capture record](../guide/images/provenance.json) includes screenshot
+hashes. All six library and backup copies and both exported photos matched
+the source bytes. The source files and their modification times were unchanged.
+
 `social-preview.png` is a 1280 × 640 GitHub repository cover exported from
 [Repo Thumb](https://repothumb.coolstuff.work/). Its editable settings are saved in
 [social-preview.repo-thumb.json](social-preview.repo-thumb.json); import this

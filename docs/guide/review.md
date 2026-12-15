@@ -1,0 +1,59 @@
+# Review, compare and export your picks
+
+[User guide](README.md) · [Import a shoot](import.md) · [Duplicates and Trash](duplicates.md)
+
+Start in **Catalog**. Select a folder or choose **All photos**. If you have a lot to go through, choose **Unreviewed** for a first pass. On a Mac, use **Command** wherever you see **Ctrl**.
+
+## Choose the frames to review
+
+- **A whole shoot** — Double-click a photo to start there. Move between frames with the left and right arrow keys.
+- **Just a handful** — Ctrl-click individual pictures or Shift-click the ends of a range. Press **Enter** or **L** to review only the selection. Use **Show Full Folder** when you want to see the rest again.
+- **One filename** — Press **Ctrl+F** and type part of its name. This searches across the library.
+
+![Review showing a picked, five-star photograph at Fit with a filmstrip and histogram](images/review.png)
+
+## Make a first pass
+
+Press **P** to keep a shot, **X** to reject it, or **U** to clear either flag. Reject leaves the file where it is. A mistake is easy to reverse with **Ctrl+Z**. If every decision moves you to the next frame, **Shift+A** turns automatic advance off.
+
+Return to Catalog with **G** and choose **Picks**. Now rate your favorites with **1** through **5**. Giving a photo five stars doesn't automatically mark it as a Pick. Use **P** as well if you want to export it with the other picks.
+
+Shadowroom saves decisions in its catalog. For writable local photos it can also create or update its own `.xmp` sidecar beside the picture. A sidecar is a separate file containing metadata. Shadowroom leaves the pixels, other editors' sidecars and removable media alone when you rate a photo. Keep the sidecars with the photos when you move or back up a shoot. [How decisions are saved](../LIBRARY.md)
+
+## Check focus and compare near misses
+
+1. Put the pointer over the detail that matters, such as an eye. Press **Z** or click to see it at 100%. Drag to pan. Arrows switch frames while keeping your zoom and position.
+2. Press **B** to pin your favorite. Press **C** for Compare and use the arrows to try other candidates against it. **Shift+B** swaps the two. **Shift+C** links or unlinks pan and zoom.
+3. To look at several frames side by side, select them in Catalog and press **S** for Survey. Return with **G**.
+
+RAW inspection may show the paired JPEG or the camera's embedded preview. If color or fine detail is critical, check the RAW in your editor before discarding a close runner-up.
+
+## Export the photos
+
+In the Alps example, two pictures have a green Pick mark. The export button reads **Export 2 picks…**. If your count looks low, check the active folder, filters and selection before continuing.
+
+1. Choose **Export 2 picks…** or press **Ctrl+Shift+E** to copy the picks in this view. To include every picked photo across folders, use **Ctrl+K → Export All Catalog Picks…**.
+2. Choose a destination outside the source folders and library roots. An empty `Delivery` folder alongside `Pictures` makes the result easy to check. The folder chooser may look different on your desktop.
+3. Confirm the destination and let the export finish. Open the output folder. Expect the original files, their included companions and sidecars, and a `shadowroom-picks-manifest.json` file listing what happened. A RAW and its JPEG can produce two files from one Pick.
+
+![Shadowroom's folder chooser with Delivery selected for two picks](images/export-picker.png)
+
+**Need just the decisions for another editor?** Open **Ctrl+K → Export XMP Sidecars…** and check the scope in the dialog. Choose a separate folder for the new metadata files. No image copies are needed for this option.
+
+## Everyday keys
+
+| Task | Keys |
+| --- | --- |
+| Import, Catalog, Review, Compare, Survey | **M**, **G**, **L**, **C**, **S** |
+| Pick, Reject, clear the flag | **P**, **X**, **U** |
+| Set stars, clear stars | **1–5**, **0** |
+| Reset stars and flag, keep the color label | **R** |
+| Red, yellow, green, blue labels | **6**, **7**, **8**, **9**. Repeat to remove that label. |
+| Inspect at 100%, return to Fit | **Z**, **Esc** in Review |
+| Toggle focus peaking, histogram, inspector | **F**, **H**, **I** |
+| Commands, Preferences, help | **Ctrl+K**, **Ctrl+,**, **F1** |
+| Undo, quit | **Ctrl+Z**, **Ctrl+Q** |
+
+Some keys depend on the view. **Space** changes a check in Import, opens a selection in Catalog and toggles zoom in Review. **P** opens the player when you're previewing a video in Import.
+
+[Full shortcut list](../CONTROLS.md) · [Export details](../EXPORT.md) · [Troubleshooting](troubleshooting.md)

@@ -8,6 +8,7 @@ pub(super) struct ImportLoupe {
     geometry: Rc<Cell<PaneGeometry>>,
     prefetched: bool,
     requested: Option<PreviewKind>,
+    retry_video: bool,
 }
 
 impl Default for ImportLoupe {
@@ -18,6 +19,7 @@ impl Default for ImportLoupe {
             geometry: Rc::default(),
             prefetched: false,
             requested: None,
+            retry_video: false,
         }
     }
 }
@@ -132,8 +134,13 @@ impl Workspace {
             "check" => {
                 page.toggle_focused();
             }
+            "retry" if page.cells[index].source == IngestPreview::Video => {
+                // Keep the request across a busy media lock, but never
+                // across a navigation to another source.
+                view.retry_video = true;
+            }
             "retry" => self.media.retry_photo(&page.previews[index], view.kind()),
-            "zoom" | "in" | "out" if page.cells[index].has_preview => {
+            "zoom" | "in" | "out" if page.cells[index].source == IngestPreview::Photo => {
                 let step = match action {
                     "in" => 1,
                     "out" => -1,
@@ -145,7 +152,11 @@ impl Workspace {
         }
     }
 
-    pub(super) fn ingest_loupe_key(&mut self, event: &KeyDownEvent) -> bool {
+    pub(super) fn ingest_loupe_key(
+        &mut self,
+        event: &KeyDownEvent,
+        cx: &mut gpui::Context<Self>,
+    ) -> bool {
         let m = event.keystroke.modifiers;
         if m.control || m.platform || m.alt {
             return false;
@@ -154,6 +165,10 @@ impl Workspace {
             "tab" | "j" => return false,
             "enter" if !event.is_held => "close",
             "space" if !event.is_held => "check",
+            "p" if !m.shift && !event.is_held => {
+                self.open_video_player(None, cx);
+                return true;
+            }
             "z" if !event.is_held => "zoom",
             "=" | "+" => "in",
             "-" => "out",
@@ -170,11 +185,21 @@ impl Workspace {
         let position = page.focused_position()?;
         let i = page.visible[position];
         let photo = &page.previews[i];
+        let error = self.media.photo_error(photo, view.kind());
+        let source = page.cells[i].source;
+        let video = source != IngestPreview::Photo;
+        let ready = self.has_texture(photo, view.kind());
         Some(json!({
             "position": position, "filename":photo.filename,
-            "available":page.cells[i].has_preview, "zoom":view.zoom, "pan":view.pan,
-            "ready":self.has_texture(photo, view.kind()),
-            "error":self.media.photo_error(photo, view.kind()).map(|e| e.message),
+            "available": !video || error.is_none() || ready || self.has_texture(photo, PreviewKind::Thumbnail),
+            "video":video, "player":video && !photo.is_remote(),
+            "source":match source {
+                IngestPreview::Photo => "photo",
+                IngestPreview::Thm => "thm",
+                IngestPreview::Video => "video",
+            },
+            "zoom":view.zoom, "pan":view.pan, "ready":ready,
+            "error":error.map(|e| e.message),
         }))
     }
 
@@ -203,58 +228,72 @@ impl Workspace {
         cx: &mut gpui::Context<Self>,
     ) -> AnyElement {
         let index = self.import_ui.visible[position];
+        // Lend the array out, as in ingest_grid. No cloning source paths.
+        let mut previews = std::mem::take(&mut self.import_ui.previews);
+        let original = self.import_ui.cells[index].source;
+        self.use_video_if_thm_failed(index, &mut previews[index], PreviewKind::Fit);
+        let photo = &previews[index];
         let cell = self.import_ui.cells[index].clone();
+        let video = cell.source != IngestPreview::Photo;
+        // A display texture can outlive its CPU buffer. Returning to that
+        // clip should cancel stale grid work without launching FFmpeg again.
+        let resident = video && self.has_texture(photo, PreviewKind::Fit);
+        let decode_movie = cell.source == IngestPreview::Video && !resident;
         let view = self.import_ui.loupe.as_mut().unwrap();
         let kind = view.kind();
         let zoom = view.zoom;
-        let foreground = view.requested != Some(kind);
-        let texture = if cell.has_preview {
-            // Lend the array out, as in ingest_grid. No cloning source paths.
-            let previews = std::mem::take(&mut self.import_ui.previews);
-            let photo = &previews[index];
-            if foreground {
-                if self.media.request_navigation(
-                    std::iter::once((photo, kind)),
+        let foreground = view.requested != Some(kind) || original != cell.source;
+        if foreground || decode_movie || view.retry_video {
+            let admitted = if view.retry_video {
+                self.media.retry_import_video(photo)
+            } else if decode_movie {
+                self.media.request_import_video(photo, foreground)
+            } else {
+                self.media.request_navigation(
+                    (!resident).then_some((photo, kind)).into_iter(),
                     std::iter::empty(),
                     true,
                     false,
-                ) {
-                    view.requested = Some(kind);
-                } else {
-                    self.texture_retry = true;
-                }
+                )
+            };
+            if admitted {
+                view.requested = Some(kind);
+                view.retry_video = false;
             } else {
-                self.request_preview(photo, kind);
+                view.requested = None;
+                self.texture_retry = true;
             }
-            let texture = self.texture_photo(photo, kind, cx);
-            self.import_ui.previews = previews;
-            texture
-        } else {
-            None
-        };
+        } else if !resident {
+            self.request_preview(photo, kind);
+        }
+        let texture = self.texture_photo(photo, kind, cx);
+        self.import_ui.previews = previews;
         let actual = texture.as_ref().map(|(.., k, _)| *k);
         let loading = actual.is_none_or(|k| {
             k == PreviewKind::Thumbnail || (zoom.is_some() && k != PreviewKind::Full)
         });
-        let error = self
-            .media
-            .photo_error(&self.import_ui.previews[index], kind);
+        let error = if loading {
+            self.media
+                .photo_error(&self.import_ui.previews[index], kind)
+        } else {
+            None
+        };
         // Nonblocking media lookups can miss the last completion on a busy
         // queue. Keep polling until we can display the result or an error.
-        if cell.has_preview && loading && error.is_none() && self.texture_inflight.is_empty() {
+        if loading && error.is_none() && self.texture_inflight.is_empty() {
             let stats = self.media.stats();
             if stats.active + stats.queued == 0 {
                 self.texture_retry = true;
             }
         }
-        if (!loading || !cell.has_preview) && !self.import_ui.loupe.as_ref().unwrap().prefetched {
+        if (!loading || error.is_some()) && !self.import_ui.loupe.as_ref().unwrap().prefetched {
             // After the foreground pixels arrive, warm just the two adjacent
             // filtered items. Never decode neighbouring full-size images.
             self.import_ui.loupe.as_mut().unwrap().prefetched = true;
             for offset in [-1, 1] {
                 if let Some(other) = position.checked_add_signed(offset)
                     && let Some(&i) = self.import_ui.visible.get(other)
-                    && self.import_ui.cells[i].has_preview
+                    && self.import_ui.cells[i].source == IngestPreview::Photo
                 {
                     self.request_preview(&self.import_ui.previews[i], PreviewKind::Fit);
                 }
@@ -318,7 +357,8 @@ impl Workspace {
                     .overflow_hidden()
                     .child(cell.name.clone()),
             )
-            .when(texture.is_some() || zoom.is_some(), |s| {
+            .when(video, |s| s.child(self.player_button(cell.id, cx)))
+            .when(!video && (texture.is_some() || zoom.is_some()), |s| {
                 s.when(!narrow, |s| {
                     s.child(control(
                         "ingest-zoom-out",
@@ -357,17 +397,19 @@ impl Workspace {
             .flex_col()
             .items_center()
             .justify_center();
-        let mut detail = if !cell.has_preview {
-            "This video has no still preview.".to_owned()
-        } else if let Some(error) = &error {
-            let reason = if texture.is_some() && zoom.is_some() {
+        let mut detail = if let Some(error) = &error {
+            let reason = if video {
+                "Video frame unavailable"
+            } else if texture.is_some() && zoom.is_some() {
                 "Full size unavailable"
             } else {
                 "Preview unavailable"
             };
             format!("{reason} · {}", error.message)
         } else if loading {
-            if zoom.is_some() {
+            if video {
+                "Loading video still…"
+            } else if zoom.is_some() {
                 "Loading full size…"
             } else {
                 "Loading preview…"
@@ -378,8 +420,10 @@ impl Workspace {
         };
         if let Some((image, w, h, source, _, _)) = texture {
             if !loading {
-                let origin = if page.items[index].kind == "video" {
-                    " · video still"
+                let origin = if cell.source == IngestPreview::Thm {
+                    " · camera thumbnail"
+                } else if video {
+                    " · video frame"
                 } else if source.rendered_raw {
                     " · sensor RAW"
                 } else if source.embedded_raw {
@@ -395,18 +439,22 @@ impl Workspace {
                 };
                 detail.push_str(&format!(" · {w} × {h}{origin}"));
             }
-            pane = self.ingest_image(pane, image, (w, h), source, cx);
+            pane = self.ingest_image(pane, image, (w, h), source, video, cx);
         } else {
-            pane = pane.child(
-                div()
-                    .w_full()
-                    .min_w(px(0.))
-                    .px(px(ui::PANEL_INSET))
-                    .text_center()
-                    .whitespace_normal()
-                    .text_color(self.muted())
-                    .child(detail.clone()),
-            );
+            pane = pane
+                .when(video, |s| {
+                    s.gap(px(space::SM)).child(self.video_placeholder())
+                })
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.))
+                        .px(px(ui::PANEL_INSET))
+                        .text_center()
+                        .whitespace_normal()
+                        .text_color(self.muted())
+                        .child(detail.clone()),
+                );
             detail = format!("{} · {}", cell.name, cell.detail);
         }
         let footer = div()
@@ -466,6 +514,7 @@ impl Workspace {
         image: Arc<RenderImage>,
         (w, h): (u32, u32),
         source: TextureSource,
+        video: bool,
         cx: &gpui::Context<Self>,
     ) -> Stateful<Div> {
         let view = self.import_ui.loupe.as_ref().unwrap();
@@ -474,7 +523,7 @@ impl Workspace {
         let zoom = view.zoom;
         let source_scale =
             (source.width.max(w) as f32 / w as f32).max(source.height.max(h) as f32 / h as f32);
-        pane.child(
+        let pane = pane.child(
             gpui::canvas(
                 move |bounds, window, _| {
                     let pane = PaneGeometry {
@@ -500,8 +549,13 @@ impl Workspace {
             .absolute()
             .inset_0()
             .size_full(),
-        )
-        .cursor(if zoom.is_none() {
+        );
+        // A still is not a full-resolution photograph. Don't expose RAW
+        // detail controls or schedule a Full decode for clips.
+        if video {
+            return pane;
+        }
+        pane.cursor(if zoom.is_none() {
             CursorStyle::PointingHand
         } else if self.pan_drag.holds(false) {
             CursorStyle::ClosedHand
