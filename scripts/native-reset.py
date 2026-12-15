@@ -113,11 +113,23 @@ def exercise(args, root, report):
         return path
 
     def click_text(label):
-        result = subprocess.check_output(
-            ["tesseract", str(capture("current")), "stdout", "--psm", "11", "tsv"],
-            stderr=subprocess.DEVNULL,
-            text=True,
+        pixels = subprocess.check_output(
+            [
+                "magick",
+                str(capture("current")),
+                "-colorspace",
+                "Gray",
+                "-negate",
+                "-resize",
+                "210%",
+                "png:-",
+            ]
         )
+        result = subprocess.check_output(
+            ["tesseract", "stdin", "stdout", "--psm", "11", "tsv"],
+            stderr=subprocess.DEVNULL,
+            input=pixels,
+        ).decode()
         matches = [
             row
             for row in csv.DictReader(io.StringIO(result), delimiter="\t")
@@ -130,8 +142,8 @@ def exercise(args, root, report):
             "mousemove",
             "--window",
             window,
-            int(row["left"]) + int(row["width"]) // 2,
-            int(row["top"]) + int(row["height"]) // 2,
+            round((int(row["left"]) + int(row["width"]) / 2) / 2.1),
+            round((int(row["top"]) + int(row["height"]) / 2) / 2.1),
         )
         xd("click", 1)
         time.sleep(0.15)
@@ -240,11 +252,28 @@ def exercise(args, root, report):
         expect(a, 4, "Reject", "Purple", "Typing R in palette must not reset the photo")
 
         def palette_result_visible():
-            text = subprocess.check_output(
-                ["tesseract", str(capture("reset-palette")), "stdout", "--psm", "11"],
-                stderr=subprocess.DEVNULL,
-                text=True,
+            # OCR the underlined result label at the 1600x1000 test size.
+            # The separate text box above only contains "reset rating".
+            pixels = subprocess.check_output(
+                [
+                    "magick",
+                    str(capture("reset-palette")),
+                    "-crop",
+                    "173x24+548+126",
+                    "+repage",
+                    "-resize",
+                    "300%",
+                    "-colorspace",
+                    "Gray",
+                    "-negate",
+                    "png:-",
+                ]
             )
+            text = subprocess.check_output(
+                ["tesseract", "stdin", "stdout", "--psm", "7"],
+                stderr=subprocess.DEVNULL,
+                input=pixels,
+            ).decode()
             return "reset rating and flag" in text.casefold()
 
         s.wait_for(palette_result_visible, 10, "visible filtered reset palette result")

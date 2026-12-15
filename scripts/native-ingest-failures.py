@@ -75,8 +75,16 @@ def exercise(binary, root, report):
             db.execute("CREATE TRIGGER test_fail_ingest_finish BEFORE UPDATE ON ingest_jobs BEGIN SELECT RAISE(ABORT, 'injected final history failure'); END")
         try:
             c.call("ingest_start")
-            failed = s.wait_for(lambda: status() if "injected final history failure" in str(status()["error"]) else None,
-                                15, "injected final history error")
+            # A replan can clear the scan error. A completed job keeps its own
+            # errors in progress and in the outcome shown by the Import footer.
+            def history_failed():
+                snapshot = status()
+                return snapshot if snapshot["progress"]["phase"] == "failed" else None
+
+            failed = s.wait_for(history_failed, 15, "injected final history error")
+            for detail in ("progress", "outcome"):
+                s.require(any("injected final history failure" in message for message in failed[detail]["errors"]),
+                          f"History error missing from {detail}")
             s.require(failed["progress"]["phase"] == "failed", "Ended import remained active: " + repr(failed["progress"]))
             s.require(failed["progress"]["completed"] == 1 and failed["progress"]["job_id"], "Failure lost committed count/job identity")
             manifest = json.loads(pathlib.Path(failed["progress"]["manifest"]).read_text())

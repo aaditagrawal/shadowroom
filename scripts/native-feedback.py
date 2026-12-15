@@ -209,15 +209,25 @@ def main():
         s.require(
             run.state()["overlays"]["getting_started"], "F1 did not reopen the guide"
         )
-        row = word("startup")
-        click(
-            int(row["left"]) + int(row["width"]) // 2,
-            int(row["top"]) + int(row["height"]) // 2,
-        )
+        # Dismissing the initial guide opts out. On reopening, exercise
+        # both states of the actual checkbox and leave startup disabled.
         s.require(
             not c.call("settings_get")["show_getting_started"],
-            "Startup opt-out was not applied",
+            "Startup guide was not dismissed",
         )
+        row = word("startup")
+        for enabled in (True, False):
+            click(
+                int(row["left"]) + int(row["width"]) // 2,
+                int(row["top"]) + int(row["height"]) // 2,
+            )
+            s.wait_for(
+                lambda enabled=enabled: (
+                    c.call("settings_get")["show_getting_started"] == enabled
+                ),
+                5,
+                f"Show at startup set to {enabled}",
+            )
         key("Escape")
         record("startup guide, F1 reopening, explicit startup opt-out")
 
@@ -315,15 +325,22 @@ def main():
         time.sleep(0.3)
         layout = run.state()["layout"]
         imp = layout["import"]
-        click(layout["sidebar_width"] + imp["timeline_width"] + 8 + 70, 140)
+        click(layout["sidebar_width"] + imp["timeline_width"] + 8 + 70, 195)
+        focused = run.state()["layout"]["import"]
         s.require(
-            len(run.state()["layout"]["import"]["selected_ids"]) == 1,
-            "Import click did not select one frame",
+            focused["focused_id"] is not None and len(focused["selected_ids"]) == 60,
+            "Moving focus changed the checked shoot",
+        )
+        # Shift extends the anchor's check state. Uncheck the first frame.
+        key("space")
+        s.require(
+            len(run.state()["layout"]["import"]["selected_ids"]) == 59,
+            "Space should uncheck just the focused frame",
         )
         key("shift+Down")
         imp = run.state()["layout"]["import"]
         s.require(
-            len(imp["selected_ids"]) == imp["columns"] + 1,
+            len(imp["selected_ids"]) == 60 - (imp["columns"] + 1),
             "Import Shift+Down omitted intervening frames",
         )
         s.require(
@@ -332,7 +349,7 @@ def main():
         )
         key("shift+Up")
         s.require(
-            len(run.state()["layout"]["import"]["selected_ids"]) == 1,
+            len(run.state()["layout"]["import"]["selected_ids"]) == 59,
             "Import Shift+Up left stale selections",
         )
         capture("partial-time-group")
@@ -340,7 +357,7 @@ def main():
             "import range selection extends/shrinks and time groups show partial selection"
         )
         x = 1600 - imp["destination_width"] - 8 - 7
-        drag(x, 105, 850)
+        drag(x, 151, 850)
         imp = run.state()["layout"]["import"]
         s.require(
             imp["visible_rows"][1] >= (60 + imp["columns"] - 1) // imp["columns"],

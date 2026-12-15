@@ -128,7 +128,7 @@ def main():
             )
             return path
 
-        def words():
+        def words(mode="11"):
             path = capture("current")
             pixels = subprocess.check_output(
                 [
@@ -146,7 +146,7 @@ def main():
                 ]
             )
             result = subprocess.check_output(
-                ["tesseract", "stdin", "stdout", "--psm", "11", "tsv"],
+                ["tesseract", "stdin", "stdout", "--psm", mode, "tsv"],
                 stderr=subprocess.DEVNULL,
                 input=pixels,
             ).decode()
@@ -157,12 +157,26 @@ def main():
             ]
 
         def click_text(label):
-            found = [
-                row
-                for row in words()
-                if row["text"].strip().lower() == label.lower()
-                or (label.isdecimal() and row["text"].strip().lower() == label + "mb")
-            ]
+            # With the dialog centred at 1280x800 the filled Apply & Close
+            # button is at the right of the footer. The accent fill prevents
+            # reliable OCR, especially after switching the interface font.
+            if label == "Close":
+                xd("mousemove", "--window", window, 894, 704)
+                xd("click", 1)
+                time.sleep(0.2)
+                return
+            for mode in ("11", "6"):
+                found = [
+                    row
+                    for row in words(mode)
+                    if row["text"].strip().casefold() == label.casefold()
+                    or (
+                        label.isdecimal()
+                        and row["text"].strip().casefold() == label + "mb"
+                    )
+                ]
+                if found:
+                    break
             if label == "Apply" and found:
                 # Pick the separate Apply button, before Apply & Close.
                 footer = max(int(row["top"]) for row in found)
@@ -304,7 +318,16 @@ def main():
             c.call("settings_get")["interface_font"] == "DM Sans",
             "Escape committed the draft",
         )
-        record("Escape discards preference edits")
+        s.require(
+            run.state()["overlays"]["preferences"],
+            "Escape skipped discard confirmation",
+        )
+        key("shift+Tab")
+        key("Return")
+        s.require(
+            not run.state()["overlays"]["preferences"], "Discard left the draft open"
+        )
+        record("Escape asks before discarding preference edits")
         c.call("command", {"name": "toggle_preferences"})
         click_text("Culling")
         click_text("In-app")
@@ -339,7 +362,10 @@ def main():
         )
         c.call("command", {"name": "toggle_preferences"})
         click_text("Import")
-        click_text("ask")
+        # The reusable import settings precede the card handling section.
+        xd("mousemove", "--window", window, 595, 465)
+        xd("click", "--repeat", 12, "5")
+        click_text("automatically")
         s.require(
             c.call("settings_get")["ingest_on_insert"] == "ask",
             "Draft enabled automatic import",

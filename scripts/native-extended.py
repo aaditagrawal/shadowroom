@@ -176,9 +176,13 @@ def exercise(args, root, report):
         def remote_photos():
             return [p for p in c.call("library_list", {"scope": "all", "limit": 100})["photos"]
                     if p.get("source") != "Local" and p["filename"].startswith("remote-")]
-        photos = smoke.wait_for(lambda: remote_photos() if len(remote_photos()) == remote_count and host().get("state") == "connected" else None,
-                                25, "remote catalog and analysis")
-        smoke.require(all(p["dhash"] is not None for p in photos), "Remote agent did not analyze every image")
+        def analyzed_photos():
+            # The catalog may be visible a frame before the analysis results.
+            rows = remote_photos()
+            if len(rows) == remote_count and all(p["dhash"] is not None for p in rows):
+                return rows if host().get("state") == "connected" else None
+
+        photos = smoke.wait_for(analyzed_photos, 25, "remote catalog and analysis of every image")
         photo_id = photos[0]["id"]
         c.call("filter", {"filter": "all", "clear_folder": True})
         c.call("select", {"id": photo_id})
