@@ -1,0 +1,317 @@
+{
+  "units": "Seconds unless named bytes, CPUs or counts. Timestamps are UTC. COPR overlaps the tag job, platform workers overlap each other and Cargo is inside the build step.",
+  "releases": [
+    {
+      "version": "0.2.2",
+      "ci_seconds": 1933,
+      "between_runs_seconds": 667,
+      "main": {
+        "run": 49461505722,
+        "sha": "eb6b548d52916dc040a97c822c24762f12cd249b",
+        "start": "2026-12-15T04:14:59Z",
+        "elapsed": 1023,
+        "fedora44": {
+          "elapsed": 997,
+          "builder": 460,
+          "srpm": 39,
+          "rpm_build_install": 440,
+          "cargo_build": 388,
+          "compile_lines": 563
+        },
+        "el8": {
+          "elapsed": 716,
+          "builder": 156,
+          "build_test_codecs": 492,
+          "cargo_build": 335,
+          "compile_lines": 564
+        },
+        "ubuntu_core": {
+          "elapsed": 326,
+          "core": 109,
+          "native_media": 87,
+          "rust_media": 86
+        },
+        "macos_arm64": {
+          "elapsed": 584
+        }
+      },
+      "tag": {
+        "run": 49465246502,
+        "start": "2026-12-15T04:43:09Z",
+        "elapsed": 910
+      },
+      "copr": {
+        "build": 11492865,
+        "submitted": "2026-12-15T04:44:13Z",
+        "elapsed": 826,
+        "before_first_worker": 60,
+        "fedora43": {
+          "cpus": 4,
+          "start_offset": 60,
+          "elapsed": 669,
+          "cargo_build": 552,
+          "cpu_model": "Intel(R) Xeon(R) Platinum 8488C",
+          "rust_rpm": "1.100.0-1.fc43"
+        },
+        "fedora44": {
+          "cpus": 4,
+          "start_offset": 60,
+          "elapsed": 766,
+          "cargo_build": 633,
+          "cpu_model": "Intel(R) Xeon(R) Platinum 8488C",
+          "rust_rpm": "1.100.0-1.fc44"
+        },
+        "fedora45": {
+          "cpus": 4,
+          "start_offset": 60,
+          "elapsed": 697,
+          "cargo_build": 566,
+          "cpu_model": "Intel(R) Xeon(R) Platinum 8488C",
+          "rust_rpm": "1.100.0-1.fc45"
+        }
+      }
+    },
+    {
+      "version": "0.2.3",
+      "ci_seconds": 1165,
+      "between_runs_seconds": 805,
+      "main": {
+        "run": 49480811024,
+        "sha": "f0d3aeb37170ce4d31a7a17a351f3cc29fba41a6",
+        "start": "2026-12-15T06:37:20Z",
+        "elapsed": 362,
+        "fedora44": {
+          "elapsed": 322,
+          "builder": 31,
+          "srpm": 26,
+          "rpm_build_install": 221,
+          "cargo_build": 169,
+          "compile_lines": 1
+        },
+        "el8": {
+          "elapsed": 315,
+          "builder": 30,
+          "build_test_codecs": 221,
+          "cargo_build": 172,
+          "compile_lines": 2
+        },
+        "ubuntu_core": {
+          "elapsed": 341,
+          "core": 102,
+          "native_media": 100,
+          "rust_media": 102
+        },
+        "macos_arm64": {
+          "elapsed": 239
+        }
+      },
+      "tag": {
+        "run": 49483572020,
+        "start": "2026-12-15T06:56:47Z",
+        "elapsed": 803
+      },
+      "copr": {
+        "build": 11493105,
+        "submitted": "2026-12-15T06:58:28Z",
+        "elapsed": 673,
+        "before_first_worker": 46,
+        "fedora43": {
+          "cpus": 4,
+          "start_offset": 46,
+          "elapsed": 561,
+          "cargo_build": 453,
+          "cpu_model": "Intel(R) Xeon(R) Platinum 8488C",
+          "rust_rpm": "1.100.0-1.fc43"
+        },
+        "fedora44": {
+          "cpus": 4,
+          "start_offset": 46,
+          "elapsed": 627,
+          "cargo_build": 497,
+          "cpu_model": "Intel(R) Xeon(R) Platinum 8488C",
+          "rust_rpm": "1.100.0-1.fc44"
+        },
+        "fedora45": {
+          "cpus": 4,
+          "start_offset": 46,
+          "elapsed": 551,
+          "cargo_build": 430,
+          "cpu_model": "Intel(R) Xeon(R) Platinum 8488C",
+          "rust_rpm": "1.100.0-1.fc45"
+        }
+      }
+    },
+    {
+      "version": "0.2.4",
+      "ci_seconds": 1469,
+      "between_runs_seconds": 412,
+      "main": {
+        "run": 49489516980,
+        "sha": "a52a71270744b0044b62c66057beeafdeccdc365",
+        "start": "2026-12-15T07:36:38Z",
+        "elapsed": 396,
+        "fedora44": {
+          "elapsed": 314,
+          "builder": 54,
+          "srpm": 17,
+          "rpm_build_install": 191,
+          "cargo_build": 149,
+          "compile_lines": 5
+        },
+        "el8": {
+          "elapsed": 277,
+          "builder": 37,
+          "build_test_codecs": 185,
+          "cargo_build": 146,
+          "compile_lines": 6
+        },
+        "ubuntu_core": {
+          "elapsed": 265,
+          "core": 77,
+          "native_media": 77,
+          "rust_media": 78
+        },
+        "macos_arm64": {
+          "elapsed": 372
+        }
+      },
+      "tag": {
+        "run": 49491562790,
+        "start": "2026-12-15T07:50:06Z",
+        "elapsed": 1073
+      },
+      "copr": {
+        "build": 11493255,
+        "submitted": "2026-12-15T07:51:23Z",
+        "elapsed": 963,
+        "before_first_worker": 41,
+        "fedora43": {
+          "cpus": 2,
+          "start_offset": 41,
+          "elapsed": 922,
+          "cargo_build": 738,
+          "cpu_model": "AMD EPYC 7302 16-Core Processor",
+          "rust_rpm": "1.100.0-1.fc43"
+        },
+        "fedora44": {
+          "cpus": 2,
+          "start_offset": 41,
+          "elapsed": 858,
+          "cargo_build": 718,
+          "cpu_model": "AMD EPYC 7302 16-Core Processor",
+          "rust_rpm": "1.100.0-1.fc44"
+        },
+        "fedora45": {
+          "cpus": 4,
+          "start_offset": 41,
+          "elapsed": 536,
+          "cargo_build": 414,
+          "cpu_model": "Intel(R) Xeon(R) Platinum 8488C",
+          "rust_rpm": "1.100.0-1.fc45"
+        }
+      }
+    }
+  ],
+  "initial_linux_cache_fill": {
+    "run": 49478812929,
+    "sha": "1356c8a6613589d9cad51fa03e87d7f8012fec02",
+    "start": "2026-12-15T06:23:18Z",
+    "elapsed": 788,
+    "fedora44": {
+      "elapsed": 563,
+      "builder": 57,
+      "srpm": 23,
+      "rpm_build_install": 439,
+      "cargo_build": 390,
+      "compile_lines": 563
+    },
+    "el8": {
+      "elapsed": 769,
+      "builder": 113,
+      "build_test_codecs": 578,
+      "cargo_build": 402,
+      "compile_lines": 564
+    },
+    "ubuntu_core": {
+      "elapsed": 338,
+      "core": 102,
+      "native_media": 101,
+      "rust_media": 102
+    },
+    "macos_arm64": {
+      "elapsed": 339
+    }
+  },
+  "local_comparison": {
+    "build_environment": "Fedora 44, no network, fresh Cargo targets and taskset 0-3",
+    "install_environment": "Fedora 44, fresh container, dependencies preinstalled, offline DNF with local RPMs",
+    "native_environment": "Fedora 45 host, Xvfb with software Vulkan, 10000 paths backed by 16 BMP images",
+    "version": "0.2.2",
+    "compiler": "rustc 1.99.1",
+    "logical_cpus": 4,
+    "cpu": "Intel Core i5-10300H",
+    "srpm": {
+      "gzip": 29.39,
+      "pigz": 19.6
+    },
+    "original": {
+      "rpmbuild": 398.99,
+      "cargo_build": 376,
+      "rpm_bytes": 21089966,
+      "installed_bytes": 61388064,
+      "dnf_install": [
+        0.757,
+        0.757,
+        0.753,
+        0.759,
+        0.762
+      ],
+      "startup": [
+        0.155154,
+        0.155839,
+        0.155826
+      ],
+      "index": [
+        41.011155,
+        40.490351,
+        40.064138
+      ]
+    },
+    "thin8": {
+      "rpmbuild": 334.518,
+      "cargo_build": 309,
+      "rpm_bytes": 21933570,
+      "installed_bytes": 70714440,
+      "dnf_install": [
+        0.788,
+        0.796,
+        0.806,
+        0.795,
+        0.802
+      ],
+      "startup": [
+        0.155496,
+        0.156378,
+        0.155997
+      ],
+      "index": [
+        40.712646,
+        39.998896,
+        40.284694
+      ]
+    }
+  },
+  "local_core_tests": {
+    "host": "Fedora 45",
+    "logical_cpus": 4,
+    "cargo": "test --locked --no-default-features",
+    "warm_target": true,
+    "two_threads": [
+      73.97
+    ],
+    "four_threads": [
+      52.89,
+      52.85
+    ]
+  }
+}

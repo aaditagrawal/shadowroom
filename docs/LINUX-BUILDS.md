@@ -1,6 +1,10 @@
 # Where Linux release time goes
 
-This is a trace of Shadowroom 0.2.2 on 15 December 2026. All times are UTC.
+Shadowroom 0.2.4 spent **24m29s** in CI, including **16m03s** in COPR.
+The [three release measurements](#release-measurements) show where time
+was saved and why COPR varied. The trace below follows the original 0.2.2
+pipeline on 15 December 2026. All times are UTC.
+
 The [main run](https://github.com/aaditagrawal/shadowroom/actions/runs/49461505722)
 took **17m03s**. The [tag run](https://github.com/aaditagrawal/shadowroom/actions/runs/49465246502)
 took **15m10s**, including [COPR build 11492865](https://copr.fedorainfracloud.org/coprs/aaditagrawal/apps/build/11492865/).
@@ -133,3 +137,98 @@ SRPM log misses most of the work.
   The spec removes just those two overrides. It keeps package notes, frame
   pointers and other distribution flags. The EL8 build and desktop tests use
   the same configuration. macOS and ordinary developer builds are unchanged.
+
+## Release measurements
+
+These [recorded timings](benchmarks/linux-builds.json) use UTC creation and
+completion timestamps for each successful GitHub run. COPR is inside the
+tag run. The total adds main and tag time, excluding the interval between
+them. The three distribution builds overlap, so the last one to finish
+determines when all three are available.
+
+| Release | Main checks | Tag including COPR | COPR alone | Total CI time | Between runs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 0.2.2 | [17m03s](https://github.com/aaditagrawal/shadowroom/actions/runs/49461505722) | [15m10s](https://github.com/aaditagrawal/shadowroom/actions/runs/49465246502) | [13m46s](https://copr.fedorainfracloud.org/coprs/aaditagrawal/apps/build/11492865/) | 32m13s | 11m07s |
+| 0.2.3 | [6m02s](https://github.com/aaditagrawal/shadowroom/actions/runs/49480811024) | [13m23s](https://github.com/aaditagrawal/shadowroom/actions/runs/49483572020) | [11m13s](https://copr.fedorainfracloud.org/coprs/aaditagrawal/apps/build/11493105/) | 19m25s | 13m25s |
+| 0.2.4 | [6m36s](https://github.com/aaditagrawal/shadowroom/actions/runs/49489516980) | [17m53s](https://github.com/aaditagrawal/shadowroom/actions/runs/49491562790) | [16m03s](https://copr.fedorainfracloud.org/coprs/aaditagrawal/apps/build/11493255/) | 24m29s | 6m52s |
+
+The 0.2.2 checks missed all Rust caches. The [first run with the new Linux
+settings](https://github.com/aaditagrawal/shadowroom/actions/runs/49478812929)
+took 13m08s with fresh Linux builders and compiled caches. The Fedora job
+fell from 16m37s to 9m23s. Portable Linux took 12m49s, **53s longer** than
+in the original run. Cargo in that job took 402s compared with 335s before.
+The fast warm runs below depend on successful cache reuse.
+
+| Main job or step | 0.2.2 | 0.2.3 | 0.2.4 |
+| --- | ---: | ---: | ---: |
+| Fedora 44 job | 997s | 322s | 314s |
+| Fedora build environment | 460s | 31s | 54s |
+| Fedora SRPM | 39s | 26s | 17s |
+| Fedora Cargo build | 388s | 169s | 149s |
+| Portable Linux job | 716s | 315s | 277s |
+| Ubuntu core job | 326s | 341s | 265s |
+
+The 0.2.3 Fedora build compiled only Shadowroom. The 0.2.4 workflow edit
+invalidated the patched xattr cache. Four dependencies compiled again.
+In 0.2.4, Ubuntu core tests used up to four CPUs. The three media
+configurations took 77s, 77s and 78s, down from 102s, 100s and 102s.
+The macOS package set the finish time for that main run.
+
+COPR starts clean for every release. Elapsed time includes worker allocation,
+package installation and publication, which vary across builders. The
+following pairs show **Cargo seconds / total worker seconds**.
+
+| Distribution | 0.2.2 | 0.2.3 | 0.2.4 |
+| --- | ---: | ---: | ---: |
+| Fedora 43 | 552 / 669 | 453 / 561 | 738 / 922 |
+| Fedora 44 | 633 / 766 | 497 / 627 | 718 / 858 |
+| Fedora 45 | 566 / 697 | 430 / 551 | 414 / 536 |
+
+The [Fedora 43 worker](https://download.copr.fedorainfracloud.org/results/aaditagrawal/apps/fedora-43-x86_64/11493255-shadowroom/)
+and [Fedora 44 worker](https://download.copr.fedorainfracloud.org/results/aaditagrawal/apps/fedora-44-x86_64/11493255-shadowroom/)
+each reported two CPUs for 0.2.4. The [Fedora 45 worker](https://download.copr.fedorainfracloud.org/results/aaditagrawal/apps/fedora-45-x86_64/11493255-shadowroom/)
+reported four, as did all six earlier workers. The RPM set Cargo's job count
+to match each allocation. A single source RPM took 8m56s on the Fedora 45
+worker and 15m22s on Fedora 43. All nine workers used Fedora's rustc 1.100.0.
+The two-CPU workers reported AMD EPYC 7302 processors and the four-CPU
+workers reported Intel Xeon Platinum 8488C processors. Machine allocation,
+host load and source changes limit comparisons across releases.
+
+After publication, a fresh DNF query found the exact 0.2.4 RPM in all
+three repositories. The downloaded signatures and payload digests verified.
+Three disposable Fedora containers installed 0.2.3 and upgraded to 0.2.4
+from the live repository. All passed `rpm -V shadowroom`, `shadowroom --help`
+and `shadowroom-remote --version`. The signed Fedora 45 build also passed
+the [native import checks](DESIGN-DECISIONS.md#regression-checks).
+
+### Controlled local comparison
+
+Both builds used the same 0.2.2 source and vendor archives, rustc 1.99.1,
+a Fedora 44 build container, empty Cargo targets and four logical CPUs on
+an Intel Core i5-10300H. The offline build times are one sample per profile.
+Preparing the SRPM separately took 29.39s with gzip and 19.60s with pigz.
+Both compressed source archives produced byte-identical tar streams after
+decompression.
+
+| Measurement | Original profile | Linux release profile |
+| --- | ---: | ---: |
+| Offline rpmbuild | 398.990s | 334.518s |
+| Cargo within rpmbuild | 376s | 309s |
+| Compressed RPM | 21,089,966 bytes | 21,933,570 bytes |
+| Installed payload | 61,388,064 bytes | 70,714,440 bytes |
+| Offline DNF install, median of five | 0.757s | 0.796s |
+| Startup, median of three | 0.156s | 0.156s |
+| Index 10,000 paths, median of three | 40.49s | 40.28s |
+
+The faster build trades 0.84 MB more download and 9.33 MB more installed
+space for about 64s less local build time. Installation samples alternate
+profiles in fresh Fedora 44 containers with dependencies already installed,
+repositories disabled and local RPMs in the page cache. Container startup,
+network latency and dependency installation are excluded.
+
+The [native benchmark](../scripts/native-benchmark.py) ran the two Cargo
+outputs alternately on Fedora 45 under Xvfb and software Vulkan. Its 10,000
+paths are hard links to 16 distinct BMPs. This measures synthetic catalog
+indexing. It cannot establish performance on a RAW shoot or card transfer.
+The small indexing difference is within the observed variation. Disabling
+ThinLTO shortened compilation further but made this workload slower.
