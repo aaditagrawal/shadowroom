@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Reuse preinstalled runner tools; install only missing runtime/display packages.
 set -euo pipefail
-tools=(mksquashfs desktop-file-validate Xvfb xauth dbus-run-session)
-tool_packages=(squashfs-tools desktop-file-utils xvfb xauth dbus-x11)
+tools=(mksquashfs desktop-file-validate Xvfb xauth dbus-run-session pigz)
+tool_packages=(squashfs-tools desktop-file-utils xvfb xauth dbus-x11 pigz)
 runtime_packages=(libvulkan1 mesa-vulkan-drivers libxkbcommon-x11-0 libxcb-shape0
                   libxcb-xfixes0 libfontconfig1 libx11-xcb1)
 missing=()

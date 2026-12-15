@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import os
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -16,6 +17,30 @@ planner = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(planner)
 publisher = planner.publisher
 SHA = "a" * 40
+
+
+class DependencyIdentity(unittest.TestCase):
+    def test_only_ignore_a_matched_application_version_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def key(version, locked=None, dependency="1.2.3", feature="desktop"):
+                (root / "Cargo.toml").write_text(
+                    f'[package]\nname="shadowroom"\nversion="{version}"\n'
+                    f'[features]\ndefault=["{feature}"]\n'
+                )
+                (root / "Cargo.lock").write_text(
+                    f'[[package]]\nname="shadowroom"\nversion="{locked or version}"\n'
+                    f'[[package]]\nname="demo"\nversion="{dependency}"\n'
+                )
+                return planner.dependency_key(root)
+
+            original = key("0.2.1")
+            self.assertEqual(key("0.2.2"), original)
+            self.assertNotEqual(key("0.2.2", dependency="1.2.4"), original)
+            self.assertNotEqual(key("0.2.2", feature="native-color"), original)
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                key("0.2.2", locked="0.2.1")
 
 
 class PromotionSafety(unittest.TestCase):
@@ -45,6 +70,8 @@ class PromotionSafety(unittest.TestCase):
         ]
 
     def api(self, path):
+        if path.startswith("actions/artifacts?name="):
+            return {"artifacts": self.artifacts}
         if path.startswith("actions/workflows/"):
             return {"workflow_runs": [self.run]}
         if path.endswith("/jobs?per_page=100"):
@@ -54,6 +81,70 @@ class PromotionSafety(unittest.TestCase):
         if path == "actions/runs/123":
             return self.run
         raise AssertionError(path)
+
+    def add_builder(self):
+        builder = {
+            **self.artifacts[0],
+            "name": "linux-builder-v1-el8-recipe",
+            "id": 42,
+            "workflow_run": {
+                "id": 123,
+                "repository_id": 100,
+                "head_repository_id": 100,
+                "head_sha": SHA,
+                "head_branch": "main",
+            },
+        }
+        self.artifacts.append(builder)
+        return builder
+
+    def test_builder_is_bound_to_its_recipe_and_excluded_from_releases(self):
+        builder = self.add_builder()
+        self.assertEqual(
+            planner.builder_artifact(builder["name"], self.api),
+            {"run_id": "123", "artifact_id": "42"},
+        )
+        self.assertEqual(planner.builder_artifact("different-recipe", self.api), {})
+        receipt = planner.receipt(SHA, "v0.2.2", 123, 456, self.api)
+        self.assertEqual(len(receipt["artifacts"]), 4)
+        self.assertNotIn(builder["name"], {a["name"] for a in receipt["artifacts"]})
+
+    def test_only_unexpired_main_push_builders_from_successful_jobs_are_loaded(self):
+        builder = self.add_builder()
+        for target, changes in (
+            (builder, {"expired": True}),
+            (builder, {"digest": ""}),
+            (builder, {"size_in_bytes": 0}),
+            (builder, {"id": 0}),
+            (builder, {"workflow_run": None}),
+            (builder["workflow_run"], {"head_repository_id": 101}),
+            (builder["workflow_run"], {"head_sha": "c" * 40}),
+            (builder["workflow_run"], {"head_branch": "test"}),
+            (self.run, {"id": 456}),
+            (self.run, {"event": "pull_request"}),
+            (self.run, {"head_repository": {"full_name": "fork/shadowroom"}}),
+            (self.run, {"path": ".github/workflows/copied.yml"}),
+            (self.run, {"conclusion": "failure"}),
+            (self.jobs[0], {"conclusion": "skipped"}),
+        ):
+            with self.subTest(changes=changes), patch.dict(target, changes):
+                self.assertEqual(
+                    planner.builder_artifact(builder["name"], self.api), {}
+                )
+
+    def test_unavailable_builder_uses_local_recipe(self):
+        with (
+            patch.dict(os.environ, GITHUB_REPOSITORY="fork/shadowroom"),
+            patch.object(planner, "builder_artifact", side_effect=ValueError) as lookup,
+        ):
+            plan = planner.builder_plan("fedora44")
+            lookup.assert_not_called()
+            self.assertNotIn("artifact_id", plan)
+            self.assertEqual(plan["recipe"], "packaging/rpm/Containerfile")
+            self.assertRegex(plan["name"], r"^linux-builder-v1-fedora44-[a-f0-9]{64}$")
+            os.environ["GITHUB_REPOSITORY"] = publisher.REPOSITORY
+            self.assertEqual(planner.builder_plan("fedora44"), plan)
+            lookup.assert_called_once_with(plan["name"])
 
     def test_exact_successful_main_build_is_reused(self):
         self.assertEqual(planner.reusable_run(SHA, self.api), 123)

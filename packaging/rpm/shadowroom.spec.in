@@ -71,7 +71,25 @@ export CARGO_BUILD_JOBS="%{_smp_build_ncpus}"
 export CARGO_NET_OFFLINE=true
 # Use Fedora lcms2, rather than the portable release's static copy.
 unset LCMS2_STATIC
-cargo build --frozen --release --features desktop --bins
+# Fedora's global flags override Cargo even for host build scripts. Hand only
+# optimization and parallel code generation back to the Linux release profile.
+# Keep Fedora's frame pointers, debuginfo policy, link flags and package notes.
+RUSTFLAGS="$(printf '%%s\n' "$RUSTFLAGS" | sed -E 's/(^| )-C(opt-level|codegen-units)=[^ ]+//g')"
+export RUSTFLAGS
+set --
+if [ -n "${SHADOWROOM_RPM_VENDOR_DIR:-}" ]; then
+    # CI extracts each SRPM into a fresh volume. Cargo fingerprints directory
+    # sources by absolute path, including rpmbuild's versioned parent folder.
+    # Move only this SRPM's registry sources. COPR uses the relative config.
+    mv -T rpm-vendor "$SHADOWROOM_RPM_VENDOR_DIR"
+    set -- --config "source.vendored-sources.directory='$SHADOWROOM_RPM_VENDOR_DIR'"
+    if [ "${SHADOWROOM_CACHED_XATTR:-false}" = true ]; then
+        # Only on an exact CI cache hit for the patch bytes and build inputs.
+        # The archive, application sources and COPR builds keep their timestamps.
+        find vendor/xattr -type f -exec touch -d @315532800 {} +
+    fi
+fi
+cargo build --frozen --config packaging/linux/release.toml --release --features desktop --bins --timings "$@"
 
 %install
 rpm_target_dir="${SHADOWROOM_RPM_TARGET_DIR:-$PWD/target}"

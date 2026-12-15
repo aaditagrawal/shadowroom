@@ -1,0 +1,8 @@
+# Shared by portable Linux, the desktop test binary and the offline Fedora RPM.
+# Keep ThinLTO from Cargo.toml, including cross-crate optimization at final link.
+[profile.release]
+codegen-units = 8
+opt-level = 2
+
+[profile.release.package.shadowroom]
+opt-level = 3

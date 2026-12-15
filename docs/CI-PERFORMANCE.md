@@ -1,7 +1,9 @@
 # GitHub Actions build and release performance
 
-This work measures the CI and release pipeline. Application startup and photo
-review measurements remain in [Performance](PERFORMANCE.md).
+For the current Linux workflow, see [Linux builds](LINUX-BUILDS.md). It traces
+the GitHub jobs and the separate COPR workers and explains how to reproduce
+the measurements. This page records earlier CI changes. Application startup
+and photo review measurements are in [Performance](PERFORMANCE.md).
 
 ## Original failure
 

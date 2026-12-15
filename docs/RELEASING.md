@@ -93,11 +93,14 @@ its existing scheduling-variable namespace while compilers use available CPUs,
 so changing concurrency does not discard usable compiled dependencies.
 The pinned Rust toolchain has an isolated Rustup home: unused preinstalled
 toolchain changes on hosted runners cannot invalidate its dependency cache.
-Container cache exports likewise run only on main and retain
-final image layers. Fedora cache namespaces do not change with package-version
-bumps. Native artifacts last seven days on main/tags and one day on PRs;
-GitHub Release assets remain available independently of Actions retention. Measure completed job and
-step timings before attributing a speed change to a cache or build setting.
+The [Linux builder action](../.github/actions/linux-builder/action.yml) saves
+only the build environment for 28 days on a main push. Reuse requires an exact
+recipe match, an intact artifact and a successful main push with every native
+job. The RPM inventory also keys the compiled caches. Application version
+bumps alone leave the dependency keys unchanged. Release artifacts last seven
+days on main and tags and one day on PRs. GitHub Release assets remain available
+independently of Actions retention. See [Linux builds](LINUX-BUILDS.md) for
+timings and how to distinguish expensive cold builds from cache misses.
 Desktop unit tests use the same optimized release profile as the native binaries,
 so their GPUI dependencies share build outputs. Core tests retain the default
 debug profile; test assertions remain active in both profiles.

@@ -26,7 +26,7 @@ else cargo_bin="${HOME}/.cargo/bin/cargo"; fi
 cd -- "$project_root"
 if [[ $skip_build -eq 0 ]]; then
     if [[ $profile == release ]]; then
-        LCMS2_STATIC=1 "$cargo_bin" build --locked --release --features desktop --bins
+        LCMS2_STATIC=1 "$cargo_bin" build --config packaging/linux/release.toml --locked --release --features desktop --bins
     else
         LCMS2_STATIC=1 "$cargo_bin" build --locked --features desktop --bins
     fi
@@ -170,7 +170,9 @@ if [[ -n "$glibc_baseline" ]]; then
         --max-glibc "$glibc_baseline" \
         --report "$root/share/doc/shadowroom/linux-abi.json"
 fi
-tar -czf "$staging/$package.tar.gz" -C "$staging" "$package"
+compressor=(gzip -n)
+if command -v pigz >/dev/null 2>&1; then compressor=(pigz -n); fi
+tar -cf - -C "$staging" "$package" | "${compressor[@]}" > "$staging/$package.tar.gz"
 mv -- "$root" "$output_root/$package"
 mv -- "$staging/$package.tar.gz" "$output_root/$package.tar.gz"
 printf 'Created %s\n' "$output_root/$package.tar.gz"

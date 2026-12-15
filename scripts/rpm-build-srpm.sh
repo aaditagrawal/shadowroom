@@ -18,6 +18,8 @@ done
 for tool in git uv rpmbuild tar gzip; do
     command -v "$tool" >/dev/null || { printf 'Missing source RPM tool: %s\n' "$tool" >&2; exit 1; }
 done
+compressor=(gzip -n)
+if command -v pigz >/dev/null 2>&1; then compressor=(pigz -n); fi
 if command -v cargo >/dev/null 2>&1; then cargo_bin=$(command -v cargo)
 else cargo_bin="$HOME/.cargo/bin/cargo"; fi
 [[ -x "$cargo_bin" ]] || { printf '%s\n' 'Cargo is required.' >&2; exit 1; }
@@ -45,7 +47,7 @@ version=$(uv run --no-project python "$work/source/scripts/rpm-prepare.py" \
     --source "$work/source" --metadata "$work/metadata.json" --output "$work/generated" \
     --source-sha "$source_sha" --source-epoch "$source_epoch" --release "$rpm_release")
 cp "$work/generated/SOURCE-PROVENANCE.json" "$work/source/rpm-notices/"
-git -C "$project_root" archive --prefix="shadowroom-$version/" "$source_sha" | gzip -n > "$output/shadowroom-$version.tar.gz"
+git -C "$project_root" archive --prefix="shadowroom-$version/" "$source_sha" | "${compressor[@]}" > "$output/shadowroom-$version.tar.gz"
 # Keep the checked-in vendor/xattr patch in Source0 and registry crates separate.
 # Locked registry crates are immutable, including files watched by build scripts.
 # Giving them each application commit's epoch reruns those scripts and rebuilds
@@ -65,8 +67,9 @@ for path in (root, *root.rglob("*")):
 PY
 # Clamp generated config/notices to the commit epoch, retaining older immutable
 # registry timestamps instead of overriding them with the application's epoch.
-tar --sort=name --mtime="@$source_epoch" --clamp-mtime --owner=0 --group=0 --numeric-owner -czf "$output/shadowroom-$version-vendor.tar.gz" \
-    -C "$work/source" rpm-vendor .cargo/config.toml rpm-notices
+tar --sort=name --mtime="@$source_epoch" --clamp-mtime --owner=0 --group=0 --numeric-owner -cf - \
+    -C "$work/source" rpm-vendor .cargo/config.toml rpm-notices \
+    | "${compressor[@]}" > "$output/shadowroom-$version-vendor.tar.gz"
 cp "$work/generated/shadowroom.spec" "$output/shadowroom.spec"
 rpmbuild -bs "$output/shadowroom.spec" \
     --undefine dist \

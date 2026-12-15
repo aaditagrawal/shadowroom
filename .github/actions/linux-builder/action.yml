@@ -1,0 +1,76 @@
+name: Linux build environment
+description: Reuse a verified main-branch builder image across gaps between releases.
+inputs:
+  flavor:
+    description: Pinned el8 or fedora44 environment
+    required: true
+outputs:
+  packages:
+    description: Installed RPM inventory digest for native dependency caches
+    value: ${{ steps.inventory.outputs.packages }}
+runs:
+  using: composite
+  steps:
+    - name: Find a trusted builder for this Containerfile
+      id: builder
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        FLAVOR: ${{ inputs.flavor }}
+      run: uv run --no-project python scripts/ci-plan.py --builder "$FLAVOR"
+    - name: Download the exact builder artifact
+      id: download
+      if: steps.builder.outputs.artifact_id != ''
+      # An expired or rejected artifact is a miss. Only load verified downloads.
+      continue-on-error: true
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      with:
+        artifact-ids: ${{ steps.builder.outputs.artifact_id }}
+        run-id: ${{ steps.builder.outputs.run_id }}
+        github-token: ${{ github.token }}
+        digest-mismatch: error
+        merge-multiple: true
+        path: ${{ runner.temp }}/linux-builder
+    - name: Load the verified build environment
+      if: steps.download.outcome == 'success'
+      shell: bash
+      env:
+        IMAGE: ${{ steps.builder.outputs.image }}
+      run: |
+        zstd -dc "$RUNNER_TEMP/linux-builder/image.tar.zst" | docker image load
+        docker image inspect "$IMAGE" --format '{{.Id}}'
+    - name: Build from the pinned base
+      id: build
+      if: steps.download.outcome != 'success'
+      shell: bash
+      env:
+        RECIPE: ${{ steps.builder.outputs.recipe }}
+        IMAGE: ${{ steps.builder.outputs.image }}
+      # No checkout files, credentials or application binaries in the image.
+      run: docker build --platform linux/amd64 --tag "$IMAGE" - < "$RECIPE"
+    - name: Identify installed compilers, headers and libraries
+      id: inventory
+      shell: bash
+      env:
+        IMAGE: ${{ steps.builder.outputs.image }}
+      run: |
+        docker run --rm --network=none "$IMAGE" cat /release-build-rpms.txt > "$RUNNER_TEMP/builder-rpms.txt"
+        test -s "$RUNNER_TEMP/builder-rpms.txt"
+        echo "packages=$(sha256sum "$RUNNER_TEMP/builder-rpms.txt" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+    - name: Save the builder for later runs
+      if: steps.build.outcome == 'success' && github.ref == 'refs/heads/main' && github.event_name == 'push'
+      shell: bash
+      env:
+        IMAGE: ${{ steps.builder.outputs.image }}
+      run: docker image save "$IMAGE" | zstd -T0 -1 -o "$RUNNER_TEMP/image.tar.zst"
+    - name: Retain the builder independently of short-lived dependency caches
+      if: steps.build.outcome == 'success' && github.ref == 'refs/heads/main' && github.event_name == 'push'
+      continue-on-error: true
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      with:
+        name: ${{ steps.builder.outputs.name }}
+        path: ${{ runner.temp }}/image.tar.zst
+        if-no-files-found: error
+        compression-level: 0
+        overwrite: true
+        retention-days: 28

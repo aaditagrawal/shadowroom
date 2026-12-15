@@ -215,6 +215,12 @@ still needs a compatible LibRaw installation.
 ## Native packages
 
 Packaging requires [uv](https://docs.astral.sh/uv/) for its Python helpers.
+The Linux packaging scripts and Fedora spec share a
+[release configuration](../packaging/linux/release.toml). To reproduce their
+Rust settings manually, add `--config packaging/linux/release.toml` to
+`cargo build --locked --release --bins` from the repository root. Ordinary
+Cargo builds and macOS packaging retain the settings in Cargo.toml.
+Linux archive creation uses pigz when installed and gzip otherwise.
 
 ```sh
 # Linux directory package, tar.gz, desktop entry, icon, and user-local installer.

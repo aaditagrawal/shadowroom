@@ -23,6 +23,7 @@
 | [Performance](PERFORMANCE.md) | Measured results, raw data, and reproduction |
 | [Human interface review](HUMAN_INTERFACE.md) | Measured design, usability and accessibility rounds, decisions, and open gaps |
 | [CI performance](CI-PERFORMANCE.md) | Actions build/cache timings and reproduction |
+| [Linux build pipeline](LINUX-BUILDS.md) | From commit to signed Fedora packages, with timings and cache behavior |
 | [Fedora and DNF](FEDORA.md) | Native RPMs, offline source builds, and COPR setup |
 | [Release process](RELEASING.md) | Checks, packaging, and publication |
 

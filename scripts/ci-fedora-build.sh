@@ -10,26 +10,35 @@ runtime_image=$(awk '$1 == "FROM" { print $2; exit }' packaging/rpm/Containerfil
 engine_options=()
 if [[ $(basename "$engine") == podman ]]; then engine_options+=(--userns=keep-id); fi
 rust_sysroot=$(rustc --print sysroot)
-mkdir -p .local/ci-rpm/target .local/ci-rpm/home dist
+mkdir -p .local/ci-rpm/target dist
+# Only Cargo's target survives a run. An empty workspace keeps repeated local
+# builds from picking up an earlier RPM, vendor tree or generated source.
+work=$(mktemp -d "$project_root/.local/ci-rpm/build.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+mkdir "$work/home" "$work/target"
 "$engine" run --rm --network=none "${engine_options[@]}" --security-opt label=disable \
-    --user "$(id -u):$(id -g)" -v "$project_root/.local/ci-rpm:/output" \
+    --user "$(id -u):$(id -g)" -v "$work:/output" \
+    -v "$project_root/.local/ci-rpm/target:/output/target" \
+    -v "$project_root/.local/ci-rpm/sources:/inputs:ro" \
     -v "$rust_sysroot:/opt/rust:ro" \
     -e HOME=/output/home -e SHADOWROOM_RPM_TARGET_DIR=/output/target \
+    -e SHADOWROOM_RPM_VENDOR_DIR=/output/rpm-vendor \
+    -e SHADOWROOM_CACHED_XATTR="${SHADOWROOM_CACHED_XATTR:-false}" \
     -e PATH=/opt/rust/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     -e CARGO_INCREMENTAL=0 "$image" bash -euo pipefail -c '
-        rpmbuild --rebuild /output/sources/*.src.rpm \
-            --define "_topdir /output/rpm" --define "_smp_build_ncpus $(getconf _NPROCESSORS_ONLN)"
+        rpmbuild --rebuild /inputs/*.src.rpm \
+            --define "_topdir /output/rpm" --define "_smp_build_ncpus $(nproc)"
     '
 cp .local/ci-rpm/sources/*.src.rpm dist/
-for package in .local/ci-rpm/rpm/RPMS/x86_64/shadowroom-[0-9]*.x86_64.rpm; do
+for package in "$work"/rpm/RPMS/x86_64/shadowroom-[0-9]*.x86_64.rpm; do
     [[ -f "$package" ]] || { printf '%s\n' 'Main RPM was not built.' >&2; exit 1; }
     cp "$package" dist/
 done
 # DNF resolves runtime dependencies in the clean, pinned Fedora base so installed
 # build dependencies cannot mask missing Requires. This does not use COPR.
-"$engine" run --rm --security-opt label=disable -v "$project_root/dist:/artifacts:ro" \
+"$engine" run --rm --security-opt label=disable -v "$work/rpm/RPMS/x86_64:/artifacts:ro" \
     "$runtime_image" bash -euo pipefail -c '
-        dnf -y --setopt=install_weak_deps=False install /artifacts/shadowroom-[0-9]*.x86_64.rpm
+        dnf -y --setopt=install_weak_deps=False --setopt=max_parallel_downloads=12 install /artifacts/shadowroom-[0-9]*.x86_64.rpm
         shadowroom --help
         shadowroom-remote --version
         rpm -q --requires shadowroom

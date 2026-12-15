@@ -1,0 +1,135 @@
+# Where Linux release time goes
+
+This is a trace of Shadowroom 0.2.2 on 15 December 2026. All times are UTC.
+The [main run](https://github.com/aaditagrawal/shadowroom/actions/runs/49461505722)
+took **17m03s**. The [tag run](https://github.com/aaditagrawal/shadowroom/actions/runs/49465246502)
+took **15m10s**, including [COPR build 11492865](https://copr.fedorainfracloud.org/coprs/aaditagrawal/apps/build/11492865/).
+Together that is **32m13s** of pipeline time. A further 11m07s elapsed between
+the main run finishing and the tag run starting. That interval was outside CI.
+
+## From commit to source RPM
+
+1. Preflight checks the application and compatibility lockfiles, release inputs,
+   workflow helpers, shell syntax and docs. Core tests, Fedora, portable Linux,
+   macOS and the public source archive then run concurrently.
+2. The Fedora job builds a pinned Fedora 44 environment. On the Ubuntu host
+   it archives the selected Git commit, vendors locked Cargo sources, records
+   notices, the lock digest and source revision, expands the spec and runs
+   `rpmbuild -bs`. The resulting 142.3 MiB SRPM holds the spec, application
+   archive and vendor archive. The separate public source tarball has a
+   different purpose and does not replace the SRPM.
+3. The job rebuilds that SRPM without container networking, checks both CLI
+   entry points, desktop metadata and ELF build IDs, then installs the binary
+   RPM into a fresh pinned Fedora base with weak dependencies off. This tests
+   dependency resolution without the compiler environment masking omissions.
+4. The portable Linux job uses AlmaLinux 8 for the glibc 2.28 baseline.
+   It builds and tests the desktop, bundles verified codecs and their sources,
+   checks the ABI, packages the tarball and AppImage and launches the actual
+   AppImage under Xvfb. Its compiled dependencies are separate from Fedora's.
+
+| Parallel job in the main run | Elapsed | Largest steps |
+| --- | ---: | --- |
+| Fedora 44 | 16m37s | 460s builder, 39s SRPM, 440s binary build and install |
+| Portable Linux | 11m56s | 156s builder, 492s Rust, desktop tests and codecs |
+| macOS package | 9m44s | 417s native build, 80s desktop tests |
+| Ubuntu core | 5m26s | 109s core, 87s native, 86s experimental, 20s X11 |
+| macOS core | 5m36s | 153s core, 120s native |
+| Public source | 10s | Archive and checksum |
+
+The main run started at 04:14:59 and finished at 04:32:02. Fedora set the
+finish time. Its 460s builder step included a **349s DNF layer**. Inside
+the 440s RPM step, Cargo took **388s**. On portable Linux the three main
+parts of the 492s step were 335s for Cargo, 49s for desktop tests and roughly
+108s for codecs and checks. Step durations overlap across rows.
+
+## From tag to installable repository
+
+The tag run started at 04:43:09. It checked the exact commit, successful
+main-branch push, required jobs and four unexpired artifact digests. It
+promoted those artifacts, recorded provenance and published
+[0.2.2](https://github.com/aaditagrawal/shadowroom/releases/tag/v0.2.2)
+at 04:43:50. The publisher rechecked release and source identities, archive
+digests, lockfile and existing builds for this version. It uploaded the
+verified local SRPM once with binary build networking disabled.
+
+| Time | What happened |
+| --- | --- |
+| 04:44:13 | COPR recorded the [submission](https://copr.fedorainfracloud.org/api_3/build/11492865). |
+| 04:44:31–04:44:39 | The [source worker](https://download.copr.fedorainfracloud.org/results/aaditagrawal/apps/srpm-builds/11492865/) obtained the uploaded SRPM and read its spec, version and eligible architectures. |
+| 04:44:39–04:45:13 | Source handoff, dist-git import and scheduling. Public logs bound this interval but do not isolate the time for each operation. |
+| 04:45:13 | The three x86_64 workers started in parallel using the same COPR dist-git revision. |
+| 04:56:22 / 04:56:50 / 04:57:59 | Fedora 43, 45 and 44 finished respectively. The last chroot set the wall time. |
+| 04:58:19 | GitHub finished after checking chroot outcomes and saving the receipt. |
+
+Each worker requested a VM, checked the builder, fetched the imported spec
+and the two source archives, and ran [Mock](https://github.com/fedora-copr/copr/blob/a6d3f45e1ab16f17cd30a7e17c752d6053dca9d4/rpmbuild/copr_rpmbuild/builders/mock.py#L177).
+Mock bootstrapped the distribution, installed a minimal buildroot,
+rebuilt the distribution-specific SRPM, reset the chroot, installed the
+spec's BuildRequires and ran the RPM stages. Fetching inputs and installing
+build dependencies precede offline compilation. The spec unpacked the
+sources, built both executables with frozen Cargo resolution, staged files,
+ran checks and generated the RPM. COPR collected the logs and packages,
+[signed the RPMs](https://github.com/fedora-copr/copr/blob/a6d3f45e1ab16f17cd30a7e17c752d6053dca9d4/backend/copr_backend/background_worker_build.py#L706)
+and [published the updated repository through Pulp](https://github.com/fedora-copr/copr/blob/a6d3f45e1ab16f17cd30a7e17c752d6053dca9d4/backend/copr_backend/pulp.py#L513).
+Clients can then refresh DNF metadata and verify the signed package.
+
+| Worker logs | CPUs | Whole worker | Cargo within worker | Everything else |
+| --- | ---: | ---: | ---: | ---: |
+| [Fedora 43](https://download.copr.fedorainfracloud.org/results/aaditagrawal/apps/fedora-43-x86_64/11492865-shadowroom/) | 4 | 669s | 552s | 117s |
+| [Fedora 44](https://download.copr.fedorainfracloud.org/results/aaditagrawal/apps/fedora-44-x86_64/11492865-shadowroom/) | 4 | 766s | 633s | 133s |
+| [Fedora 45](https://download.copr.fedorainfracloud.org/results/aaditagrawal/apps/fedora-45-x86_64/11492865-shadowroom/) | 4 | 697s | 566s | 131s |
+
+For Fedora 44, allocation and initial setup took about 8s, initial Mock
+setup through `rpmbuild -bs` took 31s, the binary Mock run reported 697s
+including Cargo, and result transfer through publication took about 21s.
+The remaining seconds include transitions and cleanup. In this build the
+downloadable `build.log.gz` and `state.log.gz` stop at the target SRPM.
+Use `builder-live.log.gz` for the binary build, `hw_info.log.gz` for CPU count,
+and `backend.log.gz` for VM allocation, signing and Pulp. Reading just the
+SRPM log misses most of the work.
+
+## What can change the critical path
+
+- The previous release was 15 days earlier. All five Rust caches missed.
+  GitHub [removes inactive caches after seven days by default](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#usage-limits-and-eviction-policy).
+  Cold builds need a fast path even when the previous release succeeded.
+- A cache hit can still redo all the compilation. The [0.2.1 run](https://github.com/aaditagrawal/shadowroom/actions/runs/46377614670)
+  restored an exact Fedora cache of 811 MiB, then logged 563 Cargo compile
+  lines. Portable Linux logged six. Changing only the versioned parent of
+  the extracted RPM sources reproduced the invalidation locally. Cargo's
+  stored path fingerprint for a vendored crate changed despite identical bytes.
+- Cargo took 83% of the longest COPR worker. It used all four advertised
+  CPUs. Shortening polling changes when GitHub reports completion, with no
+  effect on when DNF can fetch the package. COPR [advises against requesting
+  special builders](https://docs.copr.fedorainfracloud.org/user_documentation/powerful_builders.html)
+  for jobs this short because of queue and provisioning costs.
+- Warm GitHub build directories cannot accelerate the separate clean COPR
+  workers. Build settings in the source RPM can. Keep source-only builds,
+  Fedora hardening and package checks, signed repositories, all active
+  targets, exact-commit promotion and single-submission safeguards.
+
+## Changes to the Linux jobs
+
+- The [builder action](../.github/actions/linux-builder/action.yml) builds each
+  pinned base and its RPM dependencies from the Containerfile alone. A successful
+  main push can supply that image for 28 days, even across a long gap between
+  releases. A changed recipe or a missing, expired or unverified artifact falls
+  back to Docker and DNF. The loader checks the producing run and the download
+  digest before using the image. Builder archives are outside the release
+  artifact names. They contain no checkout, Cargo output or credentials.
+- The installed package inventory, toolchain and build settings separate
+  compiled caches. The patched xattr cache also covers the patch bytes and
+  Cargo inputs, ignoring only a matching change of Shadowroom's own version
+  in both files. A cache hit never substitutes an older application's binary.
+- The Fedora rehearsal always unpacks the new SRPM offline, at a stable
+  absolute vendor path in a fresh workspace. Only the compilation target is
+  reused. COPR still reads its own relative source map and needs no cache.
+  Parallel gzip speeds source preparation when available. DNF can fetch up to
+  12 packages concurrently in the CI images and installation test.
+- The [Linux Cargo configuration](../packaging/linux/release.toml) keeps
+  ThinLTO, uses eight code generation units and builds Shadowroom at level 3
+  with dependencies at level 2. Fedora passes global flags that take precedence
+  over [Cargo profile settings](https://doc.rust-lang.org/cargo/reference/profiles.html).
+  The spec removes just those two overrides. It keeps package notes, frame
+  pointers and other distribution flags. The EL8 build and desktop tests use
+  the same configuration. macOS and ordinary developer builds are unchanged.
