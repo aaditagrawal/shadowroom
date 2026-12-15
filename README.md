@@ -25,20 +25,20 @@ versions and system codecs.
 
 ### Other Linux distributions (x86_64)
 
-Download the [AppImage](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.5/Shadowroom-0.2.5-x86_64.AppImage).
+Download the [AppImage](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.6/Shadowroom-0.2.6-x86_64.AppImage).
 Run these commands in the download folder.
 
 ```sh
-chmod +x Shadowroom-0.2.5-x86_64.AppImage
-./Shadowroom-0.2.5-x86_64.AppImage
+chmod +x Shadowroom-0.2.6-x86_64.AppImage
+./Shadowroom-0.2.6-x86_64.AppImage
 ```
 
-If AppImage mounting is unavailable, download the [Linux archive](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.5/shadowroom-0.2.5-linux-x86_64.tar.gz)
+If AppImage mounting is unavailable, download the [Linux archive](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.6/shadowroom-0.2.6-linux-x86_64.tar.gz)
 and install it under `~/.local` with Python 3 available.
 
 ```sh
-tar -xzf shadowroom-0.2.5-linux-x86_64.tar.gz
-cd shadowroom-0.2.5-linux-x86_64
+tar -xzf shadowroom-0.2.6-linux-x86_64.tar.gz
+cd shadowroom-0.2.6-linux-x86_64
 ./install.sh
 ~/.local/bin/shadowroom
 ```
@@ -48,7 +48,7 @@ They include the [RAW and HEIF codecs](docs/MEDIA.md).
 
 ### macOS (Apple silicon)
 
-Download the [macOS archive](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.5/Shadowroom-0.2.5-macos-arm64.zip),
+Download the [macOS archive](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.6/Shadowroom-0.2.6-macos-arm64.zip),
 unzip it, and drag **Shadowroom.app** into **Applications**. Open Shadowroom
 from Applications. The app requires macOS 12 or later and is signed ad hoc
 without Apple notarization.
@@ -59,10 +59,11 @@ follow the [build guide](docs/BUILD.md).
 
 ## Get started
 
-- **Import from Folder…** (Ctrl+I) scans one or more selected folders and their
-  subfolders. Check folders in the built-in picker or select several in the
-  system picker. Review **All media**, **Photos** or **Videos**, choose a
-  destination outside the source folders and click **Import**.
+- **Import from Folder…** (Ctrl+I) scans the folders you choose and their
+  subfolders. On KDE Plasma, tick each folder or press Space. If another
+  desktop limits you to one folder, press Ctrl+K and choose **Import from
+  Multiple Folders…**. Review **All media**, **Photos** or **Videos**, choose
+  a destination outside the source folders and click **Import**.
 - **Preferences → Import** remembers your filename and subfolder templates,
   library, backups and video folder. From an open shoot, click **Naming &
   destinations…** to go there. Press **J** in Import to set this shoot's job code.

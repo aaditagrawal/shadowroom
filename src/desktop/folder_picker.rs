@@ -1,6 +1,7 @@
 //! Path choosing: the platform file chooser first (the XDG file-chooser
 //! portal on Linux, called directly so it carries a real title, accept label
-//! and start folder; NSOpenPanel on macOS), the built-in picker as fallback.
+//! and start folder; NSOpenPanel on macOS). The built-in picker also handles
+//! multiple folders on desktops whose portal only accepts one directory.
 //! Directory and theme reads and the portal call stay off the UI thread.
 use super::*;
 use anyhow::Context as _;
@@ -110,7 +111,7 @@ type ThemeFamily = (String, Vec<Theme>);
 
 /// Which chooser `show_path_picker` opens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Chooser {
+pub(super) enum Chooser {
     /// The platform dialog (XDG portal on Linux, NSOpenPanel on macOS).
     Native,
     /// The built-in picker.
@@ -124,6 +125,25 @@ fn chooser_override() -> Option<Chooser> {
         Ok("builtin" | "custom") => Some(Chooser::Builtin),
         _ => None,
     }
+}
+
+// Plasma's desktop portal uses QFileDialog::Directory even when we request
+// multiple folders. This is a limitation of directory selection only. Keep
+// the native chooser for exports, opening a catalog and every other purpose.
+fn import_default(desktop: &str, forced: Option<Chooser>, native_unavailable: bool) -> Chooser {
+    let kde = desktop
+        .split(':')
+        .any(|name| name.eq_ignore_ascii_case("kde"));
+    chooser_for(forced, native_unavailable || kde)
+}
+
+pub(super) fn import_chooser(native_unavailable: bool) -> Chooser {
+    let desktop = if cfg!(target_os = "linux") {
+        std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default()
+    } else {
+        String::new()
+    };
+    import_default(&desktop, chooser_override(), native_unavailable)
 }
 
 /// Which chooser asks: a forced one, else the built-in picker when the
@@ -251,6 +271,27 @@ mod portal {
 }
 
 impl Workspace {
+    /// The palette also offers the other picker. Desktop names are only a
+    /// hint, since users can configure a different backend for each portal.
+    pub(super) fn import_from_folder(&mut self, explicit: Option<Chooser>, cx: &mut Context<Self>) {
+        if self.native_chooser_open {
+            self.announce("A folder chooser is already open", Tone::Info);
+            cx.notify();
+            return;
+        }
+        let chooser = explicit.unwrap_or_else(|| {
+            import_chooser(self.native_chooser_failed || self.automation_driven)
+        });
+        let initial = directories::UserDirs::new()
+            .and_then(|dirs| dirs.picture_dir().map(Path::to_path_buf))
+            .filter(|path| path.is_dir())
+            .unwrap_or_default();
+        match chooser {
+            Chooser::Builtin => self.show_builtin_picker(Purpose::ImportFolder, initial, cx),
+            Chooser::Native => self.prompt_native_path(Purpose::ImportFolder, initial, cx),
+        }
+    }
+
     /// Asks for a folder (or a theme file) for `purpose`. The platform's own
     /// chooser opens first, titled with what will happen ("Export 3 picks in
     /// this view"), with the verb on its accept button and opening at
@@ -838,7 +879,7 @@ impl Workspace {
             ),
             Purpose::ImportFolder => (
                 purpose.title().into(),
-                Some("Check folders to scan together. Double-click to browse. Review before copying.".into()),
+                Some("Tick folders or press Space to check them. Double-click to browse. Review before copying.".into()),
                 match state.map(|s| s.marked.len()).unwrap_or(0) {
                     0 => format!("Scan “{target}”"),
                     n => format!("Scan {}", plural(n, "folder", "folders")),
@@ -1320,11 +1361,26 @@ fn validate_choice(
 
 #[cfg(test)]
 mod chooser_tests {
-    use super::{Chooser, ChooserRequest, Purpose, chooser_for};
+    use super::{Chooser, ChooserRequest, Purpose, chooser_for, import_default};
     use std::path::PathBuf;
 
     #[test]
-    fn every_purpose_goes_native_unless_unavailable_or_forced() {
+    fn kde_import_uses_checkboxes_even_with_a_working_portal() {
+        for desktop in ["KDE", "kde", "KDE:Plasma", "vendor:KDE"] {
+            assert_eq!(import_default(desktop, None, false), Chooser::Builtin);
+            assert_eq!(
+                import_default(desktop, Some(Chooser::Native), false),
+                Chooser::Native
+            );
+        }
+        for desktop in ["GNOME", "X-Cinnamon", "ubuntu:GNOME", "NotKDE", ""] {
+            assert_eq!(import_default(desktop, None, false), Chooser::Native);
+            assert_eq!(import_default(desktop, None, true), Chooser::Builtin);
+        }
+    }
+
+    #[test]
+    fn platform_picker_respects_availability_and_explicit_overrides() {
         // Exports too: the portal request carries their context now.
         assert_eq!(chooser_for(None, false), Chooser::Native);
         // No portal, or automation: the built-in picker.

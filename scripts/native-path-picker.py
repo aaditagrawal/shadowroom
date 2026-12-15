@@ -37,7 +37,11 @@ def main():
     )
     env = os.environ.copy()
     env.pop("WAYLAND_DISPLAY", None)
-    env["SHADOWROOM_FILE_CHOOSER"] = "builtin"
+    env.pop("SHADOWROOM_FILE_CHOOSER", None)
+    # Never open a dialog on the host session. The first run uses the
+    # inspectable picker for automation and the explicit multi-folder command.
+    env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={root / 'no-session-bus'}"
+    env["XDG_CURRENT_DESKTOP"] = "GNOME"
     for key in ("config", "data", "cache", "state"):
         env[f"XDG_{key.upper()}_HOME"] = str(root / key)
     config = root / "config/shadowroom"
@@ -297,8 +301,14 @@ def main():
         clip = right / "clip.MOV"
         clip.write_bytes(b"video import fixture")
         originals[clip] = (s.digest(clip), clip.stat().st_mtime_ns)
-        xd("key", "--clearmodifiers", "ctrl+i")
-        s.wait_for(picker, 10, "multiple-source picker")
+        xd("key", "--clearmodifiers", "ctrl+k")
+        xd("type", "--clearmodifiers", "Import from Multiple Folders")
+        xd("key", "--clearmodifiers", "Return")
+        s.wait_for(picker, 10, "multiple-source picker from the palette")
+        s.require(
+            not run.state()["accessibility"]["native_chooser_failed"],
+            "Explicit multiple-folder command tried to open the portal",
+        )
         enter_path(series)
         s.wait_for(lambda: opened(series), 10, "browse three folders")
         xd("key", "--clearmodifiers", "Tab", "space", "Down", "Down", "space", "Up")
@@ -385,6 +395,36 @@ def main():
         xd("key", "--clearmodifiers", "ctrl+l", "ctrl+q")
         run.finish()
         checks.append("Ctrl+Q quits while the source picker address field is focused")
+
+        # Press Ctrl+I before the first automation request. Once the app has
+        # been driven, the automation fallback would mask a bad KDE default.
+        env["XDG_CURRENT_DESKTOP"] = "KDE"
+        run = ext.Run(binary, env, root, 2, dismiss_guide=False)
+        window = s.wait_for(
+            lambda: xd("search", "--onlyvisible", "--pid", run.process.pid),
+            10,
+            "KDE session window",
+        ).splitlines()[0]
+        xd("windowfocus", "--sync", window)
+        xd("key", "--clearmodifiers", "ctrl+i")
+        s.wait_for(picker, 10, "KDE import picker")
+        s.require(
+            not run.state()["accessibility"]["native_chooser_failed"],
+            "KDE tried its single-directory chooser before the built-in picker",
+        )
+        xd("key", "--clearmodifiers", "Escape", "ctrl+k")
+        xd("type", "--clearmodifiers", "Import with System Picker")
+        xd("key", "--clearmodifiers", "Return")
+        s.wait_for(
+            lambda: run.state()["accessibility"]["native_chooser_failed"] and picker(),
+            10,
+            "explicit system picker attempts the missing portal and falls back",
+        )
+        xd("key", "--clearmodifiers", "ctrl+q")
+        run.finish()
+        checks.append(
+            "KDE uses checkboxes by default and keeps the system picker available"
+        )
         report = {"result": "PASS", "binary_sha256": s.digest(binary), "checks": checks}
         (root / "report.json").write_text(json.dumps(report, indent=2) + "\n")
         for check in checks:

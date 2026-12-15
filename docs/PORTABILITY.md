@@ -8,10 +8,17 @@ CPU/X11 frontend is a read-only feasibility prototype.
 ## Included features and optional native code
 
 The catalog, ingest, decisions, grouping, exports and remote protocol are Rust.
-JPEG/PNG/WebP/BMP, dedicated TIFF and JPEG XL decoding are also Rust. SQLite is
-compiled into the executable; rewriting it would not remove a runtime package.
+JPEG/PNG/WebP/BMP, dedicated TIFF and JPEG XL decoding are also Rust. Portable
+Linux builds bundle SQLite. The [Fedora RPM](FEDORA.md) uses system SQLite.
 
-Folder, ingest-destination, export and theme choices open the desktop's own
+For import sources, the Linux desktop checks the colon-separated names in
+`XDG_CURRENT_DESKTOP`. On KDE it opens the built-in picker to let people check
+several folders together. The [KDE 6.8.4 portal](https://github.com/KDE/xdg-desktop-portal-kde/blob/v6.8.4/src/filechooser.cpp#L382-L412)
+opens a single-directory dialog for this request. A desktop name cannot
+identify every custom portal configuration. The command palette also
+offers the other picker, as described in [Choose a source](INGEST.md#choose-a-source).
+
+Other folder, ingest-destination, export and theme choices open the desktop's own
 file chooser first (the XDG portal on Linux, NSOpenPanel on macOS). On Linux
 Shadowroom sends the portal's FileChooser.OpenFile itself (through `ashpd`, the
 version GPUI already locks), off the UI thread, so the dialog carries a real

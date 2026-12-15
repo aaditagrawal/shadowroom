@@ -1655,16 +1655,6 @@ impl Workspace {
             Tone::Info,
         );
     }
-    /// Always ask, even if a card is already being previewed. Cancelling
-    /// leaves that scan, its checks, and the current tab intact.
-    pub(super) fn import_from_folder(&mut self, cx: &mut gpui::Context<Self>) {
-        let initial = directories::UserDirs::new()
-            .and_then(|dirs| dirs.picture_dir().map(Path::to_path_buf))
-            .filter(|path| path.is_dir())
-            .unwrap_or_default();
-        self.show_path_picker(folder_picker::Purpose::ImportFolder, initial, cx);
-    }
-
     fn removable_root(&self, path: &Path) -> bool {
         self.drives
             .iter()
@@ -1681,7 +1671,7 @@ impl Workspace {
         if let Some(path) = card {
             self.show_import_source(path, cx);
         } else {
-            self.import_from_folder(cx);
+            self.import_from_folder(None, cx);
         }
     }
 

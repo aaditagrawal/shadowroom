@@ -62,7 +62,28 @@ check with real chooser windows on private X11 displays. Select folders A
 and C from three siblings. Reopen the chooser, press Escape and open it
 again. Check that the native chooser remains available, the library is empty
 until import starts and the verified files match only A and C. The GTK
-**Cancel** button also passed. The KDE backend remains untested.
+**Cancel** button also passed. The signed 0.2.5 package passed those checks,
+the built-in picker and the missing-bus fallback.
+
+### Multi-folder imports on KDE · 15 December 2026
+
+The KDE Plasma 6.8.4 [desktop portal](https://github.com/KDE/xdg-desktop-portal-kde/blob/v6.8.4/src/filechooser.cpp#L382-L412)
+opens a single-directory dialog even for a multiple-folder request. On
+Fedora 45 with that portal, Ctrl-clicking A and C left only C highlighted
+and returned only C to Shadowroom. This breaks the one-review workflow.
+
+Starting with 0.2.6, **Ctrl+I** opens the checkbox picker on KDE. **Ctrl+K →
+Import with System Picker…** still reaches the native dialog. Other desktops
+keep the system picker as their default and offer **Import from Multiple
+Folders…** in the palette. This also covers custom portal configurations.
+Opening a folder in place and choosing destinations still use the usual
+platform picker.
+
+Test the default before connecting automation, which can itself select
+the built-in picker. In a private Fedora 45 X11 session with KDE's portal
+and Plasma integration, the fixed app combined A and C. Cancelling the
+system picker preserved the review. The verified import contained two
+photos and one video, excluded B and left all originals unchanged.
 
 The [contrast audit](../tools/hi-audit/README.md#contrast-and-colour-vision-audit)
 checks the import form in all four built-in themes. The filename example

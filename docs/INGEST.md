@@ -4,8 +4,12 @@
 
 - **Import from Folder…** (Ctrl+I, Cmd+I on macOS) opens a folder picker from
   the sidebar, the Import tab or the command palette, even with a card mounted.
-  Select one or more folders in the system picker. In the built-in picker,
-  tick the boxes or press Space to check the highlighted folder. Double-click
+  Select one or more folders. On KDE Plasma, Shadowroom opens its own
+  picker because the system dialog accepts only one directory. Ctrl+K →
+  **Import with System Picker…** opens that dialog for a single folder.
+  On other desktops, Ctrl/Cmd+K → **Import from Multiple Folders…** opens
+  Shadowroom's picker even if the desktop dialog only accepts one folder.
+  Tick the boxes or press Space to check the highlighted folder. Double-click
   or press Enter to browse. Checks survive navigation, so you can add folders
   from another location. **Clear** removes the checks. Press Ctrl/Cmd+Enter to
   scan the checked folders together. With no checks, the highlighted folder

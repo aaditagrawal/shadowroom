@@ -200,6 +200,7 @@ enum Cmd {
     Import,
     /// Choose a source folder even when a card is mounted.
     ImportFolder,
+    ImportFolderWith(folder_picker::Chooser),
     /// "Open Folder…": index a folder where it is and cull it; nothing is copied.
     OpenFolder,
     AddRemoteHost,
@@ -4064,7 +4065,8 @@ impl Workspace {
                 self.enqueue(IoCommand::Eject(path));
             }
             Cmd::Import => self.import_from_card(cx),
-            Cmd::ImportFolder => self.import_from_folder(cx),
+            Cmd::ImportFolder => self.import_from_folder(None, cx),
+            Cmd::ImportFolderWith(chooser) => self.import_from_folder(Some(chooser), cx),
             Cmd::OpenFolder => self.show_path_picker(
                 folder_picker::Purpose::OpenFolder,
                 self.open_folder_start(),
@@ -4926,11 +4928,27 @@ impl Workspace {
             ),
             item(
                 copy::IMPORT_FROM_FOLDER,
-                "File · choose a folder and verify copies in your library",
+                "File · choose folders and verify copies in your library",
                 "⌘I",
                 "folder",
                 Cmd::ImportFolder,
             ),
+            match folder_picker::import_chooser(false) {
+                folder_picker::Chooser::Native => item(
+                    "Import from Multiple Folders…",
+                    "File · check folders across locations in Shadowroom",
+                    "",
+                    "folder",
+                    Cmd::ImportFolderWith(folder_picker::Chooser::Builtin),
+                ),
+                folder_picker::Chooser::Builtin => item(
+                    "Import with System Picker…",
+                    "File · choose a folder using the desktop dialog",
+                    "",
+                    "folder",
+                    Cmd::ImportFolderWith(folder_picker::Chooser::Native),
+                ),
+            },
             item(
                 copy::IMPORT_FROM_CARD,
                 "File · copy and verify into your library",

@@ -150,8 +150,10 @@ record first-profile/cache population separately.
 ## Linux
 
 The GPUI desktop needs an X11 or Wayland session and compatible Vulkan drivers.
-Folder, export and theme choosers use the XDG desktop portal's file chooser when one is
-running and fall back to a built-in picker otherwise, so portals are optional. On Ubuntu 24.04, install the development prerequisites:
+Folder, export and theme choosers use the XDG desktop portal when available.
+The built-in picker handles missing portals and multi-folder imports on KDE
+Plasma. See [choosing a source](INGEST.md#choose-a-source) for both options.
+On Ubuntu 24.04, install the development prerequisites.
 
 ```sh
 sudo apt-get update
