@@ -99,6 +99,11 @@ jobs:
         run: uv run --no-project python scripts/release-metadata.py
       - name: Formatting
         run: cargo fmt --all -- --check
+      - name: Run Linux core tests on up to four available CPUs
+        if: runner.os == 'Linux'
+        run: |
+          cpus=$(nproc)
+          echo "RUST_TEST_THREADS=$((cpus < 4 ? cpus : 4))" >> "$GITHUB_ENV"
       - name: Core behavior
         run: cargo test --locked --no-default-features
       - name: Native media backends
