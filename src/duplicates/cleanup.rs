@@ -338,16 +338,45 @@ fn role(photo: &Photo, path: &Path) -> Option<Role> {
     None
 }
 
-fn decision_only(photo: &Photo, path: &Path) -> Result<bool> {
-    if !sidecar::is_sidecar_name(path)
-        || !sidecar::sidecar_path(&photo.path).is_some_and(|p| sidecar::locate(&p) == path)
+/// A case-insensitive volume can resolve the preferred .xmp path to the
+/// directory's .XMP entry. Never equate two distinct files by spelling alone.
+fn same_sidecar(located: &Path, metadata: &fs::Metadata, entry: &Path) -> bool {
+    if located == entry {
+        return true;
+    }
+    #[cfg(unix)]
     {
+        use std::os::unix::fs::MetadataExt;
+        metadata.nlink() == 1
+            && fs::symlink_metadata(entry).is_ok_and(|other| {
+                other.is_file() && metadata.dev() == other.dev() && metadata.ino() == other.ino()
+            })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        false
+    }
+}
+
+fn decision_only(photo: &Photo, path: &Path) -> Result<bool> {
+    if !sidecar::is_sidecar_name(path) {
+        return Ok(false);
+    }
+    let Some(preferred) = sidecar::sidecar_path(&photo.path) else {
+        return Ok(false);
+    };
+    let (located, metadata) = sidecar::locate_with_metadata(&preferred);
+    let Some(metadata) = metadata else {
+        return Ok(false);
+    };
+    if !metadata.is_file() || !same_sidecar(&located, &metadata, path) {
         return Ok(false);
     }
     // CreatorTool alone is not proof. Third-party changes, even one added
     // attribute, must be preserved just like an unrelated editor's XMP.
     let expected = sidecar::render(&PhotoDecision::from(photo));
-    Ok(fs::symlink_metadata(path)?.len() == expected.len() as u64
+    Ok(metadata.len() == expected.len() as u64
         && crate::fsutil::read_bounded(path, expected.len())? == expected.as_bytes())
 }
 
@@ -431,6 +460,36 @@ mod tests {
             id,
             path,
             ..Default::default()
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn case_insensitive_xmp_lookup_requires_one_physical_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let lower = root.join("frame.xmp");
+        let upper = root.join("frame.XMP");
+        fs::write(&upper, b"metadata").unwrap();
+        // Model a lookup which returns the lowercase spelling and the
+        // uppercase entry's metadata, even on case-sensitive CI machines.
+        assert!(same_sidecar(&lower, &fs::metadata(&upper).unwrap(), &upper));
+        if lower.try_exists().unwrap() {
+            assert!(same_sidecar(&lower, &fs::metadata(&lower).unwrap(), &upper));
+        } else {
+            fs::write(&lower, b"metadata").unwrap();
+            assert!(!same_sidecar(
+                &lower,
+                &fs::metadata(&lower).unwrap(),
+                &upper
+            ));
+            fs::remove_file(&lower).unwrap();
+            fs::hard_link(&upper, &lower).unwrap();
+            assert!(!same_sidecar(
+                &lower,
+                &fs::metadata(&lower).unwrap(),
+                &upper
+            ));
         }
     }
 
