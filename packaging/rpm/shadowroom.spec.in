@@ -16,18 +16,12 @@ ExclusiveArch:  x86_64
 BuildRequires:  rust >= @RUST_VERSION@
 BuildRequires:  cargo
 BuildRequires:  gcc
-BuildRequires:  gcc-c++
 BuildRequires:  make
-BuildRequires:  cmake
-BuildRequires:  clang
 BuildRequires:  binutils
 BuildRequires:  pkgconf-pkg-config
 BuildRequires:  desktop-file-utils
 BuildRequires:  pkgconfig(fontconfig)
 BuildRequires:  pkgconfig(freetype2)
-BuildRequires:  pkgconfig(wayland-client)
-BuildRequires:  pkgconfig(wayland-cursor)
-BuildRequires:  pkgconfig(wayland-egl)
 BuildRequires:  pkgconfig(x11)
 BuildRequires:  pkgconfig(x11-xcb)
 BuildRequires:  pkgconfig(xcb)
@@ -35,11 +29,10 @@ BuildRequires:  pkgconfig(xcb-shape)
 BuildRequires:  pkgconfig(xcb-xfixes)
 BuildRequires:  pkgconfig(xkbcommon)
 BuildRequires:  pkgconfig(xkbcommon-x11)
-BuildRequires:  pkgconfig(libzstd)
-BuildRequires:  pkgconfig(openssl)
-BuildRequires:  pkgconfig(alsa)
 BuildRequires:  pkgconfig(lcms2)
-BuildRequires:  pkgconfig(vulkan)
+# Match the bindings shipped with the locked libsqlite3-sys crate.
+BuildRequires:  pkgconfig(sqlite3) >= 3.50.2
+Requires:       sqlite-libs%{?_isa} >= 3.50.2
 Requires:       vulkan-loader
 Requires:       fontconfig
 Requires:       xdg-utils
@@ -69,8 +62,9 @@ export CARGO_HOME="$PWD/.rpm-cargo-home"
 export CARGO_TARGET_DIR="${SHADOWROOM_RPM_TARGET_DIR:-$PWD/target}"
 export CARGO_BUILD_JOBS="%{_smp_build_ncpus}"
 export CARGO_NET_OFFLINE=true
-# Use Fedora lcms2, rather than the portable release's static copy.
+# The portable packages embed these libraries. Link Fedora's copies here.
 unset LCMS2_STATIC
+export LIBSQLITE3_SYS_USE_PKG_CONFIG=1
 # Fedora's global flags override Cargo even for host build scripts. Hand only
 # optimization and parallel code generation back to the Linux release profile.
 # Keep Fedora's frame pointers, debuginfo policy, link flags and package notes.
@@ -108,6 +102,7 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/app.shadowroom.Shadow
 "$rpm_target_dir/release/shadowroom-remote" --help
 readelf -n "$rpm_target_dir/release/shadowroom" | grep 'Build ID:'
 readelf -n "$rpm_target_dir/release/shadowroom-remote" | grep 'Build ID:'
+readelf -d "$rpm_target_dir/release/shadowroom" | grep -F '[libsqlite3.so.0]'
 
 %files
 %license rpm-notices/LICENSE rpm-notices/THIRD_PARTY_NOTICES.md rpm-notices/licenses

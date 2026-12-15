@@ -78,7 +78,13 @@ unshare --net rpmbuild --rebuild build/rpm-sources/*.src.rpm \
 
 The spec declares the native build dependencies, uses `cargo --frozen` with a
 fresh Cargo home, validates the desktop entry and both CLI entry points, and
-checks executable build IDs. CI installs the main RPM in a clean, pinned Fedora
+checks executable build IDs. The Fedora build links the system copies of
+Little CMS and SQLite. The spec checks for a dynamic SQLite dependency and
+requires at least SQLite 3.50.2 to match the bindings in the locked
+`libsqlite3-sys` crate. Check that minimum when updating the crate.
+Portable Linux packages still include SQLite.
+
+CI installs the main RPM in a clean, pinned Fedora
 base with weak dependencies disabled and checks both CLI entry points. Include
 the main `shadowroom-*.x86_64.rpm` and corresponding `.src.rpm` in the GitHub
 release. This recipe disables debuginfo and debugsource packages.
@@ -86,7 +92,7 @@ release. This recipe disables debuginfo and debugsource packages.
 For a downloaded, verified GitHub release RPM:
 
 ```sh
-sudo dnf install ./shadowroom-0.2.4-1.fc44.x86_64.rpm
+sudo dnf install ./shadowroom-0.2.5-1.fc44.x86_64.rpm
 ```
 
 A directly downloaded RPM is installed locally; it does not configure a package

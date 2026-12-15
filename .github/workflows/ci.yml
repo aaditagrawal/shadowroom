@@ -157,13 +157,15 @@ jobs:
       - name: Stabilize tracked xattr source timestamps
         run: uv run --no-project python scripts/normalize-xattr-mtimes.py
       - name: Cache patched xattr dependency artifacts
+        # Key on the EL8 build inputs. A change to another job must not
+        # invalidate xattr and force GPUI to recompile.
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
             .local/ci-linux/target/release/deps/*xattr*
             .local/ci-linux/target/release/.fingerprint/xattr-*
             .local/ci-linux/target/release/build/xattr-*
-          key: xattr-v2-${{ steps.builder.outputs.packages }}-${{ runner.os }}-${{ runner.arch }}-el8-${{ env.RUST_VERSION }}-${{ needs.preflight.outputs.dependency_key }}-${{ hashFiles('packaging/linux/release.toml', 'vendor/**', 'packaging/linux/Containerfile', '.github/workflows/ci.yml', 'scripts/ci-linux-build.sh', 'scripts/normalize-xattr-mtimes.py') }}
+          key: xattr-v2-${{ steps.builder.outputs.packages }}-${{ runner.os }}-${{ runner.arch }}-el8-${{ env.RUST_VERSION }}-${{ needs.preflight.outputs.dependency_key }}-${{ hashFiles('packaging/linux/release.toml', 'vendor/**', 'packaging/linux/Containerfile', 'scripts/ci-linux-build.sh', 'scripts/normalize-xattr-mtimes.py') }}
       - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         id: codecs
         with:
@@ -331,7 +333,7 @@ jobs:
             .local/ci-rpm/target/release/deps/*xattr*
             .local/ci-rpm/target/release/.fingerprint/xattr-*
             .local/ci-rpm/target/release/build/xattr-*
-          key: xattr-v2-${{ steps.builder.outputs.packages }}-${{ runner.os }}-${{ runner.arch }}-fedora44-${{ env.RUST_VERSION }}-${{ needs.preflight.outputs.dependency_key }}-${{ hashFiles('packaging/linux/release.toml', 'vendor/**', 'packaging/rpm/**', '.github/workflows/ci.yml', 'scripts/ci-fedora-build.sh', 'scripts/rpm-build-srpm.sh') }}
+          key: xattr-v2-${{ steps.builder.outputs.packages }}-${{ runner.os }}-${{ runner.arch }}-fedora44-${{ env.RUST_VERSION }}-${{ needs.preflight.outputs.dependency_key }}-${{ hashFiles('packaging/linux/release.toml', 'vendor/**', 'packaging/rpm/**', 'scripts/ci-fedora-build.sh', 'scripts/rpm-build-srpm.sh') }}
       - name: Source RPM tools
         run: |
           sudo apt-get update

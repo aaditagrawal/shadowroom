@@ -313,5 +313,236 @@
       52.89,
       52.85
     ]
+  },
+  "local_followup": {
+    "version": "0.2.4",
+    "revision": "a52a71270744b0044b62c66057beeafdeccdc365",
+    "host": "Intel Core i5-10300H, Fedora 45, rustc 1.99.1",
+    "build": "Offline Fedora 44 container, fresh targets except warm, taskset 0-1 or 0-3. Same source and vendor archives. Cargo and build-script elapsed times are nested, not additive.",
+    "native": "Fresh profiles, Fedora 45 with Xvfb and software Vulkan. Indexing uses 10000 paths to 16 BMPs. JPEG time starts at import and ends at the last full preview for 12 synthetic 4000x3000 JPEGs.",
+    "install": "Offline Fedora 44 DNF installs with dependencies present, excluding warm-up.",
+    "warm": "Only Shadowroom rebuilt from the respective two-CPU target. Four CPU trial order shipped, opt2, opt2, shipped.",
+    "warm_cargo": {
+      "shipped": [
+        138.1,
+        137.2
+      ],
+      "opt2": [
+        128.0,
+        127.5
+      ]
+    },
+    "two_cpu": {
+      "shipped": {
+        "rpmbuild": 591.979,
+        "cargo_build": 559.7,
+        "rust_dirty_units": 784,
+        "sqlite_build_script_elapsed": 50.64,
+        "rpm_bytes": 22007598,
+        "installed_bytes": 70845056,
+        "sqlite": "bundled",
+        "dnf_install": [
+          0.903,
+          0.9,
+          0.995,
+          0.865,
+          0.881
+        ],
+        "startup": [
+          0.164627,
+          0.163617,
+          0.155979
+        ],
+        "index": [
+          47.3121,
+          46.623443,
+          46.509723
+        ],
+        "jpeg_all_full": [
+          4.03869,
+          3.82916,
+          3.42929,
+          3.8717,
+          4.23496
+        ]
+      },
+      "opt2": {
+        "rpmbuild": 584.684,
+        "cargo_build": 553.8,
+        "rust_dirty_units": 784,
+        "sqlite_build_script_elapsed": 55.68,
+        "rpm_bytes": 21496768,
+        "installed_bytes": 70244504,
+        "sqlite": "bundled",
+        "dnf_install": [
+          0.882,
+          0.861,
+          0.877,
+          0.871,
+          0.907
+        ],
+        "startup": [
+          0.157362,
+          0.160099,
+          0.168764
+        ],
+        "index": [
+          46.987691,
+          46.679359,
+          46.065548
+        ],
+        "jpeg_all_full": [
+          3.58825,
+          3.89271,
+          3.39696,
+          4.34099,
+          3.71939
+        ]
+      }
+    },
+    "four_cpu": {
+      "shipped": {
+        "rpmbuild": 325.786,
+        "cargo_build": 299.8,
+        "rust_dirty_units": 784,
+        "sqlite_build_script_elapsed": 52.43,
+        "rpm_bytes": 22007331,
+        "installed_bytes": 70845056,
+        "sqlite": "bundled",
+        "dnf_install": [
+          0.813,
+          0.795,
+          0.805,
+          0.803,
+          0.809
+        ],
+        "startup": [
+          0.155308,
+          0.155895,
+          0.15541
+        ],
+        "index": [
+          44.674846,
+          44.543063,
+          44.015359
+        ],
+        "jpeg_all_full": [
+          3.89558,
+          3.30756,
+          3.38522,
+          3.22824,
+          3.64966
+        ]
+      },
+      "sqlite-media": {
+        "rpmbuild": 286.312,
+        "cargo_build": 262.4,
+        "rust_dirty_units": 784,
+        "sqlite_build_script_elapsed": 0.03,
+        "rpm_bytes": 19709052,
+        "installed_bytes": 65889128,
+        "sqlite": "system",
+        "dnf_install": [
+          0.763,
+          0.761,
+          0.754,
+          0.763,
+          0.792
+        ],
+        "startup": [
+          0.155559,
+          0.206268,
+          0.155672
+        ],
+        "index": [
+          44.038072,
+          44.545148,
+          44.423759
+        ],
+        "jpeg_all_full": [
+          3.58114,
+          3.61737,
+          3.41861,
+          3.03515,
+          3.86706
+        ]
+      },
+      "sqlite-opt2": {
+        "rpmbuild": 306.249,
+        "cargo_build": 282.1,
+        "rust_dirty_units": 784,
+        "sqlite_build_script_elapsed": 0.03,
+        "rpm_bytes": 19961338,
+        "installed_bytes": 66947360,
+        "sqlite": "system",
+        "dnf_install": [
+          0.763,
+          0.762,
+          0.759,
+          0.763,
+          0.77
+        ],
+        "startup": [
+          0.155552,
+          0.155932,
+          0.155895
+        ],
+        "index": [
+          44.943261,
+          44.929887,
+          45.050287
+        ],
+        "jpeg_all_full": [
+          3.28028,
+          3.13372,
+          3.47483,
+          3.23184,
+          3.10811
+        ]
+      },
+      "sqlite-shipped": {
+        "rpmbuild": 314.034,
+        "cargo_build": 289.3,
+        "rust_dirty_units": 784,
+        "sqlite_build_script_elapsed": 0.04,
+        "rpm_bytes": 20467286,
+        "installed_bytes": 67548016,
+        "sqlite": "system",
+        "dnf_install": [],
+        "startup": [],
+        "index": [],
+        "jpeg_all_full": []
+      }
+    },
+    "profiles": {
+      "shipped": "Shadowroom at level 3, dependencies at level 2, bundled SQLite.",
+      "opt2": "All crates at level 2, bundled SQLite.",
+      "sqlite-shipped": "Shipped optimization levels with Fedora SQLite.",
+      "sqlite-opt2": "All crates at level 2, Fedora SQLite.",
+      "sqlite-media": "Level 1 except Shadowroom, image, jpeg-decoder, moxcms and libsqlite3-sys at level 2, Fedora SQLite."
+    },
+    "builder_inventory": {
+      "note": "Installed package counts and sums of RPM payload sizes in the existing local images and the new recipes. Repository versions can differ. These sizes exclude layers and metadata and do not measure network transfers.",
+      "fedora": {
+        "old": {
+          "packages": 350,
+          "installed_bytes": 1568915024
+        },
+        "new": {
+          "packages": 327,
+          "installed_bytes": 1189489185
+        }
+      },
+      "el8": {
+        "old": {
+          "packages": 322,
+          "installed_bytes": 1537886605
+        },
+        "new": {
+          "packages": 291,
+          "installed_bytes": 868208516
+        }
+      }
+    }
   }
 }

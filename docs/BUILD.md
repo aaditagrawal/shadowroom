@@ -40,8 +40,10 @@ Each profile populates separate `target/<profile>` artifacts. Its first build,
 first check and initial incremental training can cost substantially more than
 later edits. Keep `target/`, features, toolchain, native-library paths and
 `LCMS2_STATIC` consistent between runs. Full variable/type inspection uses the
-ordinary `dev` profile. Production release keeps ThinLTO and one codegen unit;
-use it for published performance results and packages.
+ordinary `dev` profile. A plain `cargo build --release` and `scripts/dev.sh release`
+use ThinLTO and one code generation unit. [Linux packages](#native-packages)
+use ThinLTO, level 2 optimization and eight units. For published measurements,
+run the package you are evaluating and record its build settings.
 
 The wrapper sets `LCMS2_STATIC=1` unless already specified and forwards through
 `scripts/check-linux-local.sh`, including Linux sysroot/pkg-config paths. Plain

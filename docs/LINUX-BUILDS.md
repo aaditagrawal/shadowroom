@@ -131,8 +131,9 @@ SRPM log misses most of the work.
   Parallel gzip speeds source preparation when available. DNF can fetch up to
   12 packages concurrently in the CI images and installation test.
 - The [Linux Cargo configuration](../packaging/linux/release.toml) keeps
-  ThinLTO, uses eight code generation units and builds Shadowroom at level 3
-  with dependencies at level 2. Fedora passes global flags that take precedence
+  ThinLTO and uses eight code generation units. Versions 0.2.3 and 0.2.4
+  built Shadowroom at level 3 with dependencies at level 2. Starting in
+  0.2.5 both use level 2. Fedora passes global flags that take precedence
   over [Cargo profile settings](https://doc.rust-lang.org/cargo/reference/profiles.html).
   The spec removes just those two overrides. It keeps package notes, frame
   pointers and other distribution flags. The EL8 build and desktop tests use
@@ -168,8 +169,12 @@ The fast warm runs below depend on successful cache reuse.
 | Portable Linux job | 716s | 315s | 277s |
 | Ubuntu core job | 326s | 341s | 265s |
 
-The 0.2.3 Fedora build compiled only Shadowroom. The 0.2.4 workflow edit
-invalidated the patched xattr cache. Four dependencies compiled again.
+The 0.2.3 Fedora build compiled only Shadowroom. In 0.2.4 a change to
+Ubuntu test concurrency invalidated the patched xattr cache in both Linux
+package jobs. They rebuilt xattr, zed-async-tar, gpui_http_client and GPUI.
+The Linux xattr keys now include the package recipes, compiler, installed
+packages, Cargo inputs and patched source while excluding unrelated workflow
+edits. Cargo still checks the compiler flags when restoring dependencies.
 In 0.2.4, Ubuntu core tests used up to four CPUs. The three media
 configurations took 77s, 77s and 78s, down from 102s, 100s and 102s.
 The macOS package set the finish time for that main run.
@@ -210,7 +215,7 @@ Preparing the SRPM separately took 29.39s with gzip and 19.60s with pigz.
 Both compressed source archives produced byte-identical tar streams after
 decompression.
 
-| Measurement | Original profile | Linux release profile |
+| Measurement | Original profile | Linux profile in 0.2.3 and 0.2.4 |
 | --- | ---: | ---: |
 | Offline rpmbuild | 398.990s | 334.518s |
 | Cargo within rpmbuild | 376s | 309s |
@@ -232,3 +237,63 @@ paths are hard links to 16 distinct BMPs. This measures synthetic catalog
 indexing. It cannot establish performance on a RAW shoot or card transfer.
 The small indexing difference is within the observed variation. Disabling
 ThinLTO shortened compilation further but made this workload slower.
+
+### Choosing the 0.2.5 Linux settings
+
+Four clean Fedora 44 builds used the same 0.2.4 source and vendor archives,
+four logical CPUs, rustc 1.99.1, ThinLTO and eight code generation units.
+The comparison image had SQLite development headers for all four builds.
+Each cold build ran once. The Fedora and portable image changes below
+were tested separately.
+
+| SQLite | Optimization | Offline RPM build | Cargo | RPM bytes |
+| --- | --- | ---: | ---: | ---: |
+| Bundled | App 3, dependencies 2 | 325.786s | 299.8s | 22,007,331 |
+| Fedora | App 3, dependencies 2 | 314.034s | 289.3s | 20,467,286 |
+| Fedora | All 2 | 306.249s | 282.1s | 19,961,338 |
+| Fedora | Mostly 1 | 286.312s | 262.4s | 19,709,052 |
+
+SQLite’s build script ran for 52.43s in the first build and 0.04s in
+the second. Other crates were compiling at the same time. The difference
+between the two complete builds was 11.75s.
+
+With the same native benchmark and offline installation procedure as above,
+the following values are medians. The JPEG test used five fresh profiles.
+It measured the time from starting import until each of twelve synthetic
+4000 × 3000 JPEGs had produced a full-resolution preview. Source checksums
+and modification times were unchanged.
+
+| Test | 0.2.4 settings | Fedora SQLite, all 2 | Fedora SQLite, mostly 1 |
+| --- | ---: | ---: | ---: |
+| Offline DNF install, five runs | 0.805s | 0.763s | 0.763s |
+| Startup, three runs | 0.155s | 0.156s | 0.156s |
+| Index 10,000 paths, three runs | 44.543s | 44.943s | 44.424s |
+| Import through last JPEG preview, five runs | 3.385s | 3.232s | 3.581s |
+
+The fastest build kept Shadowroom, image, jpeg-decoder, moxcms and
+libsqlite3-sys at level 2 and used level 1 elsewhere. It had the slowest
+median JPEG result. The samples overlap and leave RAW, JPEG XL and
+interactive editing unmeasured. We chose level 2 throughout. In these
+trials that saved about 20s and 2 MB per RPM compared with 0.2.4 settings.
+
+On the portable path SQLite stays bundled. To isolate the compiler change,
+two fresh Fedora builds with bundled SQLite and two CPUs took 591.979s
+and 584.684s at application levels 3 and 2. Rebuilding only Shadowroom
+on four CPUs gave Cargo times of 138.1s and 137.2s at level 3, and 128.0s
+and 127.5s at level 2. The [raw samples](benchmarks/linux-builds.json)
+include the run order and fixture details.
+
+### Smaller build environments
+
+The current Rust dependencies load Wayland and Vulkan at runtime.
+The Fedora RPM still requires the Vulkan loader. The Fedora and EL8
+builders drop unused development headers and Clang. Fedora also drops
+CMake, the C++ compiler and unused audio and TLS development packages.
+EL8 keeps CMake and C++ to compile the portable codecs, and disables
+optional DNF dependencies during setup.
+
+The local Fedora image went from 350 to 327 installed packages. EL8 went
+from 322 to 291. The sums of installed RPM sizes fell by about 379 MB
+and 670 MB respectively. These are observations from the local images.
+Repository updates can change versions between builds, and installed
+sizes differ from compressed downloads.
