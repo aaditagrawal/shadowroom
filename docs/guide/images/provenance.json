@@ -40,8 +40,24 @@
     },
     {
       "file": "deep-check.png",
-      "sha256": "d18f8aa391c6e8c31203558e800d65c8c561115d712e2644a472bc0fad37cb3b",
-      "view": "grid"
+      "sha256": "ea4caed4d8b7256cdb699acf6e5eb6c0b8c81ef00755e0d3c12efc47b04aac90",
+      "view": "grid",
+      "version": "0.2.14",
+      "binary_sha256": "a520b1021e33ea925e96586e8d6c7a81eba377de0c0c067b0df259c4e9a10725"
+    },
+    {
+      "file": "deep-check-summary.png",
+      "sha256": "aaeea34d2e63a051ad24b7b99d231a20535f0a660126ce40be3d638808a3004a",
+      "view": "grid",
+      "version": "0.2.14",
+      "binary_sha256": "a520b1021e33ea925e96586e8d6c7a81eba377de0c0c067b0df259c4e9a10725"
+    },
+    {
+      "file": "skipped-paths.png",
+      "sha256": "0382f245914304b39841b61d05413f19f73c1898b3137ffa2764f57350e93176",
+      "view": "grid",
+      "version": "0.2.14",
+      "binary_sha256": "a520b1021e33ea925e96586e8d6c7a81eba377de0c0c067b0df259c4e9a10725"
     }
   ],
   "originals_unchanged": true

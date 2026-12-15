@@ -1,4 +1,10 @@
-# Shadowroom 0.2.13
+# Shadowroom 0.2.14
+
+**See why Deep Check skipped a path.** Press **V** in the results to see which library files couldn't be verified and why. Copy a path to check it in your file manager. Press **Esc** to get back to your matches. This list leaves your import checks alone.
+
+**Missing HEIC previews on Fedora?** The [photo preview guide](troubleshooting.md#a-photo-has-no-preview) shows which Linux packages include an HEVC decoder and how to retry a large photo after changing the memory budget.
+
+## Shadowroom 0.2.13
 
 **Move batches to OS Trash faster on Linux.** Shadowroom saves several restore paths at once and moves the files one at a time. Cleanup stops if the photo you chose to keep disappears or a restore record changes.
 

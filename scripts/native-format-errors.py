@@ -61,9 +61,15 @@ def exercise(args, root, report):
         def recovered():
             p = c.call("photo_get", {"id": photos["canon.CR2"]["id"]})
             v = p["preview"]
-            return v if v and v["kind"] == "Full" and v["rendered_raw"] and not p["full_error"] else None
-        preview = s.wait_for(recovered, 60, "recoverable Full sensor render")
-        s.require([preview["width"], preview["height"]] == [5634, 3752], "Recovered sensor geometry incorrect")
+            return v if v and v["kind"] == "Full" and not p["full_error"] else None
+        preview = s.wait_for(recovered, 60, "recoverable Full camera preview")
+        # The 5D Mark II fixture has a full-size JPEG. Full should reuse it
+        # after Retry, even with enough memory to develop the sensor data.
+        s.require(preview["embedded_raw"] and not preview["rendered_raw"],
+                  "Recovered Full did not use the camera JPEG")
+        s.require([preview["width"], preview["height"]] == [5616, 3744]
+                  and [preview["source_width"], preview["source_height"]] == [5616, 3744],
+                  "Recovered camera JPEG geometry incorrect")
         report["checks"].append(dict(name="128 MiB refusal recovers after raising budget to 2 GiB", result="PASS", preview=preview))
         c.call("quit")
         run.finish()

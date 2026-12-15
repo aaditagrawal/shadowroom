@@ -171,6 +171,7 @@ determines when all three are available.
 | 0.2.10 | [6m40s](https://github.com/aaditagrawal/shadowroom/actions/runs/49641285010) | [14m05s](https://github.com/aaditagrawal/shadowroom/actions/runs/49642729563) | [12m24s](https://copr.fedorainfracloud.org/coprs/aaditagrawal/apps/build/11497970/) | 20m45s | 0m33s |
 | 0.2.11 | [5m56s](https://github.com/aaditagrawal/shadowroom/actions/runs/49651209956) | [15m34s](https://github.com/aaditagrawal/shadowroom/actions/runs/49652429187) | [13m38s](https://copr.fedorainfracloud.org/coprs/aaditagrawal/apps/build/11500518/) | 21m30s | 0m12s |
 | 0.2.12 | [5m41s](https://github.com/aaditagrawal/shadowroom/actions/runs/49666055034) | [12m49s](https://github.com/aaditagrawal/shadowroom/actions/runs/49667152189) | [10m49s](https://copr.fedorainfracloud.org/coprs/aaditagrawal/apps/build/11501909/) | 18m30s | 0m24s |
+| 0.2.13 | [7m46s](https://github.com/aaditagrawal/shadowroom/actions/runs/49671207864) | [13m07s](https://github.com/aaditagrawal/shadowroom/actions/runs/49672600856) | [11m03s](https://copr.fedorainfracloud.org/coprs/aaditagrawal/apps/build/11504076/) | 20m53s | 0m17s |
 
 The 0.2.2 checks missed all Rust caches. The [first run with the new Linux
 settings](https://github.com/aaditagrawal/shadowroom/actions/runs/49478812929)
@@ -245,6 +246,7 @@ host load and source changes limit comparisons across releases.
 | 0.2.10 | 299s | 136s | 299s | 172s | 383s |
 | 0.2.11 | 295s | 140s | 310s | 139s | 338s |
 | 0.2.12 | 307s | 173s | 317s | 180s | 291s |
+| 0.2.13 | 324s | 179s | 324s | 136s | 451s |
 
 In 0.2.7 the Fedora package gained a TurboJPEG runtime requirement.
 A changed RPM recipe invalidated the compiled cache. The [Fedora cache
@@ -252,7 +254,7 @@ key](../scripts/ci-plan.py) introduced in 0.2.8 separates runtime requirements
 and the clean installation test from compilation inputs. It still covers
 the build requirements, build commands, vendoring and patch files. The new
 key started cold. Both 0.2.7 and 0.2.8 compiled 563 crates. Adding the
-FFmpeg recommendation in 0.2.9 kept the cache warm. From 0.2.9 through 0.2.12,
+FFmpeg recommendation in 0.2.9 kept the cache warm. From 0.2.9 through 0.2.13,
 Fedora compiled only Shadowroom. The portable job compiled Shadowroom
 once for release and again for its desktop tests.
 
@@ -280,6 +282,7 @@ marks a chroot as starting, before it has a machine.
 | 0.2.10 | 68 / 492 / 688 | 88 / 463 / 673 | 108 / 386 / 614 |
 | 0.2.11 | 6 / 638 / 768 | 6 / 437 / 571 | 6 / 601 / 738 |
 | 0.2.12 | 3 / 473 / 595 | 3 / 444 / 565 | 3 / 436 / 580 |
+| 0.2.13 | 3 / 494 / 620 | 3 / 443 / 571 | 3 / 432 / 566 |
 
 For [0.2.9 on Fedora 43](https://download.copr.fedorainfracloud.org/results/aaditagrawal/apps/fedora-43-x86_64/11496653-shadowroom/),
 the backend took 438s to allocate a two-CPU VM. The [same target on
@@ -312,6 +315,15 @@ again matched the verified GitHub artifact byte for byte. The workers started
 the rest of the binary build, 9s on other remote work and 22s on retrieval,
 signing and publication. Its 165s reduction in Cargo time accounts for most
 of the 169s reduction in COPR time. The release profile stayed the same.
+
+For 0.2.13 the [source RPM](https://download.copr.fedorainfracloud.org/results/aaditagrawal/apps/srpm-builds/11504076/)
+matched the GitHub release byte for byte. All three workers started 43s after
+submission and received four CPUs each. Fedora 43 finished last. Its 620s
+included 4s for allocation and setup, 25s for the source build, 494s for
+Cargo, 67s for the rest of the binary build, 8s for other remote work and
+22s for retrieval, signing and publication. GitHub completed the tag run
+12s after COPR. The slower macOS package job accounted for most of the
+increase in main checks. Both Linux jobs completed in 324s.
 
 ### Where the 9m54s went
 
@@ -357,10 +369,10 @@ took 1m39s longer with the two Linux package jobs starting cold. The
 After each publication, a fresh DNF query found the expected packages in
 all three repositories. The downloaded signatures and payload digests
 verified. Fresh Fedora 43, 44 and 45 containers tested each live upgrade
-from 0.2.3 through 0.2.12, one version at a time. All passed
+from 0.2.3 through 0.2.13, one version at a time. All passed
 `rpm -V shadowroom`, `shadowroom --help` and `shadowroom-remote --version`.
 The signed Fedora 45 builds passed the [native import checks](DESIGN-DECISIONS.md#regression-checks).
-From 0.2.10 through 0.2.12, all three upgrades also produced a 384 × 216
+From 0.2.10 through 0.2.13, all three upgrades also produced a 384 × 216
 preview from a synthetic H.264 clip. With documentation enabled each installed the offline
 guide and illustrations. With the Fedora container's default `nodocs`
 setting the embedded reader, practice set, Undo and search still worked on

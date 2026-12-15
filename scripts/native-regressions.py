@@ -264,6 +264,9 @@ def exercise(args, root, report):
         run.client.call("flag", {"ids": [photo["id"] for photo in all_photos(run)], "flag": "none"})
         run.client.call("flag", {"ids": [large_id], "flag": "pick"})
         run.durable()
+        sidecar = large.with_suffix(".xmp")
+        require(sidecar.is_file(), "Picking the export fixture did not save its XMP")
+        sidecar_before = (smoke.digest(sidecar), sidecar.stat().st_mtime_ns)
         destination = root / "large-export"
         began = time.monotonic()
         job = run.client.call("export_picks", {"destination": str(destination)})
@@ -296,9 +299,26 @@ def exercise(args, root, report):
         run.finish()
         elapsed = time.monotonic() - began
         manifest = json.loads(manifest_path.read_text())
-        require(manifest["state"] == "completed" and manifest["completed_files"] == 1, "Quit left an incomplete export manifest")
-        entry = next(entry for group in manifest["groups"] for entry in group["files"] if entry["source"] == str(large))
+        require(manifest["state"] == "completed" and manifest["completed_files"] == 2
+                and manifest["completed_groups"] == 1 and manifest["failed_groups"] == 0,
+                "Quit left an incomplete photo and XMP export")
+        group, = manifest["groups"]
+        require(group["photo_id"] == large_id and group["status"] == "verified", "Wrong export group")
+        entries = {item["source"]: item for item in group["files"]}
+        require(len(group["files"]) == 2 and set(entries) == {str(large), str(sidecar)},
+                "Expected exactly the picked photo and its XMP")
+        xmp = entries[str(sidecar)]
+        copy_xmp = pathlib.Path(xmp["destination"])
+        require(xmp["kind"] == "sidecar" and xmp["status"] == "verified" and xmp["output_retained"]
+                and xmp["bytes"] == sidecar.stat().st_size and copy_xmp == destination / sidecar.name
+                and smoke.digest(copy_xmp) == sidecar_before[0], "Exported XMP differs from saved decision")
+        require((smoke.digest(sidecar), sidecar.stat().st_mtime_ns) == sidecar_before, "Export changed XMP")
+        require(re.fullmatch(r"[0-9a-f]{64}", xmp["blake3"]), "Missing XMP BLAKE3 digest")
+        if args.blake3_tool is not None:
+            require(blake3(copy_xmp, args.blake3_tool) == xmp["blake3"], "XMP BLAKE3 verification failed")
+        entry = entries[str(large)]
         copied = pathlib.Path(entry["destination"])
+        require(entry["kind"] == "original" and copied == destination / large.name, "Unexpected export path")
         require(entry["status"] == "verified" and entry["bytes"] == size and entry["output_retained"], "Export file was not verified")
         require(smoke.digest(copied) == source_sha, "Export SHA256 differs from sparse original")
         require(re.fullmatch(r"[0-9a-f]{64}", entry["blake3"]), "Native BLAKE3 manifest digest missing")

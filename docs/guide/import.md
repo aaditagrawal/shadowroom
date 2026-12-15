@@ -57,6 +57,20 @@ Suppose someone copied a shoot onto a second SD card and renamed the files. The 
 
 Deep Check does not delete, copy or mark files as imported. If a drive was disconnected or files changed, reconnect it and choose **Check Again**. Rescan the source if its contents changed. Keep the card until you have verified your copies and backups. To clean up files already in your library, use [Scan for Duplicates](duplicates.md#scan-one-folder).
 
+### What are skipped library paths?
+
+Earlier versions called these paths **unavailable in library**. Shadowroom looked for a copy at a location in your catalog or import history and couldn't verify it. A photo can be safe in a new folder even if its old path is missing.
+
+Here we moved two library files before checking the same six photos. **4 exact** and **2 to review** describe photos on the card. **2 skipped library paths** describes places Shadowroom looked for copies. Keep those counts separate. One source photo can have several recorded copies.
+
+![Deep Check shows four exact matches, two photos to review and a button to view two skipped library paths](images/deep-check-summary.png)
+
+Choose **View 2 skipped library paths** or press **V** in the results. Each row shows the affected path, what went wrong and whether the location came from **Catalog**, **Import history** or both. Click **Copy Path** to check a location in your file manager. You can also use the arrow keys and **Ctrl+C**. Press **Esc** to return to the photo results.
+
+![The skipped paths list identifies IMG_2105.JPG and IMG_2106.JPG and shows where Shadowroom looked for each one](images/skipped-paths.png)
+
+If you see **Path not found**, check for a moved folder or disconnected disk. For **Permission denied**, check that your account can open the file. After reconnecting the drive or restoring access, choose **Check Again**. In this example, putting both files back and checking again brought the exact count back to six. Opening the list leaves your import checks alone.
+
 ## Preview a video
 
 Choose **Videos**, then double-click a clip or press **Enter**. A camera thumbnail (`.THM`) can appear in the grid. Starting in 0.2.9, Linux can also show a still from the clip when a compatible FFmpeg is installed.

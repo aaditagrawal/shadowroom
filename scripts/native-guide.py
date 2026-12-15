@@ -66,6 +66,8 @@ def exercise(binary, root, capture):
     for path, seed in [
         (catalog / "old copy.bmp", 7),
         (catalog / "has no sidecar.bmp", 9),
+        (catalog / "old location A.bmp", 17),
+        (catalog / "old location B.bmp", 18),
         (card / "renamed.bmp", 7),
         (card / "changed.bmp", 9),
         (card / "different.bmp", 11),
@@ -157,8 +159,8 @@ def exercise(binary, root, capture):
                 s.require(not reader(), "First install displayed update notes")
                 c.call("import", {"path": str(catalog)})
                 wait(
-                    lambda: run.state()["total"] == 2 and not run.state()["indexing"],
-                    "two catalog originals",
+                    lambda: run.state()["total"] == 4 and not run.state()["indexing"],
+                    "four catalog originals",
                 )
                 photos = c.call("library_list", {"scope": "all"})["photos"]
                 palette("user guide")
@@ -192,6 +194,9 @@ def exercise(binary, root, capture):
                     "Normal scan did a deep check",
                 )
                 screenshot("before")
+                temporarily_moved = list(catalog.glob("old location *.bmp"))
+                for path in temporarily_moved:
+                    path.rename(root / path.name)
                 key("d")
                 wait(lambda: deep()["complete"] or deep()["error"], "full comparison")
                 report = deep()
@@ -199,13 +204,37 @@ def exercise(binary, root, capture):
                     report["open"]
                     and report["checked"] == 3
                     and report["matched"] == 1
-                    and report["uncertain"] == 1,
+                    and report["uncertain"] == 1
+                    and report["unavailable"] == 2,
                     report,
                 )
                 s.require(
                     set(page()["selected_ids"]) == selected, "Check changed selection"
                 )
                 screenshot("report")
+                key("v", "End")
+                wait(lambda: deep()["skipped_cursor"] == 1, "two skipped library paths")
+                screenshot("skipped")
+                key("u", "Return")
+                s.require(
+                    deep()["open"] and deep()["skipped_cursor"] == 1
+                    and set(page()["selected_ids"]) == selected,
+                    "Skipped library paths changed the source selection",
+                )
+                key("Escape")
+                wait(
+                    lambda: deep()["open"] and deep()["skipped_cursor"] is None,
+                    "Escape returns to photo results",
+                )
+                for path in temporarily_moved:
+                    (root / path.name).rename(path)
+                key("r")
+                wait(
+                    lambda: deep()["complete"] and deep()["unavailable"] == 0
+                    and deep()["matched"] == 1 and deep()["uncertain"] == 1,
+                    "Check Again clears restored paths without changing matches",
+                )
+                print("PASS skipped library paths, separate navigation, restored files and recheck")
                 key("u")
                 expected = selected - {ids["renamed.bmp"]}
                 wait(

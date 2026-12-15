@@ -124,6 +124,14 @@ different cards are fine. A missing companion or conflicting sidecar needs
 review. Connect library drives before starting. A disconnected drive can
 prevent a match from being found.
 
+Press **V** in the results to inspect **Skipped library paths**. Each
+entry is one candidate location from the catalog or a past import. The
+list identifies missing paths, read errors and changed files, including
+a failed companion or sidecar when known. These are possible copies.
+The count is independent of the number of source photos. A working copy
+and an old path can both appear for the same photo. **Copy Path** copies
+the affected path. **Esc** returns to the previous photo result.
+
 **Enter** reveals a result in All media. **D** reopens the report. Press
 **U** in the report to uncheck the confirmed matches across all filters.
 **Ctrl+Z** immediately restores only the checks that action removed.

@@ -3035,7 +3035,7 @@ impl Workspace {
             return false;
         }
         if self.import_ui.deep.viewing {
-            self.deep_key(event);
+            self.deep_key(event, cx);
             cx.notify();
             return true;
         }

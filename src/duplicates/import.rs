@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 use blake3::Hash;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::Read,
     path::{Component, Path, PathBuf},
@@ -32,7 +32,45 @@ pub struct Report {
     pub checked: usize,
     /// Inaccessible or changed local candidates, independent of card count.
     pub unavailable: usize,
+    /// One explanation per candidate path, even if a sidecar and the
+    /// original both failed. A candidate need not match any source photo.
+    pub skipped: BTreeMap<PathBuf, SkippedCopy>,
     pub bytes_read: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct SkippedCopy {
+    pub origin: &'static str,
+    /// The affected companion, sidecar or folder, if different from the key.
+    pub related: Option<PathBuf>,
+    pub reason: String,
+}
+
+fn read_problem(error: &anyhow::Error) -> String {
+    use std::io::ErrorKind;
+    match error.downcast_ref::<std::io::Error>() {
+        Some(e) if e.kind() == ErrorKind::NotFound => "Path not found".into(),
+        Some(e) if e.kind() == ErrorKind::PermissionDenied => "Permission denied".into(),
+        Some(e) => e.to_string(),
+        None => error.to_string(),
+    }
+}
+
+impl Report {
+    fn skip(&mut self, target: &Target, path: &Path, reason: impl Into<String>) {
+        self.skipped
+            .entry(target.path.clone())
+            .or_insert_with(|| SkippedCopy {
+                origin: match (target.catalog_id, target.receipt) {
+                    (Some(_), Some(_)) => "Catalog and import history",
+                    (Some(_), None) => "Catalog",
+                    _ => "Import history",
+                },
+                related: (path != target.path).then(|| path.to_owned()),
+                reason: reason.into(),
+            });
+        self.unavailable = self.skipped.len();
+    }
 }
 
 const HISTORY: &str = "Import history exists, but a complete local copy could not be verified.";
@@ -99,7 +137,7 @@ impl Work<'_> {
             path.is_absolute()
                 && self.on_card(path) == card.is_some()
                 && path.canonicalize()? == path,
-            "Unsafe or aliased file path"
+            "Path is indirect or overlaps the import source"
         );
         let metadata = fs::symlink_metadata(path)?;
         ensure!(
@@ -115,7 +153,7 @@ impl Work<'_> {
             } else {
                 ensure!(
                     !self.card_files.contains(&inode),
-                    "File aliases the import source"
+                    "Same file as the import source"
                 );
             }
             // A same-size rewrite with preserved mtime can beat coarse
@@ -489,15 +527,26 @@ struct Hit<'a> {
 struct Members<'a, 'b> {
     target: &'a Target,
     files: HashMap<PathBuf, Option<Digest>>,
-    folders: &'a mut HashMap<PathBuf, Option<Folder>>,
+    folders: &'a mut HashMap<PathBuf, Result<Folder, String>>,
+    problem: Option<(PathBuf, String)>,
     work: &'a mut Work<'b>,
 }
 
 impl Members<'_, '_> {
     fn hash(&mut self, path: &Path) -> Option<Hash> {
         let digest = self.files.entry(path.to_path_buf()).or_insert_with(|| {
-            let (file, _) = self.work.snapshot(path, None).ok()?;
-            self.work.read(file, None).ok().flatten()
+            match self
+                .work
+                .snapshot(path, None)
+                .and_then(|(file, _)| self.work.read(file, None))
+            {
+                Ok(digest) => digest,
+                Err(error) => {
+                    self.problem
+                        .get_or_insert_with(|| (path.to_owned(), read_problem(&error)));
+                    None
+                }
+            }
         });
         digest.as_ref().map(|actual| actual.hash)
     }
@@ -517,15 +566,18 @@ impl Members<'_, '_> {
         for (source, expected) in item.group.sidecars.iter().zip(expected) {
             let suffix = crate::ingest::naming::member_suffix(&source.path, item.group);
             let name = format!("{}{suffix}", stem.to_string_lossy()).to_lowercase();
-            let folder = self
-                .folders
-                .entry(parent.to_owned())
-                .or_insert_with(|| Folder::read(parent, None, self.work.cancelled).ok());
-            let Some(path) = folder
-                .as_ref()
-                .and_then(|f| f.attachments.get(&name))
-                .and_then(Clone::clone)
-            else {
+            let folder = self.folders.entry(parent.to_owned()).or_insert_with(|| {
+                Folder::read(parent, None, self.work.cancelled).map_err(|e| read_problem(&e))
+            });
+            let folder = match folder {
+                Ok(folder) => folder,
+                Err(reason) => {
+                    self.problem
+                        .get_or_insert_with(|| (parent.to_owned(), reason.clone()));
+                    return false;
+                }
+            };
+            let Some(path) = folder.attachments.get(&name).and_then(Clone::clone) else {
                 return false;
             };
             if !used.insert(name) || self.hash(&path) != Some(expected.hash) {
@@ -574,12 +626,20 @@ fn compare<'g>(
         if !sizes.contains_key(&target.size) {
             continue;
         }
-        let Ok((file, precise)) = work.snapshot(&target.path, None) else {
-            report.unavailable += 1;
-            continue;
+        let (file, precise) = match work.snapshot(&target.path, None) {
+            Ok(file) => file,
+            Err(error) => {
+                checkpoint(work.cancelled)?;
+                report.skip(&target, &target.path, read_problem(&error));
+                continue;
+            }
         };
         if file.size != target.size {
-            report.unavailable += 1;
+            report.skip(
+                &target,
+                &target.path,
+                "File size changed since it was recorded",
+            );
             continue;
         }
         // Cached negatives are only useful with the *current* fingerprint.
@@ -600,9 +660,9 @@ fn compare<'g>(
         let primary = match work.read(file, Some(&prefixes)) {
             Ok(Some(primary)) => primary,
             Ok(None) => continue,
-            Err(_) => {
+            Err(error) => {
                 checkpoint(work.cancelled)?;
-                report.unavailable += 1;
+                report.skip(&target, &target.path, read_problem(&error));
                 continue;
             }
         };
@@ -618,7 +678,11 @@ fn compare<'g>(
         if let Some(id) = target.catalog_id {
             let Some((_, companion)) = current_row(db, &target.path)?.filter(|row| row.0 == id)
             else {
-                report.unavailable += 1;
+                report.skip(
+                    &target,
+                    &target.path,
+                    "Catalog entry changed during the check",
+                );
                 continue;
             };
             target.companion = companion;
@@ -626,6 +690,7 @@ fn compare<'g>(
         let mut members = Members {
             target: &target,
             files: HashMap::new(),
+            problem: None,
             folders: &mut folders,
             work,
         };
@@ -637,7 +702,9 @@ fn compare<'g>(
                 continue;
             }
             let Some(hash) = members.hash(path) else {
-                report.unavailable += 1;
+                if let Some((failed, reason)) = members.problem {
+                    report.skip(&target, &failed, reason);
+                }
                 continue;
             };
             Some(hash)
@@ -657,8 +724,8 @@ fn compare<'g>(
                 missing.push(item);
             }
         }
-        if members.files.values().any(Option::is_none) {
-            report.unavailable += 1;
+        if let Some((failed, reason)) = members.problem {
+            report.skip(&target, &failed, reason);
         }
         if !missing.is_empty() {
             original.by_companion.insert(pair, missing);
@@ -714,9 +781,13 @@ fn finish(
     let mut pending = Vec::new();
     for hit in hits {
         checkpoint(work.cancelled)?;
-        let intact = hit.files.iter().all(stable);
-        if !intact {
-            report.unavailable += 1;
+        let changed = hit.files.iter().find(|file| !stable(file));
+        if let Some(file) = changed {
+            report.skip(
+                &hit.target,
+                &file.path,
+                "File changed or became unavailable during the check",
+            );
         }
         let mut ids = Vec::new();
         for item in hit.groups {
@@ -729,7 +800,7 @@ fn finish(
                     .as_ref()
                     .is_some_and(|dir| dir.unchanged(group))
             });
-            if intact && unchanged && item.files.iter().all(|d| stable(&d.file)) {
+            if changed.is_none() && unchanged && item.files.iter().all(|d| stable(&d.file)) {
                 ids.push(group.id);
             } else {
                 report.uncertain.insert(group.id, CHANGED.into());
@@ -745,6 +816,13 @@ fn finish(
     for (target, ids) in pending {
         checkpoint(work.cancelled)?;
         let current = target.current(&tx)?;
+        if !current {
+            report.skip(
+                &target,
+                &target.path,
+                "Catalog entry or import history changed during the check",
+            );
+        }
         for id in ids {
             if current {
                 report.uncertain.remove(&id);
@@ -1105,6 +1183,63 @@ mod tests {
     }
 
     #[test]
+    fn skipped_library_paths_have_reasons_and_are_separate_from_source_counts() {
+        let f = Fixture::new();
+        fs::write(f.card.join("source.JPG"), b"photo").unwrap();
+        let missing = f.copy("01-old-name.jpg", b"other");
+        let resized = f.copy("02-new-size.jpg", b"other");
+        let exact = f.copy("03-matching.jpg", b"photo");
+        fs::remove_file(&missing).unwrap();
+        fs::write(&resized, b"edited").unwrap();
+        let scan = f.scan();
+        let report = f.check(&scan);
+        assert_eq!(report.checked, 1);
+        assert_eq!(report.matches.get(&0), Some(&exact));
+        assert!(report.uncertain.is_empty());
+        assert_eq!(report.unavailable, 2);
+        assert_eq!(report.skipped.len(), 2);
+        assert_eq!(report.skipped[&missing].origin, "Catalog");
+        assert_eq!(report.skipped[&missing].reason, "Path not found");
+        assert!(report.skipped[&resized].reason.contains("size changed"));
+        assert!(!report.skipped.contains_key(&exact));
+        assert_eq!(report.bytes_read, 10);
+        fs::write(missing, b"other").unwrap();
+        fs::write(resized, b"other").unwrap();
+        let second = f.check(&scan);
+        assert!(second.skipped.is_empty());
+        assert_eq!(second.unavailable, 0);
+        assert_eq!(second.matches, report.matches);
+    }
+
+    #[test]
+    fn missing_companion_identifies_the_failed_file_without_turning_it_into_a_match() {
+        let f = Fixture::new();
+        fs::write(f.card.join("source.ORF"), b"raw").unwrap();
+        fs::write(f.card.join("source.JPG"), b"jpeg").unwrap();
+        let raw = f.library.join("existing.ORF");
+        let jpg = raw.with_extension("JPG");
+        fs::write(&raw, b"raw").unwrap();
+        fs::write(&jpg, b"jpeg").unwrap();
+        f.index(&raw, Some(&jpg));
+        fs::remove_file(&jpg).unwrap();
+        let report = f.check(&f.scan());
+        assert_eq!(report.checked, 1);
+        assert!(report.matches.is_empty());
+        assert_eq!(report.uncertain.len(), 1);
+        assert_eq!(report.unavailable, 1);
+        assert_eq!(report.skipped[&raw].related.as_ref(), Some(&jpg));
+        assert_eq!(report.skipped[&raw].reason, "Path not found");
+    }
+
+    #[test]
+    fn io_diagnostics_keep_the_underlying_cause() {
+        let denied =
+            anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+                .context("Open copy");
+        assert_eq!(read_problem(&denied), "Permission denied");
+    }
+
+    #[test]
     fn remote_trashed_and_offline_photos_never_count_as_copies() {
         let f = Fixture::new();
         fs::write(f.card.join("a.jpg"), b"sample").unwrap();
@@ -1125,6 +1260,7 @@ mod tests {
         let report = f.check(&scan);
         assert!(report.matches.is_empty());
         assert_eq!(report.bytes_read, 6);
+        assert!(report.skipped.is_empty());
     }
 
     #[test]
@@ -1196,6 +1332,10 @@ mod tests {
         assert!(report.matches.is_empty());
         assert!(report.uncertain.contains_key(&0));
         assert_eq!(report.unavailable, 2);
+        for file in [path, &moved] {
+            assert_eq!(report.skipped[file].origin, "Import history");
+            assert_eq!(report.skipped[file].reason, "Path not found");
+        }
     }
 
     #[test]

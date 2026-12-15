@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Exercise mixed image formats through the running native app and its MCP."""
+"""Exercise mixed image formats through the running native app and its MCP.
+
+In expected.json, display is the oriented size of the displayed image. Set
+embedded_raw for an embedded camera JPEG, or raw for a LibRaw sensor render.
+"""
 import argparse
 import importlib.util
 import json
@@ -75,10 +79,14 @@ def exercise(args, root, report):
 
             preview = s.wait_for(decoded, 60, "native Full " + name)
             elapsed = (time.monotonic() - start) * 1000
-            s.require([preview["width"], preview["height"]] == expected["display"], "Full geometry wrong: " + name)
-            s.require([preview["source_width"], preview["source_height"]] == expected["display"], "Source geometry wrong: " + name)
+            display = expected["display"]
+            size = [preview["width"], preview["height"]]
+            source_size = [preview["source_width"], preview["source_height"]]
+            s.require(size == display, f"{name} Full size {size}, expected {display}")
+            s.require(source_size == display, f"{name} source size {source_size}, expected {display}")
             s.require(preview["rendered_raw"] == expected.get("raw", False), "Sensor provenance wrong: " + name)
-            s.require(not preview["embedded_raw"], "Full was an embedded preview: " + name)
+            s.require(preview["embedded_raw"] == expected.get("embedded_raw", False),
+                      "Embedded JPEG provenance wrong: " + name)
             if expected.get("note"):
                 s.require(expected["note"] in (preview["rendering_note"] or ""), "Source limitation not exposed: " + name)
             stats = c.call("cache_stats")
@@ -99,6 +107,7 @@ def exercise(args, root, report):
         run = ext.Run(binary, env, root, 2)
         s.wait_for(lambda: run.state()["total"] == len(wanted), 20, "mixed format restart")
         resumed = run.client.call("library_list", {"scope": "all", "limit": 200})["photos"]
+        s.require({p["filename"] for p in resumed} == set(wanted), "Mixed-format photos lost on restart")
         s.require(all(p["rating"] == 5 for p in resumed), "Mixed-format decisions lost on restart")
         run.client.call("quit")
         run.finish()

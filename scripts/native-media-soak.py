@@ -42,14 +42,20 @@ def exercise(args, root, report):
             if n == 1:
                 c.call("import", {"path": str(source)})
             s.wait_for(lambda: run.state()["total"] == len(expected) and not run.state()["indexing"], 20, "complete media catalog")
-            photos = c.call("library_list", {"scope": "all", "limit": 100})["photos"]
+            photos = c.call("library_list", {"scope": "all", "limit": 1000})["photos"]
+            s.require({p["filename"] for p in photos} == set(expected), "Missing media fixtures")
             c.call("view", {"mode": "loupe"})
             c.call("zoom", {"mode": "full"})
             for p in photos:
                 c.call("select", {"id": p["id"]})
-                # Ensure the render loop had an opportunity to enqueue the new
-                # selection before interpreting an idle worker snapshot.
-                time.sleep(.12)
+                # The worker can be idle before the view requests this photo.
+                # A decoded thumbnail or a neighbor must not satisfy this check.
+                def full_ready():
+                    item = c.call("photo_get", {"id": p["id"]})
+                    s.require(not item["full_error"], f'{p["filename"]}: {item["full_error"]}')
+                    return (item["preview"] or {}).get("kind") == "Full"
+
+                s.wait_for(full_ready, 15, "Full preview of " + p["filename"])
                 stats = s.wait_for(lambda: (lambda v: v if v["active"] == 0 and v["queued"] == 0 else None)(c.call("cache_stats")),
                                    15, "Full decode completion")
                 s.require(stats["errors"] == 0, "Media decode failed: " + repr(stats))

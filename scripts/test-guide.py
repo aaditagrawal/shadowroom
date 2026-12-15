@@ -70,9 +70,11 @@ def exercise(browser, path, width, height, javascript=True):
     get("#left").click()
     expect(get("#left")).to_be_disabled()
     get(".capture").first.click()
-    for i in range(8):
+    count = get(".capture").count()
+    assert count == 10
+    for i in range(count):
         expect(get("#viewer")).to_be_visible()
-        expect(get("#viewer-heading")).to_contain_text(f"{i + 1} / 8")
+        expect(get("#viewer-heading")).to_contain_text(f"{i + 1} / {count}")
         expect(get("#full")).to_have_js_property("naturalWidth", 1344)
         assert page.evaluate("""() => {
             const rect = document.querySelector(".enlarged span").getBoundingClientRect()
@@ -92,6 +94,13 @@ def exercise(browser, path, width, height, javascript=True):
     expect(get("#viewer-heading")).to_contain_text("Check a second card")
     page.keyboard.press("Escape")
     expect(get("#viewer")).not_to_be_visible()
+    page.keyboard.press("/")
+    get("#query").fill("unavailable in library")
+    page.keyboard.press("Enter")
+    expect(get("#import--what-are-skipped-library-paths")).to_be_in_viewport()
+    get("#import .shot").nth(3).click()
+    expect(get("#viewer-heading")).to_contain_text("Find a missing copy")
+    page.keyboard.press("Escape")
 
     get("#job").fill("Day  1 / North")
     get("#pattern").select_option("sequence")
@@ -126,6 +135,13 @@ def exercise(browser, path, width, height, javascript=True):
     page.keyboard.press("ArrowDown")
     page.keyboard.press("Enter")
     expect(get("#troubleshooting--the-video-has-no-picture .answer")).to_be_visible()
+    page.keyboard.press("/")
+    get("#query").fill("6003")
+    page.keyboard.press("Enter")
+    answer = get("#troubleshooting--a-photo-has-no-preview .answer")
+    expect(answer).to_be_visible()
+    answer.locator('a[href="#install--linux-archive"]').click()
+    expect(get("#install--linux-archive")).to_be_visible()
     page.goto(path.as_uri() + "#install--appimage")
     expect(get("#install--appimage")).to_be_visible()
 

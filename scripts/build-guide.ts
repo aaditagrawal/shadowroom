@@ -132,6 +132,8 @@ const shots = [
   ["review", "Check the detail", "Press Z over the detail you want to see at full size. Press P to keep the frame.", "review--check-focus-and-compare-near-misses", [228, 675, 94, 39]],
   ["export-picker", "Deliver your picks", "Select an empty folder outside the library. Check that the title says two picks, then choose Export to “Delivery”.", "review--export-the-photos", [809, 673, 186, 42]],
   ["deep-check", "Check a second card", "These six renamed photos match local copies. New now hides them. Use Uncheck to leave them out of All as well.", "import--check-a-card-for-duplicates-before-importing", [1169, 752, 166, 52]],
+  ["deep-check-summary", "Read the counts", "Two library files moved. Four card photos still match and two need review. Choose View 2 skipped library paths or press V.", "import--what-are-skipped-library-paths", [675, 95, 240, 40]],
+  ["skipped-paths", "Find a missing copy", "Use Copy Path to see where Shadowroom looked. When the files are accessible again, choose Check Again.", "import--what-are-skipped-library-paths", [1217, 181, 98, 41]],
   ["duplicates", "Compare copies", "A folder scan found eight photos in four sets. Mark a Pick to tell Shadowroom which copy to keep.", "duplicates--choose-which-copies-to-keep", [739, 47, 205, 39]],
   ["keep-one", "Review the extras", "Check the four proposed removals and the Trash destination. Press Esc if you’re unsure.", "duplicates--send-the-extras-to-trash", [373, 199, 597, 69]],
 ] as const

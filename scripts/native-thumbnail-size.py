@@ -237,6 +237,9 @@ def exercise(binary, root):
         ]
         run.client.call("select", {"ids": chosen})
         selected = (set(chosen), chosen[0])
+        # Indexing can finish before GPUI paints the first row and registers
+        # the grid's wheel handler, especially in a nested compositor.
+        s.wait_for(lambda: run.state()["catalog_scroll"]["visible_rows"], 5, "Catalog grid")
         grid(False, 8)
         click_step(11)
         s.require(catalog_selection() == selected, "Catalog zoom changed selection")

@@ -2,7 +2,7 @@
 
 [User guide](README.md) · [Installation](install.md) · [Import](import.md) · [Review and export](review.md) · [Duplicates](duplicates.md)
 
-[Installation](#fedora-cant-find-the-package-or-update) · [Missing photos](#a-folder-or-drive-is-missing) · [Video](#the-video-has-no-picture) · [Copy failed](#the-import-stopped) · [Export](#the-export-count-is-wrong) · [Recovery](#some-ratings-didnt-save)
+[Installation](#fedora-cant-find-the-package-or-update) · [Missing photos](#a-folder-or-drive-is-missing) · [Photo previews](#a-photo-has-no-preview) · [Video](#the-video-has-no-picture) · [Copy failed](#the-import-stopped) · [Export](#the-export-count-is-wrong) · [Recovery](#some-ratings-didnt-save)
 
 ## Fedora can't find the package or update
 
@@ -20,13 +20,20 @@ On Linux, start the app from Terminal so you can see the error. If the AppImage 
 - Internal disks on Linux stay out of **Drives**. Use **Ctrl+O** to review a folder in place or **Ctrl+I** to copy from it. On macOS use **Command** for **Ctrl**.
 - For an external disk, open it in the file manager first. After it mounts, switch back to Shadowroom and give it a moment to rescan. If you moved a folder outside the library, open the new location with **Ctrl+O**.
 - If a card scan misses a folder, choose **Import from Folder…**. Card scans look in the camera folders only. If tiles are missing, switch to **All media** and **All**.
-- If the files are visible in Catalog but a photo has no preview, check that the original or its paired JPEG is readable. Some RAW and HEIF files need system codecs. [Supported media](../MEDIA.md)
+
+## A photo has no preview
+
+Open the photo in **Review** and read the message. Check that the original and any paired JPEG open from the file manager. After reconnecting a drive, select the photo and choose **Ctrl+K → Retry Preview**. On macOS use **Command+K**.
+
+- **HEIC or HEIF on Fedora.** If you see **No decoding plugin installed** or **11/6003**, the system decoder can't read that format. Quit Shadowroom and try the [AppImage](install.md#appimage) or [Linux archive](install.md#linux-archive). Both include an HEVC decoder. Open the same folder with **Ctrl+O**. You can leave the RPM installed.
+- **Not enough memory at 100%.** Open **Ctrl+K → Preview Memory Budget…**, choose a larger budget if your computer has room, then choose **Retry Preview**. You can keep reviewing at **Fit** if the smaller preview is available.
+- **RAW looks different from another editor.** Shadowroom uses a paired photo or the camera's embedded JPEG when available, even at 100%. A RAW without a usable preview needs a compatible sensor decoder. [Supported media](../MEDIA.md)
 
 ## The video has no picture
 
 In **Import → Videos**, double-click a clip. Choose **Open in Player** or press **P**. If the player won't open, try the original file in your file manager and set a default video player there.
 
-On Linux, Shadowroom 0.2.9 can show a still for supported local clips. If your Fedora setup skipped optional packages, install the system decoder and reopen the app.
+On Linux, Shadowroom can show a still for supported local clips. If your Fedora setup skipped optional packages, install the system decoder and reopen the app.
 
 ```sh
 sudo dnf install /usr/bin/ffmpeg
@@ -55,7 +62,9 @@ Finish the scan and check that you are still viewing the scanned folder. Wait fo
 
 The top button counts **Picks in this view**. A star rating by itself doesn't count. Press **P** on the frames you want, then check the active folder, filters and any selection under review. Use **Ctrl+K → Export All Catalog Picks…** only if you want every Pick in the catalog.
 
-For a failed export, choose a folder outside the library and source folders. Check the destination for a manifest listing any files already copied before retrying. [Export steps](review.md#export-the-photos)
+One Pick can produce several files. For example, a photo and its XMP sidecar count as one photo and two files. Open `shadowroom-picks-manifest.json` in the export folder to check which copies finished. If that name was already in use, look for the newest numbered manifest.
+
+For a failed export, choose a folder outside the library and source folders. Check the manifest before retrying. [Export steps](review.md#export-the-photos)
 
 ## Some ratings didn't save
 

@@ -1,7 +1,7 @@
 //! Optional full-content check. The read-only worker owns a frozen scan and
 //! never gets the user's selection, a write connection or an import command.
 use super::*;
-use shadowroom::duplicates::import::{Progress as CheckProgress, Report, check};
+use shadowroom::duplicates::import::{Progress as CheckProgress, Report, SkippedCopy, check};
 use std::{
     sync::{
         Mutex,
@@ -28,7 +28,8 @@ struct Results {
     badges: HashMap<usize, bool>,
     matches: usize,
     checked: usize,
-    unavailable: usize,
+    // Sorted by library path on the worker. Only visible rows format paths.
+    skipped: Vec<(PathBuf, SkippedCopy)>,
     bytes: u64,
 }
 
@@ -68,9 +69,15 @@ impl Results {
             rows,
             checked: report.checked,
             bytes: report.bytes_read,
-            unavailable: report.unavailable,
+            skipped: report.skipped.into_iter().collect(),
         }
     }
+}
+
+#[derive(Default)]
+struct SkippedView {
+    cursor: usize,
+    scroll: UniformListScrollHandle,
 }
 
 #[derive(Default)]
@@ -82,6 +89,7 @@ pub(super) struct DeepCheck {
     pub(super) viewing: bool,
     cursor: usize,
     scroll: UniformListScrollHandle,
+    skipped_view: Option<SkippedView>,
     pub(super) undo: Vec<usize>,
     selected_matches: usize,
 }
@@ -110,6 +118,7 @@ impl DeepCheck {
             job.stop.store(true, Ordering::Release);
         }
         self.viewing = false;
+        self.skipped_view = None;
         self.error = None;
         self.cursor = 0;
         self.progress = CheckProgress::default();
@@ -139,7 +148,8 @@ impl DeepCheck {
             "error": self.error,
             "matched": results.map_or(0, |r| r.matches),
             "uncertain": results.map_or(0, |r| r.rows.len() - r.matches),
-            "unavailable": results.map_or(0, |r| r.unavailable),
+            "unavailable": results.map_or(0, |r| r.skipped.len()),
+            "skipped_cursor": self.skipped_view.as_ref().map(|v| v.cursor),
             "checked": results.map_or(self.progress.checked, |r| r.checked),
             "bytes_read": results.map_or(self.progress.bytes_read, |r| r.bytes),
             "undo": self.undo.len(),
@@ -253,22 +263,41 @@ impl DeepCheck {
         (true, None)
     }
 
-    fn navigate(&mut self, key: &str) {
-        if let Some(result) = self.current_results()
-            && !result.rows.is_empty()
+    fn toggle_skipped(&mut self) {
+        if self.skipped_view.take().is_none()
+            && self.viewing
+            && self
+                .current_results()
+                .is_some_and(|r| !r.skipped.is_empty())
         {
-            let end = result.rows.len() - 1;
-            self.cursor = match key {
+            self.skipped_view = Some(SkippedView::default());
+        }
+    }
+
+    fn navigate(&mut self, key: &str) {
+        let Some(results) = self.current_results() else {
+            return;
+        };
+        let count = if self.skipped_view.is_some() {
+            results.skipped.len()
+        } else {
+            results.rows.len()
+        };
+        let (cursor, scroll) = match &mut self.skipped_view {
+            Some(skipped) => (&mut skipped.cursor, &skipped.scroll),
+            None => (&mut self.cursor, &self.scroll),
+        };
+        if let Some(end) = count.checked_sub(1) {
+            *cursor = match key {
                 "home" => 0,
                 "end" => end,
-                "up" => self.cursor.saturating_sub(1),
-                "down" => (self.cursor + 1).min(end),
-                "pageup" => self.cursor.saturating_sub(8),
-                "pagedown" => (self.cursor + 8).min(end),
+                "up" => cursor.saturating_sub(1),
+                "down" => (*cursor + 1).min(end),
+                "pageup" => cursor.saturating_sub(8),
+                "pagedown" => (*cursor + 8).min(end),
                 _ => return,
             };
-            self.scroll
-                .scroll_to_item(self.cursor, ScrollStrategy::Center);
+            scroll.scroll_to_item(*cursor, ScrollStrategy::Center);
         }
     }
 }
@@ -278,6 +307,9 @@ impl ImportUi {
         self.deep.cancel();
     }
     pub(in crate::desktop) fn leave_deep_check(&mut self) -> bool {
+        if self.deep.skipped_view.take().is_some() {
+            return true;
+        }
         if self.deep.viewing && self.deep.results.is_some() {
             self.deep.error = None;
         }
@@ -306,6 +338,7 @@ impl ImportUi {
         }
         self.new_count = new_count;
         // Deep Check never classifies videos, so new_videos is unchanged.
+        self.deep.skipped_view = None;
         self.deep.results = Some(report);
         self.deep.undo.clear();
         self.deep.recount(&self.selected);
@@ -328,6 +361,9 @@ impl ImportUi {
     /// Only the explicit button changes checks. Leave unrelated photos,
     /// earlier manual exclusions, videos and all uncertain groups untouched.
     fn uncheck_matches(&mut self, undo: bool) {
+        if self.deep.skipped_view.is_some() {
+            return;
+        }
         let Some(report) = self.deep.current_results() else {
             return;
         };
@@ -367,6 +403,7 @@ impl Workspace {
                 page.leave_deep_check();
             }
             "cancel" => page.deep.cancel(),
+            "skipped" => page.deep.toggle_skipped(),
             "open" | "again" if page.can_check_photos() => {
                 page.active_field = None;
                 page.menu = None;
@@ -382,7 +419,7 @@ impl Workspace {
             "uncheck" | "undo" if page.deep.viewing && page.can_check_photos() => {
                 page.uncheck_matches(action == "undo");
             }
-            "reveal" if page.deep.viewing => {
+            "reveal" if page.deep.viewing && page.deep.skipped_view.is_none() => {
                 let Some(id) = page
                     .deep
                     .current_results()
@@ -403,15 +440,22 @@ impl Workspace {
         }
     }
 
-    pub(super) fn deep_key(&mut self, event: &KeyDownEvent) {
+    pub(super) fn deep_key(&mut self, event: &KeyDownEvent, cx: &mut gpui::Context<Self>) {
         let key = &event.keystroke;
         let primary = key.modifiers.control || key.modifiers.platform;
-        if primary && key.key == "z" {
+        if primary
+            && key.key == "c"
+            && !event.is_held
+            && let Some(view) = &self.import_ui.deep.skipped_view
+        {
+            self.copy_skipped_path(view.cursor, cx);
+        } else if primary && key.key == "z" {
             self.deep_action("undo");
         } else if !key.modifiers.modified() {
             match key.key.as_str() {
                 "enter" if !event.is_held => self.deep_action("reveal"),
                 "d" if !event.is_held => self.deep_action("back"),
+                "v" if !event.is_held => self.deep_action("skipped"),
                 "u" if !event.is_held => self.deep_action("uncheck"),
                 "r" if !event.is_held => self.deep_action("again"),
                 "x" if !event.is_held && self.import_ui.deep.running() => {
@@ -493,10 +537,13 @@ impl Workspace {
                     .tooltip(self.tip("Read the source again", "R")),
             );
         }
-        header = header.child(
+        header = header.child(if check.skipped_view.is_some() {
+            control("deep-back", "Back to Results", "back", false)
+                .tooltip(self.tip("Return to the photo results", "Esc"))
+        } else {
             control("deep-back", "Back to Import", "back", false)
-                .tooltip(self.tip("Return to the grid with your checks", "Esc")),
-        );
+                .tooltip(self.tip("Return to the grid with your checks", "Esc"))
+        });
         let mut view = div()
             .id("deep-check-view")
             .flex_1()
@@ -538,23 +585,74 @@ impl Workspace {
                 .child(control("deep-cancel", "Cancel Check", "cancel", false).tooltip(self.tip("Stop checking and return to the grid", "X"))))
                 .into_any_element();
         };
+        if let Some(skipped) = &check.skipped_view {
+            let list = uniform_list(
+                "deep-skipped-rows",
+                results.skipped.len(),
+                cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                    range
+                        .filter_map(|index| this.skipped_row(index, cx))
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .track_scroll(skipped.scroll.clone())
+            .size_full()
+            .into_any_element();
+            return view
+                .child(div().flex_shrink_0().text_size(ui::font(ui::text::TITLE)).font_weight(FontWeight::MEDIUM)
+                    .child(plural(results.skipped.len(), "skipped library path", "skipped library paths")))
+                .child(div().flex_shrink_0().text_color(self.muted()).child(
+                    "Deep Check couldn’t verify these locations from your catalog or earlier imports. A file may have moved or a drive may be offline. Reconnect it and choose Check Again."))
+                .child(div().flex_1().min_h(px(0.)).overflow_hidden()
+                    .child(self.scrollable_list("deep-skipped-scrollbar", &skipped.scroll, list, cx)))
+                .child(div().flex_shrink_0().text_color(self.muted()).child(
+                    "These paths are separate from the source photo count. Your import selection hasn’t changed."))
+                .into_any_element();
+        }
         let uncertain = results.rows.len() - results.matches;
-        let mut summary = format!(
-            "{} compared   ·   {} exact   ·   {} to review",
-            plural(results.checked, "photo", "photos"),
+        let summary = format!(
+            "{} checked   ·   {} exact   ·   {} to review",
+            plural(results.checked, "source photo", "source photos"),
             copy::count(results.matches),
             copy::count(uncertain)
         );
-        if results.unavailable > 0 {
-            summary.push_str(&format!(
-                "   ·   {} unavailable in library",
-                copy::count(results.unavailable)
-            ));
+        let mut counts = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(space::MD))
+            .flex_shrink_0()
+            .child(
+                div()
+                    .text_size(ui::font(ui::text::TITLE))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(summary),
+            );
+        if !results.skipped.is_empty() {
+            let label = format!(
+                "View {}",
+                plural(
+                    results.skipped.len(),
+                    "skipped library path",
+                    "skipped library paths"
+                )
+            );
+            counts = counts.child(
+                self.action_button(
+                    "deep-skipped",
+                    &label,
+                    Cmd::Ingest("deep:skipped".into()),
+                    ButtonKind::Secondary,
+                    false,
+                    cx,
+                )
+                .tooltip(self.tip("See each path and why Deep Check couldn’t verify it", "V")),
+            );
         }
-        view = view.child(div().flex_shrink_0().text_size(ui::font(ui::text::TITLE)).font_weight(FontWeight::MEDIUM).child(summary))
+        view = view.child(counts)
             .child(div().flex_shrink_0().text_color(self.muted()).child(
-                if results.unavailable > 0 {
-                    "Some copies couldn't be read. Reconnect missing drives and check again. Only confirmed matches can be unchecked together."
+                if !results.skipped.is_empty() {
+                    "Skipped paths are possible copies in your catalog or import history. Only verified matches can be unchecked together."
                 } else if uncertain > 0 {
                     "Review means we couldn’t verify a full copy. Open a row to inspect it in All media. Only exact matches can be unchecked together."
                 } else {
@@ -628,6 +726,98 @@ impl Workspace {
             }
         }
         view.child(footer).into_any_element()
+    }
+
+    fn copy_skipped_path(&mut self, index: usize, cx: &mut gpui::Context<Self>) {
+        let check = &self.import_ui.deep;
+        if !check.viewing || check.skipped_view.is_none() {
+            return;
+        }
+        let Some((candidate, problem)) = check.current_results().and_then(|r| r.skipped.get(index))
+        else {
+            return;
+        };
+        let path = problem.related.as_ref().unwrap_or(candidate);
+        let Some(text) = path.to_str() else {
+            self.announce("This path cannot be copied as text", Tone::Info);
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+        self.announce("Path copied", Tone::Info);
+    }
+
+    fn skipped_row(&self, index: usize, cx: &gpui::Context<Self>) -> Option<Stateful<Div>> {
+        let check = &self.import_ui.deep;
+        let current = check.skipped_view.as_ref()?.cursor == index;
+        let (candidate, problem) = check.current_results()?.skipped.get(index)?;
+        let path = problem.related.as_ref().unwrap_or(candidate);
+        let name = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy();
+        // Keep the explanation visible even when a long name is clipped.
+        let title = format!("{}   ·   {}   ·   {name}", problem.reason, problem.origin);
+        let detail = path.display().to_string();
+        let hint = if problem.related.is_some() {
+            format!("{title}\n{detail}\nFor {}", candidate.display())
+        } else {
+            format!("{title}\n{detail}")
+        };
+        let hover = self.hover_bg();
+        let clipped = || {
+            div()
+                .min_w(px(0.))
+                .whitespace_normal()
+                .line_clamp(1)
+                .overflow_hidden()
+                .text_ellipsis()
+        };
+        Some(
+            div()
+                .id(("skipped-copy", index))
+                .w_full()
+                .h(px(ui::scaled(58.)))
+                .px(px(space::SM))
+                .flex()
+                .items_center()
+                .gap(px(space::MD))
+                .border_b_1()
+                .border_color(self.border())
+                .when(current, |s| s.bg(self.selected_bg()))
+                .when(!current, |s| s.hover(move |s| s.bg(hover)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(space::XS))
+                        .child(clipped().child(title))
+                        .child(clipped().text_color(self.muted()).child(detail)),
+                )
+                .child(
+                    div()
+                        .id(("copy-skipped-path", index))
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .p(px(space::SM))
+                        .text_color(self.accent())
+                        .hover(move |s| s.bg(hover))
+                        .child("Copy Path")
+                        .tooltip(self.tip("Copy the affected path", "⌘C"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.copy_skipped_path(index, cx);
+                            cx.notify();
+                        })),
+                )
+                .tooltip(self.tip(&hint, ""))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(view) = &mut this.import_ui.deep.skipped_view {
+                        view.cursor = index;
+                        cx.notify();
+                    }
+                })),
+        )
     }
 
     fn deep_row(&self, index: usize, cx: &gpui::Context<Self>) -> Option<Stateful<Div>> {
@@ -768,6 +958,54 @@ mod tests {
             stop: Arc::new(AtomicBool::new(false)),
             latest: Mutex::default().into(),
         }
+    }
+
+    #[test]
+    fn skipped_paths_have_their_own_cursor_and_never_edit_photo_checks() {
+        let mut page = import_fixture();
+        let id = page.items[0].id;
+        let mut report = results(&page, &[id], &[]);
+        let selected = page.selected.clone();
+        page.deep.viewing = true;
+        page.deep.toggle_skipped();
+        assert!(page.deep.skipped_view.is_none());
+        for i in 0..273 {
+            report.skipped.push((
+                format!("/library/{i}.jpg").into(),
+                super::SkippedCopy {
+                    origin: "Catalog",
+                    related: None,
+                    reason: "Path not found".into(),
+                },
+            ));
+        }
+        page.apply_deep_results(report);
+        let before = page.new_count;
+        page.deep.toggle_skipped();
+        page.deep.navigate("end");
+        assert_eq!(page.deep.status()["skipped_cursor"], 272);
+        assert_eq!(page.deep.status()["unavailable"], 273);
+        assert_eq!(page.deep.cursor, 0);
+        page.uncheck_matches(false);
+        assert_eq!(page.selected, selected);
+        assert!(page.deep.undo.is_empty());
+        assert_eq!(page.new_count, before);
+        assert!(page.leave_deep_check());
+        assert!(page.deep.viewing);
+        assert!(page.deep.skipped_view.is_none());
+        page.uncheck_matches(false);
+        assert!(!page.selected.contains(&id));
+        page.deep.toggle_skipped();
+        page.uncheck_matches(true);
+        assert!(!page.selected.contains(&id));
+        assert_eq!(page.deep.undo, vec![id]);
+        page.apply_deep_results(results(&page, &[id], &[]));
+        assert!(page.deep.skipped_view.is_none());
+        assert_eq!(page.deep.status()["unavailable"], 0);
+        page.deep.toggle_skipped();
+        assert!(page.deep.skipped_view.is_none());
+        assert!(page.leave_deep_check());
+        assert!(!page.deep.viewing);
     }
 
     #[test]

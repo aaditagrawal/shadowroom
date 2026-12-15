@@ -568,6 +568,13 @@ mod platform {
             if self.code == 0 {
                 return Ok(());
             }
+            // libheif's No_matching_decoder_installed is distinct from a bad
+            // input or a decoder that started and failed on this image.
+            if (self.code, self.subcode) == (11, 6003) {
+                bail!(
+                    "No matching HEIF decoder installed (11/6003). Try the Shadowroom AppImage or Linux archive. Search the user guide for 6003."
+                );
+            }
             let message = if self.message.is_null() {
                 String::new()
             } else {
@@ -584,6 +591,23 @@ mod platform {
                 message
             )
         }
+    }
+    #[test]
+    fn only_missing_decoder_errors_suggest_an_alternative_linux_package() {
+        let failure = |subcode| {
+            HeifError {
+                code: 11,
+                subcode,
+                message: ptr::null(),
+            }
+            .check()
+            .unwrap_err()
+            .to_string()
+        };
+        let missing = failure(6003);
+        assert!(missing.contains("11/6003") && missing.contains("AppImage"));
+        assert!(failure(6000).contains("11/6000"));
+        assert!(!failure(6000).contains("AppImage"));
     }
     struct Api {
         context_alloc: unsafe extern "C" fn() -> *mut c_void,
