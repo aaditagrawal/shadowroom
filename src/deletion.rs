@@ -335,28 +335,45 @@ impl DeletionPlan {
         }
     }
     pub fn execute(&self) -> DeletionReport {
-        #[cfg(target_os = "linux")]
-        let mut pending = linux_trash::PendingSyncs::default();
-        let report = self.execute_with(|file, parent| match self.mode {
-            DeletionMode::SystemTrash => {
-                #[cfg(target_os = "linux")]
-                {
-                    linux_trash::trash(file, parent, &mut pending)
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    system_trash(&file.path)
-                }
+        match self.mode {
+            #[cfg(target_os = "linux")]
+            DeletionMode::SystemTrash => linux_trash::execute(self),
+            #[cfg(not(target_os = "linux"))]
+            DeletionMode::SystemTrash => self.execute_with(|file, _| system_trash(&file.path)),
+            DeletionMode::Permanent => {
+                self.execute_with(|file, parent| remove_regular_at(parent, &file.path))
             }
-            DeletionMode::Permanent => remove_regular_at(parent, &file.path),
-        });
-        #[cfg(target_os = "linux")]
-        pending.sync();
-        report
+        }
     }
     fn execute_with(
         &self,
         mut remove: impl FnMut(&DeletionFile, &File) -> Result<()>,
+    ) -> DeletionReport {
+        self.execute_prepared(|_| Ok(()), |file, parent, ()| remove(file, parent))
+    }
+
+    fn validate_operation(&self, file: &DeletionFile) -> Result<File> {
+        let parent = validate(file)?;
+        if let Some(guard) = &self.cleanup {
+            // A long queue may outlive a keeper. Recheck just this copy's
+            // keepers before every attempt to move it.
+            for id in &file.photo_ids {
+                let keeper = guard.keep_for.get(id).context("Missing duplicate keeper")?;
+                for &i in &guard.by_keeper[keeper] {
+                    validate(&guard.retained[i])?;
+                }
+            }
+        }
+        Ok(parent)
+    }
+
+    /// Preparation may stage restore records after the entire plan passes
+    /// preflight. Revalidate the source and its keepers *after* any wait for
+    /// those records. Only the ordered remove step can move a photo.
+    fn execute_prepared<T>(
+        &self,
+        mut prepare: impl FnMut(&[DeletionFile]) -> Result<T>,
+        mut remove: impl FnMut(&DeletionFile, &File, T) -> Result<()>,
     ) -> DeletionReport {
         let mut report = self.failure_report(String::new());
         report.error = None;
@@ -382,18 +399,9 @@ impl DeletionPlan {
             }
         }
         for (index, file) in self.files.iter().enumerate() {
-            let outcome = validate(file).and_then(|parent| {
-                if let Some(guard) = &self.cleanup {
-                    // A long queue may outlive a keeper. Recheck just this
-                    // copy's keepers instead of rescanning the whole plan.
-                    for id in &file.photo_ids {
-                        let keeper = guard.keep_for.get(id).context("Missing duplicate keeper")?;
-                        for &i in &guard.by_keeper[keeper] {
-                            validate(&guard.retained[i])?;
-                        }
-                    }
-                }
-                remove(file, &parent)
+            let outcome = prepare(&self.files[index..]).and_then(|prepared| {
+                let parent = self.validate_operation(file)?;
+                remove(file, &parent, prepared)
             });
             match outcome {
                 Ok(()) => report.files[index].status = DeletionStatus::Completed,
@@ -876,6 +884,37 @@ mod tests {
         assert_eq!(calls, 1);
         assert_eq!(report.completed_file_count(), 1);
         assert!(!report.is_success());
+    }
+
+    #[test]
+    fn duplicate_cleanup_rechecks_the_keeper_after_preparing_restore_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let photos = (1..=2)
+            .map(|id| {
+                let path = root.join(format!("{id}.jpg"));
+                write(&path);
+                Photo {
+                    id,
+                    path,
+                    ..Default::default()
+                }
+            })
+            .collect();
+        let plan = crate::duplicates::prepare_cleanup(vec![photos])
+            .unwrap()
+            .into_system_trash();
+        let report = plan.execute_prepared(
+            |_| {
+                fs::rename(root.join("1.jpg"), root.join("moved.jpg"))?;
+                Ok(())
+            },
+            |_, _, ()| panic!("the retained photo changed during preparation"),
+        );
+        assert_eq!(report.failed_file_count(), 1);
+        assert_eq!(report.completed_file_count(), 0);
+        assert!(root.join("moved.jpg").exists());
+        assert!(root.join("2.jpg").exists());
     }
     #[test]
     fn permanent_deletion_includes_pair_and_case_insensitive_sidecars_only() {

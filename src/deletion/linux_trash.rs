@@ -66,22 +66,118 @@ impl PendingSyncs {
     }
 }
 
-pub(super) fn trash(file: &DeletionFile, parent: &File, pending: &mut PendingSyncs) -> Result<()> {
-    let data = data_home()?;
-    let data_dir = directory_tree(&data)?;
-    let trash = if data_dir.metadata()?.dev() == parent.metadata()?.dev() {
-        open_trash(&data_dir, OsStr::new("Trash"), None)?
+/// Only the restore records are queued. Payloads always move on the plan's
+/// owning thread, in order, with an independent per-file result.
+const RESTORE_WINDOW: usize = 16;
+
+struct SyncJob {
+    record: Reservation,
+    reply: crossbeam_channel::Sender<Result<Reservation>>,
+}
+
+impl SyncJob {
+    fn run(self) {
+        let _ = self.reply.send(self.record.sync());
+    }
+}
+
+pub(super) fn execute(plan: &super::DeletionPlan) -> super::DeletionReport {
+    execute_in(plan, storage)
+}
+
+fn execute_in(
+    plan: &super::DeletionPlan,
+    storage: impl Fn(&DeletionFile) -> Result<Trash>,
+) -> super::DeletionReport {
+    let mut pending = PendingSyncs::default();
+    let report = std::thread::scope(|scope| {
+        let (jobs, work) = crossbeam_channel::bounded::<SyncJob>(RESTORE_WINDOW);
+        if plan.files.len() > 1 {
+            for _ in 0..plan.files.len().min(RESTORE_WINDOW) {
+                let work = work.clone();
+                let worker = std::thread::Builder::new().name("trash-info-sync".into());
+                if worker
+                    .spawn_scoped(scope, move || {
+                        for job in work {
+                            job.run();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+        drop(work);
+        let mut ready = std::collections::VecDeque::with_capacity(RESTORE_WINDOW);
+        let mut failed = false;
+        plan.execute_prepared(
+            |remaining| {
+                // Reserve names in plan order. An error belongs to its own file
+                // even if its sync finished before an earlier one.
+                if !failed {
+                    for file in remaining.iter().take(RESTORE_WINDOW).skip(ready.len()) {
+                        let (reply, result) = crossbeam_channel::bounded(1);
+                        ready.push_back(result);
+                        match storage(file).and_then(|trash| Reservation::new(file, &trash, 0)) {
+                            Ok(record) => {
+                                if let Err(unsent) = jobs.send(SyncJob { record, reply }) {
+                                    // Single file or no worker available.
+                                    unsent.0.run();
+                                }
+                            }
+                            Err(error) => {
+                                let _ = reply.send(Err(error));
+                                failed = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                ready
+                    .pop_front()
+                    .context("Missing Trash reservation")?
+                    .recv()
+                    .context("Trash sync stopped")?
+            },
+            |file, parent, mut record| {
+                let mut retry = None;
+                loop {
+                    // Resolve the destination again. A volume may have disappeared
+                    // or its Trash directories may have changed while syncing.
+                    let trash = storage(file)?;
+                    let parent = retry.as_ref().unwrap_or(parent);
+                    let next = record.attempt + 1;
+                    if !record.try_publish(file, parent, &trash).context(
+                        "Could not move file to Trash; no permanent-delete fallback was used",
+                    )? {
+                        // The losing reservation has dropped. Recheck the file,
+                        // keepers and destination after waiting for the new name.
+                        record = Reservation::new(file, &trash, next)?.sync()?;
+                        retry = Some(plan.validate_operation(file)?);
+                        continue;
+                    }
+                    pending.push(trash.files);
+                    if let Ok(parent) = parent.try_clone() {
+                        pending.push(parent);
+                    }
+                    return Ok(());
+                }
+            },
+        )
+    });
+    pending.sync();
+    report
+}
+
+fn storage(file: &DeletionFile) -> Result<Trash> {
+    let data_dir = directory_tree(&data_home()?)?;
+    if data_dir.metadata()?.dev() == file.parent_identity.device {
+        open_trash(&data_dir, OsStr::new("Trash"), None)
     } else {
         let top = mount_point(&file.path, &fs::read("/proc/self/mountinfo")?)?;
-        volume_trash(&top)?
-    };
-    move_to_trash(file, parent, &trash)
-        .context("Could not move file to Trash; no permanent-delete fallback was used")?;
-    pending.push(trash.files);
-    if let Ok(parent) = parent.try_clone() {
-        pending.push(parent);
+        volume_trash(&top, file.parent_identity.device)
     }
-    Ok(())
 }
 
 fn data_home() -> Result<PathBuf> {
@@ -178,9 +274,13 @@ fn open_trash(parent: &File, name: &OsStr, top: Option<PathBuf>) -> Result<Trash
     })
 }
 
-fn volume_trash(top: &Path) -> Result<Trash> {
+fn volume_trash(top: &Path, device: u64) -> Result<Trash> {
     // open_parent walks every existing component without following links.
     let directory = open_parent(&top.join(".shadowroom-directory-handle"))?;
+    ensure!(
+        directory.metadata()?.dev() == device,
+        "Photo volume changed before opening Trash"
+    );
     let uid = unsafe { libc::geteuid() }.to_string();
     if let Ok(shared) = open_directory(&directory, OsStr::new(".Trash"), false) {
         if shared.metadata()?.mode() & 0o1000 != 0 {
@@ -255,86 +355,187 @@ fn encoded_path(path: &Path) -> String {
     encoded
 }
 
-fn move_to_trash(file: &DeletionFile, parent: &File, trash: &Trash) -> Result<()> {
-    let original = match &trash.top {
-        Some(top) => file
-            .path
-            .strip_prefix(top)
-            .context("File is outside its Trash volume")?,
-        None => &file.path,
-    };
-    let body = format!(
-        "[Trash Info]\nPath={}\nDeletionDate={}\n",
-        encoded_path(original),
-        chrono::Local::now().format("%Y-%m-%dT%H:%M:%S")
-    );
-    let source = CString::new(
-        file.path
-            .file_name()
-            .context("Photo has no filename")?
-            .as_bytes(),
-    )?;
-    // Keep candidate lengths below NAME_MAX even when the original filename
-    // already fills it. Metadata retains the complete original bytes.
-    let original_name = source.as_bytes();
-    for attempt in 0..10_000 {
-        let mut candidate = original_name[..original_name.len().min(180)].to_vec();
-        if attempt > 0 {
-            candidate.extend_from_slice(format!(".{attempt}").as_bytes());
-        }
-        let target = CString::new(candidate.clone())?;
-        candidate.extend_from_slice(b".trashinfo");
-        let info = CString::new(candidate)?;
-        // Metadata must be reserved and durable before the photo moves. O_EXCL
-        // also rejects a symlink and coordinates with other Trash writers.
-        let fd = unsafe {
-            libc::openat(
-                trash.info.as_raw_fd(),
-                info.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o600,
-            )
+/// An uncommitted restore record. Keep the descriptor open until the move,
+/// so an unlinked name cannot be reused with the same inode under us.
+struct Reservation {
+    dir: File,
+    record: File,
+    info: CString,
+    source: CString,
+    target: CString,
+    body: String,
+    attempt: usize,
+    committed: bool,
+}
+
+impl Reservation {
+    fn new(file: &DeletionFile, trash: &Trash, first: usize) -> Result<Self> {
+        let original = match &trash.top {
+            Some(top) => file
+                .path
+                .strip_prefix(top)
+                .context("File is outside its Trash volume")?,
+            None => &file.path,
         };
-        if fd < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::AlreadyExists {
+        let body = format!(
+            "[Trash Info]\nPath={}\nDeletionDate={}\n",
+            encoded_path(original),
+            chrono::Local::now().format("%Y-%m-%dT%H:%M:%S")
+        );
+        let source = CString::new(
+            file.path
+                .file_name()
+                .context("Photo has no filename")?
+                .as_bytes(),
+        )?;
+        let dir = trash.info.try_clone()?;
+        let name = source.as_bytes();
+        for attempt in first..10_000 {
+            // Leave room below NAME_MAX for a collision suffix and .trashinfo.
+            let mut candidate = name[..name.len().min(180)].to_vec();
+            if attempt > 0 {
+                candidate.extend_from_slice(format!(".{attempt}").as_bytes());
+            }
+            let target = CString::new(candidate.clone())?;
+            // An existing payload with no restore record belongs to someone
+            // else. Do not expose our path as its restore destination, even
+            // briefly while waiting on earlier files in this batch.
+            if entry_at(&trash.files, &target)?.is_some() {
                 continue;
             }
-            return Err(error).context("Reserve Trash restore metadata");
-        }
-        let mut metadata = unsafe { File::from_raw_fd(fd) };
-        let outcome = (|| -> Result<()> {
-            metadata.write_all(body.as_bytes())?;
-            metadata.sync_all()?;
-            trash.info.sync_all()?;
-            ensure!(
-                Identity::from(&regular_metadata_at(parent, &file.path)?) == file.identity,
-                "File changed since confirmation: {}",
-                file.path.display()
-            );
-            rename_noreplace(parent, &source, &trash.files, &target)?;
-            Ok(())
-        })();
-        match outcome {
-            // The caller syncs the files/ and source directories once per batch.
-            Ok(()) => return Ok(()),
-            Err(error) => {
-                // Only remove the metadata reservation created above. No file
-                // in files/ is ever deleted as a fallback or failure cleanup.
-                unsafe {
-                    libc::unlinkat(trash.info.as_raw_fd(), info.as_ptr(), 0);
-                }
-                if error
-                    .downcast_ref::<io::Error>()
-                    .is_some_and(|e| e.kind() == io::ErrorKind::AlreadyExists)
-                {
+            candidate.extend_from_slice(b".trashinfo");
+            let info = CString::new(candidate)?;
+            // SAFETY: both the pinned directory and C string are live. O_EXCL
+            // coordinates with other writers and prevents following a link.
+            let fd = unsafe {
+                libc::openat(
+                    dir.as_raw_fd(),
+                    info.as_ptr(),
+                    libc::O_RDWR
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    0o600,
+                )
+            };
+            if fd < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::AlreadyExists {
                     continue;
                 }
-                return Err(error);
+                return Err(error).context("Reserve Trash restore metadata");
+            }
+            // SAFETY: openat returned an owned descriptor above.
+            let record = unsafe { File::from_raw_fd(fd) };
+            let mut reserved = Self {
+                dir,
+                record,
+                info,
+                source,
+                target,
+                body,
+                attempt,
+                committed: false,
+            };
+            reserved.record.write_all(reserved.body.as_bytes())?;
+            return Ok(reserved);
+        }
+        bail!("Could not reserve a unique Trash filename")
+    }
+
+    fn sync(self) -> Result<Self> {
+        self.record
+            .sync_all()
+            .context("Sync Trash restore metadata")?;
+        self.dir
+            .sync_all()
+            .context("Sync Trash restore directory")?;
+        Ok(self)
+    }
+
+    fn owns_name(&self, directory: &File) -> io::Result<bool> {
+        let owned = self.record.metadata()?;
+        Ok(entry_at(directory, &self.info)?
+            .is_some_and(|stat| stat.st_dev == owned.dev() && stat.st_ino == owned.ino()))
+    }
+}
+
+fn entry_at(directory: &File, name: &CString) -> io::Result<Option<libc::stat>> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: valid directory and NUL-terminated name. No following links,
+    // blocking on special files, or allocating another fd during cleanup.
+    let rc = unsafe {
+        libc::fstatat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ENOENT) {
+            return Ok(None);
+        }
+        return Err(error);
+    }
+    // SAFETY: fstatat initialized the structure on success.
+    Ok(Some(unsafe { stat.assume_init() }))
+}
+
+impl Reservation {
+    /// False means a late payload collision. Drop this restore record before
+    /// the caller tries a new name. No existing payload may be overwritten.
+    fn try_publish(mut self, file: &DeletionFile, parent: &File, trash: &Trash) -> Result<bool> {
+        use std::os::unix::fs::FileExt;
+        // The user can empty Trash during a batch. Never move a payload
+        // behind a missing, replaced or edited restore record.
+        let mut actual = vec![0; self.body.len()];
+        self.record.read_exact_at(&mut actual, 0)?;
+        ensure!(
+            actual == self.body.as_bytes()
+                && self.record.metadata()?.len() == actual.len() as u64
+                && self.owns_name(&trash.info)?,
+            "Trash restore metadata changed before the move"
+        );
+        ensure!(
+            Identity::from(&regular_metadata_at(parent, &file.path)?) == file.identity,
+            "File changed since confirmation: {}",
+            file.path.display()
+        );
+        match rename_noreplace(parent, &self.source, &trash.files, &self.target) {
+            Ok(()) => {
+                self.committed = true;
+                Ok(true)
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if !self.committed && self.owns_name(&self.dir).unwrap_or(false) {
+            // SAFETY: the descriptor and name are live. Clean up only our
+            // uncommitted metadata, never anything in files/.
+            unsafe {
+                libc::unlinkat(self.dir.as_raw_fd(), self.info.as_ptr(), 0);
             }
         }
     }
-    bail!("Could not reserve a unique Trash filename")
+}
+
+#[cfg(test)]
+fn move_to_trash(file: &DeletionFile, parent: &File, trash: &Trash) -> Result<()> {
+    ensure!(
+        Reservation::new(file, trash, 0)?
+            .sync()?
+            .try_publish(file, parent, trash)?,
+        "Unexpected late collision"
+    );
+    Ok(())
 }
 
 fn rename_noreplace(from: &File, source: &CString, to: &File, target: &CString) -> io::Result<()> {
@@ -401,6 +602,231 @@ mod tests {
         open_trash(&File::open(root).unwrap(), OsStr::new("Trash"), None).unwrap()
     }
 
+    fn batch(root: &Path, count: usize) -> Vec<Photo> {
+        (0..count)
+            .map(|i| {
+                let path = root.join(format!("{i:03}.jpg"));
+                fs::write(&path, b"fixture").unwrap();
+                Photo {
+                    id: i as i64 + 1,
+                    path,
+                    ..Default::default()
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn batch_stops_in_order_and_drops_outstanding_restore_records() {
+        use crate::deletion::DeletionStatus;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let photos = batch(&root, RESTORE_WINDOW * 3);
+        let plan = DeletionPlan::prepare(&photos, DeletionMode::SystemTrash).unwrap();
+        let failed = RESTORE_WINDOW + 2;
+        let info = root.join("Trash/info");
+        let payloads = root.join("Trash/files");
+        let report = execute_in(&plan, |file| {
+            let trash = fixture_trash(&root);
+            let target = info.join(format!("{failed:03}.jpg.trashinfo"));
+            if file.path == photos[failed].path && target.exists() {
+                // The window has refilled. Replace the reserved name with
+                // another writer's file before we publish this item.
+                assert!(
+                    info.join(format!("{:03}.jpg.trashinfo", failed + RESTORE_WINDOW - 1))
+                        .is_file()
+                );
+                fs::remove_file(&target)?;
+                fs::write(&target, b"other writer")?;
+            }
+            Ok(trash)
+        });
+        assert_eq!(report.completed_file_count(), failed);
+        assert_eq!(report.failed_file_count(), 1);
+        assert_eq!(report.files[failed].status, DeletionStatus::Failed);
+        assert!(
+            report.files[failed + 1..]
+                .iter()
+                .all(|r| r.status == DeletionStatus::NotAttempted)
+        );
+        for (i, photo) in photos.iter().enumerate() {
+            assert_eq!(photo.path.exists(), i >= failed);
+            assert_eq!(
+                payloads.join(photo.path.file_name().unwrap()).exists(),
+                i < failed
+            );
+        }
+        assert_eq!(fs::read_dir(&info).unwrap().count(), failed + 1);
+        assert_eq!(
+            fs::read(info.join(format!("{failed:03}.jpg.trashinfo"))).unwrap(),
+            b"other writer"
+        );
+    }
+
+    #[test]
+    fn future_reservation_error_is_reported_at_its_own_file() {
+        use crate::deletion::DeletionStatus;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let photos = batch(&root, 5);
+        let plan = DeletionPlan::prepare(&photos, DeletionMode::SystemTrash).unwrap();
+        let report = execute_in(&plan, |file| {
+            if file.path == photos[2].path {
+                bail!("fixture unavailable");
+            }
+            Ok(fixture_trash(&root))
+        });
+        assert_eq!(report.completed_file_count(), 2);
+        assert_eq!(report.files[2].status, DeletionStatus::Failed);
+        assert_eq!(report.files[3].status, DeletionStatus::NotAttempted);
+        assert!(photos[2..].iter().all(|p| p.path.exists()));
+        assert_eq!(fs::read_dir(root.join("Trash/info")).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn sync_failure_leaves_the_source_and_later_photos_in_place() {
+        use crate::deletion::DeletionStatus;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let photos = batch(&root, RESTORE_WINDOW + 4);
+        let plan = DeletionPlan::prepare(&photos, DeletionMode::SystemTrash).unwrap();
+        let report = execute_in(&plan, |file| {
+            let mut trash = fixture_trash(&root);
+            if file.path == photos[2].path {
+                // An O_PATH directory supports openat and unlinkat, but fails
+                // fsync after the restore record itself has been written.
+                trash.info = File::options()
+                    .read(true)
+                    .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                    .open(root.join("Trash/info"))?;
+            }
+            Ok(trash)
+        });
+        assert_eq!(report.completed_file_count(), 2);
+        assert_eq!(report.failed_file_count(), 1);
+        assert!(
+            report.files[2]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("Sync Trash restore directory")
+        );
+        assert!(
+            report.files[3..]
+                .iter()
+                .all(|f| f.status == DeletionStatus::NotAttempted)
+        );
+        assert!(photos[2..].iter().all(|p| p.path.exists()));
+        assert_eq!(fs::read_dir(root.join("Trash/info")).unwrap().count(), 2);
+        assert_eq!(fs::read_dir(root.join("Trash/files")).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn identical_names_from_separate_folders_keep_their_own_restore_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let photos: Vec<_> = (0..RESTORE_WINDOW + 3)
+            .map(|index| {
+                let dir = root.join(format!("shoot-{index:03}"));
+                fs::create_dir(&dir).unwrap();
+                let path = dir.join("photo.jpg");
+                fs::write(&path, index.to_string()).unwrap();
+                Photo {
+                    id: index as i64 + 1,
+                    path,
+                    ..Default::default()
+                }
+            })
+            .collect();
+        let plan = DeletionPlan::prepare(&photos, DeletionMode::SystemTrash).unwrap();
+        let report = execute_in(&plan, |_| Ok(fixture_trash(&root)));
+        assert!(report.is_success(), "{report:?}");
+        for (i, photo) in photos.iter().enumerate() {
+            let name = if i == 0 {
+                "photo.jpg".to_owned()
+            } else {
+                format!("photo.jpg.{i}")
+            };
+            let info =
+                fs::read_to_string(root.join(format!("Trash/info/{name}.trashinfo"))).unwrap();
+            assert!(info.contains(&format!("Path={}\n", encoded_path(&photo.path))));
+            assert_eq!(
+                fs::read_to_string(root.join("Trash/files").join(name)).unwrap(),
+                i.to_string()
+            );
+            assert!(!photo.path.exists());
+        }
+    }
+
+    #[test]
+    fn late_collision_releases_first_name_and_rechecks_keepers_on_retry() {
+        use crate::deletion::DeletionStatus;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let photos = batch(&root, 3);
+        let plan = crate::duplicates::prepare_cleanup(vec![photos.clone()])
+            .unwrap()
+            .into_system_trash();
+        let info = root.join("Trash/info/001.jpg.trashinfo");
+        let other = root.join("Trash/files/001.jpg");
+        let report = execute_in(&plan, |file| {
+            let trash = fixture_trash(&root);
+            if file.path == photos[1].path && info.exists() {
+                fs::write(&other, b"another payload")?;
+                fs::remove_file(&photos[0].path)?;
+            }
+            Ok(trash)
+        });
+        assert_eq!(report.files[0].status, DeletionStatus::Failed);
+        assert_eq!(report.files[1].status, DeletionStatus::NotAttempted);
+        assert_eq!(fs::read(other).unwrap(), b"another payload");
+        assert_eq!(fs::read_dir(root.join("Trash/info")).unwrap().count(), 0);
+        assert!(photos[1..].iter().all(|p| p.path.exists()));
+    }
+
+    #[test]
+    fn queued_restore_record_must_keep_its_name_and_exact_bytes() {
+        for change in ["missing", "edit", "symlink"] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let photos = batch(&root, 1);
+            let plan = planned(&photos[0].path);
+            let trash = fixture_trash(&root);
+            let record = Reservation::new(&plan.files[0], &trash, 0)
+                .unwrap()
+                .sync()
+                .unwrap();
+            let info = root.join("Trash/info/000.jpg.trashinfo");
+            match change {
+                "edit" => fs::write(&info, vec![b'!'; record.body.len()]).unwrap(),
+                "symlink" => {
+                    fs::remove_file(&info).unwrap();
+                    symlink(&photos[0].path, &info).unwrap();
+                }
+                _ => fs::remove_file(&info).unwrap(),
+            }
+            assert!(
+                record
+                    .try_publish(&plan.files[0], &File::open(&root).unwrap(), &trash)
+                    .is_err()
+            );
+            assert_eq!(fs::read(&photos[0].path).unwrap(), b"fixture");
+            assert_eq!(fs::read_dir(root.join("Trash/files")).unwrap().count(), 0);
+            assert_eq!(info.is_symlink(), change == "symlink");
+        }
+    }
+
+    #[test]
+    fn mismatched_volume_cannot_receive_a_reservation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let wrong = fs::metadata(&root).unwrap().dev() ^ 1;
+        assert!(volume_trash(&root, wrong).is_err());
+        assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+    }
+
     #[test]
     #[ignore]
     fn bench_trash_200_files() {
@@ -408,25 +834,24 @@ mod tests {
             std::env::var_os("SHADOWROOM_INDEX_BENCH_DIR").unwrap_or_else(|| "/tmp".into()),
         )
         .unwrap();
-        for round in 0..4 {
-            let per_file = round % 2 == 0;
+        for (round, variant) in [0, 1, 2, 2, 1, 0].into_iter().enumerate() {
             let root = temporary.path().join(format!("round-{round}"));
             fs::create_dir(&root).unwrap();
             let root = root.canonicalize().unwrap();
-            let photos: Vec<_> = (0..200)
-                .map(|i| {
-                    let path = root.join(format!("photo-{i:03}.jpg"));
-                    fs::write(&path, b"photo").unwrap();
-                    Photo {
-                        id: i + 1,
-                        path,
-                        ..Default::default()
-                    }
-                })
-                .collect();
+            let photos = batch(&root, 200);
             let plan = DeletionPlan::prepare(&photos, DeletionMode::SystemTrash).unwrap();
             let trash = fixture_trash(&root);
             let started = std::time::Instant::now();
+            if variant == 2 {
+                let report = execute_in(&plan, |_| Ok(fixture_trash(&root)));
+                assert!(report.is_success());
+                eprintln!(
+                    "BENCH trash 200 files, queued restore syncs: {:?}",
+                    started.elapsed()
+                );
+                continue;
+            }
+            let per_file = variant == 0;
             let mut pending = PendingSyncs::default();
             let report = plan.execute_with(|file, parent| {
                 move_to_trash(file, parent, &trash)?;
@@ -498,6 +923,10 @@ mod tests {
         fs::write(root.join("Trash/files/a.jpg"), b"existing orphan").unwrap();
         fs::write(root.join("a.jpg"), b"new photo").unwrap();
         let plan = planned(&root.join("a.jpg"));
+        let queued = Reservation::new(&plan.files[0], &trash, 0).unwrap();
+        assert!(!root.join("Trash/info/a.jpg.trashinfo").exists());
+        assert!(root.join("Trash/info/a.jpg.1.trashinfo").exists());
+        drop(queued);
         move_to_trash(
             &plan.files[0],
             &open_parent(&root.join("a.jpg")).unwrap(),
@@ -572,7 +1001,7 @@ mod tests {
         let uid = unsafe { libc::geteuid() };
         fs::create_dir(root.join(".Trash")).unwrap();
         fs::set_permissions(root.join(".Trash"), fs::Permissions::from_mode(0o1777)).unwrap();
-        let trash = volume_trash(&root).unwrap();
+        let trash = volume_trash(&root, root.metadata().unwrap().dev()).unwrap();
         let source = root.join("a.jpg");
         fs::write(&source, b"photo").unwrap();
         let plan = planned(&source);
@@ -581,11 +1010,11 @@ mod tests {
             fs::read_to_string(root.join(format!(".Trash/{uid}/info/a.jpg.trashinfo"))).unwrap();
         assert!(info.contains("\nPath=a.jpg\n"));
         fs::set_permissions(root.join(".Trash"), fs::Permissions::from_mode(0o777)).unwrap();
-        volume_trash(&root).unwrap();
+        volume_trash(&root, root.metadata().unwrap().dev()).unwrap();
         assert!(root.join(format!(".Trash-{uid}/files")).is_dir());
         fs::remove_dir_all(root.join(".Trash")).unwrap();
         symlink(root.join(format!(".Trash-{uid}")), root.join(".Trash")).unwrap();
-        volume_trash(&root).unwrap();
+        volume_trash(&root, root.metadata().unwrap().dev()).unwrap();
     }
 
     #[test]

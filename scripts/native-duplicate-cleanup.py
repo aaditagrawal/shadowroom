@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -18,7 +19,7 @@ SPEC.loader.exec_module(ext)
 s = ext.smoke
 
 
-def exercise(binary, root, large):
+def exercise(binary, root, large, quit_during_move=False):
     env = os.environ.copy()
     env.pop("WAYLAND_DISPLAY", None)
     env.update(
@@ -345,7 +346,31 @@ def exercise(binary, root, large):
             )
         cleanup("system", groups)
         s.require(snapshot("*") == reviewed, "Files changed before confirmation")
-        confirm()
+        started = time.monotonic()
+        if quit_during_move:
+            # Wait for an actual file move. The dialog can precede the first
+            # move by several seconds on a slow filesystem.
+            key("Tab", "Return")
+            moved = s.wait_for(
+                lambda: len(list((trash / "files").glob("*"))),
+                30,
+                "first file in private OS Trash",
+            )
+            s.require(moved < len(targets), "Batch already finished before Ctrl+Q")
+            s.require(xd("getwindowfocus") == window, "Private window lost focus")
+            key("ctrl+q")
+            run.process.wait(timeout=120)
+            run.finish()
+            run = ext.Run(binary, env, root, 2)
+            c = run.client
+            print(
+                f"PASS Ctrl+Q requested after {moved} files, reopened the same catalog"
+            )
+        else:
+            confirm()
+            print(
+                f"OS Trash confirmation through durable state: {time.monotonic() - started:.3f} s"
+            )
         remaining = set(paths) - extras
         s.wait_for(
             lambda: run.state()["total"] == len(remaining), 10, "catalog reconciliation"
@@ -369,7 +394,10 @@ def exercise(binary, root, large):
             restored_paths == {str(p) for p in targets}, "Trash restoration paths"
         )
         if large:
-            key("ctrl+q")
+            if quit_during_move:
+                c.call("quit")
+            else:
+                key("ctrl+q")
             run.finish()
             print("PASS 1,131 extras moved to OS Trash with exact restoration paths")
             return
@@ -418,6 +446,11 @@ def main():
     parser.add_argument(
         "--large", action="store_true", help="Run both Trash modes with 2,262 photos"
     )
+    parser.add_argument(
+        "--quit-during-move",
+        action="store_true",
+        help="Run the large case, quit while files move and verify the catalog after restart",
+    )
     args = parser.parse_args()
     root = (
         args.output.resolve()
@@ -426,7 +459,12 @@ def main():
     )
     if args.output:
         root.mkdir(mode=0o700, parents=True)
-    exercise(args.binary.resolve(), root, args.large)
+    exercise(
+        args.binary.resolve(),
+        root,
+        args.large or args.quit_during_move,
+        args.quit_during_move,
+    )
 
 
 if __name__ == "__main__":

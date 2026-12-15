@@ -1,4 +1,10 @@
-# Shadowroom 0.2.12
+# Shadowroom 0.2.13
+
+**Move batches to OS Trash faster on Linux.** Shadowroom saves several restore paths at once and moves the files one at a time. Cleanup stops if the photo you chose to keep disappears or a restore record changes.
+
+**Clean up one shoot.** Right-click its folder, choose **Scan for Duplicates**, then **Trash Duplicate Copies**. Review the count and destination before confirming. To restore files from OS Trash, press **Ctrl+K** and choose **Open System Trash**. For in-app Trash, **Ctrl+Z** restores the whole batch.
+
+## Shadowroom 0.2.12
 
 **Skip duplicates on a second card.** Once Deep Check finishes, **New** excludes exact copies. The timeline and planned import update together. Choose **All** to see every item again.
 

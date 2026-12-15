@@ -1,12 +1,12 @@
 # Where Linux release time goes
 
-Shadowroom 0.2.11 spent **21m30s** in CI, including **13m38s** in COPR.
+Shadowroom 0.2.12 spent **18m30s** in CI, including **10m49s** in COPR.
 GitHub reused both Linux build environments and their compiled dependencies.
 COPR built the source RPM from scratch on Fedora 43, 44 and 45. Fedora 43
-finished last. Its worker spent six seconds getting a VM and 638 seconds
-compiling with two CPUs.
+finished last. Its worker spent three seconds getting a VM and 473 seconds
+compiling with four CPUs.
 
-Across [ten releases](#release-measurements), total CI time ranged from
+Across [eleven releases](#release-measurements), total CI time ranged from
 17m04s to 37m39s. GitHub cache hits, how long COPR takes to allocate machines
 and how many CPUs each worker receives all affect the result. The
 [recent release breakdown](#recent-release-breakdown) separates these costs.
@@ -170,6 +170,7 @@ determines when all three are available.
 | 0.2.9 | [8m06s](https://github.com/aaditagrawal/shadowroom/actions/runs/49625691498) | [23m43s](https://github.com/aaditagrawal/shadowroom/actions/runs/49627405116) | [21m48s](https://copr.fedorainfracloud.org/coprs/aaditagrawal/apps/build/11496653/) | 31m49s | 0m12s |
 | 0.2.10 | [6m40s](https://github.com/aaditagrawal/shadowroom/actions/runs/49641285010) | [14m05s](https://github.com/aaditagrawal/shadowroom/actions/runs/49642729563) | [12m24s](https://copr.fedorainfracloud.org/coprs/aaditagrawal/apps/build/11497970/) | 20m45s | 0m33s |
 | 0.2.11 | [5m56s](https://github.com/aaditagrawal/shadowroom/actions/runs/49651209956) | [15m34s](https://github.com/aaditagrawal/shadowroom/actions/runs/49652429187) | [13m38s](https://copr.fedorainfracloud.org/coprs/aaditagrawal/apps/build/11500518/) | 21m30s | 0m12s |
+| 0.2.12 | [5m41s](https://github.com/aaditagrawal/shadowroom/actions/runs/49666055034) | [12m49s](https://github.com/aaditagrawal/shadowroom/actions/runs/49667152189) | [10m49s](https://copr.fedorainfracloud.org/coprs/aaditagrawal/apps/build/11501909/) | 18m30s | 0m24s |
 
 The 0.2.2 checks missed all Rust caches. The [first run with the new Linux
 settings](https://github.com/aaditagrawal/shadowroom/actions/runs/49478812929)
@@ -243,6 +244,7 @@ host load and source changes limit comparisons across releases.
 | 0.2.9 | 280s | 131s | 358s | 185s | 469s |
 | 0.2.10 | 299s | 136s | 299s | 172s | 383s |
 | 0.2.11 | 295s | 140s | 310s | 139s | 338s |
+| 0.2.12 | 307s | 173s | 317s | 180s | 291s |
 
 In 0.2.7 the Fedora package gained a TurboJPEG runtime requirement.
 A changed RPM recipe invalidated the compiled cache. The [Fedora cache
@@ -250,7 +252,7 @@ key](../scripts/ci-plan.py) introduced in 0.2.8 separates runtime requirements
 and the clean installation test from compilation inputs. It still covers
 the build requirements, build commands, vendoring and patch files. The new
 key started cold. Both 0.2.7 and 0.2.8 compiled 563 crates. Adding the
-FFmpeg recommendation in 0.2.9 kept the cache warm. From 0.2.9 through 0.2.11,
+FFmpeg recommendation in 0.2.9 kept the cache warm. From 0.2.9 through 0.2.12,
 Fedora compiled only Shadowroom. The portable job compiled Shadowroom
 once for release and again for its desktop tests.
 
@@ -277,6 +279,7 @@ marks a chroot as starting, before it has a machine.
 | 0.2.9 | 438 / 674 / 1,248 | 438 / 475 / 1,045 | 318 / 384 / 816 |
 | 0.2.10 | 68 / 492 / 688 | 88 / 463 / 673 | 108 / 386 / 614 |
 | 0.2.11 | 6 / 638 / 768 | 6 / 437 / 571 | 6 / 601 / 738 |
+| 0.2.12 | 3 / 473 / 595 | 3 / 444 / 565 | 3 / 436 / 580 |
 
 For [0.2.9 on Fedora 43](https://download.copr.fedorainfracloud.org/results/aaditagrawal/apps/fedora-43-x86_64/11496653-shadowroom/),
 the backend took 438s to allocate a two-CPU VM. The [same target on
@@ -301,6 +304,14 @@ setup, 31s to the source build, 638s to Cargo, 62s to the rest of the binary
 build, 7s to other remote work and 23s to collecting, signing and publishing.
 Rounding accounts for the extra second. The GitHub tag run ended 28s after
 COPR finished.
+
+For 0.2.12 the [source RPM](https://download.copr.fedorainfracloud.org/results/aaditagrawal/apps/srpm-builds/11501909/)
+again matched the verified GitHub artifact byte for byte. The workers started
+54 seconds after submission. Each received four CPUs. Fedora 43 spent about
+4s on allocation and setup, 27s on the source build, 473s in Cargo, 60s on
+the rest of the binary build, 9s on other remote work and 22s on retrieval,
+signing and publication. Its 165s reduction in Cargo time accounts for most
+of the 169s reduction in COPR time. The release profile stayed the same.
 
 ### Where the 9m54s went
 
@@ -346,10 +357,10 @@ took 1m39s longer with the two Linux package jobs starting cold. The
 After each publication, a fresh DNF query found the expected packages in
 all three repositories. The downloaded signatures and payload digests
 verified. Fresh Fedora 43, 44 and 45 containers tested each live upgrade
-from 0.2.3 through 0.2.11, one version at a time. All passed
+from 0.2.3 through 0.2.12, one version at a time. All passed
 `rpm -V shadowroom`, `shadowroom --help` and `shadowroom-remote --version`.
 The signed Fedora 45 builds passed the [native import checks](DESIGN-DECISIONS.md#regression-checks).
-For both 0.2.10 and 0.2.11, all three upgrades also produced a 384 × 216
+From 0.2.10 through 0.2.12, all three upgrades also produced a 384 × 216
 preview from a synthetic H.264 clip. With documentation enabled each installed the offline
 guide and illustrations. With the Fedora container's default `nodocs`
 setting the embedded reader, practice set, Undo and search still worked on

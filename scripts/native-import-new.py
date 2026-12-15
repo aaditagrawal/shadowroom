@@ -282,11 +282,14 @@ def main():
         shoot("wrong")
         s.wait_for(lambda: not page()["selected_ids"], 8, "unchecked committed groups")
         click(537, 21)  # Catalog
+        # The catalog can finish indexing while Import is still on screen.
+        # Wait for the first Catalog layout before targeting its folder row.
         s.wait_for(
             lambda: (
-                not page()
-                and run.state()["total"] == pairs
-                and not run.state()["indexing"]
+                not (state := run.state())["layout"].get("import")
+                and state["total"] == pairs
+                and not state["indexing"]
+                and state["catalog_scroll"]["visible_rows"]
             ),
             20,
             "imported folder in Catalog",

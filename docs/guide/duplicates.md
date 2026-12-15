@@ -43,6 +43,8 @@ Check **Preferences → Culling → Trash destination** before cleaning up. Chan
 | **OS Trash** (default) | Use **Ctrl+K → Open System Trash**. Restore the photos, companions and sidecars together in the file manager, then reopen their folder. Shadowroom's Undo can't reverse a system move. |
 | **In-app** | Files stayed on disk. Use **Ctrl+Z** immediately to undo the whole batch, or open **Trash**, select the photos and choose **Restore**. This mode doesn't free disk space. |
 
-If a move stops partway through, check both Trash and the source folders before trying again. **Shift+Delete** is a separate permanent deletion action. It bypasses both Trash destinations and has no Undo.
+**If cleanup stops partway through**, keep the drive connected. Check the completed count, then look in both Trash and the source folders. Restore any files you want to keep with their companions and sidecars. Reopen the folder and scan again before removing any remaining copies.
+
+**Shift+Delete** is a separate permanent deletion action. It bypasses both Trash destinations and has no Undo.
 
 [What happens to sidecars and companion files](../DUPLICATES_TRASH.md#confirmation-and-file-scope) · [Fix a scan or missing folder](troubleshooting.md)

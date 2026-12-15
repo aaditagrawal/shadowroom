@@ -66,19 +66,26 @@ changed or missing file cancels the operation instead of silently deleting a
 replacement. Symbolic-link photo/sidecar entries are refused. Source-folder
 aliases are resolved before confirmation.
 
-OS Trash availability depends on the platform and drive. Linux writes FreeDesktop
-Trash storage directly, without GLib/GIO, with per-volume restore metadata and
-owner-only real Trash directories. Trusted home/data-home aliases are resolved;
-symlinks in Trash storage itself are refused. Kernels/filesystems without atomic
-no-replace rename support report unsupported Trash rather than emulating a move
-with a racy link/unlink pair. **Failure never falls back to permanent
-deletion.** Physical file operations run sequentially, with sidecars and
-companions before originals, and stop at the first failure. Earlier operations
-may already have succeeded: the UI reports completed/failed counts and errors,
-while `workspace_state.deletion.report` records completed, failed, and
-not-attempted files. This is not an atomic filesystem transaction. Restore any
-already-trashed files through the OS file manager; permanent deletion cannot be
-rolled back.
+OS Trash availability depends on the platform and drive. **A failed Trash
+move never falls back to permanent deletion.** Shadowroom moves one file at a
+time, starting with sidecars and companions before originals. It stops at the
+first failure. Earlier moves can already have succeeded. Check the counts and
+error on screen, or see `workspace_state.deletion.report` for the completed,
+failed and unattempted files. Use your file manager to restore files already
+in OS Trash. Permanent deletion bypasses Trash and cannot be undone.
+
+On Linux, Shadowroom writes FreeDesktop Trash records directly on the
+appropriate volume. It resolves trusted home and data directory aliases,
+requires private Trash directories and refuses symlinks inside Trash. The
+filesystem must support atomic moves that leave existing files untouched.
+
+For a large batch, Shadowroom can prepare up to 16 restore records at once.
+Each record contains the original path and deletion time. Before moving a file,
+Shadowroom waits for that record and its directory to sync, checks the file
+and any duplicate keeper again, and verifies that the restore record still
+matches. If the batch stops, it removes its unused reservations. A sudden
+power loss can leave a restore record with no corresponding file in Trash.
+Check the original folder as well as Trash before retrying.
 
 With OS Trash selected, Shadowroom's own Trash view holds only photos trashed
 in-app earlier; when it is empty it says that deleted photos went to the system
