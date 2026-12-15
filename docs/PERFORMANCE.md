@@ -1,5 +1,118 @@
 # Performance
 
+## Fedora 45, signed packages, 2026-12-15
+
+The [raw runs](benchmarks/fedora-runtime.json) include the SHA-256 of each
+signed Fedora 45 RPM and its extracted binary, trial order and per-command
+samples. All tests here ran on an Intel Core i5-10300H with eight logical CPUs.
+Each run used a private profile. Sources were warm in the OS page cache.
+No other Shadowroom instances or builds ran alongside the measurements.
+Other desktop apps remained open. The [build report](LINUX-BUILDS.md) covers
+compilation and distribution separately.
+
+### Opening a large folder
+
+| Signed version | Catalog ready | Select a photo | Accept a rating | Select with writer blocked |
+| --- | ---: | ---: | ---: | ---: |
+| 0.2.6 | 36.937 s | 649 µs | 201 µs | 598 µs |
+| 0.2.7 | 0.663 s | 569 µs | 194 µs | 573 µs |
+| 0.2.8 | 0.714 s | 565 µs | 205 µs | 580 µs |
+| 0.2.9 | 0.663 s | 581 µs | 196 µs | 672 µs |
+| 0.2.10 | 0.663 s | 557 µs | 195 µs | 584 µs |
+
+The [catalog test](../scripts/native-benchmark.py) opens 10,000 paths in
+40 directories, hardlinked to 16 different 128 × 80 BMPs. All paths share
+one file size and timestamp. This exposed a regression in folder-rename
+detection. With different filenames, a lookup by size and timestamp alone
+could examine all 49,995,000 earlier pairs during insertion. The new lookup
+also checks the filename, which a folder rename preserves.
+
+Catalog time is the median of three complete imports, from the request to
+the first status poll reporting all paths and indexing finished. The test
+used Xvfb, software Vulkan, 512 MiB of preview memory, a 128 MiB disk cache,
+grouping off and automatic drive discovery off. Each grid command reports
+the median of 60 MCP round trips, including transport. A response to a rating
+accepts the decision. The test waits separately for durable storage. These
+microsecond timings exclude subsequent rendering. Startup to the first
+successful connection stayed near 156 ms across all five versions.
+
+### Importing from a folder or card
+
+The [Import benchmark](../scripts/native-import-benchmark.py) observes the
+center pixels of 30 visible tiles. Each comparison alternates two signed
+versions three times on the same 3,337 synthetic pairs. It uses two
+5184 × 3888 JPEGs and sparse ORF placeholders with hard links. The fixture
+exercises source scanning, planning and JPEG previews. It leaves physical
+card throughput, RAW decoding and copying unmeasured.
+
+| Fixture and display | First screen, 0.2.6 | First screen, 0.2.10 | Settled, 0.2.6 | Settled, 0.2.10 |
+| --- | ---: | ---: | ---: | ---: |
+| Embedded 160 × 120 JPEG thumbnail, Intel GPU | 3,354 ms | 69 ms | 3,355 ms | 553 ms |
+| EXIF without a thumbnail, Intel GPU | 3,349 ms | 520 ms | 3,350 ms | 724 ms |
+| JPEG without EXIF, Intel GPU | 6,556 ms | 635 ms | 6,557 ms | 3,297 ms |
+| Embedded thumbnail, software Vulkan | 4,752 ms | 283 ms | 4,752 ms | 782 ms |
+
+**First screen** is the median time from starting a scan until all 30
+centers show the expected color. An embedded preview counts. **Settled**
+also waits for a ready copy plan, the media queue to drain and, when
+reported by the app, the visible tiles to finish refinement. The GPU runs
+used a private Xwayland display under headless Sway, Intel UHD Graphics
+and Mesa 26.2.8. The software runs used Xvfb with three LLVM threads.
+Both displays ran at 1920 × 1200.
+
+For the embedded fixture on the GPU, the first screen appeared while
+scanning continued. The full scan took 313 ms in 0.2.10 versus 244 ms in
+0.2.6. The plan was ready after 348 ms versus 604 ms. Jumping to the last
+25 tiles with End took 57 ms versus 2,100 ms. Jumping back with Home hit
+the cache, taking 45 ms versus 47 ms. Small changes approach the test's
+8 ms sampling interval. Missing EXIF remains expensive because the scanner
+looks for metadata even after the first JPEG scan has started.
+
+### What reaches the window
+
+A separate check sampled a small region of the Xwayland window after each
+key press. It used twelve distinct synthetic JPEGs with previews warmed up,
+a 1440 × 900 window, reduced motion and a 60 Hz display. Each tap had to
+change the expected selection or zoom state. The probe checked pixels every
+1.6 ms plus readback time and compared them with the previous contents.
+
+| Action | Taps | First changed pixels, 0.2.6 median / p95 | First changed pixels, 0.2.10 median / p95 |
+| --- | ---: | ---: | ---: |
+| Catalog arrow | 24 | 25.4 / 37.3 ms | 24.3 / 35.9 ms |
+| Review arrow | 36 | 25.9 / 38.1 ms | 23.9 / 43.0 ms |
+| Toggle fit and 100% | 24 | 23.6 / 40.8 ms | 25.8 / 38.8 ms |
+
+These samples include X server readback and exclude physical screen
+scan-out. Warm navigation remains in the tens of milliseconds. The small
+samples and refresh timing leave uncertainty about differences of a few
+milliseconds. In separate [frame traces](../scripts/native-responsiveness.py)
+on 36 paths, the 0.2.10 Catalog, Review and Compare windows drew zero new
+frames during each 10-second idle period.
+
+### Repeat the Fedora tests
+
+Use a private X11 display at 1920 × 1200 with a functioning Vulkan driver,
+ImageMagick and xdotool. Set `CURRENT` and `PREVIOUS` to the absolute paths
+of the extracted binaries. Ensure TurboJPEG is available to the newer app.
+Give each run an unused output directory.
+
+```sh
+uv run --no-project python scripts/native-benchmark.py \
+  --binary "$CURRENT" --count 10000 --samples 20 --timeout 155 \
+  --output /tmp/shadowroom-catalog-1
+uv run --no-project python scripts/native-import-benchmark.py \
+  --binary "$CURRENT" --compare-with "$PREVIOUS" \
+  --repeat 3 --variant embedded --output /tmp/shadowroom-import-1
+```
+
+Repeat the first command three times for each version. The second command
+runs all six trials. Use `--variant header` or `--variant untagged` for the
+other JPEG inputs. The warm navigation check above used a separate X11
+pixel probe. The [frame trace](#instrumentation-and-method) measures paint
+and observed presentations.
+
+## Historical baseline for 0.1.0
+
 Measured on 2026-10-26 with Shadowroom 0.1.0's optimized release build, Rust
 1.99.1, an Intel(R) Core(TM) i5-10300H CPU @ 2.50GHz, 8 logical CPUs,
 and Fedora Linux 45 (Workstation Edition). The desktop ran through native GPUI on X11/Xwayland.

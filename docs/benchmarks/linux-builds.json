@@ -56,6 +56,7 @@
           "buildroot_extra_mib": 299.0,
           "phases": {
             "before_remote": 4.21,
+            "vm_allocation": 3.02,
             "remote": 644.35,
             "mock_source": 22,
             "mock_binary": 611,
@@ -76,6 +77,7 @@
           "buildroot_extra_mib": 325.0,
           "phases": {
             "before_remote": 4.22,
+            "vm_allocation": 3.02,
             "remote": 740.54,
             "mock_source": 31,
             "mock_binary": 697,
@@ -96,6 +98,7 @@
           "buildroot_extra_mib": 331.0,
           "phases": {
             "before_remote": 4.23,
+            "vm_allocation": 3.02,
             "remote": 671.58,
             "mock_source": 32,
             "mock_binary": 626,
@@ -162,6 +165,7 @@
           "buildroot_extra_mib": 299.0,
           "phases": {
             "before_remote": 4.2,
+            "vm_allocation": 3.02,
             "remote": 535.98,
             "mock_source": 22,
             "mock_binary": 507,
@@ -182,6 +186,7 @@
           "buildroot_extra_mib": 325.0,
           "phases": {
             "before_remote": 4.16,
+            "vm_allocation": 3.02,
             "remote": 601.26,
             "mock_source": 33,
             "mock_binary": 557,
@@ -202,6 +207,7 @@
           "buildroot_extra_mib": 331.0,
           "phases": {
             "before_remote": 4.26,
+            "vm_allocation": 3.03,
             "remote": 525.37,
             "mock_source": 28,
             "mock_binary": 488,
@@ -269,6 +275,7 @@
           "signed_rpm_bytes": 22168663,
           "phases": {
             "before_remote": 4.44,
+            "vm_allocation": 3.02,
             "remote": 843.64,
             "mock_source": 32,
             "mock_binary": 804,
@@ -290,6 +297,7 @@
           "signed_rpm_bytes": 22189024,
           "phases": {
             "before_remote": 4.56,
+            "vm_allocation": 3.02,
             "remote": 828.37,
             "mock_source": 40,
             "mock_binary": 781,
@@ -311,6 +319,7 @@
           "signed_rpm_bytes": 22239372,
           "phases": {
             "before_remote": 4.04,
+            "vm_allocation": 3.02,
             "remote": 510.41,
             "mock_source": 30,
             "mock_binary": 469,
@@ -378,6 +387,7 @@
           "signed_rpm_bytes": 20196983,
           "phases": {
             "before_remote": 5.65,
+            "vm_allocation": 3.02,
             "remote": 726.58,
             "mock_source": 33,
             "mock_binary": 684,
@@ -399,6 +409,7 @@
           "signed_rpm_bytes": 20122973,
           "phases": {
             "before_remote": 4.54,
+            "vm_allocation": 3.02,
             "remote": 550.66,
             "mock_source": 31,
             "mock_binary": 512,
@@ -420,6 +431,7 @@
           "signed_rpm_bytes": 20158899,
           "phases": {
             "before_remote": 4.64,
+            "vm_allocation": 3.02,
             "remote": 474.92,
             "mock_source": 28,
             "mock_binary": 439,
@@ -487,6 +499,7 @@
           "signed_rpm_bytes": 20198997,
           "phases": {
             "before_remote": 4.04,
+            "vm_allocation": 3.01,
             "remote": 517.71,
             "mock_source": 22,
             "mock_binary": 483,
@@ -508,6 +521,7 @@
           "signed_rpm_bytes": 20125202,
           "phases": {
             "before_remote": 4.07,
+            "vm_allocation": 3.02,
             "remote": 529.24,
             "mock_source": 33,
             "mock_binary": 489,
@@ -529,6 +543,7 @@
           "signed_rpm_bytes": 20154527,
           "phases": {
             "before_remote": 4.14,
+            "vm_allocation": 3.02,
             "remote": 492.91,
             "mock_source": 29,
             "mock_binary": 457,
@@ -540,6 +555,454 @@
         }
       },
       "source_rpm_sha256": "b3626d19f75fc310ed290d81e51fab2e888d1690448e05c2a6db736d4a9c82c0"
+    },
+    {
+      "version": "0.2.7",
+      "ci_seconds": 1800,
+      "between_runs_seconds": 164,
+      "main": {
+        "run": 49609698465,
+        "sha": "698b10be77deaff1975442c195e3fcc75ffe7eb6",
+        "start": "2026-12-15T18:01:27Z",
+        "elapsed": 528,
+        "fedora44": {
+          "elapsed": 510,
+          "builder": 19,
+          "srpm": 27,
+          "rpm_build_install": 424,
+          "cargo_build": 376,
+          "compile_lines": 563
+        },
+        "el8": {
+          "elapsed": 330,
+          "builder": 17,
+          "build_test_codecs": 243,
+          "cargo_build": 194,
+          "compile_lines": 6
+        },
+        "ubuntu_core": {
+          "elapsed": 228,
+          "core": 61,
+          "native_media": 60,
+          "rust_media": 60
+        },
+        "macos_arm64": {
+          "elapsed": 490
+        }
+      },
+      "tag": {
+        "run": 49612081307,
+        "start": "2026-12-15T18:12:59Z",
+        "elapsed": 1272
+      },
+      "copr": {
+        "build": 11495916,
+        "submitted": "2026-12-15T18:14:32Z",
+        "elapsed": 1173,
+        "before_first_worker": 67,
+        "fedora43": {
+          "cpus": 4,
+          "start_offset": 67,
+          "elapsed": 877,
+          "cargo_build": 440,
+          "cpu_model": "Intel(R) Xeon(R) Platinum 8488C",
+          "rust_rpm": "1.100.0-1.fc43",
+          "buildroot_extra_packages": 100,
+          "buildroot_extra_mib": 219.0,
+          "signed_rpm_bytes": 20537443,
+          "phases": {
+            "before_remote": 319.37,
+            "vm_allocation": 318.09,
+            "remote": 537.82,
+            "mock_source": 23,
+            "mock_binary": 502,
+            "download_results": 0.62,
+            "sign": 2.91,
+            "pulp": 16.57,
+            "after_pulp": 0.36
+          }
+        },
+        "fedora44": {
+          "cpus": 4,
+          "start_offset": 67,
+          "elapsed": 892,
+          "cargo_build": 453,
+          "cpu_model": "Intel(R) Xeon(R) Platinum 8488C",
+          "rust_rpm": "1.100.0-1.fc44",
+          "buildroot_extra_packages": 119,
+          "buildroot_extra_mib": 243.0,
+          "signed_rpm_bytes": 20486333,
+          "phases": {
+            "before_remote": 319.3,
+            "vm_allocation": 318.06,
+            "remote": 551.33,
+            "mock_source": 30,
+            "mock_binary": 514,
+            "download_results": 0.6,
+            "sign": 3.57,
+            "pulp": 16.73,
+            "after_pulp": 0.58
+          }
+        },
+        "fedora45": {
+          "cpus": 2,
+          "start_offset": 67,
+          "elapsed": 1106,
+          "cargo_build": 645,
+          "cpu_model": "AMD EPYC 7302 16-Core Processor",
+          "rust_rpm": "1.100.0-1.fc45",
+          "buildroot_extra_packages": 119,
+          "buildroot_extra_mib": 248.0,
+          "signed_rpm_bytes": 20516524,
+          "phases": {
+            "before_remote": 319.69,
+            "vm_allocation": 318.06,
+            "remote": 764.89,
+            "mock_source": 44,
+            "mock_binary": 714,
+            "download_results": 1.61,
+            "sign": 3.28,
+            "pulp": 16.55,
+            "after_pulp": 0.29
+          }
+        }
+      }
+    },
+    {
+      "version": "0.2.8",
+      "ci_seconds": 2259,
+      "between_runs_seconds": 5,
+      "main": {
+        "run": 49619381579,
+        "sha": "a7fdd6bc3db7c4c96d25699011754b69f8a4a697",
+        "start": "2026-12-15T18:48:25Z",
+        "elapsed": 1118,
+        "fedora44": {
+          "elapsed": 386,
+          "builder": 25,
+          "srpm": 20,
+          "rpm_build_install": 309,
+          "cargo_build": 263,
+          "compile_lines": 563
+        },
+        "el8": {
+          "elapsed": 268,
+          "builder": 29,
+          "build_test_codecs": 183,
+          "cargo_build": 139,
+          "compile_lines": 2
+        },
+        "ubuntu_core": {
+          "elapsed": 208,
+          "core": 59,
+          "native_media": 60,
+          "rust_media": 60
+        },
+        "macos_arm64": {
+          "elapsed": 1054
+        }
+      },
+      "tag": {
+        "run": 49623234432,
+        "start": "2026-12-15T19:07:08Z",
+        "elapsed": 1141
+      },
+      "copr": {
+        "build": 11496418,
+        "submitted": "2026-12-15T19:08:29Z",
+        "elapsed": 1029,
+        "before_first_worker": 40,
+        "fedora43": {
+          "cpus": 2,
+          "start_offset": 40,
+          "elapsed": 989,
+          "cargo_build": 668,
+          "cpu_model": "AMD EPYC 7302 16-Core Processor",
+          "rust_rpm": "1.100.0-1.fc43",
+          "buildroot_extra_packages": 100,
+          "buildroot_extra_mib": 219.0,
+          "signed_rpm_bytes": 20588082,
+          "phases": {
+            "before_remote": 199.78,
+            "vm_allocation": 198.08,
+            "remote": 767.06,
+            "mock_source": 31,
+            "mock_binary": 729,
+            "download_results": 1.63,
+            "sign": 3.36,
+            "pulp": 16.99,
+            "after_pulp": 0.35
+          }
+        },
+        "fedora44": {
+          "cpus": 4,
+          "start_offset": 40,
+          "elapsed": 744,
+          "cargo_build": 438,
+          "cpu_model": "Intel(R) Xeon(R) Platinum 8488C",
+          "rust_rpm": "1.100.0-1.fc44",
+          "buildroot_extra_packages": 119,
+          "buildroot_extra_mib": 243.0,
+          "signed_rpm_bytes": 20588223,
+          "phases": {
+            "before_remote": 199.4,
+            "vm_allocation": 198.08,
+            "remote": 523.48,
+            "mock_source": 28,
+            "mock_binary": 488,
+            "download_results": 0.61,
+            "sign": 3.47,
+            "pulp": 17.0,
+            "after_pulp": 0.35
+          }
+        },
+        "fedora45": {
+          "cpus": 2,
+          "start_offset": 40,
+          "elapsed": 944,
+          "cargo_build": 615,
+          "cpu_model": "AMD EPYC 7302 16-Core Processor",
+          "rust_rpm": "1.100.0-1.fc45",
+          "buildroot_extra_packages": 119,
+          "buildroot_extra_mib": 248.0,
+          "signed_rpm_bytes": 20580081,
+          "phases": {
+            "before_remote": 200.46,
+            "vm_allocation": 198.06,
+            "remote": 721.9,
+            "mock_source": 40,
+            "mock_binary": 675,
+            "download_results": 1.7,
+            "sign": 3.54,
+            "pulp": 16.58,
+            "after_pulp": 0.23
+          }
+        }
+      }
+    },
+    {
+      "version": "0.2.9",
+      "ci_seconds": 1909,
+      "between_runs_seconds": 12,
+      "main": {
+        "run": 49625691498,
+        "sha": "bcf305cf43c712c7bab1c30e0f505bcd5885bc47",
+        "start": "2026-12-15T19:19:04Z",
+        "elapsed": 486,
+        "fedora44": {
+          "elapsed": 280,
+          "builder": 45,
+          "srpm": 17,
+          "rpm_build_install": 166,
+          "cargo_build": 131,
+          "compile_lines": 1
+        },
+        "el8": {
+          "elapsed": 358,
+          "builder": 48,
+          "build_test_codecs": 243,
+          "cargo_build": 185,
+          "compile_lines": 2
+        },
+        "ubuntu_core": {
+          "elapsed": 299,
+          "core": 86,
+          "native_media": 87,
+          "rust_media": 86
+        },
+        "macos_arm64": {
+          "elapsed": 469
+        }
+      },
+      "tag": {
+        "run": 49627405116,
+        "start": "2026-12-15T19:27:22Z",
+        "elapsed": 1423
+      },
+      "copr": {
+        "build": 11496653,
+        "submitted": "2026-12-15T19:28:44Z",
+        "elapsed": 1308,
+        "before_first_worker": 60,
+        "fedora43": {
+          "cpus": 2,
+          "start_offset": 60,
+          "elapsed": 1248,
+          "cargo_build": 674,
+          "cpu_model": "AMD EPYC 7302 16-Core Processor",
+          "rust_rpm": "1.100.0-1.fc43",
+          "buildroot_extra_packages": 100,
+          "buildroot_extra_mib": 219.0,
+          "signed_rpm_bytes": 23636990,
+          "phases": {
+            "before_remote": 439.61,
+            "vm_allocation": 438.09,
+            "remote": 776.2,
+            "mock_source": 32,
+            "mock_binary": 737,
+            "download_results": 1.48,
+            "sign": 3.21,
+            "pulp": 26.88,
+            "after_pulp": 0.35
+          }
+        },
+        "fedora44": {
+          "cpus": 4,
+          "start_offset": 61,
+          "elapsed": 1045,
+          "cargo_build": 475,
+          "cpu_model": "Intel(R) Xeon(R) Platinum 8488C",
+          "rust_rpm": "1.100.0-1.fc44",
+          "buildroot_extra_packages": 119,
+          "buildroot_extra_mib": 243.0,
+          "signed_rpm_bytes": 23568348,
+          "phases": {
+            "before_remote": 439.26,
+            "vm_allocation": 438.08,
+            "remote": 579.05,
+            "mock_source": 34,
+            "mock_binary": 537,
+            "download_results": 0.53,
+            "sign": 3.68,
+            "pulp": 22.5,
+            "after_pulp": 0.36
+          }
+        },
+        "fedora45": {
+          "cpus": 4,
+          "start_offset": 60,
+          "elapsed": 816,
+          "cargo_build": 384,
+          "cpu_model": "Intel(R) Xeon(R) Platinum 8488C",
+          "rust_rpm": "1.100.0-1.fc45",
+          "buildroot_extra_packages": 119,
+          "buildroot_extra_mib": 248.0,
+          "signed_rpm_bytes": 23607693,
+          "phases": {
+            "before_remote": 319.31,
+            "vm_allocation": 318.08,
+            "remote": 474.05,
+            "mock_source": 28,
+            "mock_binary": 438,
+            "download_results": 0.66,
+            "sign": 3.96,
+            "pulp": 18.04,
+            "after_pulp": 0.37
+          }
+        }
+      }
+    },
+    {
+      "version": "0.2.10",
+      "ci_seconds": 1245,
+      "between_runs_seconds": 33,
+      "main": {
+        "run": 49641285010,
+        "sha": "02b8895c2eb1a7ab1367187f5022e3a43c403d86",
+        "start": "2026-12-15T20:35:32Z",
+        "elapsed": 400,
+        "fedora44": {
+          "elapsed": 299,
+          "builder": 40,
+          "srpm": 18,
+          "rpm_build_install": 179,
+          "cargo_build": 136,
+          "compile_lines": 1
+        },
+        "el8": {
+          "elapsed": 299,
+          "builder": 21,
+          "build_test_codecs": 222,
+          "cargo_build": 172,
+          "compile_lines": 2
+        },
+        "ubuntu_core": {
+          "elapsed": 223,
+          "core": 62,
+          "native_media": 61,
+          "rust_media": 61
+        },
+        "macos_arm64": {
+          "elapsed": 383
+        }
+      },
+      "tag": {
+        "run": 49642729563,
+        "start": "2026-12-15T20:42:45Z",
+        "elapsed": 845
+      },
+      "copr": {
+        "build": 11497970,
+        "submitted": "2026-12-15T20:44:05Z",
+        "elapsed": 744,
+        "before_first_worker": 56,
+        "fedora43": {
+          "cpus": 4,
+          "start_offset": 56,
+          "elapsed": 688,
+          "cargo_build": 492,
+          "cpu_model": "Intel(R) Xeon(R) Platinum 8488C",
+          "rust_rpm": "1.100.0-1.fc43",
+          "buildroot_extra_packages": 100,
+          "buildroot_extra_mib": 219.0,
+          "signed_rpm_bytes": 23907239,
+          "phases": {
+            "before_remote": 69.6,
+            "vm_allocation": 68.08,
+            "remote": 595.0,
+            "mock_source": 28,
+            "mock_binary": 558,
+            "download_results": 0.72,
+            "sign": 5.15,
+            "pulp": 17.15,
+            "after_pulp": 0.78
+          }
+        },
+        "fedora44": {
+          "cpus": 4,
+          "start_offset": 56,
+          "elapsed": 673,
+          "cargo_build": 463,
+          "cpu_model": "Intel(R) Xeon(R) Platinum 8488C",
+          "rust_rpm": "1.100.0-1.fc44",
+          "buildroot_extra_packages": 119,
+          "buildroot_extra_mib": 243.0,
+          "signed_rpm_bytes": 23864641,
+          "phases": {
+            "before_remote": 90.09,
+            "vm_allocation": 88.08,
+            "remote": 561.91,
+            "mock_source": 31,
+            "mock_binary": 523,
+            "download_results": 0.71,
+            "sign": 3.2,
+            "pulp": 17.26,
+            "after_pulp": 0.4
+          }
+        },
+        "fedora45": {
+          "cpus": 4,
+          "start_offset": 56,
+          "elapsed": 614,
+          "cargo_build": 386,
+          "cpu_model": "Intel(R) Xeon(R) Platinum 8488C",
+          "rust_rpm": "1.100.0-1.fc45",
+          "buildroot_extra_packages": 119,
+          "buildroot_extra_mib": 248.0,
+          "signed_rpm_bytes": 23903044,
+          "phases": {
+            "before_remote": 110.04,
+            "vm_allocation": 108.08,
+            "remote": 482.8,
+            "mock_source": 28,
+            "mock_binary": 442,
+            "download_results": 0.63,
+            "sign": 3.22,
+            "pulp": 17.19,
+            "after_pulp": 0.36
+          }
+        }
+      }
     }
   ],
   "initial_linux_cache_fill": {
@@ -875,5 +1338,5 @@
       }
     }
   },
-  "phase_notes": "Worker backend.log intervals run from the start marker to remote launch, results download, signing start, signing completion, Pulp publication and build finish. Mock source and binary durations come from builder-live.log and are both inside remote. Cargo is inside mock_binary. The API and Mock round to whole seconds."
+  "phase_notes": "Backend log intervals run from the start marker to remote launch, results download, signing start, signing completion, Pulp publication and build finish. VM allocation from the first allocation marker to the assigned host is part of before_remote. Mock source and binary durations come from builder-live.log and are both inside remote. Cargo is inside mock_binary. The API and Mock round to whole seconds."
 }

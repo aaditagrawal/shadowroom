@@ -165,26 +165,28 @@ a hardware test.
 
 ## Performance
 
-These application measurements describe the 0.1.0 release. Build and cache tuning
-for 0.1.1 is documented separately in [CI performance](docs/CI-PERFORMANCE.md).
-
-Measured on an **Intel Core i5-10300H, Fedora Linux 45, native X11/Xwayland**, using
-the optimized release build. Three independent runs each indexed **10,000
-synthetic photo paths** into a fresh catalog.
+We tested the signed **0.2.10 Fedora 45 RPM** on an Intel Core i5-10300H
+with integrated graphics. These medians come from three runs with new
+catalogs and warm local files.
 
 <!-- measured-results:start -->
-| Measurement | Result |
+| Task | Time |
 | --- | ---: |
-| Index 10,000 synthetic paths, median | 0.278 s |
-| Photo selection, median / p95 | 0.58 / 6.41 ms |
-| Star-rating acceptance, median / p95 | 0.22 / 1.97 ms |
-| Peak process RSS across all three runs | 204 MiB |
+| Index 10,000 small, synthetic photo paths | 0.663 s |
+| Fill the first 30 Import tiles using embedded thumbnails | 69 ms |
+| Finish those previews and prepare the copy plan | 553 ms |
+| Select a photo by command | 557 µs |
+| Accept a star rating by command | 195 µs |
 <!-- measured-results:end -->
 
-The fixture uses 16 hardlinked 128×80 BMPs with warm OS page caches. Command
-timings include MCP transport; a rating response accepts the edit before its
-durable save. These measurements cover catalog/command behavior, not RAW decode,
-camera-card throughput, or frame presentation. [Methodology, raw samples, and reproduction commands](docs/PERFORMANCE.md) are included.
+The Import test used 3,337 synthetic RAW+JPEG pairs. A card's read speed
+and the presence of embedded thumbnails can change these timings. The two
+command measurements stop at the response. Displaying a change and saving
+it to disk take additional time.
+
+See [measurements and reproduction steps](docs/PERFORMANCE.md),
+[raw results](docs/benchmarks/fedora-runtime.json) and
+[Linux release build times](docs/LINUX-BUILDS.md).
 
 ## Formats and limits
 

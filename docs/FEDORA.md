@@ -15,23 +15,42 @@ Fedora RPMs, separate from the portable glibc 2.28 AppImage and tarball.
 ## Fedora repository
 
 The [aaditagrawal/apps COPR project](https://copr.fedorainfracloud.org/coprs/aaditagrawal/apps/)
-builds with binary-build networking disabled. Its
-public Builds/Packages pages show the current package version and publication
-status. GitHub release publication precedes the COPR compilation: a GitHub
-release alone does not mean the Fedora repository build has finished.
+builds the RPM without network access. GitHub publishes the release first.
+Check the project's **Builds** page for your Fedora version before updating.
 
-After a successful COPR build, install and receive updates with:
+Enable the repository once and install Shadowroom.
 
 ```sh
 sudo dnf copr enable aaditagrawal/apps
 sudo dnf install shadowroom
+```
+
+For later releases, refresh the package list and upgrade.
+
+```sh
 sudo dnf --refresh upgrade shadowroom
 ```
 
 If you previously enabled `aaditagrawal/shadowroom`, enable `aaditagrawal/apps` once to receive subsequent releases.
 
-COPR builds/signs a third-party repository; this is not inclusion in Fedora's
-official repositories. Check the build result for your Fedora version before installing.
+COPR signs these packages for a third-party repository. The
+[Linux build report](LINUX-BUILDS.md#release-measurements) tracks the time
+from GitHub checks through publication.
+
+### Missing illustrations in the guide
+
+Press **F1** and choose **Open User Guide** to practice with six sample photos.
+A system configured with `tsflags=nodocs` skips the screenshots and
+the local HTML copy. To install them for this package, clear that setting for
+one transaction.
+
+```sh
+sudo dnf --setopt=tsflags= reinstall shadowroom
+```
+
+Restart Shadowroom. The illustrated guide is also available offline at
+`/usr/share/doc/shadowroom/docs/guide/index.html`. A later upgrade with
+`nodocs` enabled can remove the illustrations again.
 
 ## Build the source RPM
 
