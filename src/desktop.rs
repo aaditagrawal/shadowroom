@@ -9,6 +9,7 @@ mod folder_actions;
 mod folder_picker;
 mod folder_tree;
 mod frame_trace;
+mod guide;
 mod help;
 mod import_preferences;
 mod import_tab;
@@ -265,6 +266,7 @@ enum Cmd {
     DismissError,
     GettingStarted,
     UserGuide,
+    WhatsNew,
     StartupGuide(bool),
     Next,
     Previous,
@@ -1535,6 +1537,7 @@ pub struct Workspace {
     renaming: rename_ui::State,
     folder_picker: Option<folder_picker::State>,
     getting_started: bool,
+    user_guide: Option<Box<guide::Reader>>,
     text_edit: text_input::Edit,
     scroll_drag: Option<scrollbar::Drag>,
     io: Sender<IoCommand>,
@@ -1563,6 +1566,7 @@ pub struct Workspace {
     awaiting: usize,
     save_revisions: SaveRevisions,
     recovery_path: PathBuf,
+    catalog_path: PathBuf,
     recovery_pending: bool,
     recovery_broken: bool,
     recovery_settings: Option<Settings>,
@@ -1988,6 +1992,13 @@ impl Workspace {
             settings = saved;
         }
         let settings_writable = settings_error.is_none();
+        // Check for an older catalog before starting the actor that creates it.
+        // Leave a recovery session unobstructed and never overwrite bad settings.
+        let release = if settings_writable && recovery.is_none() {
+            guide::record_launch(&mut settings, dirs.data_local_dir())
+        } else {
+            guide::Launch::Unchanged
+        };
         let mode = match settings.view_mode.as_str() {
             "grid" => ViewMode::Grid,
             "compare" => ViewMode::Compare,
@@ -2090,7 +2101,8 @@ impl Workspace {
         let import_ui = ingest_ui::ImportUi::new(&settings);
         let inspector_info =
             settings.extra.get("inspector_tab").and_then(Value::as_str) == Some("info");
-        let getting_started = settings.show_getting_started;
+        let updated = release == guide::Launch::Updated;
+        let getting_started = updated || settings.show_getting_started;
         let grid_size = match settings.extra.get("grid_size").and_then(Value::as_str) {
             Some("s") => 0,
             Some("l") => 2,
@@ -2207,6 +2219,7 @@ impl Workspace {
             renaming: rename_ui::State::default(),
             folder_picker: None,
             getting_started,
+            user_guide: updated.then(guide::Reader::whats_new),
             text_edit: text_input::Edit::default(),
             scroll_drag: None,
             io,
@@ -2224,7 +2237,11 @@ impl Workspace {
             retired: Vec::new(),
             visible_textures: HashSet::new(),
             settings_writable,
-            prefs_sync: PrefsSync::Durable,
+            prefs_sync: if release == guide::Launch::Unchanged {
+                PrefsSync::Durable
+            } else {
+                PrefsSync::Queued
+            },
             navigation_save: DeferredSave::default(),
             settings_failure: None,
             history: History::default(),
@@ -2236,6 +2253,9 @@ impl Workspace {
             awaiting: 0,
             save_revisions: SaveRevisions::default(),
             recovery_path,
+            catalog_path: dirs
+                .data_local_dir()
+                .join(shadowroom::service::CATALOG_FILE),
             recovery_pending,
             recovery_broken,
             recovery_settings,
@@ -2283,7 +2303,7 @@ impl Workspace {
             decision_epoch: 0,
             ledger_cache: RefCell::new(None),
             ledger_track: Rc::new(Cell::new((0., ledger::Track::default()))),
-            startup_guide: getting_started,
+            startup_guide: getting_started && !updated,
             shown_hints: HashSet::new(),
             window_title: String::new(),
             dock_override: [false; 2],
@@ -2631,6 +2651,7 @@ impl Workspace {
         }
     }
     fn request_quit(&mut self, cx: &mut gpui::Context<Self>) {
+        self.import_ui.cancel_deep_check();
         if self.deletion.executing() {
             // Keep the request: the drain loop re-enters once the report arrives.
             if self.quit == QuitState::Open {
@@ -4442,6 +4463,7 @@ impl Workspace {
                 // caret survive it (the palette has its own edit state, and
                 // `focused_edit`/`ingest_key` defer to it while it is open).
                 self.getting_started = false;
+                self.user_guide = None;
                 self.import_ui.menu = None;
                 if self.palette && self.palette_photos {
                     // From photo search, Ctrl/Cmd+K widens to everything and
@@ -4458,6 +4480,7 @@ impl Workspace {
             }
             Cmd::Preferences => {
                 self.getting_started = false;
+                self.user_guide = None;
                 if self.preferences {
                     self.dismiss_preferences(window, cx);
                 } else {
@@ -4478,12 +4501,17 @@ impl Workspace {
                 // draft instead of discarding it.
                 self.palette = false;
                 self.getting_started = true;
+                self.user_guide = None;
             }
             Cmd::UserGuide => {
                 self.palette = false;
-                cx.open_url(
-                    "https://github.com/aaditagrawal/shadowroom/blob/main/docs/guide/README.md",
-                );
+                self.getting_started = true;
+                self.user_guide = Some(Box::default());
+            }
+            Cmd::WhatsNew => {
+                self.palette = false;
+                self.getting_started = true;
+                self.user_guide = Some(guide::Reader::whats_new());
             }
             Cmd::StartupGuide(enabled) => {
                 // An explicit choice: closing the guide no longer clears it.
@@ -4534,6 +4562,7 @@ impl Workspace {
                 }
                 if self.getting_started {
                     self.getting_started = false;
+                    self.user_guide = None;
                     // The guide opened by itself once; F1 and ? keep it close.
                     if std::mem::take(&mut self.startup_guide) && self.settings.show_getting_started
                     {
@@ -4573,8 +4602,10 @@ impl Workspace {
                 } else if self.pending_bulk.take().is_some() {
                     self.announce("Batch decision cancelled", Tone::Info);
                 } else if self.import_ui.open {
-                    // Escape leaves a preview but keeps the Import tab open.
-                    self.close_ingest_loupe();
+                    // Escape leaves a report or preview but keeps Import open.
+                    if !self.import_ui.leave_deep_check() {
+                        self.close_ingest_loupe();
+                    }
                 } else if self.mode == ViewMode::Grid && self.multi.len() > 1 {
                     // Escape steps out of modes one at a time: a batch
                     // selection collapses to the outlined photo first…
@@ -5570,10 +5601,17 @@ impl Workspace {
             ),
             item(
                 "Open User Guide",
-                "Help · illustrated instructions on GitHub (opens your browser)",
+                "Help · offline instructions, screenshots and a practice shoot",
                 "",
                 "files",
                 Cmd::UserGuide,
+            ),
+            item(
+                "What's New",
+                "Help · release notes and recent updates",
+                "",
+                "files",
+                Cmd::WhatsNew,
             ),
             item("Toggle Sidebar", "View", "⌘B", "panel-left", Cmd::Sidebar),
             item(
@@ -6127,6 +6165,9 @@ impl Workspace {
         }
         if primary && key == "k" {
             self.execute(Cmd::Palette, window, cx);
+            return;
+        }
+        if self.getting_started && self.user_guide.is_some() && self.guide_key(event, cx) {
             return;
         }
         if primary && key == "f" && !modifiers.shift && !modifiers.alt {
@@ -8246,15 +8287,17 @@ impl Workspace {
             .min_h(px(0.))
             .overflow_y_scroll()
             .pb(px(ui::PANEL_INSET))
-            .child(import_button(
-                "catalog-import-folder",
-                copy::IMPORT_FROM_FOLDER,
-                "folder",
-                Cmd::ImportFolder,
-                "Choose a folder to copy and verify into your library",
-                "⌘I",
-            ))
-            .when(!self.drives.is_empty(), |s| {
+            .when(importing, |s| {
+                s.child(import_button(
+                    "catalog-import-folder",
+                    copy::IMPORT_FROM_FOLDER,
+                    "folder",
+                    Cmd::ImportFolder,
+                    "Choose a folder to copy and verify into your library",
+                    "⌘I",
+                ))
+            })
+            .when(importing && !self.drives.is_empty(), |s| {
                 s.child(import_button(
                     "catalog-add-photos",
                     copy::IMPORT_FROM_CARD,
@@ -8824,6 +8867,9 @@ impl Workspace {
         }
         if self.palette {
             return Some(&mut self.palette_edit);
+        }
+        if top == Some(Overlay::GettingStarted) {
+            return self.user_guide.as_mut()?.focused_edit();
         }
         if let Some(form) = &mut self.add_host {
             return Some(&mut form.edit);
@@ -9843,37 +9889,6 @@ impl Workspace {
                                     },
                                 ));
                                 let burst = this.burst_slot(photo.id);
-                                if let Some((_, frame_no, count)) = burst {
-                                    frame = frame.child(
-                                        div()
-                                            .absolute()
-                                            .bottom(px(space::XS))
-                                            .right(px(space::XS))
-                                            .px(px(space::XS))
-                                            .h(px(18.))
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(space::XS))
-                                            .bg(this.scrim())
-                                            .text_color(this.scrim_text())
-                                            .text_size(ui::font(ui::text::MICRO))
-                                            .child(
-                                                svg()
-                                                    .path(if this.duplicates_only {
-                                                        "duplicates"
-                                                    } else {
-                                                        "group-badge"
-                                                    })
-                                                    .size(px(if this.duplicates_only {
-                                                        16.
-                                                    } else {
-                                                        12.
-                                                    }))
-                                                    .text_color(this.scrim_muted()),
-                                            )
-                                            .child(format!("{}/{count}", frame_no + 1)),
-                                    );
-                                }
                                 let image = div()
                                     .h(px(image_height))
                                     .w_full()
@@ -9884,6 +9899,7 @@ impl Workspace {
                                     .justify_center()
                                     .overflow_hidden()
                                     .child(frame)
+                                    .child(this.catalog_badges(photo, burst))
                                     // Same place for every aspect ratio: the well's edge.
                                     .children(this.label_strip(photo.label, 3., 0., false));
                                 // Adjacent bursts alternate intensity so boundaries read
@@ -10449,6 +10465,47 @@ impl Workspace {
                     )
                 }),
         )
+    }
+    // Pin both labels to the well. Putting them inside the photo makes
+    // them collide on portraits and narrow crops.
+    fn catalog_badges(&self, photo: &Photo, burst: Option<(usize, usize, usize)>) -> Div {
+        let chip = || {
+            div()
+                .flex_shrink_0()
+                .h(px(18.))
+                .px(px(space::XS))
+                .flex()
+                .items_center()
+                .gap(px(space::XS))
+                .bg(self.scrim())
+                .text_color(self.scrim_text())
+                .text_size(ui::font(ui::text::MICRO))
+        };
+        div()
+            .absolute()
+            .left(px(space::XS))
+            .right(px(space::XS))
+            .bottom(px(space::XS))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(space::TINY))
+            .child(chip().child(catalog_format(photo)))
+            .children(burst.map(|(_, frame_no, count)| {
+                chip()
+                    .child(
+                        svg()
+                            .path(if self.duplicates_only {
+                                "duplicates"
+                            } else {
+                                "group-badge"
+                            })
+                            .size(px(if self.duplicates_only { 16. } else { 12. }))
+                            .text_color(self.scrim_muted()),
+                    )
+                    .child(format!("{}/{count}", frame_no + 1))
+            }))
     }
     /// Compact "★5" rating chip, bottom-right of a thumbnail (filmstrip, Survey).
     fn rating_badge(&self, rating: u8) -> Option<Div> {
@@ -11863,6 +11920,21 @@ fn exposure_line(p: &Photo) -> Vec<String> {
     .flatten()
     .collect()
 }
+/// Show the files represented by this tile, regardless of the preview source.
+fn catalog_format(p: &Photo) -> &'static str {
+    use shadowroom::indexer::still_format;
+    match p.companion_path.as_deref().and_then(still_format) {
+        Some("HEIF") => "RAW+HEIF",
+        Some("JPEG") => "RAW+JPEG",
+        _ => still_format(&p.path).unwrap_or_else(|| {
+            if shadowroom::videos::is_video(&p.path) {
+                "VIDEO"
+            } else {
+                "File"
+            }
+        }),
+    }
+}
 /// "JPEG", "CR3 + JPEG", "ARW + HEIF": the original's extension and its pair.
 fn file_type(p: &Photo) -> String {
     let extension = |path: &Path| {
@@ -11956,6 +12028,9 @@ impl Workspace {
         });
         state["overlays"] = json!({"rating_filter":self.rating_filter_open && !self.other_overlay_open(),"palette":self.palette,"preferences":self.preferences});
         state["overlays"]["getting_started"] = json!(self.getting_started);
+        if let Some(guide) = &self.user_guide {
+            state["user_guide"] = guide.status();
+        }
         state["overlays"]["add_host"] = json!(self.add_host.is_some());
         // Report validation and focus without publishing the host or paths.
         if let Some(form) = &self.add_host {
@@ -12349,14 +12424,16 @@ impl Workspace {
                                 .map(|texture| (texture, Self::effect_peaks(effect)))
                                 .or_else(|| self.textures.get(&(p.id, tier, preview_mtime(p), preview_size(p))).map(|texture| (texture, false)))
                         }).map(|(t, peaking)| json!({"kind":t.kind,"width":t.width,"height":t.height,"peaking":peaking}));
-                        let preview = self.media.best_photo(p).map(|v| json!({
+                        let inspection = self.media.inspect_photo(p);
+                        let preview = inspection.as_ref().and_then(|state| state.preview.as_ref()).map(|v| json!({
                             "width":v.width,"height":v.height,"kind":v.kind,
                             "source_width":v.source_width,"source_height":v.source_height,
                             "embedded_raw":v.embedded_raw,"rendered_raw":v.rendered_raw,
                             "rendering_note":v.rendering_note,"color_status":v.color_status,
                         }));
                         json!({"photo":p,"unsaved":self.unsaved.contains_key(&id),
-                            "preview":preview,"display_texture":display,"full_error":self.media.photo_error(p,PreviewKind::Full).map(|e|e.message)})
+                            "preview":preview,"display_texture":display,"preview_busy":inspection.is_none(),
+                            "full_error":inspection.and_then(|state| state.full_error).map(|e| e.message)})
                     })
                     .ok_or_else(|| format!("Unknown photo ID: {id}"));
             }
@@ -13183,26 +13260,6 @@ impl Workspace {
         } else {
             "Menus, dialogs and notices appear without fading. Also on when the system asks for reduced motion."
         };
-        let drives = || {
-            self.pref_choices(
-                "pref-drives",
-                [
-                    (
-                        "Manual".to_string(),
-                        Cmd::SetAutoDrives(false),
-                        !s.auto_discover_drives,
-                    ),
-                    (
-                        "Automatic".to_string(),
-                        Cmd::SetAutoDrives(true),
-                        s.auto_discover_drives,
-                    ),
-                ],
-                false,
-                window,
-                cx,
-            )
-        };
         let trash = || {
             self.pref_choices(
                 "trash-mode",
@@ -13528,8 +13585,7 @@ impl Workspace {
             .child(self.preference_row("Grouping", "Keep bursts and similar frames together", groups()))
             .child(self.preference_row("Burst gap", if gap_applies { "Maximum time between frames in a group" } else { "Applies when Grouping is on" }, gaps()))
             .child(self.preference_row("Similarity", if similarity_applies { "How alike frames must look to group" } else { "Applies to Visual and Burst grouping" }, thresholds()))
-            .children(self.eyes_preference_rows(window, cx))
-            .child(self.preference_row("Drives", "Discover mounted cards and photo drives", drives())))
+            .children(self.eyes_preference_rows(window, cx)))
             // The theme list leads, so it stays in view at large text sizes
             // and in small windows; type and motion follow (R4-overlays-03).
             .when(section == PreferencesSection::Appearance, |body| body
@@ -15776,6 +15832,7 @@ mod ui_tests {
             ),
             ("folder_picker.rs", include_str!("desktop/folder_picker.rs")),
             ("folder_tree.rs", include_str!("desktop/folder_tree.rs")),
+            ("guide.rs", include_str!("desktop/guide.rs")),
             ("help.rs", include_str!("desktop/help.rs")),
             (
                 "import_preferences.rs",
@@ -15784,8 +15841,16 @@ mod ui_tests {
             ("import_tab.rs", include_str!("desktop/import_tab.rs")),
             ("ingest_ui.rs", include_str!("desktop/ingest_ui.rs")),
             (
+                "ingest_ui/deep_check.rs",
+                include_str!("desktop/ingest_ui/deep_check.rs"),
+            ),
+            (
                 "ingest_ui/loupe.rs",
                 include_str!("desktop/ingest_ui/loupe.rs"),
+            ),
+            (
+                "ingest_ui/video.rs",
+                include_str!("desktop/ingest_ui/video.rs"),
             ),
             ("layout.rs", include_str!("desktop/layout.rs")),
             ("ledger.rs", include_str!("desktop/ledger.rs")),
@@ -15910,6 +15975,7 @@ mod ui_tests {
             // Inspection aids: the clipping overlay and Alt+digit zoom presets.
             "\"j\" => Some(Cmd::Clipping)",
             // Photo search (Ctrl/Cmd+F) opens the palette, after quit.
+            "self.guide_key(event, cx)",
             "if primary && key == \"f\"",
             "loupe_aids::ZOOM_PRESETS.iter()",
         ] {
@@ -15936,6 +16002,8 @@ mod ui_tests {
         for (file, handler) in [
             ("feedback.rs", "fn quit_prompt_key("),
             ("help.rs", "fn getting_started_key("),
+            ("guide.rs", "fn guide_key("),
+            ("ingest_ui/deep_check.rs", "fn deep_key("),
         ] {
             let source = sources.iter().find(|(name, _)| *name == file).unwrap().1;
             let start = source.find(handler).expect(handler);
@@ -16100,6 +16168,42 @@ mod ui_tests {
         assert_eq!(ids(Some("folder-tree:/Shoot/Trash")), None);
         assert_eq!(ids(Some("folder-tree:/Missing")), None);
         assert_eq!(duplicate_ids_in_view(&[], None), None);
+    }
+
+    #[test]
+    fn catalog_tiles_show_originals_and_companions_without_reading_the_files() {
+        let mut photo = sample_photos().remove(0);
+        for (ext, expected) in [
+            ("JpG", "JPEG"),
+            ("jpeg", "JPEG"),
+            ("oRf", "RAW"),
+            ("ARW", "RAW"),
+            ("3FR", "RAW"),
+            ("HIF", "HEIF"),
+            ("heic", "HEIF"),
+            ("HEIF", "HEIF"),
+            ("btIff", "TIFF"),
+            ("TF8", "TIFF"),
+            ("tif", "TIFF"),
+            ("TIFF", "TIFF"),
+            ("btf", "TIFF"),
+            ("Png", "PNG"),
+            ("WebP", "WebP"),
+            ("BMP", "BMP"),
+            ("JXL", "JXL"),
+            ("Mp4", "VIDEO"),
+            ("unknown", "File"),
+            ("", "File"),
+        ] {
+            photo.path = format!("absent.{ext}").into();
+            photo.companion_path = None;
+            assert_eq!(super::catalog_format(&photo), expected, "{ext}");
+        }
+        photo.path = "original.orf".into();
+        for (pair, expected) in [("original.JpEg", "RAW+JPEG"), ("original.HEIC", "RAW+HEIF")] {
+            photo.companion_path = Some(pair.into());
+            assert_eq!(super::catalog_format(&photo), expected);
+        }
     }
 
     #[test]

@@ -216,7 +216,10 @@ preview is never relabeled as a sensor Full.
 camera-preview pixels and record LibRaw version/white-balance choice. Derived
 smaller tiers retain this provenance. The desktop can keep showing an available
 Fit when Full fails. MCP `photo_get` returns the current `preview` geometry, tier,
-color/provenance fields and a separate `full_error`.
+color/provenance fields and a separate `full_error`. If `preview_busy` is true,
+retry the inspection to read those fields. The separately reported
+`display_texture` remains available. Inspecting a prefetched photo doesn't
+mark the image as displayed or change its cache priority.
 
 Sensor admission includes 32 bytes per sensor pixel, 16 per output pixel, two
 source lengths for metadata, and 16 MiB fixed workspace; compressed source storage

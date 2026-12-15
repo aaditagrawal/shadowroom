@@ -268,7 +268,9 @@ jobs:
             target/release/deps/*xattr*
             target/release/.fingerprint/xattr-*
             target/release/build/xattr-*
-          key: xattr-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'vendor/**', '.github/workflows/ci.yml', 'scripts/package-macos.sh', 'scripts/normalize-xattr-mtimes.py') }}
+          # A version-only bump must not invalidate this dependency and its
+          # dependents on the macOS job that gates the Fedora release.
+          key: xattr-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-${{ env.MACOSX_DEPLOYMENT_TARGET }}-${{ needs.preflight.outputs.dependency_key }}-${{ hashFiles('vendor/**', '.github/workflows/ci.yml', 'scripts/package-macos.sh', 'scripts/normalize-xattr-mtimes.py') }}
       - name: Validate version and tag
         run: uv run --no-project python scripts/release-metadata.py
       - name: Build native desktop and remote agent

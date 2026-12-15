@@ -6,13 +6,21 @@ Import makes verified copies. If you already like where the files live, use **Ct
 
 ## Pick the source
 
-- **One folder** — Press **Ctrl+I** and choose it. This works for an internal disk, a mounted drive or a download. To reuse a folder from Catalog, right-click it and choose **Import from This Folder…**.
-- **Several folders** — Press **Ctrl+K**, find **Import from Multiple Folders…** and tick each folder. Double-click to browse. Your checks stay as you move between locations. Press **Ctrl+Enter** in the picker to scan them together. A subfolder included twice appears only once.
-- **Camera card** — Press **Ctrl+Shift+I** or click a specific card under **Drives**. A card scan looks in `DCIM`, `PRIVATE` and `MP_ROOT`. To include files elsewhere, choose the folder instead.
+- **One folder.** Press **Ctrl+I** and choose it. This works for an internal disk, a mounted drive or a download. To reuse a folder from Catalog, right-click it and choose **Import from This Folder…**.
+- **Several folders.** Press **Ctrl+K**, find **Import from Multiple Folders…** and tick each folder. Double-click to browse. Your checks stay as you move between locations. Press **Ctrl+Enter** in the picker to scan them together. A subfolder included twice appears only once.
+- **Camera card.** Press **Ctrl+Shift+I** or click a specific card under **Drives**. A card scan looks in `DCIM`, `PRIVATE` and `MP_ROOT`. To include files elsewhere, choose the folder instead.
 
 Folder scans include subfolders. Leave the source connected while you review and copy. If you switch to another tab, **M** brings you back to Import with your checks intact.
 
 ![Import showing six checked photographs in two sessions, job code Alps, the copy destination and a backup](images/import.png)
+
+## Decide what happens when you insert a card
+
+Open **Preferences → Import → Card handling**. Set **Drives** to **Automatic** to detect newly mounted cards, or **Manual** if you prefer to choose each source yourself. **On card insertion** controls what to do when a card is detected.
+
+With **Automatic** active and **On card insertion** set to a mode other than **Ignore**, scan a card and look for its name under **Card handling**. Choose **Offer** to let Shadowroom detect this card or **Ignore** to skip only this card next time. You can still choose an ignored card manually. To change your mind, scan it manually and choose **Offer**. Select **Apply & Close** to save your choices.
+
+On Linux a card can have a filesystem ID (UUID). It lets Shadowroom remember the same card even if its mount point changes. An unnamed card may show just the last four characters of that ID. When the ID is unavailable, Shadowroom uses the volume label instead.
 
 ## Choose what to copy
 
@@ -21,6 +29,20 @@ Folder scans include subfolders. Leave the source connected while you review and
 3. Use the arrows to look around. **Space** or a tile's checkbox changes whether it will be copied. The outline alone just shows your position. **Enter** or a double-click opens a preview. Press **Z** to check focus, drag to pan and **Esc** to return.
 
 **Import only copies checked items in the current filter.** Hidden items remember their checks. To copy photos and videos together, switch back to **All media** and check that **Options** allows videos. Check the count and size on the Import button.
+
+## Check a card for duplicates before importing
+
+Suppose someone copied a shoot onto a second SD card and renamed the files. The normal **New** filter uses import history and metadata to keep scanning quick. **Deep Check** reads the photos to find identical copies even when names, folders or cards have changed.
+
+1. Connect your library drives. In **Import**, choose the card or folder and wait for the ordinary scan to finish. Choose **Deep Check** or press **D** in the grid.
+2. Leave the source connected. The check reads **every photo** in the scan, including unchecked photos and photos hidden by a filter. It skips videos. **Back to Import** lets you browse while it runs. Choose **Checking…** to see progress or **Cancel Check** to stop.
+3. Review the paths under **Exact**. Shadowroom found the same bytes in a separate, readable copy from a past import or the local catalog. For a pair, both photos must match. Any sidecars on the source must match too.
+4. A **Review** row means a full copy couldn't be verified. Read the reason under the filename. Click the row or press **Enter** to find it in **All media**. Check the photo if you still need a copy. Press **D** to return to the report.
+5. Choose **Uncheck 6 Matches** in this example or press **U** to leave all exact matches out of this import. The button shows how many checks it will remove, including hidden ones. **Undo** or **Ctrl+Z** restores those checks. Press **Esc** to return to the grid, then check the total on **Import**.
+
+![Deep Check matching six renamed photographs on a second card to their local copies](images/deep-check.png)
+
+Deep Check does not delete, copy or mark files as imported. If a drive was disconnected or files changed, reconnect it and choose **Check Again**. Rescan the source if its contents changed. Keep the card until you have verified your copies and backups. To clean up files already in your library, use [Scan for Duplicates](duplicates.md#scan-one-folder).
 
 ## Preview a video
 

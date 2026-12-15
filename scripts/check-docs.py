@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check local links, heading fragments and references to private build evidence."""
 
+import hashlib
 import re
 import sys
 from functools import cache
@@ -25,6 +26,21 @@ def anchors(source):
     return names
 
 
+def guide_digest(root):
+    """Check the same inputs as build-guide.ts without installing Bun in CI."""
+    inputs = [
+        root / "scripts" / "build-guide.ts",
+        root / "scripts" / "guide-template.html",
+        root / "scripts" / "guide-exercises.html",
+        root / "packaging" / "shadowroom.svg",
+        *sorted((root / "docs" / "guide").glob("*.md")),
+    ]
+    digest = hashlib.sha256()
+    for source in inputs:
+        digest.update(source.read_bytes())
+    return digest.hexdigest()
+
+
 def main():
     root = Path(__file__).resolve().parents[1]
     files = [
@@ -34,6 +50,11 @@ def main():
     ]
     files.extend(sorted((root / "docs").rglob("*.md")))
     errors = []
+    guide = root / "docs" / "guide" / "index.html"
+    if guide.exists():
+        files.append(guide)
+        if f"Input SHA-256 {guide_digest(root)} -->" not in guide.read_text():
+            errors.append("Stale offline guide. Run bun scripts/build-guide.ts")
     for source in files:
         text = source.read_text()
         for match in re.finditer(
@@ -55,14 +76,14 @@ def main():
             elif not target.exists():
                 errors.append(f"{location}: missing target: {url}")
             elif (
-                target.suffix == ".md"
+                target.suffix in {".md", ".html"}
                 and parsed.fragment
                 and unquote(parsed.fragment) not in anchors(target)
             ):
                 errors.append(f"{location}: missing heading: {url}")
     for error in errors:
         print(error, file=sys.stderr)
-    print(f"Checked {len(files)} Markdown files; {len(errors)} broken/private links")
+    print(f"Checked {len(files)} documentation files, {len(errors)} errors")
     return bool(errors)
 
 

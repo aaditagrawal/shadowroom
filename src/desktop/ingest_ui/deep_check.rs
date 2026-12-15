@@ -1,0 +1,726 @@
+//! Optional full-content check. The read-only worker owns a frozen scan and
+//! never gets the user's selection, a write connection or an import command.
+use super::*;
+use shadowroom::duplicates::import::{Progress as CheckProgress, Report, check};
+use std::{
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+};
+
+struct Job {
+    stop: Arc<AtomicBool>,
+    latest: Arc<Mutex<Option<CheckProgress>>>,
+    worker: JoinHandle<Result<Results, String>>,
+}
+
+struct Row {
+    id: usize,
+    exact: bool,
+    detail: SharedString,
+}
+
+struct Results {
+    rows: Vec<Row>,
+    badges: HashMap<usize, &'static str>,
+    matches: usize,
+    checked: usize,
+    unavailable: usize,
+    bytes: u64,
+}
+
+impl Results {
+    fn new(scan: &Scan, mut report: Report) -> Self {
+        // Format once on the worker. Put cases needing attention first, and
+        // keep the photographer's scan order inside both groups.
+        let mut rows = Vec::with_capacity(report.uncertain.len() + report.matches.len());
+        for group in &scan.groups {
+            if let Some(reason) = report.uncertain.remove(&group.id) {
+                rows.push(Row {
+                    id: group.id,
+                    exact: false,
+                    detail: reason.into(),
+                });
+            }
+        }
+        let uncertain = rows.len();
+        for group in &scan.groups {
+            if let Some(path) = report.matches.remove(&group.id) {
+                rows.push(Row {
+                    id: group.id,
+                    exact: true,
+                    detail: path.display().to_string().into(),
+                });
+            }
+        }
+        Self {
+            matches: rows.len() - uncertain,
+            badges: rows
+                .iter()
+                .map(|r| (r.id, if r.exact { "Exact match" } else { "Review" }))
+                .collect(),
+            rows,
+            checked: report.checked,
+            bytes: report.bytes_read,
+            unavailable: report.unavailable,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct DeepCheck {
+    job: Option<Job>,
+    progress: CheckProgress,
+    results: Option<Results>,
+    error: Option<String>,
+    pub(super) viewing: bool,
+    cursor: usize,
+    scroll: UniformListScrollHandle,
+    pub(super) undo: Vec<usize>,
+    selected_matches: usize,
+}
+
+impl Drop for DeepCheck {
+    fn drop(&mut self) {
+        self.reset();
+        if let Some(job) = self.job.take() {
+            let _ = job.worker.join();
+        }
+    }
+}
+
+impl DeepCheck {
+    pub(super) fn reset(&mut self) {
+        // Cancellation is latched before a replacement scan can reuse group
+        // numbers. Reap the worker on a later tick, never wait on the UI thread.
+        if let Some(job) = &self.job {
+            job.stop.store(true, Ordering::Release);
+        }
+        self.viewing = false;
+        self.error = None;
+        self.results = None;
+        self.cursor = 0;
+        self.undo.clear();
+        self.selected_matches = 0;
+        self.progress = CheckProgress::default();
+    }
+
+    pub(super) fn running(&self) -> bool {
+        self.job
+            .as_ref()
+            .is_some_and(|j| !j.stop.load(Ordering::Acquire))
+    }
+
+    pub(super) fn status(&self) -> Value {
+        let results = self.results.as_ref();
+        json!({
+            "open": self.viewing,
+            "running": self.running(),
+            "complete": results.is_some(),
+            "error": self.error,
+            "matched": results.map_or(0, |r| r.matches),
+            "uncertain": results.map_or(0, |r| r.rows.len() - r.matches),
+            "unavailable": results.map_or(0, |r| r.unavailable),
+            "checked": results.map_or(self.progress.checked, |r| r.checked),
+            "bytes_read": results.map_or(self.progress.bytes_read, |r| r.bytes),
+            "undo": self.undo.len(),
+        })
+    }
+
+    pub(super) fn badge(&self, id: usize) -> Option<&'static str> {
+        self.results.as_ref()?.badges.get(&id).copied()
+    }
+
+    // Only count on entry, completion and bulk changes. A held arrow or
+    // background preview completion must not rescan thousands of results.
+    fn recount(&mut self, selected: &HashSet<usize>) {
+        self.selected_matches = self.results.as_ref().map_or(0, |report| {
+            report
+                .rows
+                .iter()
+                .filter(|r| r.exact && selected.contains(&r.id))
+                .count()
+        });
+    }
+
+    fn start(&mut self, scan: Arc<Scan>, database: PathBuf) {
+        if self.job.is_some() {
+            return;
+        }
+        self.reset();
+        self.viewing = true;
+        self.scroll = UniformListScrollHandle::new();
+        let stop = Arc::new(AtomicBool::new(false));
+        let latest = Arc::new(Mutex::new(None));
+        let token = stop.clone();
+        let update = latest.clone();
+        let worker = thread::Builder::new()
+            .name("import-deep-check".into())
+            .spawn(move || {
+                check(&scan, &database, &token, |progress| {
+                    *update.lock().unwrap_or_else(|p| p.into_inner()) = Some(progress);
+                })
+                .map(|report| Results::new(&scan, report))
+                .map_err(|err| format!("{err:#}"))
+            });
+        match worker {
+            Ok(worker) => {
+                self.job = Some(Job {
+                    stop,
+                    latest,
+                    worker,
+                })
+            }
+            Err(err) => self.error = Some(format!("Cannot start Deep Check. {err}")),
+        }
+    }
+
+    pub(super) fn poll(&mut self, selected: &HashSet<usize>) -> bool {
+        let Some(job) = &self.job else {
+            return false;
+        };
+        if !job.worker.is_finished() {
+            if self.running()
+                && let Ok(mut latest) = job.latest.try_lock()
+                && let Some(p) = latest.take()
+            {
+                self.progress = p;
+                return self.viewing;
+            }
+            return false;
+        }
+        let job = self.job.take().unwrap();
+        let outcome = job.worker.join();
+        if !job.stop.load(Ordering::Acquire) {
+            match outcome {
+                Ok(Ok(report)) => {
+                    self.results = Some(report);
+                    self.recount(selected);
+                }
+                Ok(Err(err)) => self.error = Some(err),
+                Err(_) => {
+                    self.error = Some("Deep Check stopped unexpectedly. Please retry.".into())
+                }
+            }
+        }
+        true
+    }
+
+    fn navigate(&mut self, key: &str) {
+        if let Some(result) = &self.results
+            && !result.rows.is_empty()
+        {
+            let end = result.rows.len() - 1;
+            self.cursor = match key {
+                "home" => 0,
+                "end" => end,
+                "up" => self.cursor.saturating_sub(1),
+                "down" => (self.cursor + 1).min(end),
+                "pageup" => self.cursor.saturating_sub(8),
+                "pagedown" => (self.cursor + 8).min(end),
+                _ => return,
+            };
+            self.scroll
+                .scroll_to_item(self.cursor, ScrollStrategy::Center);
+        }
+    }
+}
+
+impl ImportUi {
+    pub(in crate::desktop) fn cancel_deep_check(&mut self) {
+        self.deep.reset();
+    }
+    pub(in crate::desktop) fn leave_deep_check(&mut self) -> bool {
+        std::mem::take(&mut self.deep.viewing)
+    }
+    fn can_check_photos(&self) -> bool {
+        self.scan.is_some()
+            && !self.scanning()
+            && self.items.len() > self.video_count
+            && !self.job_here()
+            && !self.queued(&self.source)
+            && !self.start_when_planned
+    }
+
+    /// Only the explicit button changes checks. Leave unrelated photos,
+    /// earlier manual exclusions, videos and all uncertain groups untouched.
+    fn uncheck_matches(&mut self, undo: bool) {
+        let Some(report) = &self.deep.results else {
+            return;
+        };
+        let removed = if undo {
+            if self.deep.undo.is_empty() {
+                return;
+            }
+            self.selected.extend(std::mem::take(&mut self.deep.undo));
+            Vec::new()
+        } else {
+            let removed: Vec<_> = report
+                .rows
+                .iter()
+                .filter(|row| row.exact && self.selected.remove(&row.id))
+                .map(|row| row.id)
+                .collect();
+            if removed.is_empty() {
+                return;
+            }
+            removed
+        };
+        self.range_base = None;
+        self.dismiss_confirmation();
+        self.recount();
+        self.timeline_counts();
+        self.changed();
+        self.deep.undo = removed;
+        self.deep.recount(&self.selected);
+    }
+}
+
+impl Workspace {
+    pub(super) fn deep_action(&mut self, action: &str) {
+        let page = &mut self.import_ui;
+        match action {
+            "back" => page.deep.viewing = false,
+            "cancel" => page.deep.reset(),
+            "open" | "again" if page.can_check_photos() => {
+                page.active_field = None;
+                page.menu = None;
+                page.dismiss_confirmation();
+                if action == "again" || (page.deep.results.is_none() && page.deep.error.is_none()) {
+                    let scan = page.scan.clone().unwrap();
+                    page.deep.start(scan, self.catalog_path.clone());
+                }
+                page.deep.viewing =
+                    page.deep.running() || page.deep.results.is_some() || page.deep.error.is_some();
+                page.deep.recount(&page.selected);
+            }
+            "uncheck" | "undo" if page.deep.viewing && page.can_check_photos() => {
+                page.uncheck_matches(action == "undo");
+            }
+            "reveal" if page.deep.viewing => {
+                let Some(id) = page
+                    .deep
+                    .results
+                    .as_ref()
+                    .and_then(|r| r.rows.get(page.deep.cursor))
+                    .map(|r| r.id)
+                else {
+                    return;
+                };
+                page.deep.viewing = false;
+                page.panel = ImportPanel::Photos;
+                page.set_filters(false, ImportMedia::All);
+                if let Some(&pos) = page.lookup.get(&id) {
+                    page.select_position(pos, GridPick::Focus);
+                    self.ingest_scroll_to_group(Some(id));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn deep_key(&mut self, event: &KeyDownEvent) {
+        let key = &event.keystroke;
+        let primary = key.modifiers.control || key.modifiers.platform;
+        if primary && key.key == "z" {
+            self.deep_action("undo");
+        } else if !key.modifiers.modified() {
+            match key.key.as_str() {
+                "enter" if !event.is_held => self.deep_action("reveal"),
+                "d" if !event.is_held => self.deep_action("back"),
+                "u" if !event.is_held => self.deep_action("uncheck"),
+                "r" if !event.is_held => self.deep_action("again"),
+                "x" if !event.is_held && self.import_ui.deep.running() => {
+                    self.deep_action("cancel")
+                }
+                other => self.import_ui.deep.navigate(other),
+            }
+        }
+    }
+
+    pub(super) fn deep_check_button(&self, cx: &gpui::Context<Self>) -> Option<Stateful<Div>> {
+        let page = &self.import_ui;
+        if !page.can_check_photos() {
+            return None;
+        }
+        let (label, tip) = if page.deep.running() {
+            ("Checking…", "Show progress or cancel Deep Check")
+        } else if page.deep.results.is_some() || page.deep.error.is_some() {
+            (
+                "Check Results",
+                "Review exact matches or run Deep Check again",
+            )
+        } else {
+            (
+                "Deep Check",
+                "Read every photo on this source and compare its contents with previous imports and the local catalog. Large cards can take a while.",
+            )
+        };
+        Some(
+            self.button(
+                "import-deep-check",
+                label,
+                "duplicates",
+                Cmd::Ingest("deep:open".into()),
+                false,
+                cx,
+            )
+            .tooltip(self.tip(tip, "D")),
+        )
+    }
+
+    pub(super) fn deep_check_view(&self, cx: &gpui::Context<Self>) -> AnyElement {
+        let check = &self.import_ui.deep;
+        let control = |id: &'static str, label: &str, action: &str, active| {
+            self.button(
+                id,
+                label,
+                "",
+                Cmd::Ingest(format!("deep:{action}")),
+                active,
+                cx,
+            )
+        };
+        let mut header = div()
+            .flex()
+            .flex_wrap()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(space::MD))
+            .child(
+                div()
+                    .text_size(ui::font(ui::text::DISPLAY))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child("Deep Check"),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_color(self.muted())
+                    .child(self.import_ui.source.display().to_string()),
+            );
+        if !check.running() {
+            header = header.child(
+                control("deep-again", "Check Again", "again", false)
+                    .tooltip(self.tip("Read the source again", "R")),
+            );
+        }
+        header = header.child(
+            control("deep-back", "Back to Import", "back", false)
+                .tooltip(self.tip("Return to the grid with your checks", "Esc")),
+        );
+        let mut view = div()
+            .id("deep-check-view")
+            .flex_1()
+            .min_h(px(0.))
+            .min_w(px(0.))
+            .size_full()
+            .p(px(ui::PANEL_INSET))
+            .flex()
+            .flex_col()
+            .gap(px(space::MD))
+            .overflow_hidden()
+            .child(header);
+        if let Some(error) = &check.error {
+            return view.child(div().text_color(self.c("error", "#d46a6a")).child(error.clone()))
+                .child("Your selection hasn’t changed. Reconnect the source or rescan, then try again.").into_any_element();
+        }
+        let Some(results) = &check.results else {
+            let p = &check.progress;
+            let title = if p.comparing {
+                "Comparing library copies"
+            } else {
+                "Reading source photos"
+            };
+            return view.child(div().flex_1().min_h(px(0.)).flex().flex_col().items_center()
+                .justify_center().gap(px(space::LG))
+                .child(div().text_size(ui::font(ui::text::TITLE))
+                    .child(format!("{title}   ·   {} / {}   ·   {} read",copy::count(p.checked),copy::count(p.total),copy::fmt_bytes(p.bytes_read))))
+                .child(div().w_full().max_w(px(520.)).h(px(4.)).bg(self.border()).child(
+                    div().h_full().bg(self.accent()).w(relative(p.checked as f32 / p.total.max(1) as f32))))
+                .child(div().text_color(self.muted()).max_w(px(560.)).child(
+                    "Checking all photos, even hidden or unchecked ones, against previous imports and your local catalog. Videos are skipped. You can go back to the grid while this runs."))
+                .child(control("deep-cancel", "Cancel Check", "cancel", false).tooltip(self.tip("Stop checking and return to the grid", "X"))))
+                .into_any_element();
+        };
+        let uncertain = results.rows.len() - results.matches;
+        let mut summary = format!(
+            "{} compared   ·   {} exact   ·   {} to review",
+            plural(results.checked, "photo", "photos"),
+            copy::count(results.matches),
+            copy::count(uncertain)
+        );
+        if results.unavailable > 0 {
+            summary.push_str(&format!(
+                "   ·   {} unavailable in library",
+                copy::count(results.unavailable)
+            ));
+        }
+        view = view.child(div().flex_shrink_0().text_size(ui::font(ui::text::TITLE)).font_weight(FontWeight::MEDIUM).child(summary))
+            .child(div().flex_shrink_0().text_color(self.muted()).child(
+                if results.unavailable > 0 {
+                    "Some copies couldn't be read. Reconnect missing drives and check again. Only confirmed matches can be unchecked together."
+                } else if uncertain > 0 {
+                    "Review means we couldn’t verify a full copy. Open a row to inspect it in All media. Only exact matches can be unchecked together."
+                } else {
+                    "All source photos were checked, including hidden ones. An exact match includes any paired photo and sidecars. Videos were skipped."
+                }));
+        if results.rows.is_empty() {
+            view = view.child(div().flex_1().flex().items_center().justify_center().child(
+                "No exact matches found in available copies. Your selection hasn’t changed.",
+            ));
+        } else {
+            let list = uniform_list(
+                "deep-check-rows",
+                results.rows.len(),
+                cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                    range
+                        .filter_map(|index| this.deep_row(index, cx))
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .track_scroll(check.scroll.clone())
+            .size_full()
+            .into_any_element();
+            view = view.child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_hidden()
+                    .child(self.scrollable_list("deep-check-scrollbar", &check.scroll, list, cx)),
+            );
+        }
+        let mut footer = div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(space::MD))
+            .border_t_1()
+            .border_color(self.border())
+            .pt(px(space::MD));
+        if !check.undo.is_empty() {
+            footer = footer
+                .child(div().flex_1().min_w(px(0.)).child(format!(
+                    "{} unchecked. No files changed.",
+                    copy::count(check.undo.len())
+                )))
+                .child(
+                    control("deep-undo", "Undo", "undo", true)
+                        .tooltip(self.tip("Restore the checks removed by Deep Check", "⌘Z")),
+                );
+        } else {
+            footer = footer.child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(if results.rows.is_empty() {
+                        "No files were changed."
+                    } else {
+                        "Click a row or press Enter to show it in All media."
+                    }),
+            );
+            if check.selected_matches > 0 {
+                footer = footer.child(self.action_button("deep-skip", &format!("Uncheck {}", plural(check.selected_matches, "Match", "Matches")), Cmd::Ingest("deep:uncheck".into()), ButtonKind::Primary, false, cx)
+                    .tooltip(self.tip("Uncheck every exact match, including hidden photos. No files are moved or deleted.", "U")));
+            } else if results.matches > 0 {
+                footer = footer.child(
+                    div()
+                        .text_color(self.muted())
+                        .child("All matches are unchecked"),
+                );
+            }
+        }
+        view.child(footer).into_any_element()
+    }
+
+    fn deep_row(&self, index: usize, cx: &gpui::Context<Self>) -> Option<Stateful<Div>> {
+        let page = &self.import_ui;
+        let row = page.deep.results.as_ref()?.rows.get(index)?;
+        let source = page.items.get(*page.lookup.get(&row.id)?)?;
+        let path: SharedString = source
+            .primary
+            .path
+            .strip_prefix(&page.source)
+            .unwrap_or(&source.primary.path)
+            .display()
+            .to_string()
+            .into();
+        let hint = format!(
+            "{}\n{}\nShow in All media",
+            source.primary.path.display(),
+            row.detail
+        );
+        let current = page.deep.cursor == index;
+        let hover = self.hover_bg();
+        let clipped = || {
+            div()
+                .min_w(px(0.))
+                .whitespace_normal()
+                .line_clamp(1)
+                .overflow_hidden()
+                .text_ellipsis()
+        };
+        Some(
+            div()
+                .id(("deep-row", index))
+                .w_full()
+                .h(px(ui::scaled(58.)))
+                .px(px(space::SM))
+                .flex()
+                .items_center()
+                .gap(px(space::MD))
+                .border_b_1()
+                .border_color(self.border())
+                .cursor_pointer()
+                .when(current, |s| s.bg(self.selected_bg()))
+                .when(!current, |s| s.hover(move |s| s.bg(hover)))
+                .child(
+                    div()
+                        .w(px(ui::scaled(64.)))
+                        .flex_shrink_0()
+                        .text_color(if row.exact {
+                            self.text()
+                        } else {
+                            self.accent()
+                        })
+                        .child(if row.exact { "Exact" } else { "Review" }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(space::XS))
+                        .child(clipped().child(path))
+                        .child(clipped().text_color(self.muted()).child(row.detail.clone())),
+                )
+                .child(
+                    div()
+                        .text_color(self.muted())
+                        .child(if page.selected.contains(&row.id) {
+                            "Checked"
+                        } else {
+                            "Unchecked"
+                        }),
+                )
+                .tooltip(self.tip(&hint, ""))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.import_ui.deep.cursor = index;
+                    this.deep_action("reveal");
+                    cx.notify();
+                })),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{ImportMedia, responsive_tests::import_fixture};
+    use super::{Job, Report, Results, Scan};
+    use std::{
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
+        thread,
+    };
+
+    #[test]
+    fn uncheck_uses_the_entire_scan_and_undo_restores_only_the_removed_checks() {
+        let mut page = import_fixture();
+        let mut groups = page.items.clone();
+        groups[4].kind = "video".into();
+        let ids: Vec<_> = groups.iter().map(|g| g.id).collect();
+        let scan = Arc::new(Scan {
+            groups,
+            ..Default::default()
+        });
+        page.clear_items();
+        for group in &scan.groups {
+            page.append(group.clone());
+        }
+        page.set_timeline(shadowroom::ingest::timeline(&scan, 60));
+        page.scan = Some(scan.clone());
+        page.check_shown(true);
+        page.toggle(ids[1]);
+        let before = page.selected.clone();
+        page.set_filters(false, ImportMedia::Videos);
+        page.expected_plan = Some(page.options());
+        page.plan_due = None;
+        let report = Report {
+            matches: ids[..3]
+                .iter()
+                .map(|&id| (id, "/library/copy.jpg".into()))
+                .collect(),
+            uncertain: [(ids[3], "Missing sidecar".into())].into_iter().collect(),
+            ..Default::default()
+        };
+        page.deep.results = Some(Results::new(&scan, report));
+        page.deep.recount(&page.selected);
+        assert_eq!(page.deep.selected_matches, 2);
+        assert_eq!(page.deep.badge(ids[3]), Some("Review"));
+        assert_eq!(page.deep.badge(ids[4]), None);
+        page.uncheck_matches(false);
+        assert_eq!(page.deep.undo, vec![ids[0], ids[2]]);
+        assert_eq!(page.deep.selected_matches, 0);
+        assert!(ids[..3].iter().all(|id| !page.selected.contains(id)));
+        assert!(ids[3..].iter().all(|id| page.selected.contains(id)));
+        assert_eq!((page.photos, page.videos), (0, 1));
+        assert!(page.plan_due.is_some() && page.expected_plan.is_none());
+        // A second press with nothing left to remove can't erase Undo.
+        page.uncheck_matches(false);
+        page.uncheck_matches(true);
+        assert_eq!(page.selected, before);
+        assert!(page.deep.undo.is_empty());
+        assert_eq!(page.deep.selected_matches, 2);
+        page.set_filters(false, ImportMedia::All);
+        assert_eq!(
+            page.timeline_selected
+                .iter()
+                .map(|row| row.0)
+                .sum::<usize>(),
+            before.len()
+        );
+        assert_eq!((page.photos, page.videos), (10, 1));
+    }
+
+    #[test]
+    fn replacing_a_scan_discards_a_finished_but_unpolled_check_with_reused_ids() {
+        let mut page = import_fixture();
+        let scan = Scan {
+            groups: page.items.clone(),
+            ..Default::default()
+        };
+        let group = scan.groups[0].clone();
+        let id = group.id;
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = thread::spawn(move || {
+            let mut report = Report::default();
+            report.matches.insert(id, "/first/copy.png".into());
+            Ok(Results::new(&scan, report))
+        });
+        while !worker.is_finished() {
+            thread::yield_now();
+        }
+        page.deep.job = Some(Job {
+            worker,
+            stop: stop.clone(),
+            latest: Mutex::default().into(),
+        });
+        page.deep.viewing = true;
+        page.clear_items();
+        assert!(stop.load(Ordering::Acquire));
+        page.append(group);
+        assert!(page.deep.poll(&page.selected));
+        assert!(!page.deep.viewing && !page.deep.running());
+        assert!(page.deep.results.is_none() && page.deep.error.is_none());
+        assert_eq!(page.deep.badge(id), None);
+    }
+}

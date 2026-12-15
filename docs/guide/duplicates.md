@@ -4,6 +4,8 @@
 
 If you imported the same shoot twice, Shadowroom can keep one copy of each exact match and send the extras to Trash together. This workflow is available from **0.2.8**. For different shots of the same scene, use [Compare or Survey](review.md#check-focus-and-compare-near-misses).
 
+**Still on the card?** Use [Deep Check in Import](import.md#check-a-card-for-duplicates-before-importing) to compare it with your library before you make another copy.
+
 ## Scan one folder
 
 1. Open the folder with **Ctrl+O** if it isn't already listed in **Folders**. Use **Command+O** on macOS. Wait for the photos to appear.

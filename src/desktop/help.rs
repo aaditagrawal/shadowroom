@@ -196,6 +196,9 @@ impl Workspace {
     }
 
     pub(super) fn getting_started_view(&self, cx: &Context<Self>) -> AnyElement {
+        if let Some(guide) = &self.user_guide {
+            return self.guide_view(guide, cx);
+        }
         let mut content = div()
             .id("getting-started-content")
             .track_scroll(&self.guide_scroll)
@@ -224,16 +227,14 @@ impl Workspace {
                     .child(self.section_header("Quick keys"))
                     .child(
                         self.button(
-                            "guide-online",
+                            "guide-open",
                             "Open User Guide",
                             "files",
                             Cmd::UserGuide,
                             false,
                             cx,
                         )
-                        .tooltip(
-                            self.tip("Read the illustrated guide on GitHub in your browser", ""),
-                        ),
+                        .tooltip(self.tip("Search the offline guide and try a sample shoot", "")),
                     ),
             );
         for (group, hints) in quick_keys() {

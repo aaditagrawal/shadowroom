@@ -174,6 +174,13 @@ pub struct MediaError {
     pub kind: PreviewKind,
 }
 
+/// A read-only snapshot for inspection. Reading metadata must not tell
+/// waiting decoders that a newly prefetched frame has been displayed.
+pub struct PreviewInspection {
+    pub preview: Option<Arc<Preview>>,
+    pub full_error: Option<MediaError>,
+}
+
 /// Bounded diagnostic history, independent of failures cleared by retry/success.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RecentMediaError {
@@ -828,6 +835,14 @@ impl State {
         candidate.kind = self.satisfying_kind(&mut candidate)?;
         Some(candidate)
     }
+    fn best_key(&self, key: &mut Key) {
+        for kind in [PreviewKind::Full, PreviewKind::Fit, PreviewKind::Thumbnail] {
+            key.kind = kind;
+            if self.previews.contains_key(key) {
+                break;
+            }
+        }
+    }
     /// The cached kind that satisfies `key`, probing with `key` itself (it is
     /// restored before returning) so per-frame UI lookups clone no path.
     fn satisfying_kind(&self, key: &mut Key) -> Option<PreviewKind> {
@@ -1190,12 +1205,7 @@ impl MediaPipeline {
         };
         let touched = state.tick();
         if policy == Lookup::Best {
-            for kind in [PreviewKind::Full, PreviewKind::Fit, PreviewKind::Thumbnail] {
-                key.kind = kind;
-                if state.previews.contains_key(&key) {
-                    break;
-                }
-            }
+            state.best_key(&mut key);
         } else if let Some(kind) = state.satisfying_kind(&mut key) {
             key.kind = kind;
         } else if policy == Lookup::Import {
@@ -1254,6 +1264,18 @@ impl MediaPipeline {
     /// fallback. Busy must schedule another frame even after the final decode.
     pub fn review_preview(&self, photo: &crate::model::Photo) -> PreviewLookup {
         self.lookup(self.photo_key(photo, PreviewKind::Full), Lookup::Best)
+    }
+
+    /// None means the cache is busy, not that the photo is missing.
+    pub fn inspect_photo(&self, photo: &crate::model::Photo) -> Option<PreviewInspection> {
+        let mut key = self.photo_key(photo, PreviewKind::Full);
+        let state = self.shared.state.try_lock().ok()?;
+        let full_error = state.errors.get(&key).cloned();
+        state.best_key(&mut key);
+        Some(PreviewInspection {
+            preview: state.previews.get(&key).map(|entry| entry.value.clone()),
+            full_error,
+        })
     }
 
     pub fn error(&self, path: &Path, modified_at: i64, kind: PreviewKind) -> Option<MediaError> {
@@ -6144,6 +6166,39 @@ mod tests {
             0,
             PreviewKind::Thumbnail,
         )
+    }
+
+    #[test]
+    fn inspecting_a_prefetched_photo_does_not_mark_it_displayed() {
+        let temp = tempfile::tempdir().unwrap();
+        let pipeline = MediaPipeline::new(temp.path().into(), 16 * 1024 * 1024);
+        let photo = crate::model::Photo {
+            path: "frame.jpg".into(),
+            ..Default::default()
+        };
+        let key = photo_key(&photo, PreviewKind::Full);
+        let mut state = pipeline.shared.state.lock().unwrap();
+        assert!(pipeline.inspect_photo(&photo).is_none());
+        let image = tiny_preview();
+        assert!(state.insert_preview(key.clone(), image.clone()));
+        state.mark_fresh(&key);
+        let before = state.previews[&key].touched;
+        let hits = state.stats.memory_hits;
+        drop(state);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let info = loop {
+            if let Some(snapshot) = pipeline.inspect_photo(&photo) {
+                break snapshot;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        };
+        assert!(info.full_error.is_none());
+        assert!(Arc::ptr_eq(&info.preview.unwrap(), &image));
+        let state = pipeline.shared.state.lock().unwrap();
+        assert!(state.previews[&key].fresh);
+        assert_eq!(state.previews[&key].touched, before);
+        assert_eq!(state.stats.memory_hits, hits);
     }
 
     #[test]

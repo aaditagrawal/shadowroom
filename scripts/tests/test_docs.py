@@ -16,6 +16,42 @@ SPEC.loader.exec_module(docs)
 
 
 class GuideLinks(unittest.TestCase):
+    def test_stale_guide_and_broken_offline_links(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            guide = root / "docs" / "guide"
+            guide.mkdir(parents=True)
+            (root / "scripts").mkdir()
+            (root / "packaging").mkdir()
+            for path in (
+                "README.md",
+                "CONTRIBUTING.md",
+                "THIRD_PARTY_NOTICES.md",
+                "scripts/build-guide.ts",
+                "scripts/guide-template.html",
+                "scripts/guide-exercises.html",
+                "packaging/shadowroom.svg",
+            ):
+                (root / path).touch()
+            (guide / "import.md").write_text("# Import")
+            (guide / "index.html").write_text(
+                f"<!-- Input SHA-256 {docs.guide_digest(root)} -->\n"
+                '<a href="#import">Import</a><div id="import"></div>'
+            )
+            errors = io.StringIO()
+            with (
+                patch.object(docs, "__file__", str(root / "scripts" / "check-docs.py")),
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(errors),
+            ):
+                self.assertFalse(docs.main())
+                (guide / "import.md").write_text("# Copy")
+                with (guide / "index.html").open("a") as page:
+                    page.write('\n<a href="#removed">Broken</a>')
+                self.assertTrue(docs.main())
+            self.assertIn("Stale offline guide", errors.getvalue())
+            self.assertIn("missing heading: #removed", errors.getvalue())
+
     def test_fragments_in_the_current_page_and_in_another_guide(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

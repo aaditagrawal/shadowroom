@@ -1,41 +1,46 @@
 {
-  "binary_sha256": "b97b15b334cc97f60e58cdf9617dcfdba7acc70fbb2d2ebe3aea435bb7deed71",
-  "version": "0.2.8",
+  "binary_sha256": "1f89ee94d4dc3c69e8a221eb56f42f8f63c2a4fd228a1bfeb83ebf45647ab99d",
+  "version": "0.2.10",
   "backend": "GPUI on Linux, X11 at 1344x840",
   "captures": [
     {
       "file": "import.png",
-      "sha256": "4c0fb7922f5bac44d9ded54bedd6ccf10a7885a979ce942d13ad385454cc737e",
+      "sha256": "dc2728b9be1bb56458f631e196c65197cf385f299fe9654c421f3a76bc47cf39",
       "view": "grid"
     },
     {
       "file": "verified.png",
-      "sha256": "9d2a49d9e7c6c0ff31200400e7bae0606c1cc670b0cfb7b8281df09c5e4d34c5",
+      "sha256": "6d6af502afe920e7285c390d02f6109fec28a9d8d57cf439967b8877a6f0db3d",
       "view": "grid"
     },
     {
       "file": "catalog.png",
-      "sha256": "f66b014acd87f11c5377af62f37881a56ff4a703142e1f3301adee185ba68633",
+      "sha256": "c5cf0fb64479e856ff0a9b920672ee01145a1ddf13a7c7b414283ea49d2b1d45",
       "view": "grid"
     },
     {
       "file": "review.png",
-      "sha256": "8ad866fb7eb325da3ca3f32a4c8a17cd322c0a7cb4171764fc0db07ebdb97214",
+      "sha256": "d0b8c8f70fecfc912a6cdac9ea3d3e3fb2d6c66a63c316aa806e191407157781",
       "view": "loupe"
     },
     {
       "file": "export-picker.png",
-      "sha256": "c6e2d5c7d50e52bdfeee075650150795c426d550d8b86c90fb1f976cc17d4211",
+      "sha256": "d3053b6ea99f3f3a64fab167b99823bbfd1028000cf6f97ecd48850b600f6ada",
       "view": "grid"
     },
     {
       "file": "duplicates.png",
-      "sha256": "4b53efebc92d414a43969012ebf46d8b4ca28e610ad42b0c541ebaa4f5237a3a",
+      "sha256": "b1d66ba8167101c7af12b27dc7e2e466074a2439484c145f848ff8e5d5923065",
       "view": "grid"
     },
     {
       "file": "keep-one.png",
-      "sha256": "bab06b899dbaa72d876e7f8dbf9c4baa264a6033a6c0a097426e45905d9f94b4",
+      "sha256": "261d463c0db71a1fa2938e4a6f5b6f285f6d150faec4a466790d661c1d1a7dc4",
+      "view": "grid"
+    },
+    {
+      "file": "deep-check.png",
+      "sha256": "b65fa750536d493e59324b91cdf410083e845708bcc081db936e0ff0099d79ca",
       "view": "grid"
     }
   ],

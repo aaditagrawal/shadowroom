@@ -1,0 +1,28 @@
+<fieldset class="exercise" data-js data-exercise="import--name-the-shoot">
+  <legend>Try a filename</legend>
+  <p>Preview the first photo of a new shooting day with daily numbering set to Start at 1.</p>
+  <label>Job code <input type="text" id="job" value="Alps" maxlength="30" autocomplete="off"></label>
+  <label>Filename template
+    <select id="pattern">
+      <option value="original">{original}</option>
+      <option value="sequence">{job}-{seq_day:4}</option>
+    </select>
+  </label>
+  <output for="job pattern" id="example">Pictures/Alps/IMG_2101.JPG</output>
+  <p>Preview only. No folders or files are created.</p>
+</fieldset>
+<!-- exercise -->
+<fieldset class="exercise" data-js data-exercise="duplicates--choose-which-copies-to-keep">
+  <legend>Which copy stays?</legend>
+  <p>Here are two copies of the same photo, with no labels. Change their flags and ratings to see which one Shadowroom would keep.</p>
+  <div class="copy-options">
+    <label>Alps <select id="flag-a" aria-label="Flag in Alps"><option>Pick</option><option>Unflagged</option><option>Reject</option></select></label>
+    <label>Stars <select id="stars-a" aria-label="Stars in Alps"><option>0</option><option>1</option><option>2</option><option selected>3</option><option>4</option><option>5</option></select></label>
+  </div>
+  <div class="copy-options">
+    <label>Second import <select id="flag-b" aria-label="Flag in Second import"><option>Pick</option><option selected>Unflagged</option><option>Reject</option></select></label>
+    <label>Stars <select id="stars-b" aria-label="Stars in Second import"><option>0</option><option>1</option><option>2</option><option>3</option><option>4</option><option selected>5</option></select></label>
+  </div>
+  <output id="winner" for="flag-a stars-a flag-b stars-b"></output>
+  <p>Practice only. Nothing moves to Trash.</p>
+</fieldset>

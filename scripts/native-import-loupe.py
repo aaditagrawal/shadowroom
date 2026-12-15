@@ -147,7 +147,7 @@ def main():
         key("Escape")
         grid()
         s.require(set(page()["selected_ids"]) == selected, "navigation changed checks")
-        click(935, 67)
+        click(826, 67)  # Preview, left of Import from Folder and Deep Check.
         preview(filename="B.MOV", available=False)
         click(257, 67)
         grid()

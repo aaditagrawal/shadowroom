@@ -1,7 +1,7 @@
 # Documentation images
 
 The [user guide](../guide/README.md) uses separate captures of Shadowroom
-0.2.8 on Fedora at 1344 × 840. The example uses an isolated demo account
+0.2.10 on Fedora at 1344 × 840. The example uses an isolated demo account
 and the six photos credited below, named `IMG_2101.JPG` through
 `IMG_2106.JPG` in that order. The screenshots show the actual windows.
 The [capture record](../guide/images/provenance.json) includes screenshot
@@ -29,9 +29,9 @@ uv run --no-project python scripts/capture-screenshots.py --photos /path/to/demo
 ```
 
 The example photos come from [Unsplash](https://unsplash.com/), under the
-[Unsplash License](https://unsplash.com/license). They appear only within these
-application screenshots; full-size source photographs are not bundled with the
-application or source release.
+[Unsplash License](https://unsplash.com/license). The interactive guide shows
+the photos by cropping the screenshots in the reader. The application and
+source release omit the full-size source photographs.
 
 | Demo filename | Original image |
 | --- | --- |

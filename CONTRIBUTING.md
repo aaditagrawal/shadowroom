@@ -61,6 +61,35 @@ uv run --no-project python scripts/native-reset.py \
   --binary target/release/shadowroom
 ```
 
+### Offline user guide
+
+Edit the chapters under [docs/guide](docs/guide/README.md). The desktop app
+embeds the Markdown. The browser version uses the same chapters plus
+`scripts/guide-template.html`, `scripts/guide-exercises.html` and the CSS and
+JavaScript beside `index.html`. Regenerate and check the file before committing.
+
+```sh
+bun scripts/build-guide.ts
+bun scripts/build-guide.ts --check
+uv run --no-project python scripts/check-docs.py
+```
+
+Open `docs/guide/index.html` directly. No server is required. The optional
+offline test accepts a packaged HTML path as its argument. Set `CHROME_PATH`
+to the path of an installed Chrome or Chromium executable, or use the
+Chromium installed for Playwright.
+
+```sh
+uv run --no-project --with playwright==1.65.3 python scripts/test-guide.py
+```
+
+On an isolated X11 desktop, run `uv run --no-project python scripts/native-guide.py`
+with `--binary` pointing to the executable and `--output` pointing to a new
+directory. It exercises upgrade notes, guide search, the practice sheet,
+Deep Check and Undo, and quitting from the dialogs.
+
+### Desktop workflows
+
 Other `native-*.py` scripts cover specific media, ingest, packaging, and recovery
 paths; use `--help` for required fixtures. Prefer `uv run --no-project python`
 for Python tooling. It is not an application runtime dependency.

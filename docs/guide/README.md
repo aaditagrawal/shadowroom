@@ -1,8 +1,18 @@
 # Shadowroom user guide
 
-[Install or update](install.md) · [Import](import.md) · [Review and export](review.md) · [Duplicates and Trash](duplicates.md) · [Troubleshooting](troubleshooting.md)
+[Install or update](install.md) · [Import](import.md) · [Review and export](review.md) · [Duplicates and Trash](duplicates.md) · [Troubleshooting](troubleshooting.md) · [What's new](updates.md)
 
 Shadowroom helps you choose the photographs you want to keep. You can review files where they are, or copy a shoot from a card and verify the copies before you put the card away.
+
+## Practice with a sample shoot
+
+Press **F1 → Open User Guide** in Shadowroom, or open [the interactive guide](index.html) from a local copy of this repository. Both work offline. On GitHub, start with the steps below or download the repository and open `docs/guide/index.html` in a browser.
+
+Try keeping the lake house and the boat. Select frame **2102**, press **P**, then **5**. Use the right arrow twice and press **P** on **2104**. You should have two picks. Try **Ctrl+Z** to undo the last one. The exercise uses samples only and resets when you close it.
+
+In the app, press **Ctrl+F** inside the guide to search. Use the up and down arrows to choose a topic and **Enter** to read it. Click a screenshot to enlarge it. Press **Esc** to return, clear a search or close the guide.
+
+## Start with your own pictures
 
 **Already have photos on your computer?** Press **Ctrl+O**, open their folder and go straight to [choosing your keepers](#2-choose-two-keepers). On a Mac, use **Command** wherever this guide says **Ctrl**, and look for **Settings** wherever it says **Preferences**.
 
@@ -41,6 +51,7 @@ Click **Picks** and check the count. If the top right says **Export 2 picks…**
 | I want to… | Go to |
 | --- | --- |
 | Install on Fedora or get an update | [Fedora commands](install.md#fedora) |
+| Find renamed photos on another card | [Deep Check](import.md#check-a-card-for-duplicates-before-importing) |
 | Preview a video before copying it | [Video thumbnails and playback](import.md#preview-a-video) |
 | Put each job in its own folder | [Job codes and numbering](import.md#name-the-shoot) |
 | Fix a job code or move a shoot | [Correct an import](import.md#correct-an-import) |

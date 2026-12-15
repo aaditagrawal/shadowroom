@@ -3,7 +3,8 @@
 ## Choose a source
 
 - **Import from Folder…** (Ctrl+I, Cmd+I on macOS) opens a folder picker from
-  the sidebar, the Import tab or the command palette, even with a card mounted.
+  the Import tab or the command palette, even with a card mounted. In Catalog,
+  the **+** beside Folders opens photos in place. Switch to Import to copy.
   Select one or more folders. On KDE Plasma, Shadowroom opens its own
   picker because the system dialog accepts only one directory. Ctrl+K →
   **Import with System Picker…** opens that dialog for a single folder.
@@ -101,6 +102,26 @@ before copying. Click a detail or press **Z** for 100%, drag to pan, and use
 move through the filtered items. **Space** toggles the current check and
 **Esc** returns to the grid at that item. Previewing leaves the originals
 untouched and adds nothing to the catalog.
+
+### Check different cards for the same photos
+
+After the scan, choose **Deep Check** or press **D** in the Import grid.
+This optional check reads every still group on the selected source, including
+unchecked and hidden groups. It skips videos. The ordinary **New** filter
+continues to use import history without requiring this pass.
+
+An **Exact** result requires a separate, readable local copy in the catalog
+or from a verified earlier import. A BLAKE3 comparison covers the source
+photo, its paired image and any source sidecars. Different filenames and
+different cards are fine. A missing companion or conflicting sidecar needs
+review. Connect library drives before starting. A disconnected drive can
+prevent a match from being found.
+
+**Enter** reveals a result in All media. **D** reopens the report. Press
+**U** in the report to uncheck the confirmed matches across all filters.
+**Ctrl+Z** immediately restores only the checks that action removed.
+The check leaves files and import history alone. See the
+[illustrated example](guide/import.md#check-a-card-for-duplicates-before-importing).
 
 ### Set up naming once
 
@@ -284,8 +305,13 @@ Group atomicity is an application commit/rollback guarantee: filesystems do not 
 
 Under **Preferences → Import**, **Card handling** controls what happens when
 a card is inserted, when a new shooting day begins, automatic ejection and
-background notifications. For a scanned card, choose **Offer** or **Ignore**.
+background notifications. Set **Drives** to **Automatic** to discover newly mounted cards.
+When discovery and insertion handling are active, a scanned card has its own **Offer** or **Ignore** choice.
 Ignoring a card suppresses automatic discovery. You can still import manually.
+Shadowroom remembers the card by its filesystem ID when available, so the
+setting survives a different mount point. Preferences shows the mounted name
+or the last four characters of an unnamed card's ID. Without an ID, the volume
+label identifies the card.
 
 Settings keys are `ingest_on_insert`, `ingest_notify`, `ingest_library_root`, `ingest_folder_template`, `ingest_file_template`, `ingest_backup_roots`, `ingest_job_codes`, `ingest_day_start_hour`, `ingest_collision`, `ingest_time_group_minutes`, `eject_after_ingest`, `ingest_include_videos`, `ingest_video_folder`, `export_video_folder`, `ingest_volumes`, and `ingest_presets` (preset name → `[folder_template,file_template]`). Existing settings gain serde defaults without losing unknown fields.
 

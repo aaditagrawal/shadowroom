@@ -25,20 +25,20 @@ versions and system codecs.
 
 ### Other Linux distributions (x86_64)
 
-Download the [AppImage](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.9/Shadowroom-0.2.9-x86_64.AppImage).
+Download the [AppImage](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.10/Shadowroom-0.2.10-x86_64.AppImage).
 Run these commands in the download folder.
 
 ```sh
-chmod +x Shadowroom-0.2.9-x86_64.AppImage
-./Shadowroom-0.2.9-x86_64.AppImage
+chmod +x Shadowroom-0.2.10-x86_64.AppImage
+./Shadowroom-0.2.10-x86_64.AppImage
 ```
 
-If AppImage mounting is unavailable, download the [Linux archive](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.9/shadowroom-0.2.9-linux-x86_64.tar.gz)
+If AppImage mounting is unavailable, download the [Linux archive](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.10/shadowroom-0.2.10-linux-x86_64.tar.gz)
 and install it under `~/.local` with Python 3 available.
 
 ```sh
-tar -xzf shadowroom-0.2.9-linux-x86_64.tar.gz
-cd shadowroom-0.2.9-linux-x86_64
+tar -xzf shadowroom-0.2.10-linux-x86_64.tar.gz
+cd shadowroom-0.2.10-linux-x86_64
 ./install.sh
 ~/.local/bin/shadowroom
 ```
@@ -48,7 +48,7 @@ They include the [RAW and HEIF codecs](docs/MEDIA.md).
 
 ### macOS (Apple silicon)
 
-Download the [macOS archive](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.9/Shadowroom-0.2.9-macos-arm64.zip),
+Download the [macOS archive](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.10/Shadowroom-0.2.10-macos-arm64.zip),
 unzip it, and drag **Shadowroom.app** into **Applications**. Open Shadowroom
 from Applications. The app requires macOS 12 or later and is signed ad hoc
 without Apple notarization.
@@ -65,11 +65,12 @@ follow the [build guide](docs/BUILD.md).
 | --- | --- |
 | Install or update on Fedora, other Linux distributions or macOS | [Installation](docs/guide/install.md) |
 | Copy selected folders, set a job code or verify a backup | [Import a shoot](docs/guide/import.md) |
+| Find an earlier copy of a photo before importing it | [Deep Check](docs/guide/import.md#check-a-card-for-duplicates-before-importing) |
 | See video thumbnails or open a clip in your player | [Preview a video](docs/guide/import.md#preview-a-video) |
 | Check focus, compare frames and deliver the keepers | [Review and export](docs/guide/review.md) |
 | Scan one folder and keep one copy per set | [Duplicates and Trash](docs/guide/duplicates.md) |
 
-Inside Shadowroom, press **F1 → Open User Guide** or search for `user guide` with **Ctrl+K**.
+Press **F1 → Open User Guide** to try the sample shoot, search for a command or enlarge a screenshot. To use the [interactive guide](docs/guide/index.html) outside the app, open `docs/guide/index.html` from a local copy of this repository. It works offline. [What's new in this release](docs/guide/updates.md)
 
 - **Import from Folder…** (Ctrl+I) scans the folders you choose and their
   subfolders. On KDE Plasma, tick each folder or press Space. If another
@@ -146,6 +147,7 @@ On macOS, use Cmd in place of Ctrl. Press **P** to pick a photo, then use
 | `B` | Pin comparison reference |
 | Space or `Z` in Review | Fit / 100% |
 | `P` in an Import video preview | Open the clip in your default player |
+| `D` in the Import grid | Compare all source photos with local copies and previous imports |
 | Cmd/Ctrl+Shift+E | Export picks in the current view |
 | `+` / `−` | Increase / decrease zoom |
 | `F` / `J` | Toggle focus peaking / clipping overlay |

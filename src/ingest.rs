@@ -1274,7 +1274,7 @@ mod scan_tests {
         for name in unreadable {
             let path = root.join(name);
             fs::write(&path, b"locked").unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0)).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
         }
         let expected: Vec<_> = fs::read_dir(&root)
             .unwrap()

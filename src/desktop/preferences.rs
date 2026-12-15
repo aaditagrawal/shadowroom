@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 /// Preferences tabs in display (and Ctrl+Tab) order.
 pub(super) const SECTIONS: [(PreferencesSection, &str); 6] = [
     (PreferencesSection::Appearance, "Appearance"),
-    (PreferencesSection::Culling, "Culling"),
     (PreferencesSection::Import, "Import"),
+    (PreferencesSection::Culling, "Culling"),
     (PreferencesSection::Performance, "Performance"),
     (PreferencesSection::Controller, "Controller"),
     (PreferencesSection::Help, "Help"),
@@ -24,12 +24,12 @@ pub(super) fn section_for(key: &str) -> PreferencesSection {
         | "grouping_mode"
         | "burst_gap_ms"
         | "visual_threshold"
-        | "auto_discover_drives"
         | "peaking_color"
         | "peaking_sensitivity"
         | "eyes_sensitivity"
         | "eyes_require_better_frame"
         | "eyes_auto_detect" => PreferencesSection::Culling,
+        "auto_discover_drives" => PreferencesSection::Import,
         "memory_budget_mb" | "cache_budget_mb" => PreferencesSection::Performance,
         "show_getting_started" => PreferencesSection::Help,
         key if key.starts_with("ingest_")
@@ -610,6 +610,20 @@ mod tests {
         assert_eq!(section_for("theme_mode"), PreferencesSection::Appearance);
         draft.edit(&Cmd::Font(active.interface_font.clone()), None);
         assert_eq!(draft.changed_count(), 2, "reverting an edit clears it");
+    }
+
+    #[test]
+    fn drive_discovery_is_an_import_choice_before_culling() {
+        let active = Settings::default();
+        let mut draft = Draft::new(&active, &[]);
+        draft.edit(&Cmd::SetAutoDrives(!active.auto_discover_drives), None);
+        assert_eq!(draft.changed_keys(), vec!["auto_discover_drives"]);
+        assert_eq!(
+            section_for("auto_discover_drives"),
+            PreferencesSection::Import
+        );
+        assert_eq!(super::SECTIONS[1].0, PreferencesSection::Import);
+        assert_eq!(super::SECTIONS[2].0, PreferencesSection::Culling);
     }
 
     #[test]

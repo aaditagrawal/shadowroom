@@ -6,9 +6,11 @@ Start in **Catalog**. Select a folder or choose **All photos**. If you have a lo
 
 ## Choose the frames to review
 
-- **A whole shoot** — Double-click a photo to start there. Move between frames with the left and right arrow keys.
-- **Just a handful** — Ctrl-click individual pictures or Shift-click the ends of a range. Press **Enter** or **L** to review only the selection. Use **Show Full Folder** when you want to see the rest again.
-- **One filename** — Press **Ctrl+F** and type part of its name. This searches across the library.
+The label at the bottom left of a Catalog thumbnail tells you which files it represents. **JPEG** and **RAW** are single files. **RAW+JPEG** or **RAW+HEIF** means a pair that shares one rating and flag. Check **Info** for the exact camera format. The count at the bottom right is the frame's position within a burst or duplicate set.
+
+- **A whole shoot.** Double-click a photo to start there. Move between frames with the left and right arrow keys.
+- **Just a handful.** Ctrl-click individual pictures or Shift-click the ends of a range. Press **Enter** or **L** to review only the selection. Use **Show Full Folder** when you want to see the rest again.
+- **One filename.** Press **Ctrl+F** and type part of its name. This searches across the library.
 
 ![Review showing a picked, five-star photograph at Fit with a filmstrip and histogram](images/review.png)
 

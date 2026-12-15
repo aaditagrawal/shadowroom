@@ -439,6 +439,11 @@ def main():
 
         def full_ready(photo_id):
             photo = c.call("photo_get", {"id": photo_id})
+            # A busy snapshot tells us nothing about eviction. Retry only
+            # contention, never a cache miss with no Full display texture.
+            deadline = time.monotonic() + 1
+            while photo.get("preview_busy") and time.monotonic() < deadline:
+                photo = c.call("photo_get", {"id": photo_id})
             return (
                 photo
                 if (

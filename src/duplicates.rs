@@ -24,6 +24,7 @@ const MAX_GROUPS: usize = 1000;
 const MAX_RESULT_IDS: usize = 10_000;
 
 mod cleanup;
+pub mod import;
 pub(crate) use cleanup::confirmation_digest;
 pub use cleanup::{CleanupPlan, CleanupProof, prepare_cleanup, prepare_cleanup_for_scan};
 

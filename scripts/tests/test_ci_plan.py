@@ -21,6 +21,25 @@ SHA = "a" * 40
 
 
 class DependencyIdentity(unittest.TestCase):
+    def test_macos_dependency_cache_uses_the_normalized_cargo_inputs(self):
+        root = Path(__file__).resolve().parents[2]
+        workflow = (root / ".github/workflows/ci.yml").read_text()
+        job = workflow.split("\n  macos:\n")[1].split("\n  fedora:\n")[0]
+        key = next(line for line in job.splitlines() if "key: xattr-" in line)
+        for part in (
+            "runner.os",
+            "runner.arch",
+            "env.RUST_VERSION",
+            "env.MACOSX_DEPLOYMENT_TARGET",
+            "needs.preflight.outputs.dependency_key",
+            "vendor/**",
+            "scripts/normalize-xattr-mtimes.py",
+        ):
+            self.assertIn(part, key)
+        self.assertNotIn("Cargo.lock", key)
+        self.assertNotIn("Cargo.toml", key)
+        self.assertNotIn("restore-keys:", job)
+
     def test_only_ignore_a_matched_application_version_change(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -298,6 +317,8 @@ class PromotionSafety(unittest.TestCase):
             "Cargo.lock",
             "src/desktop.rs",
             "assets/icon.png",
+            "docs/guide/import.md",
+            "docs/guide/index.html",
             ".github/workflows/ci.yml",
             "scripts/check-docs.py",
             "new-file",

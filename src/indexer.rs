@@ -584,7 +584,7 @@ fn extension(path: &Path) -> String {
         .to_ascii_lowercase()
 }
 pub fn is_raw(path: &Path) -> bool {
-    is_raw_extension(&extension(path))
+    still_format(path) == Some("RAW")
 }
 fn is_raw_extension(extension: &str) -> bool {
     matches!(
@@ -626,25 +626,27 @@ fn is_raw_extension(extension: &str) -> bool {
     )
 }
 pub fn is_photo(path: &Path) -> bool {
-    let extension = extension(path);
-    is_raw_extension(&extension)
-        || matches!(
-            extension.as_str(),
-            "jpg"
-                | "jpeg"
-                | "png"
-                | "tif"
-                | "tiff"
-                | "btf"
-                | "btiff"
-                | "tf8"
-                | "webp"
-                | "bmp"
-                | "heic"
-                | "heif"
-                | "hif"
-                | "jxl"
-        )
+    still_format(path).is_some()
+}
+/// Share extension handling between discovery and the Catalog tile. The
+/// longest supported suffix is "btiff". Neither path needs a heap allocation.
+pub fn still_format(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.as_encoded_bytes();
+    let mut buffer = [0_u8; 5];
+    let lower = buffer.get_mut(..ext.len())?;
+    lower.copy_from_slice(ext);
+    lower.make_ascii_lowercase();
+    match std::str::from_utf8(lower).ok()? {
+        "jpg" | "jpeg" => Some("JPEG"),
+        "png" => Some("PNG"),
+        "tif" | "tiff" | "btf" | "btiff" | "tf8" => Some("TIFF"),
+        "webp" => Some("WebP"),
+        "bmp" => Some("BMP"),
+        "heic" | "heif" | "hif" => Some("HEIF"),
+        "jxl" => Some("JXL"),
+        ext if is_raw_extension(ext) => Some("RAW"),
+        _ => None,
+    }
 }
 const METADATA_READ_LIMIT: usize = 2 * 1024 * 1024;
 // JPEG dimensions need a complete header through the first start of scan.

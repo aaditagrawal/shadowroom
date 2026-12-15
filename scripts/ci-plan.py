@@ -157,7 +157,8 @@ def needs_native(paths):
     return any(
         name
         and not (
-            name.startswith("docs/")
+            # The desktop guide embeds its Markdown at compile time.
+            (name.startswith("docs/") and not name.startswith("docs/guide/"))
             or name
             in {
                 "README.md",

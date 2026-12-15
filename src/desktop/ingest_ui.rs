@@ -5,8 +5,34 @@ use shadowroom::ingest::{
 };
 use std::time::Instant;
 
+mod deep_check;
 mod loupe;
 mod video;
+
+/// A card may be remounted under a different name while its scan is open.
+/// Keep using the full volume identity for matching, never for the UI label.
+fn card_title(scan: &Scan, drives: &[Drive]) -> String {
+    let uuid = scan.volume.strip_prefix("uuid:");
+    let name = drives
+        .iter()
+        .find(|d| !scan.volume.is_empty() && d.volume == scan.volume)
+        .map(|d| d.name.as_str())
+        .or_else(|| scan.volume.strip_prefix("label:"))
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| scan.source.file_name().and_then(|n| n.to_str()));
+    if let Some(name) =
+        name.filter(|n| !n.trim().is_empty() && !uuid.is_some_and(|id| id.eq_ignore_ascii_case(n)))
+    {
+        return format!("Card “{name}”");
+    }
+    if let Some(id) = uuid
+        .and_then(|id| id.get(id.len().saturating_sub(4)..))
+        .filter(|s| !s.is_empty())
+    {
+        return format!("Card ending in {id}");
+    }
+    "This card".to_owned()
+}
 
 /// A row of the Import timeline: a day header, or one of its sessions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -245,6 +271,7 @@ pub(super) struct ImportUi {
     pub open: bool,
     scan_state: ScanState,
     pub scan: Option<Arc<Scan>>,
+    deep: deep_check::DeepCheck,
     pub items: Vec<IngestGroup>,
     pub selected: HashSet<usize>,
     focused: Option<usize>,
@@ -456,6 +483,7 @@ impl ImportUi {
             open: false,
             scan_state: ScanState::Idle,
             scan: None,
+            deep: Default::default(),
             items: Vec::new(),
             selected: HashSet::new(),
             focused: None,
@@ -582,6 +610,7 @@ impl ImportUi {
         }
     }
     fn clear_items(&mut self) {
+        self.deep.reset();
         self.items.clear();
         self.selected.clear();
         self.focused = None;
@@ -1088,6 +1117,7 @@ impl ImportUi {
         if changed {
             // Keep the verified job in History, but retire its live "Safe to
             // eject" badge and shortcuts into a now-incomplete destination.
+            self.deep.reset();
             if lost_last_copy {
                 self.done_source = None;
                 self.last_root = None;
@@ -1106,6 +1136,7 @@ impl ImportUi {
     /// Groups recorded as imported, by a finished job or by Mark as imported.
     /// Only those groups change; every other checkbox keeps the user's choice.
     fn committed(&mut self, committed: Vec<(usize, ingest::store::SeenRecord)>) {
+        self.deep.reset();
         let job = self.job_here();
         for (id, seen) in committed {
             if job {
@@ -1169,6 +1200,7 @@ impl ImportUi {
         self.changed();
     }
     fn changed(&mut self) {
+        self.deep.undo.clear();
         // Never auto-start a retry after the photographer edits its selection
         // or names while the worker is planning it.
         self.start_when_planned = false;
@@ -1788,6 +1820,7 @@ impl Workspace {
         json!({
             "timeline_width":layout.timeline, "destination_width":layout.destination, "grid_width":layout.grid,
             "history":page.show_history,
+            "deep_check":page.deep.status(),
             "panel":match page.panel { ImportPanel::Photos => "grid", ImportPanel::Timeline => "timeline", ImportPanel::Destination => "destination" },
             "resizing":page.resizing.is_some(), "columns":self.ingest_columns(), "selected_ids":page.selected,
             "focused_id":page.focused, "active_field":page.active_field,
@@ -2289,6 +2322,7 @@ impl Workspace {
     }
     /// Respect the decision save barrier before issuing one up-to-date plan.
     pub(super) fn ingest_tick(&mut self) -> bool {
+        let check_changed = self.import_ui.deep.poll(&self.import_ui.selected);
         if self.outbox.is_empty()
             && self.awaiting == 0
             && self.unsaved.is_empty()
@@ -2310,7 +2344,7 @@ impl Workspace {
                 return true;
             }
         }
-        false
+        check_changed
     }
     pub(super) fn show_ingest_folder(&mut self, folder: &Path) {
         let canonical = folder.canonicalize().ok();
@@ -2390,6 +2424,9 @@ impl Workspace {
                 }
             }
             "ingest_start" => {
+                if self.import_ui.deep.running() {
+                    return Err("Finish or cancel Deep Check before importing".into());
+                }
                 if !self.unsaved.is_empty() || self.awaiting > 0 || !self.outbox.is_empty() {
                     return Err("Wait for cull decisions to finish saving before importing".into());
                 }
@@ -2502,6 +2539,11 @@ impl Workspace {
         Ok(json!({"accepted":true,"poll":"ingest_status"}))
     }
     pub(super) fn ingest_action(&mut self, action: &str, cx: &mut gpui::Context<Self>) {
+        if let Some(action) = action.strip_prefix("deep:") {
+            self.deep_action(action);
+            cx.notify();
+            return;
+        }
         if let Some(action) = action.strip_prefix("preview:") {
             self.ingest_loupe_action(action);
             cx.notify();
@@ -2918,6 +2960,11 @@ impl Workspace {
         if !self.import_ui.open {
             return false;
         }
+        if self.import_ui.deep.viewing {
+            self.deep_key(event);
+            cx.notify();
+            return true;
+        }
         if let Some(menu) = self.import_ui.menu {
             let options = self.ingest_menu_options(menu);
             let m = event.keystroke.modifiers;
@@ -3003,6 +3050,14 @@ impl Workspace {
             let plain = !primary && !m.alt;
             if self.import_ui.loupe.is_some() && self.ingest_loupe_key(event, cx) {
                 cx.notify();
+            } else if plain
+                && !m.shift
+                && key == "d"
+                && !event.is_held
+                && !self.import_ui.show_history
+                && self.import_ui.loupe.is_none()
+            {
+                self.ingest_action("deep:open", cx);
             } else if plain && !m.shift && key == "enter" && !event.is_held {
                 self.ingest_loupe_action("open");
                 cx.notify();
@@ -3459,7 +3514,13 @@ impl Workspace {
                                             )
                                             .child("Verified"),
                                     );
-                                } else if let Some(seen) = cell.seen_label.clone() {
+                                } else if let Some(seen) = this
+                                    .import_ui
+                                    .deep
+                                    .badge(cell.id)
+                                    .map(SharedString::from)
+                                    .or_else(|| cell.seen_label.clone())
+                                {
                                     image = image.child(
                                         div()
                                             .absolute()
@@ -4555,6 +4616,9 @@ impl Workspace {
             .into_any_element()
     }
     pub(super) fn ingest_view(&mut self, cx: &mut gpui::Context<Self>) -> AnyElement {
+        if self.import_ui.deep.viewing {
+            return self.deep_check_view(cx);
+        }
         if self.import_ui.loupe.is_some()
             && let Some(position) = self.import_ui.focused_position()
         {
@@ -4734,7 +4798,7 @@ impl Workspace {
             plural(1 + additional.len(), "folder", "folders")
         };
         let short = self.center_size.1 < 360.;
-        let split_controls = self.center_size.0 < ui::scaled(1120.) || short;
+        let split_controls = self.center_size.0 < ui::scaled(1240.) || short;
         let source_label = format!(
             "Import from {title}{}",
             if self.import_ui.scanning() {
@@ -4830,7 +4894,9 @@ impl Workspace {
             .border_b_1()
             .border_color(self.border());
         if short {
-            controls = controls.child(folder_button());
+            controls = controls
+                .child(folder_button())
+                .children(self.deep_check_button(cx));
         }
         if split_controls {
             controls = controls.child(self.ingest_selection_controls(cx));
@@ -4915,6 +4981,7 @@ impl Workspace {
                             s.child(self.ingest_preview_button(cx))
                         })
                         .child(folder_button())
+                        .children(self.deep_check_button(cx))
                         .when(!split_controls, |s| {
                             s.child(self.ingest_selection_controls(cx))
                         })
@@ -5234,6 +5301,8 @@ impl Workspace {
     fn ingest_blocker(&self) -> Option<&'static str> {
         if self.import_ui.scanning() {
             Some("Wait for the scan to finish")
+        } else if self.import_ui.deep.running() {
+            Some("Finish or cancel Deep Check before importing")
         } else if self.import_ui.active() && self.import_ui.queued(&self.import_ui.source) {
             Some("Already queued: it starts when the current import finishes")
         } else if self.import_ui.import_len() == 0 {
@@ -6110,6 +6179,26 @@ impl Workspace {
         let settings = self.preference_settings();
         // Register tab stops in the same order as the visible controls.
         let defaults = self.import_defaults_view(window, cx);
+        let drives = {
+            self.pref_choices(
+                "pref-drives",
+                [
+                    (
+                        "Manual".to_string(),
+                        Cmd::SetAutoDrives(false),
+                        !settings.auto_discover_drives,
+                    ),
+                    (
+                        "Automatic".to_string(),
+                        Cmd::SetAutoDrives(true),
+                        settings.auto_discover_drives,
+                    ),
+                ],
+                false,
+                window,
+                cx,
+            )
+        };
         const INSERT: [(&str, &str, &str); 4] = [
             ("ask", "Ask", "Open Import for the card and wait for you."),
             (
@@ -6180,6 +6269,7 @@ impl Workspace {
             .flex_col()
             .child(defaults)
             .child(self.section_header("Card handling".to_owned()).mt(px(space::MD)))
+            .child(self.preference_row("Drives", "Discover mounted cards and photo drives", drives))
             .child(self.preference_row(
                 "On card insertion",
                 "What happens when a memory card or camera is connected",
@@ -6237,22 +6327,20 @@ impl Workspace {
                     cx,
                 ),
             ));
-        // The scanned card's rule, named, instead of an anonymous toggle.
-        if let Some(scan) = &self.import_ui.scan
+        // A saved exception is only relevant while insertion handling is active.
+        // Switching to Manual hides it without forgetting the per-card choice.
+        if settings.auto_discover_drives
+            && settings.ingest_on_insert != "ignore"
+            && let Some(scan) = &self.import_ui.scan
             && scan.card
         {
             let denied = settings
                 .ingest_volumes
                 .get(&scan.volume)
                 .is_some_and(|rule| rule == "deny");
-            let name = scan
-                .volume
-                .strip_prefix("label:")
-                .unwrap_or(&scan.volume)
-                .to_owned();
             body = body.child(self.preference_row(
-                &format!("Card “{name}”"),
-                "Whether automatic drive discovery offers this card",
+                &card_title(scan, &self.drives),
+                "Ignore only this card during automatic discovery. You can still import it manually.",
                 self.pref_choices(
                     "pref-ingest-remember",
                     [
@@ -6408,6 +6496,30 @@ fn next_field(field: usize, back: bool) -> usize {
 
 #[cfg(test)]
 mod responsive_tests {
+    #[test]
+    fn card_preference_identifies_a_remounted_or_unnamed_card() {
+        let mut scan = super::Scan {
+            source: "/media/7e57-ca4d".into(),
+            volume: "uuid:7E57-CA4D".into(),
+            card: true,
+            ..Default::default()
+        };
+        let drive = super::Drive {
+            name: "EOS_DIGITAL".into(),
+            path: "/media/EOS_DIGITAL".into(),
+            volume: scan.volume.clone(),
+            removable: true,
+            photo_folders: vec![],
+        };
+        assert_eq!(super::card_title(&scan, &[]), "Card ending in CA4D");
+        assert_eq!(super::card_title(&scan, &[drive]), "Card “EOS_DIGITAL”");
+        scan.volume = "label:WORK".into();
+        assert_eq!(super::card_title(&scan, &[]), "Card “WORK”");
+        scan.source = "/".into();
+        scan.volume.clear();
+        assert_eq!(super::card_title(&scan, &[]), "This card");
+    }
+
     use super::{
         GridPick, IMPORT_RESIZE_HANDLE, ImportLayout, ImportUi, ingest, selection_icon, space, ui,
     };
@@ -6459,7 +6571,7 @@ mod responsive_tests {
         assert_eq!(state.progress.phase, Phase::Copying);
     }
 
-    fn import_fixture() -> ImportUi {
+    pub(super) fn import_fixture() -> ImportUi {
         let temp = tempfile::tempdir().unwrap();
         let source = temp.path().join("photos");
         std::fs::create_dir(&source).unwrap();

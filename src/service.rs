@@ -319,6 +319,9 @@ struct ExportRequest {
     picks: bool,
 }
 
+/// The desktop's read-only import checks use the same database as the actor.
+pub const CATALOG_FILE: &str = "catalog.sqlite3";
+
 fn run_catalog(
     data: PathBuf,
     mut settings: Settings,
@@ -332,7 +335,7 @@ fn run_catalog(
     reconcile_library: bool,
     ready: UiWake,
 ) {
-    let catalog = match Catalog::open(&data.join("catalog.sqlite3")) {
+    let catalog = match Catalog::open(&data.join(CATALOG_FILE)) {
         Ok(catalog) => catalog,
         Err(error) => {
             reliable(

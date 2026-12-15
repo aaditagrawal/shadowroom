@@ -189,9 +189,21 @@ def exercise(args, root, report):
         c.call("view", {"mode": "loupe"})
         smoke.wait_for(lambda: list((root / "data").glob("**/remote-previews/**/*.jpg")),
                        15, "actual remote JPEG transferred into the local cache")
-        media = smoke.wait_for(lambda: (lambda v: v if v["queued"] == 0 and v["active"] == 0 else None)(c.call("cache_stats")),
-                               15, "remote display decode completion")
-        smoke.require(media["errors"] == 0 and media["decoded"] > 0, "Remote preview decode failed: " + repr(media))
+        def remote_frame():
+            photo = c.call("photo_get", {"id": photo_id})
+            if not (photo.get("preview") or photo.get("display_texture")):
+                return None
+            stats = c.call("cache_stats")
+            if not (stats["queued"] or stats["active"]) and stats["recent_errors"] is not None:
+                return stats
+
+        media = smoke.wait_for(remote_frame, 15, "selected remote display decode completion")
+        # The sparse pause/cancel fixture has no video container. Whether its
+        # thumbnail was attempted depends on when the scan was cancelled.
+        expected = [e for e in media["recent_errors"]
+                    if e["path"] == str(slow / "clip.mov") and e["kind"] == "Thumbnail"]
+        smoke.require(media["errors"] == len(expected) and media["decoded"] > 0,
+                      "Remote preview decode failed: " + repr(media))
         c.call("rate", {"ids": [photo_id], "rating": 5})
         run.durable()
         c.call("remote_sync", {"host": "wiker-test", "root": remote_root, "full": True})
