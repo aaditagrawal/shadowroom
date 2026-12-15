@@ -368,8 +368,9 @@ pub(super) enum IngestConfirm {
 /// The last job's result, in the panel: what is safe, what is left.
 #[derive(Clone, Debug)]
 pub(super) struct Outcome {
-    /// The card or folder the job read.
+    /// The card or first folder the job read.
     source: PathBuf,
+    additional_sources: Vec<PathBuf>,
     tone: Tone,
     text: String,
     /// Offer to import the photos that are still selected.
@@ -630,6 +631,11 @@ impl ImportUi {
                 self.bytes += group.bytes();
             }
         }
+    }
+    fn additional_sources(&self) -> &[PathBuf] {
+        self.scan
+            .as_ref()
+            .map_or(&[], |scan| scan.additional_sources.as_slice())
     }
     /// A new scan or session gap: every session, then what is shown of it.
     pub fn set_timeline(&mut self, timeline: Vec<ingest::TimeGroup>) {
@@ -1101,7 +1107,9 @@ impl ImportUi {
     }
     /// This source waits behind the running job.
     pub fn queued(&self, source: &std::path::Path) -> bool {
-        self.queue.iter().any(|job| job.source == source)
+        self.queue.iter().any(|job| {
+            job.source == source || job.additional_sources.iter().any(|root| root == source)
+        })
     }
     /// The identity of the card mounted at `path`, when it has a UUID.
     fn uuid_at(&self, path: &Path) -> Option<&str> {
@@ -1117,6 +1125,7 @@ impl ImportUi {
         let p = &self.progress;
         self.active()
             && (p.source.as_deref() == Some(path)
+                || p.additional_sources.iter().any(|root| root == path)
                 || p.current_source.as_deref() == Some(path)
                 || p.volume
                     .as_deref()
@@ -1336,11 +1345,9 @@ impl ImportUi {
             return;
         }
         let volume = self.uuid_at(&self.source);
-        let Some(outcome) = self
-            .outcome
-            .clone()
-            .filter(|o| o.of_card(&self.source, volume))
-        else {
+        let Some(outcome) = self.outcome.clone().filter(|o| {
+            o.of_card(&self.source, volume) && o.additional_sources == self.additional_sources()
+        }) else {
             return;
         };
         let failed_ids = if outcome.failed_sources.is_empty() {
@@ -1382,18 +1389,19 @@ impl ImportUi {
 
 /// A queued card's name ("CARD_B").
 fn queued_name(job: &QueuedJob) -> String {
+    if !job.additional_sources.is_empty() {
+        return plural(1 + job.additional_sources.len(), "folder", "folders");
+    }
     job.source.file_name().map_or_else(
         || job.source.display().to_string(),
         |name| name.to_string_lossy().into_owned(),
     )
 }
 
-/// `path` relative to the scanned `source`, else its file name.
+/// Preserve the full identity of failures in other selected folders. Only
+/// single-card retries can rebase a path onto a different mount.
 fn source_relative(path: &Path, source: &Path) -> PathBuf {
-    path.strip_prefix(source).map_or_else(
-        |_| path.file_name().map(PathBuf::from).unwrap_or_default(),
-        Path::to_path_buf,
-    )
+    path.strip_prefix(source).unwrap_or(path).to_path_buf()
 }
 
 /// A failed History row as a result that "Retry failed" can act on: its
@@ -1413,6 +1421,8 @@ fn history_outcome(job: &Value) -> Option<Outcome> {
     }
     Some(Outcome {
         source: PathBuf::from(job["source"].as_str()?),
+        additional_sources: serde_json::from_value(job["counts"]["additional_sources"].clone())
+            .unwrap_or_default(),
         tone: Tone::Warning,
         text: String::new(),
         remaining: false,
@@ -1442,7 +1452,10 @@ impl Workspace {
             .iter()
             .map(|path| source_relative(path, &outcome.source))
             .collect();
-        if ui.source == outcome.source && ui.scan.is_some() {
+        if ui.source == outcome.source
+            && ui.scan.is_some()
+            && ui.additional_sources() == outcome.additional_sources
+        {
             let ids = if wanted.is_empty() {
                 outcome.failed_ids.clone()
             } else {
@@ -1496,7 +1509,11 @@ impl Workspace {
         // A folder import may have selected a mount root and included files
         // outside DCIM. Only the recorded failed paths will be checked.
         self.import_ui.retry_sources = Some((location.clone(), wanted));
-        self.scan_for_import(location, ImportSource::Folder);
+        self.scan_import_folders(
+            std::iter::once(location)
+                .chain(outcome.additional_sources.iter().cloned())
+                .collect(),
+        );
     }
     /// A desktop notification for a finished import or export, only while the
     /// window is in the background (the in-window notice covers the rest) and
@@ -1637,6 +1654,28 @@ impl Workspace {
         } else {
             self.import_from_folder(cx);
         }
+    }
+
+    pub(super) fn scan_import_folders(&mut self, mut paths: Vec<PathBuf>) {
+        if paths.len() == 1 {
+            self.scan_for_import(paths.remove(0), ImportSource::Folder);
+            return;
+        }
+        let Some(first) = paths.first() else { return };
+        if paths.iter().any(|root| self.import_ui.copying_card(root)) {
+            self.announce(
+                "One of these folders is already being imported",
+                Tone::Warning,
+            );
+            return;
+        }
+        if self.import_ui.request_scan(first.clone())
+            && !self.enqueue(IoCommand::IngestScanFolders(paths))
+        {
+            self.import_ui
+                .scan_failed("The scan could not be queued. Try again.".into());
+        }
+        self.palette_revision = self.palette_revision.wrapping_add(1);
     }
 
     /// A folder can be a mount root too. Only a device request limits the
@@ -1789,6 +1828,7 @@ impl Workspace {
                     let mut outcome = match p.phase {
                         Phase::Completed => Outcome {
                             source,
+                            additional_sources: p.additional_sources.clone(),
                             tone: Tone::Success,
                             text: copy::import_result(p),
                             remaining: false,
@@ -1804,6 +1844,7 @@ impl Workspace {
                         },
                         Phase::Cancelled if skipped => Outcome {
                             source,
+                            additional_sources: p.additional_sources.clone(),
                             tone: Tone::Info,
                             text: copy::import_skipped(p),
                             remaining: false,
@@ -1819,6 +1860,7 @@ impl Workspace {
                         },
                         Phase::Cancelled => Outcome {
                             source,
+                            additional_sources: p.additional_sources.clone(),
                             tone: Tone::Info,
                             text: if remaining > 0 {
                                 format!(
@@ -1842,6 +1884,7 @@ impl Workspace {
                         },
                         _ => Outcome {
                             source,
+                            additional_sources: p.additional_sources.clone(),
                             tone: Tone::Warning,
                             text: copy::import_result(p),
                             remaining: remaining > 0 && p.failed_ids.is_empty(),
@@ -1963,6 +2006,7 @@ impl Workspace {
                     }
                     self.import_ui.last_root = root.clone();
                     if self.settings.eject_after_ingest
+                        && self.import_ui.progress.additional_sources.is_empty()
                         && let Some(source) = source
                         && self.removable_root(&source)
                     {
@@ -2151,6 +2195,7 @@ impl Workspace {
                 self.import_ui.progress = Progress {
                     phase: Phase::Queued,
                     source: Some(self.import_ui.source.clone()),
+                    additional_sources: self.import_ui.additional_sources().to_vec(),
                     ..Default::default()
                 };
                 self.import_ui.failed.clear();
@@ -2169,7 +2214,7 @@ impl Workspace {
                 let plan = self.import_ui.plan.as_ref().map(|s| json!({"ready":s.ready,"error":s.error,"photos":s.plan.photos,"videos":s.plan.videos,"files":s.plan.files,"bytes":s.plan.bytes,"example":s.plan.example,"video_example":s.plan.video_example,"space":s.space,"options":s.plan.options,"examples":s.plan.groups.iter().take(5).map(|g| &g.files).collect::<Vec<_>>()}));
                 let outcome = |o: &Outcome| json!({"source":o.source,"text":o.text,"failed_ids":o.failed_ids,"failed_sources":o.failed_sources,"errors":o.errors});
                 return Ok(
-                    json!({"scanning":self.import_ui.scanning(),"source":self.import_ui.source,"total":self.import_ui.items.len(),"items":items,"plan":plan,"progress":self.import_ui.progress,"queue":self.import_ui.queue,"error":self.import_ui.error,"history":self.import_ui.history.as_ref(),"warnings":self.import_ui.scan.as_ref().map(|s| &s.warnings),"clock":self.import_ui.scan.as_ref().map(|s| s.clock),
+                    json!({"scanning":self.import_ui.scanning(),"source":self.import_ui.source,"additional_sources":self.import_ui.additional_sources(),"total":self.import_ui.items.len(),"items":items,"plan":plan,"progress":self.import_ui.progress,"queue":self.import_ui.queue,"error":self.import_ui.error,"history":self.import_ui.history.as_ref(),"warnings":self.import_ui.scan.as_ref().map(|s| &s.warnings),"clock":self.import_ui.scan.as_ref().map(|s| s.clock),
                         "outcome":self.import_ui.outcome.as_ref().map(outcome),"elsewhere":self.import_ui.elsewhere.iter().map(outcome).collect::<Vec<_>>(),"failed_tiles":self.import_ui.failed.keys().collect::<Vec<_>>(),
                         "queue_held":self.import_ui.queue_held,
                         "drives":self.drives.iter().map(|d| json!({"path":d.path,"volume":d.volume,"state":self.import_ui.drive_state(&d.path)})).collect::<Vec<_>>()}),
@@ -4211,7 +4256,10 @@ impl Workspace {
             ),
             ("eject", "Eject card", "Safely eject the source volume"),
         ] {
-            if action == "eject" && !self.removable_root(&self.import_ui.source) {
+            if (action == "eject" && !self.removable_root(&self.import_ui.source))
+                || (matches!(action, "eject" | "cull")
+                    && !self.import_ui.additional_sources().is_empty())
+            {
                 continue;
             }
             more = more.child(
@@ -4553,12 +4601,17 @@ impl Workspace {
             },
             cx,
         );
-        let title = self
-            .import_ui
-            .source
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy();
+        let additional = self.import_ui.additional_sources();
+        let title = if additional.is_empty() {
+            self.import_ui
+                .source
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            plural(1 + additional.len(), "folder", "folders")
+        };
         let short = self.center_size.1 < 360.;
         let split_controls = self.center_size.0 < ui::scaled(1120.) || short;
         let source_label = format!(
@@ -4724,7 +4777,18 @@ impl Workspace {
                                 .text_ellipsis()
                                 .whitespace_normal()
                                 .line_clamp(1)
-                                .child(source_label.clone()),
+                                .id("import-source-list")
+                                .child(source_label.clone())
+                                .tooltip(
+                                    self.tip(
+                                        &std::iter::once(&self.import_ui.source)
+                                            .chain(additional)
+                                            .map(|path| path.display().to_string())
+                                            .collect::<Vec<_>>()
+                                            .join("\n"),
+                                        "",
+                                    ),
+                                ),
                         )
                         .child(folder_button())
                         .when(!split_controls, |s| {
@@ -6572,6 +6636,7 @@ mod responsive_tests {
         state.progress.total_bytes = 100;
         state.queue = vec![QueuedJob {
             source: PathBuf::from("/media/B"),
+            additional_sources: Vec::new(),
             volume: "label:B".into(),
             photos: 3,
             videos: 0,
@@ -6615,6 +6680,7 @@ mod responsive_tests {
         );
         let outcome = Outcome {
             source: source.clone(),
+            additional_sources: Vec::new(),
             tone: Tone::Warning,
             text: "Import stopped · 11 photos of 12 imported and verified · 1 failed".into(),
             remaining: false,

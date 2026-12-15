@@ -34,6 +34,9 @@ impl Purpose {
     fn files(&self) -> bool {
         matches!(self, Self::Theme(_))
     }
+    fn multiple(&self) -> bool {
+        matches!(self, Self::ImportFolder)
+    }
 }
 
 pub(super) struct State {
@@ -42,6 +45,8 @@ pub(super) struct State {
     address: String,
     entries: Vec<Entry>,
     selected: Option<usize>,
+    /// Checked folders survive navigation and are independent of keyboard focus.
+    marked: Vec<PathBuf>,
     address_focused: bool,
     loading: bool,
     truncated: bool,
@@ -55,13 +60,38 @@ pub(super) struct State {
     sidecars: Option<usize>,
 }
 impl State {
+    fn mark(&mut self, index: usize, range: bool) {
+        if !self.purpose.multiple() || !self.entries.get(index).is_some_and(|e| e.directory) {
+            return;
+        }
+        let anchor = if range {
+            self.selected.unwrap_or(index)
+        } else {
+            index
+        };
+        for entry in &self.entries[anchor.min(index)..=anchor.max(index)] {
+            if !entry.directory {
+                continue;
+            }
+            if let Some(pos) = self.marked.iter().position(|p| p == &entry.path) {
+                if !range {
+                    self.marked.remove(pos);
+                }
+            } else {
+                self.marked.push(entry.path.clone());
+            }
+        }
+        self.selected = Some(index);
+        self.address_focused = false;
+        self.error = None;
+    }
     pub(super) fn focused_edit(&mut self) -> Option<&mut text_input::Edit> {
         self.address_focused.then_some(&mut self.edit)
     }
     pub(super) fn snapshot(&self) -> Value {
         json!({"purpose":self.purpose.title(),"directory":self.directory,
             "address":self.address,"loading":self.loading,"error":self.error,
-            "selected":self.selected,"truncated":self.truncated,
+            "selected":self.selected,"marked":self.marked,"truncated":self.truncated,
             "entries":self.entries.iter().map(|entry| json!({"path":entry.path,"directory":entry.directory})).collect::<Vec<_>>()})
     }
 }
@@ -73,6 +103,7 @@ enum Action {
     Up,
     Go,
     Choose,
+    Clear,
     Enter(usize),
 }
 
@@ -114,7 +145,7 @@ impl Purpose {
     fn accept_label(&self) -> &'static str {
         match self {
             Self::OpenFolder => "Open to Cull",
-            Self::ImportFolder => "Scan Folder",
+            Self::ImportFolder => "Scan selected",
             Self::Export { picks: true, .. } => "Export Here",
             Self::Export { .. } => "Write XMP Here",
             Self::Ingest(_) => "Choose",
@@ -132,6 +163,7 @@ pub(super) struct ChooserRequest {
     pub title: String,
     pub accept_label: String,
     pub directory: bool,
+    pub multiple: bool,
     /// Where the chooser opens (only an existing folder is sent).
     pub current_folder: Option<PathBuf>,
     /// File filters for a file choice: label and glob patterns.
@@ -141,7 +173,7 @@ pub(super) struct ChooserRequest {
 /// The platform chooser's answer.
 #[derive(Debug)]
 enum NativeAnswer {
-    Chosen(PathBuf),
+    Chosen(Vec<PathBuf>),
     Cancelled,
     /// No portal, no session bus, or the request failed: the built-in picker
     /// takes over.
@@ -162,7 +194,7 @@ mod portal {
             .title(request.title.as_str())
             .accept_label(request.accept_label.as_str())
             .modal(true)
-            .multiple(false)
+            .multiple(request.multiple)
             .directory(request.directory);
         for (label, globs) in &request.filters {
             open = open.filter(
@@ -186,11 +218,16 @@ mod portal {
             Err(error) => return NativeAnswer::Unavailable(error.to_string()),
         };
         match response {
-            Ok(files) => files
+            Ok(files) => match files
                 .uris()
                 .iter()
-                .find_map(|uri| uri.to_file_path().ok())
-                .map_or(NativeAnswer::Cancelled, NativeAnswer::Chosen),
+                .map(|uri| uri.to_file_path())
+                .collect::<Result<Vec<_>, _>>()
+            {
+                Ok(paths) if paths.is_empty() => NativeAnswer::Cancelled,
+                Ok(paths) => NativeAnswer::Chosen(paths),
+                Err(_) => NativeAnswer::Unavailable("Choose local folders or files".into()),
+            },
             // The user dismissed the dialog.
             Err(ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled)) => {
                 NativeAnswer::Cancelled
@@ -233,6 +270,7 @@ impl Workspace {
             title: self.picker_copy(purpose).0,
             accept_label: purpose.accept_label().into(),
             directory: !purpose.files(),
+            multiple: purpose.multiple(),
             current_folder: (!initial.as_os_str().is_empty() && initial.is_dir())
                 .then(|| initial.to_path_buf()),
             filters: if purpose.files() {
@@ -263,7 +301,7 @@ impl Workspace {
             cx.prompt_for_paths(PathPromptOptions {
                 files,
                 directories: !files,
-                multiple: false,
+                multiple: purpose.multiple(),
                 prompt: Some(purpose.accept_label().into()),
             })
         };
@@ -273,17 +311,15 @@ impl Workspace {
             let answer = answer.await;
             #[cfg(not(target_os = "linux"))]
             let answer = match answer.await {
-                Ok(Ok(Some(paths))) => paths
-                    .into_iter()
-                    .next()
-                    .map_or(NativeAnswer::Cancelled, NativeAnswer::Chosen),
+                Ok(Ok(Some(paths))) if paths.is_empty() => NativeAnswer::Cancelled,
+                Ok(Ok(Some(paths))) => NativeAnswer::Chosen(paths),
                 Ok(Ok(None)) => NativeAnswer::Cancelled,
                 Ok(Err(error)) => NativeAnswer::Unavailable(format!("{error:#}")),
                 Err(error) => NativeAnswer::Unavailable(error.to_string()),
             };
             let _ = this.update(cx, |this, _| this.native_chooser_open = false);
-            let path = match answer {
-                NativeAnswer::Chosen(path) => path,
+            let paths = match answer {
+                NativeAnswer::Chosen(paths) => paths,
                 NativeAnswer::Cancelled => {
                     let _ = this.update(cx, |this, cx| {
                         this.refocus_ingest_field();
@@ -304,11 +340,11 @@ impl Workspace {
                     return;
                 }
             };
-            let checked = path.clone();
+            let path = paths.first().cloned().unwrap_or_else(|| initial.clone());
             let check = purpose.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { validate_choice(&check, checked, &photo_folders) })
+                .spawn(async move { validate_choices(&check, paths, &photo_folders) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 match result {
@@ -349,15 +385,23 @@ impl Workspace {
     }
 
     /// Hands a validated choice to whoever asked for it.
-    fn apply_path_choice(&mut self, purpose: Purpose, path: PathBuf, theme: Option<ThemeFamily>) {
+    fn apply_path_choice(
+        &mut self,
+        purpose: Purpose,
+        paths: Vec<PathBuf>,
+        theme: Option<ThemeFamily>,
+    ) {
+        let Some(path) = paths.first() else {
+            return;
+        };
         match purpose {
-            Purpose::Export { picks, ids } => self.start_export(path, picks, ids),
+            Purpose::Export { picks, ids } => self.start_export(path.clone(), picks, ids),
             Purpose::OpenFolder => {
                 self.status = format!("Opening {}", path.display());
-                self.open_in_place(path);
+                self.open_in_place(path.clone());
             }
-            Purpose::ImportFolder => self.scan_for_import(path, ImportSource::Folder),
-            Purpose::Ingest(field) => self.apply_ingest_path(field, &path),
+            Purpose::ImportFolder => self.scan_import_folders(paths),
+            Purpose::Ingest(field) => self.apply_ingest_path(field, path),
             Purpose::Theme(id) => {
                 if let Some(draft) = self
                     .preferences_draft
@@ -389,6 +433,7 @@ impl Workspace {
             address: initial.to_string_lossy().into_owned(),
             entries: Vec::new(),
             selected: None,
+            marked: Vec::new(),
             // The list takes focus: Down highlights the first folder at once,
             // and Ctrl+L (or a click) edits the path.
             address_focused: false,
@@ -488,6 +533,14 @@ impl Workspace {
             cx.notify();
             return;
         }
+        if matches!(action, Action::Clear) {
+            if let Some(state) = &mut self.folder_picker {
+                state.marked.clear();
+                state.selected = None;
+            }
+            cx.notify();
+            return;
+        }
         let Some(state) = self.folder_picker.as_ref() else {
             return;
         };
@@ -545,6 +598,11 @@ impl Workspace {
             return;
         }
         let purpose = state.purpose.clone();
+        let paths = if state.marked.is_empty() {
+            vec![path]
+        } else {
+            state.marked.clone()
+        };
         // Exports check the destination rule here, so a bad choice keeps the
         // picker open with the reason instead of failing later in a toast.
         let photo_folders = self.export_photo_folders(&purpose);
@@ -557,7 +615,7 @@ impl Workspace {
             let check = purpose.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { validate_choice(&check, path, &photo_folders) })
+                .spawn(async move { validate_choices(&check, paths, &photo_folders) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if !this
@@ -631,6 +689,11 @@ impl Workspace {
                 "enter" => {
                     let action = state.selected.map_or(Action::Choose, Action::Enter);
                     self.picker_action(action, cx);
+                }
+                "space" if state.purpose.multiple() => {
+                    if let Some(index) = state.selected {
+                        state.mark(index, event.keystroke.modifiers.shift);
+                    }
                 }
                 _ => {}
             }
@@ -753,11 +816,11 @@ impl Workspace {
             ),
             Purpose::ImportFolder => (
                 purpose.title().into(),
-                Some(
-                    "Scan this folder and its subfolders. Choose what to copy in the Import tab."
-                        .into(),
-                ),
-                format!("Scan “{target}”"),
+                Some("Check folders to scan together. Double-click to browse. Review before copying.".into()),
+                match state.map(|s| s.marked.len()).unwrap_or(0) {
+                    0 => format!("Scan “{target}”"),
+                    n => format!("Scan {}", plural(n, "folder", "folders")),
+                },
             ),
             _ => (purpose.title().into(), None, format!("Use “{target}”")),
         }
@@ -859,6 +922,27 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .gap(px(space::SM))
+                    .when(state.purpose.multiple() && entry.directory, |row| {
+                        let marked = state.marked.contains(&entry.path);
+                        row.child(
+                            div()
+                                .id(("picker-mark", index))
+                                .child(icon(
+                                    if marked { "selected" } else { "select" },
+                                    self.icon_muted(),
+                                ))
+                                .tooltip(self.tip("Include this folder in the scan", "Space"))
+                                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(state) =
+                                        this.folder_picker.as_mut().filter(|s| !s.loading)
+                                    {
+                                        state.mark(index, event.modifiers().shift);
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                    })
                     .child(if entry.directory {
                         icon("folder", self.icon_muted()).into_any_element()
                     } else {
@@ -871,10 +955,15 @@ impl Workspace {
                         if let Some(state) =
                             this.folder_picker.as_mut().filter(|state| !state.loading)
                         {
-                            state.selected = Some(index);
-                            state.address_focused = false;
-                            if event.click_count() == 2 {
-                                this.picker_action(Action::Enter(index), cx);
+                            let m = event.modifiers();
+                            if state.purpose.multiple() && (m.control || m.platform || m.shift) {
+                                state.mark(index, m.shift);
+                            } else {
+                                state.selected = Some(index);
+                                state.address_focused = false;
+                                if event.click_count() == 2 {
+                                    this.picker_action(Action::Enter(index), cx);
+                                }
                             }
                         }
                         cx.notify();
@@ -1050,6 +1139,46 @@ impl Workspace {
                     .child(error.clone()),
             );
         }
+        if !state.marked.is_empty() {
+            let paths = state
+                .marked
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>();
+            let names = state
+                .marked
+                .iter()
+                .map(|path| {
+                    path.file_name()
+                        .unwrap_or(path.as_os_str())
+                        .to_string_lossy()
+                })
+                .collect::<Vec<_>>();
+            body = body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::SM))
+                    .px(px(space::MD))
+                    .child(
+                        div()
+                            .id("picker-marked")
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .child(names.join(", "))
+                            .tooltip(self.tip(&paths.join("\n"), "")),
+                    )
+                    .child(self.picker_button(
+                        "picker-clear",
+                        "Clear",
+                        Action::Clear,
+                        ButtonKind::Secondary,
+                        false,
+                        cx,
+                    )),
+            );
+        }
         body = body.child(
             self.modal_footer()
                 // Enter goes into the highlighted folder; the primary button's
@@ -1116,6 +1245,28 @@ pub(super) fn export_start_folder(
 /// theme files; folders must exist, and export folders must lie outside the
 /// photo folders being exported. Returns the canonical path (and the theme
 /// family read from a theme file).
+fn validate_choices(
+    purpose: &Purpose,
+    paths: Vec<PathBuf>,
+    photo_folders: &[PathBuf],
+) -> anyhow::Result<(Vec<PathBuf>, Option<ThemeFamily>)> {
+    anyhow::ensure!(!paths.is_empty(), "Select a folder or file");
+    anyhow::ensure!(
+        purpose.multiple() || paths.len() == 1,
+        "Choose only one item"
+    );
+    let mut folders = Vec::with_capacity(paths.len());
+    let mut theme = None;
+    for path in paths {
+        let (path, family) = validate_choice(purpose, path, photo_folders)?;
+        if !folders.contains(&path) {
+            folders.push(path);
+        }
+        theme = family;
+    }
+    Ok((folders, theme))
+}
+
 fn validate_choice(
     purpose: &Purpose,
     path: PathBuf,
@@ -1168,7 +1319,7 @@ mod chooser_tests {
             ids: vec![1],
         };
         assert_eq!(Purpose::OpenFolder.accept_label(), "Open to Cull");
-        assert_eq!(Purpose::ImportFolder.accept_label(), "Scan Folder");
+        assert_eq!(Purpose::ImportFolder.accept_label(), "Scan selected");
         assert_eq!(picks.accept_label(), "Export Here");
         assert_eq!(xmp.accept_label(), "Write XMP Here");
         assert_eq!(Purpose::Theme(1).accept_label(), "Import");
@@ -1221,6 +1372,7 @@ mod chooser_tests {
             title: "Export 3 picks in this view".into(),
             accept_label: "Export Here".into(),
             directory: true,
+            multiple: false,
             current_folder: Some(folder.path().to_path_buf()),
             filters: Vec::new(),
         };
@@ -1237,6 +1389,12 @@ mod chooser_tests {
         assert!(sent.contains("directory: Some(true)"), "{sent}");
         assert!(sent.contains("modal: Some(true)"), "{sent}");
         assert!(sent.contains("multiple: Some(false)"), "{sent}");
+        let multi = ChooserRequest {
+            multiple: super::Purpose::ImportFolder.multiple(),
+            ..request.clone()
+        };
+        let sent_multi = format!("{:?}", super::portal::open_file(&multi).unwrap());
+        assert!(sent_multi.contains("multiple: Some(true)"), "{sent_multi}");
         let folder_name = folder.path().file_name().unwrap().to_string_lossy();
         assert!(
             sent.contains("current_folder: Some(") && sent.contains(folder_name.as_ref()),
@@ -1247,6 +1405,7 @@ mod chooser_tests {
             title: "Import Zed Theme".into(),
             accept_label: "Import".into(),
             directory: false,
+            multiple: false,
             current_folder: None::<PathBuf>,
             filters: vec![("Zed theme (JSON)".into(), vec!["*.json".into()])],
         };

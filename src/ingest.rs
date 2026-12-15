@@ -68,6 +68,9 @@ impl IngestGroup {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Scan {
     pub source: PathBuf,
+    /// Extra roots explicitly selected with `source`. Never walk their common parent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_sources: Vec<PathBuf>,
     /// Card scans only include camera directories. A folder picker can
     /// explicitly select the very same mount root for a full folder scan.
     #[serde(default)]
@@ -178,6 +181,8 @@ pub struct PlannedGroup {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IngestPlan {
     pub source: PathBuf,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_sources: Vec<PathBuf>,
     pub options: IngestOptions,
     pub sequences: SequenceState,
     pub groups: Vec<PlannedGroup>,
@@ -396,6 +401,7 @@ pub fn plan(
     let example = first(false).or_else(|| first(true));
     Ok(IngestPlan {
         source: scan.source.clone(),
+        additional_sources: scan.additional_sources.clone(),
         options,
         sequences: initial,
         groups,
@@ -418,6 +424,9 @@ fn video_root(route: &crate::videos::VideoRoute, library: &Path, video: bool) ->
     }
 }
 impl IngestPlan {
+    pub fn sources(&self) -> impl Iterator<Item = &PathBuf> {
+        std::iter::once(&self.source).chain(&self.additional_sources)
+    }
     /// Bytes of the planned videos (the share a separate video folder needs).
     pub fn video_bytes(&self) -> u64 {
         self.groups
@@ -549,7 +558,22 @@ pub fn scan(
     batch: impl FnMut(&[IngestGroup]),
     control: &Control,
 ) -> Result<Scan> {
-    scan_internal(path, catalog, batch, control, false)
+    scan_internal([path], catalog, batch, control, false)
+}
+/// Scan exactly the selected folders into one timeline and one copy plan.
+pub fn scan_folders(
+    paths: &[PathBuf],
+    catalog: &Catalog,
+    batch: impl FnMut(&[IngestGroup]),
+    control: &Control,
+) -> Result<Scan> {
+    scan_internal(
+        paths.iter().map(PathBuf::as_path),
+        catalog,
+        batch,
+        control,
+        false,
+    )
 }
 pub fn scan_card(
     path: &Path,
@@ -557,51 +581,78 @@ pub fn scan_card(
     batch: impl FnMut(&[IngestGroup]),
     control: &Control,
 ) -> Result<Scan> {
-    scan_internal(path, catalog, batch, control, true)
+    scan_internal([path], catalog, batch, control, true)
 }
-fn scan_internal(
-    path: &Path,
+fn scan_internal<'a>(
+    paths: impl IntoIterator<Item = &'a Path>,
     catalog: &Catalog,
     mut batch: impl FnMut(&[IngestGroup]),
     control: &Control,
     card: bool,
 ) -> Result<Scan> {
-    let source = path.canonicalize().context("Open import source folder")?;
-    ensure!(source.is_dir(), "Import source must be a directory");
-    ensure!(
-        !catalog.path().canonicalize()?.starts_with(&source),
-        "The writable catalog must be outside the read-only import source"
-    );
-    let volume = volume_identity(&source);
+    let catalog_path = catalog.path().canonicalize()?;
+    let mut selected = HashSet::new();
+    let mut sources = Vec::new();
+    for path in paths {
+        control.checkpoint()?;
+        let root = path
+            .canonicalize()
+            .with_context(|| format!("Open import source folder {}", path.display()))?;
+        ensure!(root.is_dir(), "Import source must be a directory");
+        ensure!(
+            !catalog_path.starts_with(&root),
+            "The writable catalog must be outside the read-only import source"
+        );
+        if selected.insert(root.clone()) {
+            sources.push(root);
+        }
+    }
+    let source = sources
+        .first()
+        .context("Choose at least one import folder")?;
+    // Only for unique relative names in history. Sibling directories outside
+    // the selection are never scanned or treated as source directories.
+    let relative_base = source
+        .ancestors()
+        .find(|dir| sources.iter().all(|p| p.starts_with(dir)))
+        .context("Import folders have no shared path prefix")?;
+    let volumes: Vec<_> = sources.iter().map(|root| volume_identity(root)).collect();
     let mut result = Scan {
         source: source.clone(),
+        additional_sources: sources[1..].to_vec(),
         card,
-        volume: volume.clone(),
+        volume: volumes[0].clone(),
         ..Default::default()
     };
-    let decisions = catalog.ingest_source_decisions(&source)?;
+    let mut decisions = catalog.ingest_source_decisions(source)?;
+    for root in &result.additional_sources {
+        decisions.extend(catalog.ingest_source_decisions(root)?);
+    }
     let mut published = 0;
     // Process one directory at a time. Metadata and thumbnail batches can arrive
     // before a large card has finished enumeration; symlinks are never followed.
-    for directory in walkdir::WalkDir::new(&source)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|entry| {
-            // A folder explicitly chosen by the user (e.g. Screenshots)
-            // is a valid root even when skipped inside a larger tree.
-            (entry.depth() == 0 || allowed(entry))
-                && (!card
-                    || entry.depth() != 1
-                    || entry.file_type().is_dir()
-                        && ["dcim", "private", "mp_root"].contains(
-                            &entry
-                                .file_name()
-                                .to_string_lossy()
-                                .to_ascii_lowercase()
-                                .as_str(),
-                        ))
-        })
-    {
+    let directories = sources.iter().zip(&volumes).flat_map(|(root, volume)| {
+        walkdir::WalkDir::new(root)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|entry| {
+                // An explicitly selected descendant gets its own walk, even for
+                // folders like Screenshots normally skipped below another root.
+                (entry.depth() == 0 || (allowed(entry) && !selected.contains(entry.path())))
+                    && (!card
+                        || entry.depth() != 1
+                        || entry.file_type().is_dir()
+                            && ["dcim", "private", "mp_root"].contains(
+                                &entry
+                                    .file_name()
+                                    .to_string_lossy()
+                                    .to_ascii_lowercase()
+                                    .as_str(),
+                            ))
+            })
+            .map(move |entry| (volume, entry))
+    });
+    for (volume, directory) in directories {
         control.checkpoint()?;
         let directory = match directory {
             Ok(entry) => entry,
@@ -768,7 +819,7 @@ fn scan_internal(
                     folder: primary
                         .path
                         .parent()
-                        .unwrap_or(&source)
+                        .unwrap_or(source)
                         .to_string_lossy()
                         .into_owned(),
                     size_bytes: primary.size,
@@ -841,7 +892,7 @@ fn scan_internal(
                             }),
                     );
                 }
-                let relative_path = primary.path.strip_prefix(&source)?.to_path_buf();
+                let relative_path = primary.path.strip_prefix(relative_base)?.to_path_buf();
                 let mut group = IngestGroup {
                     id: result.groups.len(),
                     primary,
@@ -1185,6 +1236,8 @@ pub struct Progress {
     /// a view showing another card never mistakes this job's events for its own.
     #[serde(default)]
     pub source: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_sources: Vec<PathBuf>,
     /// Where the job reads now when the card came back at another mount point
     /// (a stale `EOS_DIGITAL` makes it `EOS_DIGITAL1`); `None` while it reads
     /// `source`. That path is this job's card too, never a new card.

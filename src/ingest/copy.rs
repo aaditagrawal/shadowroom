@@ -136,13 +136,25 @@ fn resolve_future(path: &Path) -> Result<PathBuf> {
     Ok(ancestor.canonicalize()?.join(path.strip_prefix(ancestor)?))
 }
 fn validate_roots(plan: &IngestPlan) -> Result<Vec<PathBuf>> {
-    let source = plan.source.canonicalize()?;
+    let sources = plan
+        .sources()
+        .map(|root| {
+            let resolved = root.canonicalize()?;
+            ensure!(
+                resolved == *root && resolved.is_dir(),
+                "Import source folder changed since scanning"
+            );
+            Ok(resolved)
+        })
+        .collect::<Result<Vec<_>>>()?;
     let mut roots = Vec::new();
     for root in std::iter::once(&plan.options.library_root).chain(plan.options.backup_roots.iter())
     {
         let resolved = resolve_future(root)?;
         ensure!(
-            !resolved.starts_with(&source) && !source.starts_with(&resolved),
+            sources
+                .iter()
+                .all(|source| !resolved.starts_with(source) && !source.starts_with(&resolved)),
             "Import destination and source must be separate directory trees"
         );
         ensure!(
@@ -164,7 +176,9 @@ fn validate_roots(plan: &IngestPlan) -> Result<Vec<PathBuf>> {
                 "Invalid planned relative filename"
             );
             ensure!(
-                file.source.path.starts_with(&source),
+                sources
+                    .iter()
+                    .any(|source| file.source.path.starts_with(source)),
                 "Source outside scan root"
             );
         }
@@ -178,10 +192,10 @@ fn video_roots(plan: &IngestPlan, roots: &[PathBuf]) -> Result<Option<Vec<PathBu
     let Some(folder) = plan.video_folder().filter(|_| plan.videos > 0) else {
         return Ok(None);
     };
-    let source = plan.source.canonicalize()?;
     let resolved = resolve_future(&folder)?;
     ensure!(
-        !resolved.starts_with(&source) && !source.starts_with(&resolved),
+        plan.sources()
+            .all(|source| !resolved.starts_with(source) && !source.starts_with(&resolved)),
         "Video folder and import source must be separate directory trees"
     );
     ensure!(
@@ -1321,7 +1335,10 @@ const LOSS_PROBE: Duration = Duration::from_millis(250);
 /// `/run/media/u/EOS_DIGITAL` makes the new one `EOS_DIGITAL1`) is found by
 /// its volume identity, and the remaining paths are read from there.
 pub(super) struct SourceWatch<'a> {
-    /// The scanned source; every planned path starts with it.
+    /// A folder selection may span volumes. Never rebase unrelated folders
+    /// onto a card that was just plugged in.
+    folders: Vec<(PathBuf, String)>,
+    /// The first scanned source. Only single-source jobs may relocate.
     origin: PathBuf,
     /// The removable mount root holding `origin` when the job started, when
     /// the volume has a stable identity (relocation is off otherwise).
@@ -1337,7 +1354,33 @@ pub(super) struct SourceWatch<'a> {
 }
 impl<'a> SourceWatch<'a> {
     pub(super) fn new(plan: &IngestPlan, hooks: &'a dyn CopyHooks, control: &'a Control) -> Self {
-        let volume = plan.groups.first().map(|g| g.group.volume.clone());
+        let mut folders = Vec::new();
+        let volume = if plan.additional_sources.is_empty() {
+            plan.groups.first().map(|g| g.group.volume.clone())
+        } else {
+            // A selected child gets its own walk, possibly on a different
+            // volume. Associate each file with the nearest selected ancestor.
+            // Empty or unchecked roots have no files to wait for.
+            let mut pending: HashSet<&Path> = plan.sources().map(PathBuf::as_path).collect();
+            let selected = pending.clone();
+            for item in &plan.groups {
+                if let Some(root) = item
+                    .group
+                    .primary
+                    .path
+                    .ancestors()
+                    .find(|p| selected.contains(p))
+                {
+                    if pending.remove(root) {
+                        folders.push((root.to_owned(), item.group.volume.clone()));
+                    }
+                }
+                if pending.is_empty() {
+                    break;
+                }
+            }
+            None
+        };
         // Only a filesystem UUID identifies a card; a label or folder name
         // could be another card with the same name.
         let mount = volume
@@ -1351,6 +1394,7 @@ impl<'a> SourceWatch<'a> {
                     .max_by_key(|mount| mount.as_os_str().len())
             });
         Self {
+            folders,
             origin: plan.source.clone(),
             mount,
             volume,
@@ -1413,6 +1457,11 @@ impl<'a> SourceWatch<'a> {
     /// mount point) fails these; a single unreadable or deleted file does
     /// not, and fails on its own.
     pub(super) fn present(&self) -> bool {
+        if !self.folders.is_empty() {
+            return self.folders.iter().all(|(folder, volume)| {
+                fs::read_dir(folder).is_ok() && self.hooks.volume_identity(folder) == *volume
+            });
+        }
         let root = self.current.borrow().clone();
         fs::read_dir(&root).is_ok()
             && self
@@ -1528,6 +1577,7 @@ pub fn execute_with(
             total_bytes: plan.bytes,
             library_root: Some(roots[0].clone()),
             source: Some(plan.source.clone()),
+            additional_sources: plan.additional_sources.clone(),
             volume: watch.identity(),
             volume_path: watch.inside(),
             destinations: roots

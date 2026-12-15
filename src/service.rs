@@ -37,6 +37,7 @@ pub enum IoCommand {
     },
     CancelRemote(String),
     IngestScan(PathBuf),
+    IngestScanFolders(Vec<PathBuf>),
     IngestScanCard(PathBuf),
     IngestPlan(crate::ingest::IngestOptions),
     IngestStart,
@@ -466,7 +467,6 @@ fn run_catalog(
                 }
                 command => command,
             };
-            let card_scan = matches!(&command, IoCommand::IngestScanCard(_));
             if job_quiet
                 && matches!(
                     &command,
@@ -501,36 +501,11 @@ fn run_catalog(
                         reliable(&events, IoEvent::Error(format!("Network: {error:#}")));
                     }
                 }
-                IoCommand::IngestScan(path) | IoCommand::IngestScanCard(path) => {
-                    let command = if card_scan {
-                        crate::ingest::worker::Command::ScanCard { path, auto: None }
-                    } else {
-                        crate::ingest::worker::Command::Scan { path, auto: None }
-                    };
-                    if let Err(error) = ingest.send(command) {
-                        // Routed to the Import view so a scan or queued start never
-                        // waits forever for a command the worker never received.
-                        reliable(
-                            &events,
-                            IoEvent::Ingest(crate::ingest::worker::Event::Error(format!(
-                                "{error:#}"
-                            ))),
-                        );
-                    }
-                }
-                IoCommand::IngestPlan(options) => {
-                    if let Err(error) = ingest.send(crate::ingest::worker::Command::Plan(options)) {
-                        // Routed to the Import view so a scan or queued start never
-                        // waits forever for a command the worker never received.
-                        reliable(
-                            &events,
-                            IoEvent::Ingest(crate::ingest::worker::Event::Error(format!(
-                                "{error:#}"
-                            ))),
-                        );
-                    }
-                }
-                IoCommand::IngestStart
+                IoCommand::IngestScan(_)
+                | IoCommand::IngestScanCard(_)
+                | IoCommand::IngestScanFolders(_)
+                | IoCommand::IngestPlan(_)
+                | IoCommand::IngestStart
                 | IoCommand::IngestPause
                 | IoCommand::IngestResume
                 | IoCommand::IngestCancel
@@ -542,6 +517,10 @@ fn run_catalog(
                 | IoCommand::Eject(_) => {
                     use crate::ingest::worker::Command as Ingest;
                     let request = match command {
+                        IoCommand::IngestScan(path) => Ingest::Scan { path, auto: None },
+                        IoCommand::IngestScanCard(path) => Ingest::ScanCard { path, auto: None },
+                        IoCommand::IngestScanFolders(paths) => Ingest::ScanFolders(paths),
+                        IoCommand::IngestPlan(options) => Ingest::Plan(options),
                         IoCommand::IngestStart => Ingest::Start,
                         IoCommand::IngestPause => Ingest::Pause,
                         IoCommand::IngestResume => Ingest::Resume,

@@ -285,6 +285,77 @@ def main():
             lambda: "import" not in run.state()["layout"], 10, "return to Catalog"
         )
 
+        # Check two non-adjacent folders in one dialog. A highlighted row
+        # should neither replace the checked folders nor join them implicitly.
+        series = folders / "series"
+        left, middle, right = [series / name for name in ("A", "B", "C")]
+        for i, path in enumerate((left, middle, right)):
+            path.mkdir(parents=True)
+            still = path / f"take-{i}.bmp"
+            s.bmp(still, 84, 56, 20 + i)
+            originals[still] = (s.digest(still), still.stat().st_mtime_ns)
+        clip = right / "clip.MOV"
+        clip.write_bytes(b"video import fixture")
+        originals[clip] = (s.digest(clip), clip.stat().st_mtime_ns)
+        xd("key", "--clearmodifiers", "ctrl+i")
+        s.wait_for(picker, 10, "multiple-source picker")
+        enter_path(series)
+        s.wait_for(lambda: opened(series), 10, "browse three folders")
+        xd("key", "--clearmodifiers", "Tab", "space", "Down", "Down", "space", "Up")
+        s.wait_for(
+            lambda: picker()["marked"] == [str(left), str(right)], 5, "checked folders"
+        )
+        subprocess.run(
+            ["magick", "import", "-window", window, str(root / "folders.png")],
+            env=env,
+            check=True,
+            timeout=10,
+        )
+        xd("key", "--clearmodifiers", "ctrl+Return")
+        combined = s.wait_for(
+            lambda: (
+                status
+                if (status := ingest())["source"] == str(left)
+                and not status["scanning"]
+                and (status["plan"] or {}).get("ready")
+                else None
+            ),
+            10,
+            "combined folder review",
+        )
+        wanted = {left / "take-0.bmp", right / "take-2.bmp", clip}
+        s.require(
+            {Path(i["path"]) for i in combined["items"]} == wanted
+            and combined["additional_sources"] == [str(right)]
+            and (combined["plan"]["photos"], combined["plan"]["videos"]) == (2, 1)
+            and not list(library.rglob("take-*")),
+            "Folder review escaped the selection or started a copy",
+        )
+        xd("key", "--clearmodifiers", "ctrl+Return")
+        s.wait_for(
+            lambda: (
+                (p := ingest()["progress"])["phase"] == "completed"
+                and p["source"] == str(left)
+                and p["completed"] == 3
+            ),
+            15,
+            "multi-folder copy",
+        )
+        s.require(
+            sorted(
+                s.digest(p) for p in [*library.rglob("take-*"), *library.rglob("*.MOV")]
+            )
+            == sorted(originals[p][0] for p in wanted),
+            "Multi-folder copy differs from the reviewed selection",
+        )
+        checks.append("A and C share one review and verified import without B")
+        xd("key", "--clearmodifiers", "g")
+        s.wait_for(
+            lambda: "import" not in run.state()["layout"],
+            10,
+            "return from multi-folder import",
+        )
+
         run.client.call("command", {"name": "toggle_preferences"})
         run.client.call("command", {"name": "open_theme_picker"})
         s.wait_for(picker, 10, "theme picker")

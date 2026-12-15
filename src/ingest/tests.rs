@@ -2216,3 +2216,42 @@ fn timeline_days_merge_a_day_split_across_groups_and_follow_the_gap() {
         assert_eq!(keys.len(), days.len());
     }
 }
+
+#[test]
+fn nested_selected_roots_watch_their_own_volumes_in_any_capture_order() {
+    let f = Fixture::new();
+    let child = f.source.join("day");
+    fs::create_dir(&child).unwrap();
+    f.write("frame.jpg", b"photo");
+    f.write("day/clip.mov", b"video");
+    let mut plan = f.plan();
+    assert_eq!(plan.groups.len(), 2);
+    plan.additional_sources.push(child.clone());
+    for group in &mut plan.groups {
+        group.group.volume = if group.group.primary.path.starts_with(&child) {
+            "uuid:child"
+        } else {
+            "uuid:parent"
+        }
+        .into();
+    }
+    plan.groups.sort_by_key(|group| group.group.volume.clone());
+    struct TwoVolumes;
+    impl CopyHooks for TwoVolumes {
+        fn volume_identity(&self, path: &Path) -> String {
+            if path.ends_with("day") {
+                "uuid:child"
+            } else {
+                "uuid:parent"
+            }
+            .into()
+        }
+    }
+    let control = Control::default();
+    let watch = super::copy::SourceWatch::new(&plan, &TwoVolumes, &control);
+    assert!(watch.present());
+    assert!(watch.identity().is_none());
+    fs::rename(&child, f.source.join("away")).unwrap();
+    assert!(!watch.present());
+    assert!(!watch.relocate());
+}

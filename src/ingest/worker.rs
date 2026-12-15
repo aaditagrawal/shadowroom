@@ -18,6 +18,8 @@ pub enum Command {
         path: PathBuf,
         auto: Option<IngestOptions>,
     },
+    /// A manual folder selection is always reviewed before copying.
+    ScanFolders(Vec<PathBuf>),
     Plan(IngestOptions),
     Start,
     Pause,
@@ -72,6 +74,8 @@ pub enum Event {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct QueuedJob {
     pub source: PathBuf,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_sources: Vec<PathBuf>,
     pub volume: String,
     pub photos: usize,
     pub videos: usize,
@@ -81,6 +85,7 @@ impl QueuedJob {
     fn of(plan: &IngestPlan) -> Self {
         Self {
             source: plan.source.clone(),
+            additional_sources: plan.additional_sources.clone(),
             volume: plan
                 .groups
                 .first()
@@ -286,7 +291,7 @@ struct Lanes {
 struct Jobs {
     running: Option<JoinHandle<()>>,
     /// Source of the running job: a scan or import of it is refused.
-    source: Option<PathBuf>,
+    sources: Vec<PathBuf>,
     /// Volume of the running job: the same card mounted at another path is
     /// that job's card too (it resumes there), never a new card to scan.
     volume: Option<String>,
@@ -303,7 +308,9 @@ impl Jobs {
     }
     fn busy_with(&self, path: &Path, hooks: &dyn CopyHooks) -> bool {
         let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        self.source.as_ref() == Some(&path)
+        self.sources
+            .iter()
+            .any(|source| source.starts_with(&path) || path.starts_with(source))
             || self
                 .volume
                 .as_deref()
@@ -311,7 +318,10 @@ impl Jobs {
                 .is_some_and(|volume| hooks.volume_mounts(volume).contains(&path))
     }
     fn queued(&self, path: &Path) -> bool {
-        self.queue.iter().any(|(plan, _, _)| plan.source == path)
+        self.queue.iter().any(|(plan, _, _)| {
+            plan.sources()
+                .any(|source| source.starts_with(path) || path.starts_with(source))
+        })
     }
 }
 fn run(
@@ -341,7 +351,7 @@ fn run(
     let mut planned: Option<IngestPlan> = None;
     let mut jobs = Jobs {
         running: None,
-        source: None,
+        sources: Vec::new(),
         volume: None,
         queue: std::collections::VecDeque::new(),
     };
@@ -352,13 +362,18 @@ fn run(
         // after this job became the active one.
         lanes.launches.fetch_add(1, Ordering::AcqRel);
         control.reset();
-        jobs.source = Some(plan.source.clone());
-        jobs.volume = plan.groups.first().map(|g| g.group.volume.clone());
+        jobs.sources = plan.sources().cloned().collect();
+        jobs.volume = plan
+            .groups
+            .first()
+            .filter(|_| plan.additional_sources.is_empty())
+            .map(|g| g.group.volume.clone());
         // A pause/resume acknowledged before the job thread first
         // reports must read as active, never as `Idle`.
         control.report(&Progress {
             phase: Phase::Queued,
             source: Some(plan.source.clone()),
+            additional_sources: plan.additional_sources.clone(),
             ..Progress::default()
         });
         jobs.running = Some(start_job_with_hooks_and_activity(
@@ -425,7 +440,7 @@ fn run(
             .is_some_and(|j| j.is_finished() || control.is_finished())
         {
             let _ = jobs.running.take().unwrap().join();
-            jobs.source = None;
+            jobs.sources.clear();
             jobs.volume = None;
         }
         let Some(command) = command else {
@@ -433,21 +448,28 @@ fn run(
             continue;
         };
         let _command_activity = Activity(activity.clone());
-        let card_scan = matches!(&command, Command::ScanCard { .. });
         let result = (|| -> Result<()> {
             match command {
-                Command::Scan { path, auto } | Command::ScanCard { path, auto } => {
-                    if jobs.busy_with(&path, lanes.hooks.as_ref())
-                        || (auto.is_some() && jobs.queued(&path))
-                    {
+                Command::Scan { .. } | Command::ScanCard { .. } | Command::ScanFolders(_) => {
+                    let (paths, auto, card_scan) = match command {
+                        Command::ScanFolders(paths) => (paths, None, false),
+                        Command::Scan { path, auto } => (vec![path], auto, false),
+                        Command::ScanCard { path, auto } => (vec![path], auto, true),
+                        _ => unreachable!(),
+                    };
+                    let path = paths.first().context("Choose at least one import folder")?;
+                    if paths.iter().any(|root| {
+                        jobs.busy_with(root, lanes.hooks.as_ref())
+                            || (auto.is_some() && jobs.queued(root))
+                    }) {
                         // The card being copied came back (reinserted after a
                         // pull): its job continues by itself; never rescan it
                         // or queue it twice. The app hears so, and a view
                         // waiting for this scan goes back to what it showed.
-                        emit(&events, Event::Busy(path));
+                        emit(&events, Event::Busy(path.clone()));
                         return Ok(());
                     }
-                    lanes.hooks.before_scan(&path);
+                    lanes.hooks.before_scan(path);
                     scan_control.reset();
                     scanned = None;
                     planned = None;
@@ -458,9 +480,9 @@ fn run(
                         }
                     };
                     let result = if card_scan {
-                        scan_card(&path, &catalog, &mut callback, &scan_control)?
+                        scan_card(path, &catalog, &mut callback, &scan_control)?
                     } else {
-                        scan(&path, &catalog, &mut callback, &scan_control)?
+                        scan_folders(&paths, &catalog, &mut callback, &scan_control)?
                     };
                     emit(&events, Event::Scanned(Arc::new(result.clone())));
                     scanned = Some(result);
@@ -495,7 +517,10 @@ fn run(
                     planned = None;
                     let scan = scanned.as_mut().context("Scan a source folder first")?;
                     // Snapshot the latest cull decisions after all earlier IO commands.
-                    let decisions = catalog.ingest_source_decisions(&scan.source)?;
+                    let mut decisions = catalog.ingest_source_decisions(&scan.source)?;
+                    for root in &scan.additional_sources {
+                        decisions.extend(catalog.ingest_source_decisions(root)?);
+                    }
                     for group in &mut scan.groups {
                         if let Some(decision) = decisions.get(&group.primary.path).or_else(|| {
                             group
@@ -519,10 +544,15 @@ fn run(
                     let admission = lanes.admission.lock().unwrap();
                     if jobs.running.is_some() || lanes.held.load(Ordering::Acquire) {
                         ensure!(
-                            !jobs.busy_with(&plan.source, lanes.hooks.as_ref()),
+                            !plan
+                                .sources()
+                                .any(|root| jobs.busy_with(root, lanes.hooks.as_ref())),
                             "This source is already importing"
                         );
-                        ensure!(!jobs.queued(&plan.source), "This source is already queued");
+                        ensure!(
+                            !plan.sources().any(|root| jobs.queued(root)),
+                            "This source is already queued"
+                        );
                         jobs.queue.push_back((
                             plan.clone(),
                             lanes.cancel_epoch.load(Ordering::Acquire),
@@ -615,14 +645,9 @@ fn run(
                     let path_key = path.canonicalize().unwrap_or_else(|_| path.clone());
                     ensure!(
                         !jobs.busy_with(&path, lanes.hooks.as_ref())
-                            && !jobs
-                                .source
-                                .as_ref()
-                                .is_some_and(|source| source.starts_with(&path_key))
-                            && !jobs
-                                .queue
-                                .iter()
-                                .any(|(plan, _, _)| plan.source.starts_with(&path_key)),
+                            && !jobs.queue.iter().any(|(plan, _, _)| plan
+                                .sources()
+                                .any(|source| source.starts_with(&path_key))),
                         "Import is still using the device; wait for completion before ejecting"
                     );
                     eject(&path)?;
@@ -696,6 +721,7 @@ fn start_job_with_hooks_and_activity(
                 total_bytes: plan.bytes,
                 library_root: Some(plan.options.library_root.clone()),
                 source: Some(plan.source.clone()),
+                additional_sources: plan.additional_sources.clone(),
                 phase: Phase::Queued,
                 ..Default::default()
             };
@@ -864,10 +890,25 @@ mod busy_tests {
     fn jobs(volume: &str) -> Jobs {
         Jobs {
             running: None,
-            source: Some(PathBuf::from("/run/media/u/EOS_DIGITAL")),
+            sources: vec![PathBuf::from("/run/media/u/EOS_DIGITAL")],
             volume: Some(volume.into()),
             queue: std::collections::VecDeque::new(),
         }
+    }
+
+    #[test]
+    fn a_multi_folder_job_protects_every_source_and_its_mount() {
+        let mut copying = jobs("");
+        let hooks = Mounted(vec![]);
+        copying.sources.push("/run/media/u/SECOND/shoot".into());
+        for path in [
+            "/run/media/u/SECOND",
+            "/run/media/u/SECOND/shoot",
+            "/run/media/u/SECOND/shoot/day1",
+        ] {
+            assert!(copying.busy_with(Path::new(path), &hooks));
+        }
+        assert!(!copying.busy_with(Path::new("/run/media/u/SECOND/another"), &hooks));
     }
 
     #[test]

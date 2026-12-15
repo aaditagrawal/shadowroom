@@ -990,6 +990,95 @@ fn card_scan_limits_camera_roots_while_folder_scan_includes_whole_source() {
 }
 
 #[test]
+fn several_selected_folders_form_one_review_and_copy_only_the_selection() {
+    let f = Fixture::new();
+    let first = f.source.join("first");
+    let nested = first.join("nested");
+    let explicit = first.join("Screenshots");
+    let second = f.source.join("second");
+    for path in [&nested, &explicit, &second] {
+        fs::create_dir_all(path).unwrap();
+    }
+    fs::write(first.join("frame.jpg"), b"first").unwrap();
+    fs::write(second.join("frame.jpg"), b"second").unwrap();
+    fs::write(second.join("frame.xmp"), b"sidecar").unwrap();
+    fs::write(nested.join("take.mov"), b"video").unwrap();
+    fs::write(explicit.join("capture.bmp"), b"explicit").unwrap();
+    fs::write(f.source.join("outside.jpg"), b"unselected").unwrap();
+    let roots = [
+        first.clone(),
+        second.clone(),
+        nested.clone(),
+        first.clone(),
+        explicit.clone(),
+    ];
+    let mut streamed = Vec::new();
+    let scan = ingest::scan_folders(
+        &roots,
+        &f.catalog,
+        |batch| {
+            streamed.extend(
+                batch
+                    .iter()
+                    .map(|group| (group.id, group.primary.path.clone())),
+            );
+        },
+        &Control::default(),
+    )
+    .unwrap();
+    assert_eq!(scan.source, first);
+    assert_eq!(scan.additional_sources, [second, nested, explicit]);
+    assert_eq!(scan.groups.len(), 4);
+    assert_eq!(streamed.len(), 4);
+    for group in &scan.groups {
+        assert_eq!(streamed[group.id], (group.id, group.primary.path.clone()));
+        assert_eq!(f.source.join(&group.relative_path), group.primary.path);
+    }
+    let plan = ingest::plan(&scan, f.options(), SequenceState::default()).unwrap();
+    assert_eq!((plan.photos, plan.videos, plan.files), (3, 1, 5));
+    let result = execute(&plan, &f.catalog, &Control::default(), |_| {}).unwrap();
+    assert_eq!(result.progress.completed, 4);
+    assert_eq!(result.progress.additional_sources, scan.additional_sources);
+    let copies: std::collections::HashSet<_> = f
+        .all_files("library")
+        .iter()
+        .filter(|path| !path.to_string_lossy().ends_with(".json"))
+        .map(|path| fs::read(path).unwrap())
+        .collect();
+    assert_eq!(copies.len(), 5);
+    for contents in ["first", "second", "sidecar", "video", "explicit"] {
+        assert!(copies.contains(contents.as_bytes()));
+    }
+    assert!(!copies.contains(b"unselected".as_slice()));
+}
+
+#[test]
+fn every_selected_source_is_protected_from_destinations_and_the_catalog() {
+    let f = Fixture::new();
+    let second = f.temp.path().join("another");
+    fs::create_dir(&second).unwrap();
+    fs::write(second.join("clip.mov"), b"video").unwrap();
+    let scan =
+        |paths: &[PathBuf]| ingest::scan_folders(paths, &f.catalog, |_| {}, &Control::default());
+    assert!(scan(&[]).is_err());
+    assert!(scan(&[f.source.clone(), f.temp.path().to_owned()]).is_err());
+    assert!(scan(&[f.source.clone(), second.join("missing")]).is_err());
+    let scan = scan(&[f.source.clone(), second.clone()]).unwrap();
+    for index in 0..3 {
+        let mut options = f.options();
+        let bad = second.join("unsafe");
+        match index {
+            0 => options.library_root = bad.clone(),
+            1 => options.backup_roots.push(bad.clone()),
+            _ => options.video_folder = bad.to_string_lossy().into_owned(),
+        }
+        let plan = ingest::plan(&scan, options, SequenceState::default()).unwrap();
+        assert!(ingest::preflight(&plan, &ingest::NativeFsStats).is_err());
+        assert!(!bad.exists());
+    }
+}
+
+#[test]
 fn selected_folder_includes_nested_photos_but_never_its_siblings() {
     let f = Fixture::new();
     let folder = f.source.join("Screenshots");
