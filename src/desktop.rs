@@ -11448,6 +11448,14 @@ impl Workspace {
         });
         state["overlays"] = json!({"rating_filter":self.rating_filter_open && !self.other_overlay_open(),"palette":self.palette,"preferences":self.preferences});
         state["overlays"]["getting_started"] = json!(self.getting_started);
+        state["overlays"]["add_host"] = json!(self.add_host.is_some());
+        // Report validation and focus without publishing the host or paths.
+        if let Some(form) = &self.add_host {
+            state["add_host"] = json!({
+                "active_field": form.active,
+                "error_field": form.error.as_ref().map(|_| form.error_field),
+            });
+        }
         state["deletion"] = self.deletion.snapshot();
         state["folder_picker"] = self
             .folder_picker
@@ -13319,10 +13327,20 @@ impl Workspace {
                     )))
                     .child(
                         self.modal_footer()
+                            .flex_wrap()
+                            .justify_end()
                             .text_size(ui::font(ui::text::LABEL))
                             .text_color(self.muted())
-                            .child(div().flex_1().min_w(px(0.)).child(status))
-                            .child(buttons),
+                            // Reserve space for the change count. At narrow
+                            // widths the actions move to the following line.
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex_basis(px(ui::scaled(144.)))
+                                    .min_w(px(0.))
+                                    .child(status),
+                            )
+                            .child(buttons.max_w_full().flex_wrap().justify_end()),
                     ),
             )
             .into_any_element()

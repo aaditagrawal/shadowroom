@@ -354,21 +354,23 @@ impl Workspace {
         cx.notify();
     }
 
-    fn import_input(
-        &self,
-        field: Field,
-        placeholder: &str,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
+    fn import_input(&self, field: Field, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
         let draft = self.preferences_draft.as_ref().expect("open preferences");
         let id = field.key();
         let handle = self.dialog_handle(id, 2, cx);
         let active = handle.is_focused(window);
         let text = field.value(draft);
+        let (placeholder, hint) = match field {
+            Field::Folder => ("No subfolder", "Leave blank to use the library root"),
+            Field::File => ("{original}", "Use {original} to keep the original filename"),
+            Field::Video => ("Videos/", "Use a subfolder such as Videos/ or a full path"),
+            Field::Preset => ("Preset name", "Name this pair of templates"),
+        };
         let input = div()
             .id(id)
             .flex_1()
+            // Let a narrow row wrap before the label squeezes the input away.
+            .flex_basis(px(ui::scaled(164.)))
             .min_w(px(0.))
             .h(px(ui::scaled(ui::FIELD_HEIGHT)))
             .p(px(ui::FIELD_INSET))
@@ -388,7 +390,7 @@ impl Workspace {
                 active,
                 active && self.top_overlay() == Some(Overlay::Preferences),
             ))
-            .tooltip(self.tip(text, ""))
+            .tooltip(self.tip(if text.is_empty() { hint } else { text }, ""))
             .on_click(cx.listener(move |this, _, window, cx| {
                 window.focus(&handle);
                 if let Some(draft) = &mut this.preferences_draft {
@@ -481,17 +483,12 @@ impl Workspace {
             .child(
                 row()
                     .child(div().w(px(164.)).child("Subfolder template"))
-                    .child(self.import_input(
-                        Field::Folder,
-                        "Leave blank to use the library root",
-                        window,
-                        cx,
-                    )),
+                    .child(self.import_input(Field::Folder, window, cx)),
             )
             .child(
                 row()
                     .child(div().w(px(164.)).child("Filename template"))
-                    .child(self.import_input(Field::File, "{original}", window, cx)),
+                    .child(self.import_input(Field::File, window, cx)),
             );
         let (color, preview) = match example(s) {
             Ok(path) => (self.muted(), format!("Example with job code Trip · {path}")),
@@ -533,7 +530,7 @@ impl Workspace {
                 .contains_key(draft.import.preset_name.trim());
             body = body.child(
                 row()
-                    .child(self.import_input(Field::Preset, "Preset name", window, cx))
+                    .child(self.import_input(Field::Preset, window, cx))
                     .child(button(
                         "pref-name-add",
                         if exists {
@@ -608,10 +605,24 @@ impl Workspace {
             ),
         ));
         if separate {
-            body=body.child(row().child(self.import_input(Field::Video,"Videos/ or ~/Videos/Shadowroom",window,cx))
-                .child(button("pref-videos-choose","Choose…",Action::Choose(Destination::Videos),false)))
-                .child(div().text_color(self.muted()).text_size(ui::font(ui::text::LABEL)).child(
-                    "Use a library subfolder such as Videos/ or a full path. Backups follow the same layout."));
+            body = body
+                .child(
+                    row()
+                        .child(self.import_input(Field::Video, window, cx))
+                        .child(button(
+                            "pref-videos-choose",
+                            "Choose…",
+                            Action::Choose(Destination::Videos),
+                            false,
+                        )),
+                )
+                .child(
+                    div()
+                        .text_color(self.muted())
+                        .text_size(ui::font(ui::text::LABEL))
+                        .whitespace_normal()
+                        .child("Use a library subfolder such as Videos/ or a full path. Backups follow the same layout."),
+                );
         }
         body.child(self.preference_row(
             "Videos",

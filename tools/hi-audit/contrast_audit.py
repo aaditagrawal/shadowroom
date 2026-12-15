@@ -28,7 +28,7 @@ Scoring variants per run:
   * core_strict_state     -- selected fills must also reach 3:1 on their own.
 
 Usage:
-    uv run --no-project python -I contrast.py REPO OUT_DIR
+    uv run --no-project python -I tools/hi-audit/contrast_audit.py REPO OUT_DIR
 
 Writes OUT_DIR/contrast-<label>.json for every row of VERSIONS and
 HIGH_CONTRAST, and OUT_DIR/contrast-summary.json. Standard library only.
@@ -56,12 +56,14 @@ VERSIONS = [
     ("r3", "05c6fc1"),
     ("r4", "837512e"),
     ("r5", "72b936e"),
+    ("v0.2.4", "a52a71270744b0044b62c66057beeafdeccdc365"),
 ]
 # High-contrast palettes (Theme::high_contrast_dark/light), measured with the
 # render sites of the round they belong to.
 HIGH_CONTRAST = [
     ("r4-hc", "837512e", "r4"),
     ("r5-hc", "72b936e", "r5"),
+    ("v0.2.4-hc", "a52a71270744b0044b62c66057beeafdeccdc365", "v0.2.4"),
 ]
 THEME_FNS = {"dark": "Shadowroom Dark", "light": "Shadowroom Light",
              "high_contrast_dark": "Shadowroom High Contrast Dark",
@@ -416,11 +418,25 @@ def extended(label: str):
             rows.append((f"ext.menu.label_chip.{l}", "image_menu", f"shadowroom.label.{l}", "elevated_surface.background", "ui", None,
                          "image-menu label chip (16px fill, initial, tooltip)" if n >= 5 else "image-menu label chip (12px square, colour only + tooltip)"))
     if n >= 5:
-        rows += extended_r5()
+        rows += extended_r5(separate_warning=n >= ROUND["v0.2.4"])
+    if n >= ROUND["v0.2.4"]:
+        surface = "elevated_surface.background"
+        rows += [
+            ("ext.import.failed_chip_icon", "import", "shadowroom.scrim.reject", "PLATE",
+             "ui", None, "Warning icon beside the Failed label"),
+            ("ext.import.template_preview", "import", "text.muted", surface,
+             "text", 11, "Example filename in Import preferences"),
+            ("ext.import.template_error", "import", "error", surface,
+             "text", 11, "Invalid template message in Import preferences"),
+            ("ext.import.template_border", "import", "shadowroom.control_border", "background",
+             "ui", None, "Import preference input border against its fill"),
+            ("ext.import.template_focus", "import", "text.accent", "background",
+             "ui", None, "Focused import preference input border against its fill"),
+        ]
     return rows
 
 
-def extended_r5():
+def extended_r5(*, separate_warning: bool):
     """Pairs round 5 (72b936e) added. Inks that the code draws outside the
     theme come from code_constants() as "CONST:<name>" specs."""
     sel = ("over", "ghost_element.selected", "elevated_surface.background")
@@ -455,7 +471,11 @@ def extended_r5():
         ("ext.palette.match_underline_selected", "selected", "text", sel, "ui", None, "match underline on the active row"),
         ("ext.palette.description_selected", "selected", "text.muted", sel, "text", 11, "inline description on the active row"),
         # Import per-card results
-        ("ext.import.failed_chip_text", "import", "shadowroom.scrim.reject", "PLATE", "text", 11, "'Failed' tile chip: 11px scrim.reject text on the scrim plate"),
+        # From c7cd5da, only the warning glyph uses the reject colour.
+        ("ext.import.failed_chip_text", "import",
+         "shadowroom.scrim.text" if separate_warning else "shadowroom.scrim.reject",
+         "PLATE", "text", 11,
+         "Failed label in the photo overlay" if separate_warning else "'Failed' tile chip: 11px scrim.reject text on the scrim plate"),
         ("ext.import.verified_icon", "import", "success", "PLATE", "info", None, "'Verified' chip check icon in the theme success colour on the photo scrim (text carries it)"),
         # status bar theme icon
         ("ext.status.theme_icon", "icons", "icon.muted", "status_bar.background", "ui", None, "theme icon (the theme's only status-bar presence; name in tooltip)"),

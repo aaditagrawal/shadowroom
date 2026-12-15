@@ -1618,6 +1618,8 @@ impl Workspace {
         }
         json!({
             "timeline_width":layout.timeline, "destination_width":layout.destination, "grid_width":layout.grid,
+            "history":page.show_history,
+            "panel":match page.panel { ImportPanel::Photos => "grid", ImportPanel::Timeline => "timeline", ImportPanel::Destination => "destination" },
             "resizing":page.resizing.is_some(), "columns":self.ingest_columns(), "selected_ids":page.selected,
             "focused_id":page.focused, "active_field":page.active_field,
             "active_text":page.active_field.map(|i| &page.fields[i]),

@@ -53,7 +53,7 @@ HERE = Path(__file__).resolve().parent
 DARK, LIGHT = "Shadowroom Dark", "Shadowroom Light"
 LARGE, SMALL = (1440, 900), (1024, 680)
 ROOT_SIZE = (1600, 1000)          # private X screen; window sits at 0,0
-PARK = (300, 21)                  # neutral title-bar spot inside the window (tooltips do not
+PARK = (130, 21)                  # neutral title-bar spot inside the window (tooltips do not
                                   # dismiss when the pointer leaves the window, so never park outside)
 STABLE_S = 1.1                    # frame must be unchanged this long to settle
 PRE_STABLE_S = 0.35               # quieter settle used before a transition
@@ -694,8 +694,11 @@ class Harness:
                                      "clear_folder": True})
             if st["review_subset"]:
                 self.cmd("show_full_folder")
-            if st["view"] != "grid":
+            # Import is a tab over the saved catalog view. Closing overlays
+            # leaves that tab (including History or an editor) on screen.
+            if st["view"] != "grid" or "import" in st["layout"]:
                 self.call("view", {"mode": "grid"})
+                wait_for(lambda: "import" not in self.state()["layout"], 3, "return to Catalog")
             if st["zoom"] != "fit":
                 self.call("zoom", {"mode": "fit"})
             if st["focus_peaking"]:
@@ -776,6 +779,11 @@ class Harness:
         record["workspace"]["deletion_open"] = st["deletion"]["open"]
         record["workspace"]["persistence"] = st["persistence"]["state"]
         record["workspace"]["layout"] = {k: st["layout"].get(k) for k in ("sidebar_visible", "inspector_visible")}
+        if "import" in st["layout"]:
+            record["workspace"]["layout"]["import"] = {
+                k: st["layout"]["import"].get(k) for k in ("panel", "media", "active_field", "history")}
+        if "add_host" in st:
+            record["workspace"]["add_host"] = st["add_host"]
         if record["workspace"]["folder_picker"]:
             fp = record["workspace"]["folder_picker"]
             record["workspace"]["folder_picker"] = {k: fp.get(k) for k in fp if k != "entries"} | {
@@ -860,6 +868,15 @@ def check_view(view, **extra):
             elif got != wanted:
                 problems.append(f"{key}={got!r} expected {wanted!r}")
         return not problems, "; ".join(problems) or "ok"
+    return check
+
+
+def check_import(**expected):
+    def check(st):
+        page = st["layout"].get("import", {})
+        wrong = [f"{key}={page.get(key)!r} expected {value!r}" for key, value in expected.items()
+                 if page.get(key) != value]
+        return not wrong, ", ".join(wrong) or "ok"
     return check
 
 
@@ -1309,8 +1326,7 @@ def s_import(h):
     h.baseline()
     h.go_mcp("ingest_scan", {"path": str(h.card)})
     wait_for(lambda: (lambda s: not s["scanning"] and s["total"] >= 4)(h.call("ingest_status")), 20, "card scan")
-    h.cleanups.append(lambda: h.cmd("close_overlay"))
-    return None
+    return check_import(history=False, media="all")
 
 
 @state("delete_confirm_focus_confirm", "Move-to-Trash confirmation after Tab moves focus to the destructive button")
@@ -1328,10 +1344,9 @@ def _open_import(h):
     wait_for(lambda: (lambda s: not s["scanning"] and s["total"] >= 4 and s["plan"] is not None)(
         h.call("ingest_status")), 20, "card scan and plan")
     h.watch(PRE_STABLE_S, 4)
-    h.cleanups.append(lambda: h.cmd("close_overlay"))
 
 
-@state("import_destination_scrolled", "Import panel with the Destination/Naming column scrolled to its end")
+@state("import_destination_scrolled", "Import panel with the Job and destination controls scrolled to the end")
 def s_import_dest(h):
     h.baseline()
     _open_import(h)
@@ -1340,24 +1355,18 @@ def s_import_dest(h):
     h.go("xdotool scroll wheel x25 over the Destination column",
          lambda: h.xd("click", "--repeat", "25", "--delay", "15", 5), kind="xdotool")
     h.cleanups.append(h.park_pointer)
-    return None
+    return check_import(history=False, media="all")
 
 
 @state("import_job_code_editing", "Import panel: typing into the Job code text field (focus ring + caret)")
 def s_import_field(h):
-    if h.size != LARGE:
-        raise Skip("field position only measured at 1440x900")
     h.baseline()
     _open_import(h)
-    # "J" focuses Job code where the build supports it (wave 2 io-15);
-    # older builds keep the field at its measured position.
     h.key("j")
-    time.sleep(0.3)
-    if (h.state().get("layout", {}).get("import") or {}).get("active_field") != 3:
-        h.click(1288, 748, 1)
+    wait_for(lambda: h.state()["layout"]["import"]["active_field"] == 3, 3, "Job code focus")
     h.park_pointer()
     h.go_type("Iceland")
-    return None
+    return check_import(active_field=3, active_text="Iceland")
 
 
 @state("import_timeline_tab", "Import panel (narrow layout) with the Timeline tab selected")
@@ -1365,9 +1374,12 @@ def s_import_timeline(h):
     if h.size != SMALL:
         raise Skip("Timeline is a separate tab only in the narrow layout")
     h.baseline()
+    # The 1024px layout has a permanent timeline. Below 880px it is a tab.
+    h.cleanups.append(lambda: h.resize(SMALL))
+    h.resize((800, SMALL[1]))
     _open_import(h)
-    h.go("xdotool click 'Timeline' tab", lambda: h.click(335, 111, 1, park=True), kind="xdotool")
-    return None
+    h.go("xdotool click 'Timeline' tab", lambda: h.click(640, 111, 1, park=True), kind="xdotool")
+    return check_import(timeline_width=0, panel="timeline", history=False, media="all")
 
 
 @state("import_history", "Import History (command palette)")
@@ -1378,8 +1390,7 @@ def s_import_history(h):
     h.type_text("Import History")
     time.sleep(0.3)
     h.go_key("Return")
-    h.cleanups.append(lambda: h.cmd("close_overlay"))
-    return None
+    return check_import(history=True)
 
 
 @state("delete_confirm", "Move-to-Trash confirmation (Delete key) for one catalog photo")
@@ -1416,10 +1427,11 @@ def s_add_host(h):
     time.sleep(0.3)
     h.go_key("Return")
     h.cleanups.append(lambda: h.cmd("close_overlay"))
-    return None
+    return overlay("add_host")
 
 
-@state("error_toast", "Error toast: saving the Add host dialog with an empty alias")
+# Retain the capture ID for comparisons with the old global error toast.
+@state("error_toast", "Inline validation after submitting Add host with an empty alias")
 def s_error(h):
     h.baseline()
     h.cmd("toggle_palette")
@@ -1427,10 +1439,10 @@ def s_error(h):
     h.type_text("Add host")
     time.sleep(0.3)
     h.key("Return")
-    time.sleep(0.3)
+    wait_for(lambda: h.state()["overlays"]["add_host"], 3, "Add host dialog")
     h.go_key("Return")
     h.cleanups.append(lambda: (h.cmd("close_overlay"), h.cmd("close_overlay")))
-    return lambda st: (bool(st.get("error")), f"error={st.get('error')!r}")
+    return check_view(None, add_host={"active_field": 0, "error_field": 0})
 
 
 @state("help_shortcut_question_mark", "'?' key as a shortcut-help trigger")

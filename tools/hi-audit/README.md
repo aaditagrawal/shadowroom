@@ -9,9 +9,11 @@ built binary and never touch your own Shadowroom profile or photos.
 `capture_states.py` drives the native window through about 120 interface states
 (empty library, catalog, review, compare, survey, focus mode, every overlay and
 dialog, Import, export pickers, save failures). It runs dark and light themes at
-1440 × 900, a dark pass at 1024 × 680, and a persistence-failure pass. For each
-state it records how the state was reached, a `workspace_state` check, and the
-transition timings. Standard library only.
+1440 × 900, a dark pass at 1024 × 680 (800 × 680 for the Timeline tab),
+and a persistence-failure pass. For each state it records how the state
+was reached, a `workspace_state` check, and the transition timings.
+The `error_toast` capture keeps its historical name for comparisons.
+It now checks the inline validation message in Add host.
 
 ```sh
 SHADOWROOM_FILE_CHOOSER=builtin \

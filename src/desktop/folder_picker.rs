@@ -211,10 +211,10 @@ mod portal {
             Ok(open) => open,
             Err(error) => return NativeAnswer::Unavailable(error.to_string()),
         };
-        let response = match open.send().await {
-            Ok(request) => request.response(),
-            Err(error) => return NativeAnswer::Unavailable(error.to_string()),
-        };
+        selection(open.send().await.and_then(|request| request.response()))
+    }
+
+    fn selection(response: ashpd::Result<SelectedFiles>) -> NativeAnswer {
         match response {
             Ok(files) => match files
                 .uris()
@@ -226,12 +226,27 @@ mod portal {
                 Ok(paths) => NativeAnswer::Chosen(paths),
                 Err(_) => NativeAnswer::Unavailable("Choose local folders or files".into()),
             },
-            // The user dismissed the dialog.
-            Err(ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled)) => {
-                NativeAnswer::Cancelled
-            }
+            // GTK sends Cancelled for the button and Other for Escape or a
+            // window close. Both end the interaction without a selection.
+            // Opening a second picker here also disables native dialogs.
+            Err(ashpd::Error::Response(_)) => NativeAnswer::Cancelled,
             Err(error) => NativeAnswer::Unavailable(error.to_string()),
         }
+    }
+
+    #[test]
+    fn dismissing_a_native_chooser_does_not_open_the_fallback() {
+        use ashpd::desktop::ResponseError;
+        for response in [ResponseError::Cancelled, ResponseError::Other] {
+            assert!(matches!(
+                selection(Err(ashpd::Error::Response(response))),
+                NativeAnswer::Cancelled
+            ));
+        }
+        assert!(matches!(
+            selection(Err(ashpd::Error::NoResponse)),
+            NativeAnswer::Unavailable(_)
+        ));
     }
 }
 

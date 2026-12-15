@@ -40,6 +40,38 @@ evolve while preserving those workflows.
   If a source disappears, protect the remaining originals. Never redirect
   unrelated folders to a newly attached volume.
 
+### Linux verification
+
+The signed 0.2.4 Fedora 45 package passed both folder-selection paths on
+a private X11 display. The built-in picker copied two checked folders and
+left the intervening folder alone. On a private D-Bus session, a simulated
+XDG portal received a multiple-directory request and returned two folder
+URIs containing spaces. Cancelling a second request preserved the review
+and left the library empty.
+
+The real GTK chooser exposed an extra case. [GTK's file chooser
+backend](https://github.com/flatpak/xdg-desktop-portal-gtk/blob/1.15.3/src/filechooser.c#L210-L228)
+returns code 1 for **Cancel** and code 2 for closing the dialog, including
+Escape. Both [end the interaction](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Request.html#org-freedesktop-portal-request-response)
+without a selection. On 0.2.4, Escape opened a second, built-in picker.
+The fix leaves the review in place for either response. A missing session
+bus still opens the built-in picker.
+
+On Fedora 45, the GTK and GNOME portal backends both passed the following
+check with real chooser windows on private X11 displays. Select folders A
+and C from three siblings. Reopen the chooser, press Escape and open it
+again. Check that the native chooser remains available, the library is empty
+until import starts and the verified files match only A and C. The GTK
+**Cancel** button also passed. The KDE backend remains untested.
+
+The [contrast audit](../tools/hi-audit/README.md#contrast-and-colour-vision-audit)
+checks the import form in all four built-in themes. The filename example
+and validation message meet the text threshold. Both the focused and
+unfocused input borders meet the control threshold. For a failed copy, the
+red icon and the word **Failed** use different colours. Check both against
+the photo overlay. The included-tile outline remains faint in the two
+standard themes, so preserve the visible checkbox.
+
 ### Regression checks
 
 The native scripts below use a private X11 display, disposable profiles and
@@ -49,7 +81,8 @@ settings. Run the [local checks](../CONTRIBUTING.md#local-checks) first.
 - [Path picker](../scripts/native-path-picker.py) covers folder choices,
   cancellation, multi-folder copying and quitting while editing a path.
 - [Import preferences](../scripts/native-import-preferences.py) covers mixed
-  media, filters, draft isolation, restart, verified copies and Ctrl+Q.
+  media, filters, draft isolation, restart, verified copies, **Apply & Close**
+  at 390 pixels wide and Ctrl+Q from a focused field.
 - [Import integration tests](../tests/ingest.rs) cover nested roots,
   overlapping destinations, source protection, naming and sidecars.
 - [Import worker tests](../src/ingest/tests.rs) cover disconnection, retry

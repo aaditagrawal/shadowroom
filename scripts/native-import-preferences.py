@@ -265,6 +265,34 @@ def main():
         print(
             "PASS restart, media filters, timeline, verified proxy copy and original bytes"
         )
+        # At 390px the status and footer actions need two
+        # rows. Exercise the actual button and a fresh draft at that size.
+        xd("windowsize", "--sync", window, 390, 570)
+        s.wait_for(
+            lambda: run.state()["layout"]["workspace_width"] == 390,
+            5,
+            "narrow workspace",
+        )
+        key("ctrl+k")
+        type_text("Import Settings")
+        key("Return")
+        s.wait_for(
+            lambda: run.state()["overlays"]["preferences"], 5, "narrow preferences"
+        )
+        key("ctrl+a")
+        type_text("Narrow-{original}")
+        capture("narrow-draft")
+        click(275, 515)
+        s.wait_for(
+            lambda: (
+                not run.state()["overlays"]["preferences"]
+                and run.client.call("settings_get")["ingest_file_template"]
+                == "Narrow-{original}"
+            ),
+            8,
+            "Apply & Close in a narrow window",
+        )
+        print("PASS narrow naming input and Apply & Close")
         key("ctrl+k")
         type_text("Import Settings")
         key("Return")
