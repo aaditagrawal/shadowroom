@@ -246,12 +246,21 @@ pub(super) fn import_label(photos: usize, videos: usize, bytes: u64) -> String {
 /// Every import result (outcome, status, queue notice, desktop notification,
 /// History) counts through this, so one job never reads two ways.
 pub(super) fn media_count(photos: usize, videos: usize) -> String {
+    joined_media_count(photos, videos, ", ")
+}
+
+/// Counts embedded in a sentence, including day and session tooltips.
+pub(super) fn media_phrase(photos: usize, videos: usize) -> String {
+    joined_media_count(photos, videos, " and ")
+}
+
+fn joined_media_count(photos: usize, videos: usize, separator: &str) -> String {
     match (photos, videos) {
         (0, 0) => plural(0, "photo", "photos"),
         (0, videos) => plural(videos, "video", "videos"),
         (photos, 0) => plural(photos, "photo", "photos"),
         (photos, videos) => format!(
-            "{}, {}",
+            "{}{separator}{}",
             plural(photos, "photo", "photos"),
             plural(videos, "video", "videos")
         ),
@@ -805,6 +814,10 @@ mod tests {
 
     #[test]
     fn import_results_count_photos_and_videos_the_same_way_everywhere() {
+        assert_eq!(media_phrase(243, 1), "243 photos and 1 video");
+        assert_eq!(media_phrase(1, 2), "1 photo and 2 videos");
+        assert_eq!(media_phrase(0, 1), "1 video");
+        assert_eq!(media_phrase(1, 0), "1 photo");
         assert_eq!(media_count(4, 1), "4 photos, 1 video");
         assert_eq!(media_count(1, 0), "1 photo");
         assert_eq!(media_count(0, 2), "2 videos");

@@ -39,7 +39,26 @@ or embedded preview. See [Media](MEDIA.md) for format limits. Videos have a
 filename, size, Video badge and THM preview when available. Video playback and
 culling are outside this feature.
 
-The timeline groups files by day and session, initially using a 60-minute gap. Each day row ("Sun 26 Oct 2026 · 12 photos") has a checkbox at its left edge that checks or unchecks the whole day; the session rows indented under it ("15:00 · 6 photos") check or uncheck that session. Clicking either also scrolls the grid to its first photo. The header segment **All 612 | New 598** shows every photo or only those not yet imported; **Check All** includes every shown photo (hidden ones keep their state) and **Uncheck All** leaves out everything. Previously imported files start unchecked and dimmed with a chip such as "Imported 12 Oct" (or "Marked imported"); their tooltip shows the import date and destination. Photos this job has copied and verified show a **Verified** check at full strength. A RAW and its JPEG/HEIF companion share a checkbox, sequence number and destination stem. XMP, AAE, THM, WAV, MP3, LOG and LRV companions travel with their group. A standalone LRV is a video.
+Choose **All media**, **Photos** or **Videos** in the Import toolbar. Combine
+that with **All** or **New** to see, for example, just the videos you have yet
+to import. The counts next to **All** and **New** follow the media filter.
+**Check All**, **Uncheck All**, **Mark selected as imported** and **Import**
+act on visible groups only. Hidden groups keep their checks when you change
+filters. Options such as **Videos → Skip** still apply to the copy plan.
+A fresh scan starts with **All media**.
+
+The timeline groups captures by day and session, initially using a 60-minute
+gap. Hover over a day or session to see the breakdown, such as “243 photos
+and 1 video”. These counts include unchecked items that match the filters.
+Click a row to check or uncheck its visible groups and scroll to the first
+one. Empty sessions disappear while a filter is active.
+
+Previously imported items start unchecked and dimmed. Hover to see the
+import date and destination. Items copied and verified in this job show a
+**Verified** check at full strength. A RAW file and its JPEG or HEIF companion
+count as one photo and share a checkbox, sequence number and destination stem.
+XMP, AAE, THM, WAV, MP3, LOG and LRV companions travel with their group.
+A standalone LRV counts as a video.
 
 **Split sessions after 60 min** (the dropdown above the timeline: 15, 30, 60 or
 120 minutes) means neighboring capture times within 60 minutes belong to the

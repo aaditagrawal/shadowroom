@@ -353,6 +353,7 @@ pub(super) fn culling_docks(photo_view: bool, side_by_side: bool, width: f32) ->
     (library, inspector)
 }
 
-pub(super) const INGEST_TIMELINE_WIDTH: f32 = 160.;
+// Fit a complete session range and a separate four-digit group count.
+pub(super) const INGEST_TIMELINE_WIDTH: f32 = 192.;
 pub(super) const INGEST_DESTINATION_WIDTH: f32 = 304.;
 pub(super) const SURVEY_HEADER_HEIGHT: f32 = 32.;

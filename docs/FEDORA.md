@@ -34,10 +34,11 @@ official repositories. Check the build result for your Fedora version before ins
 ## Build the source RPM
 
 The preparation host needs Git, Cargo, a current stable Rust toolchain, uv,
-`rpm-build`, GNU tar, and gzip. On Fedora:
+`rpm-build`, GNU tar and gzip. Install pigz to compress the two archives
+in parallel across CPU cores. On Fedora, run the following commands.
 
 ```sh
-sudo dnf install git rust cargo uv rpm-build tar gzip
+sudo dnf install git rust cargo uv rpm-build tar gzip pigz
 bash scripts/rpm-build-srpm.sh --source-ref HEAD --output "$PWD/build/rpm-sources"
 ```
 
@@ -54,6 +55,8 @@ Locked registry inputs use stable archive timestamps so unchanged build-script
 inputs can reuse dependency caches across application commits. Source0 application
 and path-dependency files retain their source commit timestamps; provenance still
 records the selected revision.
+For a step-by-step trace of the SRPM, offline builds, signing and publication,
+see [Linux builds](LINUX-BUILDS.md).
 The license inventory covers the resolved Linux build/development superset;
 it does not claim every listed package is linked into the binaries.
 
@@ -83,7 +86,7 @@ release. This recipe disables debuginfo and debugsource packages.
 For a downloaded, verified GitHub release RPM:
 
 ```sh
-sudo dnf install ./shadowroom-0.2.2-1.fc44.x86_64.rpm
+sudo dnf install ./shadowroom-0.2.3-1.fc44.x86_64.rpm
 ```
 
 A directly downloaded RPM is installed locally; it does not configure a package
