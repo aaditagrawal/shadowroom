@@ -47,16 +47,24 @@ enum MenuAction {
     Rename,
     Reveal,
     Import,
+    ScanDuplicates,
     Trash,
 }
 
 impl MenuAction {
-    const ALL: [Self; 4] = [Self::Rename, Self::Reveal, Self::Import, Self::Trash];
+    const ALL: [Self; 5] = [
+        Self::Rename,
+        Self::Reveal,
+        Self::Import,
+        Self::ScanDuplicates,
+        Self::Trash,
+    ];
     fn label(self) -> &'static str {
         match self {
             Self::Rename => "Rename…",
             Self::Reveal => reveal_label(),
             Self::Import => "Import from This Folder…",
+            Self::ScanDuplicates => copy::SCAN_DUPLICATES,
             Self::Trash => "Move Photos to Trash…",
         }
     }
@@ -65,6 +73,7 @@ impl MenuAction {
             Self::Rename => "files",
             Self::Reveal => "folder-opened",
             Self::Import => "import",
+            Self::ScanDuplicates => "duplicates",
             Self::Trash => "trash",
         }
     }
@@ -424,6 +433,10 @@ impl Workspace {
             MenuAction::Rename => self.begin_folder_rename(menu.folder, menu.origin, cx),
             MenuAction::Reveal => cx.reveal_path(&menu.folder),
             MenuAction::Import => self.scan_for_import(menu.folder, ImportSource::Folder),
+            MenuAction::ScanDuplicates => {
+                let scope = format!("{FOLDER_TREE_SCOPE}{}", menu.folder.to_string_lossy());
+                self.scan_duplicates_in_view(Some(scope), cx);
+            }
             MenuAction::Trash => self.trash_folder_photos(&menu.folder, cx),
         }
         cx.notify();

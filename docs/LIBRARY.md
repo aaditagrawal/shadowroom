@@ -147,10 +147,12 @@ only vouches for files that still exist:
 - **In-app Trash** leaves the files on disk. Use **Undo** or **Restore** in
   Trash to put them back in the catalog.
 - An explicit **Mark as imported** copies nothing and always counts.
-- A photo that was imported and then *moved or renamed* in a file manager is
-  "gone" from its recorded location and therefore new again. Duplicate
-  detection ([Trash and duplicates](DUPLICATES_TRASH.md)) works on the
-  photos that exist on disk and finds such re-imported copies.
+- If you move a shoot into another folder under the same library root, keep
+  the filenames and paired files together. When you rescan the card,
+  Shadowroom looks for the missing files and verifies their contents against
+  the original import. A confirmed move counts as already imported. Renaming
+  individual files or moving them outside that root can make them appear new.
+  For copies already imported twice, [scan the parent folder for duplicates](DUPLICATES_TRASH.md).
 
 The history itself (`ingest_log`, `ingest_jobs`) is kept for diagnosis and is
 never consulted for what the library shows.

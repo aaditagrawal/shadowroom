@@ -626,7 +626,7 @@ fn stage(
     })
 }
 
-fn verify_interruptible(
+pub(super) fn verify_interruptible(
     path: &Path,
     size: u64,
     expected: &blake3::Hash,

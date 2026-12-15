@@ -522,6 +522,22 @@ pub(super) const IMPORT_ZED_THEME_ELLIPSIS: &str = "Import Zed Theme…";
 /// The Getting Started checkbox, in the guide's footer and in Preferences.
 pub(super) const SHOW_AT_STARTUP: &str = "Show at startup";
 
+/// Count every matching photo, including the one kept in each set.
+pub(super) fn duplicate_summary(scope: &str, total: usize, sets: usize, photos: usize) -> String {
+    if sets == 0 {
+        return format!(
+            "{scope} · No exact duplicates · checked {}",
+            plural(total, "photo", "photos")
+        );
+    }
+    format!(
+        "{scope} · {} in {} · {}",
+        plural(photos, "photo", "photos"),
+        plural(sets, "duplicate set", "duplicate sets"),
+        plural(photos.saturating_sub(sets), "extra copy", "extra copies")
+    )
+}
+
 /// The Duplicates view with nothing to show, by scan state: what happened,
 /// what was checked, and the button that moves on (None while scanning).
 /// `scope` is a bare noun: "the whole library" or a folder name.
@@ -994,6 +1010,22 @@ mod tests {
         assert_eq!(
             middle_path("/media/me/EOS_DIGITAL_WITH_A_LONG_NAME", 12),
             "/media/…/EOS_DIGITAL_WITH_A_LONG_NAME"
+        );
+    }
+
+    #[test]
+    fn duplicate_summary_distinguishes_all_matches_from_extra_copies() {
+        assert_eq!(
+            duplicate_summary("Shoot", 2400, 1131, 2262),
+            "Shoot · 2,262 photos in 1,131 duplicate sets · 1,131 extra copies"
+        );
+        assert_eq!(
+            duplicate_summary("Roll", 2, 1, 2),
+            "Roll · 2 photos in 1 duplicate set · 1 extra copy"
+        );
+        assert_eq!(
+            duplicate_summary("Album", 12, 0, 0),
+            "Album · No exact duplicates · checked 12 photos"
         );
     }
 

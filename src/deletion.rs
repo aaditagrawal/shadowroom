@@ -7,9 +7,10 @@ use crate::model::Photo;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::{self, File},
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 #[cfg(target_os = "linux")]
@@ -32,6 +33,8 @@ pub struct DeletionFile {
     #[serde(skip)]
     parent_identity: Identity,
     #[serde(skip)]
+    pub(crate) confirmation_hash: Option<blake3::Hash>,
+    #[serde(skip)]
     catalog_paths: Vec<PathBuf>,
 }
 
@@ -43,6 +46,17 @@ pub struct DeletionPlan {
     pub source_directories: Vec<PathBuf>,
     /// Ambiguous stem sidecars remain with unselected sibling media.
     pub preserved_shared_sidecars: Vec<PathBuf>,
+    #[serde(skip)]
+    cleanup: Option<Arc<CleanupGuard>>,
+}
+
+/// A duplicate cleanup retains its keepers through the existing Trash queue.
+/// No file handles or database locks are held while the user confirms.
+#[derive(Debug)]
+struct CleanupGuard {
+    retained: Vec<DeletionFile>,
+    by_keeper: HashMap<i64, Vec<usize>>,
+    keep_for: HashMap<i64, i64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -114,11 +128,27 @@ impl DeletionPlan {
     /// Only explicit local photo records are accepted. Related XMP/AAE and
     /// camera sidecars follow the ingest grouping rules; unrelated files stay.
     pub fn prepare(photos: &[Photo], mode: DeletionMode) -> Result<Self> {
+        Self::prepare_inner(photos, mode, None)
+    }
+    pub(crate) fn prepare_duplicates(
+        photos: &[Photo],
+        unknown_edits: &mut HashSet<i64>,
+    ) -> Result<Self> {
+        Self::prepare_inner(photos, DeletionMode::SystemTrash, Some(unknown_edits))
+    }
+    fn prepare_inner(
+        photos: &[Photo],
+        mode: DeletionMode,
+        mut unknown_edits: Option<&mut HashSet<i64>>,
+    ) -> Result<Self> {
         ensure!(!photos.is_empty(), "Select photos before deleting");
         let mut files = BTreeMap::<PathBuf, DeletionFile>::new();
         let mut photo_ids = BTreeSet::new();
         let mut directories = BTreeSet::new();
-        let mut sidecars = SidecarCache::default();
+        let mut sidecars = SidecarCache {
+            inspect_unknown: unknown_edits.is_some(),
+            ..Default::default()
+        };
         let mut media_members = Vec::new();
         let mut included_media = BTreeSet::new();
         for photo in photos {
@@ -156,6 +186,11 @@ impl DeletionPlan {
             for related in sidecars.related(&path, &included_media)? {
                 add_file(&mut files, &related, "sidecar", id)?;
             }
+            if let Some(ids) = &mut unknown_edits
+                && sidecars.has_unknown_edits(&path)
+            {
+                ids.insert(id);
+            }
         }
         // Protect the viewable original if an earlier member fails. Every file
         // is revalidated before the first move, then again at its own operation.
@@ -176,7 +211,97 @@ impl DeletionPlan {
             files,
             source_directories: directories.into_iter().collect(),
             preserved_shared_sidecars: sidecars.preserved.into_iter().collect(),
+            cleanup: None,
         })
+    }
+
+    /// Partition one frozen snapshot, so the files compared by the duplicate
+    /// worker are exactly the ones authorized for the system Trash.
+    pub(crate) fn protect_keepers(mut self, keep_for: HashMap<i64, i64>) -> Result<Self> {
+        ensure!(
+            self.mode == DeletionMode::SystemTrash,
+            "Duplicate cleanup requires system Trash"
+        );
+        ensure!(
+            !keep_for.is_empty(),
+            "No safe duplicate copies to move to Trash"
+        );
+        let mut retained = Vec::new();
+        let mut by_keeper = HashMap::<i64, Vec<usize>>::new();
+        let mut shared: BTreeSet<_> = std::mem::take(&mut self.preserved_shared_sidecars)
+            .into_iter()
+            .collect();
+        let mut discard = Vec::new();
+        let mut directories = BTreeSet::new();
+        #[cfg(unix)]
+        let mut identities = HashSet::new();
+        for file in self.files {
+            #[cfg(unix)]
+            ensure!(
+                identities.insert((file.identity.device, file.identity.inode)),
+                "Duplicate files have overlapping identities: {}",
+                file.path.display()
+            );
+            ensure!(
+                file.kind == "sidecar" || file.photo_ids.len() == 1,
+                "Duplicate photos have overlapping media"
+            );
+            let selected = file
+                .photo_ids
+                .iter()
+                .filter(|id| keep_for.contains_key(id))
+                .count();
+            if selected == file.photo_ids.len() && !shared.contains(&file.path) {
+                directories.insert(file.path.parent().context("File has no folder")?.to_owned());
+                discard.push(file);
+            } else {
+                if selected > 0 {
+                    ensure!(
+                        file.kind == "sidecar",
+                        "Duplicate photos have overlapping media"
+                    );
+                    shared.insert(file.path.clone());
+                }
+                for id in &file.photo_ids {
+                    by_keeper.entry(*id).or_default().push(retained.len());
+                }
+                retained.push(file);
+            }
+        }
+        ensure!(
+            keep_for
+                .values()
+                .all(|id| by_keeper.contains_key(id) && !keep_for.contains_key(id)),
+            "Duplicate keeper missing from the plan"
+        );
+        self.photo_ids.retain(|id| keep_for.contains_key(id));
+        self.source_directories = directories.into_iter().collect();
+        self.preserved_shared_sidecars = shared.into_iter().collect();
+        self.files = discard;
+        self.cleanup = Some(Arc::new(CleanupGuard {
+            retained,
+            by_keeper,
+            keep_for,
+        }));
+        self.validate_cleanup()?;
+        Ok(self)
+    }
+
+    /// Check inode and nanosecond change time, falling back to hashes for
+    /// coarse filesystems. Directory changes include newly created sidecars.
+    pub(crate) fn validate_cleanup(&self) -> Result<()> {
+        let guard = self
+            .cleanup
+            .as_ref()
+            .context("Missing duplicate cleanup safeguards")?;
+        ensure!(
+            self.mode == DeletionMode::SystemTrash,
+            "Duplicate cleanup requires system Trash"
+        );
+        for file in guard.retained.iter().chain(&self.files) {
+            validate_snapshot(file, true)?;
+        }
+        Ok(())
     }
     pub fn file_count(&self) -> usize {
         self.files.len()
@@ -235,17 +360,41 @@ impl DeletionPlan {
     ) -> DeletionReport {
         let mut report = self.failure_report(String::new());
         report.error = None;
-        for (index, file) in self.files.iter().enumerate() {
-            if let Err(error) = validate(file) {
-                let error = format!("Deletion cancelled before changing files: {error:#}");
-                report.files[index].status = DeletionStatus::Failed;
-                report.files[index].error = Some(error.clone());
-                report.error = Some(error);
-                return report;
+        if self.cleanup.is_some()
+            && let Err(error) = self.validate_cleanup()
+        {
+            report.error = Some(format!(
+                "Duplicate cleanup cancelled before changing files: {error:#}"
+            ));
+            return report;
+        }
+        // Duplicate preflight above already checked every target as well as
+        // the keepers. Always recheck individual files at mutation time.
+        if self.cleanup.is_none() {
+            for (index, file) in self.files.iter().enumerate() {
+                if let Err(error) = validate(file) {
+                    let error = format!("Deletion cancelled before changing files: {error:#}");
+                    report.files[index].status = DeletionStatus::Failed;
+                    report.files[index].error = Some(error.clone());
+                    report.error = Some(error);
+                    return report;
+                }
             }
         }
         for (index, file) in self.files.iter().enumerate() {
-            let outcome = validate(file).and_then(|parent| remove(file, &parent));
+            let outcome = validate(file).and_then(|parent| {
+                if let Some(guard) = &self.cleanup {
+                    // A long queue may outlive a keeper. Recheck just this
+                    // copy's keepers instead of rescanning the whole plan.
+                    for id in &file.photo_ids {
+                        let keeper = guard.keep_for.get(id).context("Missing duplicate keeper")?;
+                        for &i in &guard.by_keeper[keeper] {
+                            validate(&guard.retained[i])?;
+                        }
+                    }
+                }
+                remove(file, &parent)
+            });
             match outcome {
                 Ok(()) => report.files[index].status = DeletionStatus::Completed,
                 Err(error) => {
@@ -344,6 +493,7 @@ fn add_file(
             photo_ids: vec![id],
             identity: Identity::from(&metadata),
             parent_identity,
+            confirmation_hash: None,
             catalog_paths: Vec::new(),
         },
     );
@@ -354,13 +504,28 @@ fn add_file(
 pub(crate) struct SidecarCache {
     directories: HashMap<PathBuf, DirectoryEntries>,
     pub(crate) preserved: BTreeSet<PathBuf>,
+    inspect_unknown: bool,
 }
 #[derive(Default)]
 struct DirectoryEntries {
     sidecars: BTreeMap<Vec<u8>, Vec<PathBuf>>,
     media: BTreeMap<Vec<u8>, Vec<PathBuf>>,
+    unknown: HashSet<Vec<u8>>,
 }
 impl SidecarCache {
+    fn has_unknown_edits(&self, path: &Path) -> bool {
+        let Some(entries) = path.parent().and_then(|p| self.directories.get(p)) else {
+            return true;
+        };
+        [path.file_name(), path.file_stem()]
+            .into_iter()
+            .flatten()
+            .any(|name| {
+                entries
+                    .unknown
+                    .contains(&name.as_encoded_bytes().to_ascii_lowercase())
+            })
+    }
     pub(crate) fn related(
         &mut self,
         media: &Path,
@@ -373,7 +538,8 @@ impl SidecarCache {
                 .with_context(|| format!("Read photo folder {}", parent.display()))?
             {
                 let entry = entry?;
-                if crate::indexer::is_photo(&entry.path()) {
+                let photo = crate::indexer::is_photo(&entry.path());
+                if photo {
                     if let Some(stem) = entry.path().file_stem() {
                         entries
                             .media
@@ -397,6 +563,14 @@ impl SidecarCache {
                         .entry(entry.file_name().as_encoded_bytes().to_ascii_lowercase())
                         .or_default()
                         .push(entry.path());
+                } else if self.inspect_unknown && !photo {
+                    // Never move a camera or editor-specific attachment we
+                    // do not understand (for example .dop or .ORF.pp3).
+                    if let Some(stem) = entry.path().file_stem() {
+                        entries
+                            .unknown
+                            .insert(stem.as_encoded_bytes().to_ascii_lowercase());
+                    }
                 }
             }
             self.directories.insert(parent.into(), entries);
@@ -433,10 +607,17 @@ impl SidecarCache {
     }
 }
 fn validate(file: &DeletionFile) -> Result<File> {
+    validate_snapshot(file, false)
+}
+fn validate_snapshot(file: &DeletionFile, check_directory_changes: bool) -> Result<File> {
     let parent = open_parent(&file.path)?;
+    let current_parent = Identity::from(&parent.metadata()?);
     ensure!(
-        file.parent_identity
-            .same_directory(&Identity::from(&parent.metadata()?)),
+        if check_directory_changes {
+            file.parent_identity == current_parent
+        } else {
+            file.parent_identity.same_directory(&current_parent)
+        },
         "Photo folder changed since confirmation: {}",
         file.path.display()
     );
@@ -446,6 +627,13 @@ fn validate(file: &DeletionFile) -> Result<File> {
         "File changed since confirmation: {}",
         file.path.display()
     );
+    if let Some(expected) = file.confirmation_hash {
+        ensure!(
+            crate::duplicates::confirmation_digest(&file.path)? == expected,
+            "File content changed since confirmation: {}",
+            file.path.display()
+        );
+    }
     Ok(parent)
 }
 
@@ -578,6 +766,116 @@ mod tests {
     }
     fn write(path: &Path) {
         fs::write(path, b"disposable fixture").unwrap();
+    }
+
+    #[test]
+    fn duplicate_cleanup_rechecks_bytes_when_timestamps_cannot_distinguish_a_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let keeper = root.join("keeper.jpg");
+        let copy = root.join("copy.jpg");
+        write(&keeper);
+        write(&copy);
+        let mut extra = photo(&copy);
+        extra.id = 2;
+        let mut plan = crate::duplicates::prepare_cleanup(vec![vec![photo(&keeper), extra]])
+            .unwrap()
+            .into_system_trash();
+        let frozen = &mut Arc::get_mut(plan.cleanup.as_mut().unwrap())
+            .unwrap()
+            .retained[0];
+        frozen.confirmation_hash = Some(blake3::hash(b"disposable fixture"));
+        fs::write(&keeper, b"disposable fixturE").unwrap();
+        // Simulate a volume that returns identical metadata for both writes.
+        frozen.identity = Identity::from(&fs::metadata(&keeper).unwrap());
+        let report = plan.execute_with(|_, _| panic!("no mutations before a full preflight"));
+        assert!(report.error.unwrap().contains("content changed"));
+        assert!(copy.exists());
+    }
+
+    #[test]
+    fn duplicate_trash_preflight_guards_keepers_and_refuses_permanent_mode() {
+        use crate::duplicates::prepare_cleanup;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut photos = Vec::new();
+        for id in 1..=4 {
+            let path = root.join(format!("{id}.NEF"));
+            let companion = root.join(format!("{id}.JPG"));
+            for file in [&path, &companion] {
+                write(file);
+            }
+            photos.push(Photo {
+                id,
+                path,
+                companion_path: Some(companion),
+                ..Default::default()
+            });
+        }
+        let groups = vec![photos[..2].to_vec(), photos[2..].to_vec()];
+        let plan = prepare_cleanup(groups).unwrap();
+        let mut trash = plan.clone().into_system_trash();
+        assert_eq!(trash.mode, DeletionMode::SystemTrash);
+        assert_eq!(trash.photo_ids, [2, 4]);
+        assert_eq!(trash.files.len(), 4);
+        assert!(
+            trash
+                .files
+                .iter()
+                .all(|f| f.photo_ids == [2] || f.photo_ids == [4])
+        );
+        trash.mode = DeletionMode::Permanent;
+        let never = |_: &DeletionFile, _: &File| -> Result<()> { panic!("unsafe operation") };
+        assert!(!trash.execute_with(never).is_success());
+        trash.mode = DeletionMode::SystemTrash;
+        let keeper = photos[2].companion_path.as_ref().unwrap();
+        let modified = fs::metadata(keeper).unwrap().modified().unwrap();
+        fs::write(keeper, b"disposable fixturE").unwrap();
+        File::options()
+            .write(true)
+            .open(keeper)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert!(plan.validate().is_err());
+        let report = trash.execute_with(never);
+        assert!(!report.is_success());
+        assert_eq!(report.completed_file_count(), 0);
+        assert!(
+            photos
+                .iter()
+                .all(|p| p.path.is_file() && p.companion_path.as_ref().unwrap().is_file())
+        );
+    }
+
+    #[test]
+    fn duplicate_cleanup_rechecks_its_keeper_before_each_operation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let photos: Vec<_> = (1..=3)
+            .map(|id| {
+                let path = root.join(format!("{id}.jpg"));
+                write(&path);
+                Photo {
+                    id,
+                    path,
+                    ..Default::default()
+                }
+            })
+            .collect();
+        let keeper = photos[0].path.clone();
+        let plan = crate::duplicates::prepare_cleanup(vec![photos])
+            .unwrap()
+            .into_system_trash();
+        let mut calls = 0;
+        let report = plan.execute_with(|_, _| {
+            calls += 1;
+            fs::rename(&keeper, keeper.with_extension("moved"))?;
+            Ok(())
+        });
+        assert_eq!(calls, 1);
+        assert_eq!(report.completed_file_count(), 1);
+        assert!(!report.is_success());
     }
     #[test]
     fn permanent_deletion_includes_pair_and_case_insensitive_sidecars_only() {
@@ -797,7 +1095,13 @@ mod tests {
             companion_modified_at: 0,
             available: true,
         });
-        assert!(DeletionPlan::prepare(&[p], DeletionMode::Permanent).is_err());
+        assert!(DeletionPlan::prepare(std::slice::from_ref(&p), DeletionMode::Permanent).is_err());
+        let second = dir.path().join("b.jpg");
+        write(&second);
+        let mut other = photo(&second);
+        other.id = 2;
+        let err = crate::duplicates::prepare_cleanup(vec![vec![p, other]]).unwrap_err();
+        assert!(err.to_string().contains("remote photos"));
         assert!(path.exists());
     }
     #[cfg(target_os = "linux")]

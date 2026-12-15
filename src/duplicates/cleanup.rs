@@ -1,0 +1,545 @@
+//! The duplicate scanner proves byte equality. A cleanup also needs to prove
+//! that those files are still present, distinct, and safe to separate.
+use super::{CHUNK, Candidate, Source, fingerprint};
+use crate::{
+    deletion::{DeletionFile, DeletionPlan},
+    model::{Photo, PhotoDecision},
+    sidecar,
+};
+use anyhow::{Context, Result, ensure};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    io::Read,
+    path::Path,
+    sync::Arc,
+    time::UNIX_EPOCH,
+};
+
+#[derive(Debug, Default)]
+struct Evidence {
+    groups: Vec<Vec<i64>>,
+    identities: HashMap<i64, blake3::Hash>,
+    hashes: HashMap<i64, Vec<blake3::Hash>>,
+}
+
+/// Only completed, in-process scans supply evidence. Retain compact identities
+/// for duplicate members, not all catalog photos or their metadata.
+#[derive(Clone, Debug, Default)]
+pub struct CleanupProof(Arc<Evidence>);
+
+fn identity(sources: &[Source]) -> blake3::Hash {
+    let mut hash = blake3::Hasher::new();
+    for source in sources {
+        for bytes in [
+            source.path.as_os_str().as_encoded_bytes(),
+            source.fingerprint.as_bytes(),
+        ] {
+            hash.update(&(bytes.len() as u64).to_le_bytes());
+            hash.update(bytes);
+        }
+    }
+    hash.finalize()
+}
+
+impl CleanupProof {
+    pub fn groups(&self) -> &[Vec<i64>] {
+        &self.0.groups
+    }
+    pub(super) fn photo_count(&self) -> usize {
+        self.0.identities.len()
+    }
+
+    pub(super) fn record(
+        &mut self,
+        candidates: Vec<Candidate>,
+        digests: Vec<String>,
+    ) -> Result<&[i64]> {
+        let data = Arc::get_mut(&mut self.0).context("Duplicate results already published")?;
+        let mut group = Vec::with_capacity(candidates.len());
+        for candidate in candidates {
+            group.push(candidate.id);
+            data.identities
+                .insert(candidate.id, identity(&candidate.sources));
+        }
+        let hashes = digests
+            .into_iter()
+            .map(blake3::Hash::from_hex)
+            .collect::<std::result::Result<_, _>>()?;
+        data.hashes.insert(group[0], hashes);
+        data.groups.push(group);
+        Ok(data.groups.last().unwrap())
+    }
+
+    pub(super) fn sort(&mut self) {
+        Arc::get_mut(&mut self.0)
+            .unwrap()
+            .groups
+            .sort_unstable_by_key(|g| g[0]);
+    }
+}
+
+/// The approval snapshot for either restorable catalog Trash or system Trash.
+#[derive(Clone, Debug)]
+pub struct CleanupPlan {
+    plan: DeletionPlan,
+    skipped_sidecars: usize,
+}
+impl CleanupPlan {
+    pub fn discard_ids(&self) -> Vec<i64> {
+        self.plan.photo_ids.clone()
+    }
+    /// Number of extra photos kept for safety, not the number of files.
+    pub fn skipped_count(&self) -> usize {
+        self.skipped_sidecars
+    }
+    pub fn skipped_sidecars(&self) -> usize {
+        self.skipped_sidecars
+    }
+    pub fn validate(&self) -> Result<()> {
+        self.plan.validate_cleanup()
+    }
+    pub fn into_system_trash(self) -> DeletionPlan {
+        self.plan
+    }
+}
+
+/// Recheck supplied groups by reading every media member. The first photo in
+/// each group is the keeper. Use the proof variant for an existing native scan
+/// so replacements of *all* members since that scan are detected too.
+pub fn prepare_cleanup(groups: Vec<Vec<Photo>>) -> Result<CleanupPlan> {
+    prepare(groups, None)
+}
+
+/// Plan only the complete set of matches the user reviewed. Reordering inside
+/// a group is allowed so a selected keeper can come first.
+pub fn prepare_cleanup_for_scan(
+    groups: Vec<Vec<Photo>>,
+    proof: CleanupProof,
+) -> Result<CleanupPlan> {
+    let mut ids: Vec<_> = groups
+        .iter()
+        .map(|group| {
+            let mut ids: Vec<_> = group.iter().map(|p| p.id).collect();
+            ids.sort_unstable();
+            ids
+        })
+        .collect();
+    ids.sort_unstable_by_key(|group| group.first().copied());
+    ensure!(
+        !ids.is_empty() && ids == proof.groups(),
+        "Duplicate results changed. Scan again."
+    );
+    prepare(groups, Some(&proof.0))
+}
+
+/// Recheck the opened handle and the pathname around every full read.
+fn digest(source: &Source, buffer: &mut [u8]) -> Result<blake3::Hash> {
+    let mut file = source.open()?;
+    let mut hash = blake3::Hasher::new();
+    let mut remaining = source.size;
+    while remaining > 0 {
+        let len = remaining.min(buffer.len() as u64) as usize;
+        file.read_exact(&mut buffer[..len])?;
+        hash.update(&buffer[..len]);
+        remaining -= len as u64;
+    }
+    ensure!(
+        fingerprint(&file.metadata()?)? == source.fingerprint,
+        "File changed while checking duplicates: {}",
+        source.path.display()
+    );
+    source.validate()?;
+    Ok(hash.finalize())
+}
+
+fn precise_identity(metadata: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        metadata.ctime_nsec() % 1_000_000 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        false
+    }
+}
+
+/// Coarse timestamps can hide same-size rewrites between planning and
+/// confirmation. Only those files need another content read.
+pub(crate) fn confirmation_digest(path: &Path) -> Result<blake3::Hash> {
+    digest(&Source::read(path)?, &mut [0; 32 * 1024])
+}
+
+fn media(photo: &Photo) -> impl Iterator<Item = (&Path, u64, i64)> {
+    std::iter::once((photo.path.as_path(), photo.size_bytes, photo.modified_at)).chain(
+        photo.companion_path.as_deref().map(|path| {
+            (
+                path,
+                photo.companion_size_bytes,
+                photo.companion_modified_at,
+            )
+        }),
+    )
+}
+
+fn prepare(groups: Vec<Vec<Photo>>, proof: Option<&Evidence>) -> Result<CleanupPlan> {
+    ensure!(!groups.is_empty(), "No exact duplicates to clean up");
+    let mut photos = Vec::new();
+    let mut keep_for = HashMap::new();
+    let mut ids = HashSet::new();
+    let mut paths = HashSet::new();
+    let mut buffer = vec![0; CHUNK];
+    let mut checked = Vec::new();
+    let mut coarse = HashMap::new();
+    for group in groups {
+        ensure!(
+            group.len() >= 2,
+            "Each duplicate group needs a keeper and a copy"
+        );
+        let keeper = group[0].id;
+        let first = group.iter().map(|p| p.id).min().unwrap();
+        let mut hashes = proof
+            .map(|data| {
+                data.hashes
+                    .get(&first)
+                    .context("Missing duplicate scan digest")
+            })
+            .transpose()?
+            .cloned();
+        for photo in group {
+            photo.require_local("Duplicate cleanup")?;
+            ensure!(
+                !photo.trashed && photo.id > 0 && ids.insert(photo.id),
+                "Invalid, trashed or repeated duplicate photo ID {}",
+                photo.id
+            );
+            let mut sources = Vec::with_capacity(2);
+            let mut reliable = true;
+            for (path, size, modified) in media(&photo) {
+                ensure!(
+                    path.is_absolute()
+                        && paths.insert(path.to_owned())
+                        && path.canonicalize()? == path,
+                    "Duplicate paths overlap or contain a symbolic link: {}",
+                    path.display()
+                );
+                let metadata = fs::symlink_metadata(path)?;
+                ensure!(
+                    metadata.is_file(),
+                    "Not a regular duplicate file: {}",
+                    path.display()
+                );
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    ensure!(
+                        metadata.nlink() == 1,
+                        "Hard-linked duplicate: {}",
+                        path.display()
+                    );
+                }
+                reliable &= precise_identity(&metadata);
+                let time = metadata
+                    .modified()?
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |v| v.as_millis() as i64);
+                ensure!(
+                    (size == 0 || size == metadata.len()) && (modified == 0 || modified == time),
+                    "Catalog file changed. Scan again: {}",
+                    path.display()
+                );
+                sources.push(Source {
+                    path: path.to_owned(),
+                    size: metadata.len(),
+                    fingerprint: fingerprint(&metadata)?,
+                });
+            }
+            if let Some(proof) = proof {
+                ensure!(
+                    proof.identities.get(&photo.id) == Some(&identity(&sources)),
+                    "Duplicate file changed since the scan: {}",
+                    photo.path.display()
+                );
+            }
+            if proof.is_none() || !reliable {
+                let actual = sources
+                    .iter()
+                    .map(|s| digest(s, &mut buffer))
+                    .collect::<Result<Vec<_>>>()?;
+                ensure!(
+                    hashes.get_or_insert_with(|| actual.clone()) == &actual,
+                    "Duplicate files no longer match. Scan again."
+                );
+                if !reliable {
+                    coarse.extend(sources.iter().map(|s| s.path.clone()).zip(actual));
+                }
+            }
+            if photo.id != keeper {
+                keep_for.insert(photo.id, keeper);
+            }
+            checked.extend(sources);
+            photos.push(photo);
+        }
+    }
+    let mut unknown_edits = HashSet::new();
+    let mut plan = DeletionPlan::prepare_duplicates(&photos, &mut unknown_edits)?;
+    for file in &mut plan.files {
+        file.confirmation_hash =
+            if file.kind == "sidecar" && !precise_identity(&fs::symlink_metadata(&file.path)?) {
+                Some(digest(&Source::read(&file.path)?, &mut buffer)?)
+            } else {
+                coarse.remove(&file.path)
+            };
+    }
+    // Never accept a replacement in the gap between comparison and freezing.
+    for source in checked {
+        source.validate()?;
+    }
+    let count = keep_for.len();
+    keep_for.retain(|id, _| !unknown_edits.contains(id));
+    protect_edits(&photos, &plan, &mut keep_for, &mut buffer)?;
+    let skipped_sidecars = count - keep_for.len();
+    ensure!(
+        !keep_for.is_empty(),
+        "All {skipped_sidecars} duplicate copies have separate edits or sidecars. Review them individually."
+    );
+    Ok(CleanupPlan {
+        plan: plan.protect_keepers(keep_for)?,
+        skipped_sidecars,
+    })
+}
+
+/// Distinguish stem XMP from extension-style edits on the RAW or JPEG.
+/// A matching file with the wrong role is not a retained copy of that edit.
+#[derive(PartialEq, Eq, Hash)]
+struct Role {
+    member: usize,
+    extension_style: bool,
+    extension: Vec<u8>,
+}
+fn role(photo: &Photo, path: &Path) -> Option<Role> {
+    let stem = path.file_stem()?.as_encoded_bytes();
+    for (member, (media, _, _)) in media(photo).enumerate() {
+        if media.parent() != path.parent() {
+            continue;
+        }
+        for (extension_style, name) in [(false, media.file_stem()), (true, media.file_name())] {
+            if stem.eq_ignore_ascii_case(name?.as_encoded_bytes()) {
+                return Some(Role {
+                    member,
+                    extension_style,
+                    extension: path.extension()?.as_encoded_bytes().to_ascii_lowercase(),
+                });
+            }
+        }
+    }
+    None
+}
+
+fn decision_only(photo: &Photo, path: &Path) -> Result<bool> {
+    if !sidecar::is_sidecar_name(path)
+        || !sidecar::sidecar_path(&photo.path).is_some_and(|p| sidecar::locate(&p) == path)
+    {
+        return Ok(false);
+    }
+    // CreatorTool alone is not proof. Third-party changes, even one added
+    // attribute, must be preserved just like an unrelated editor's XMP.
+    let expected = sidecar::render(&PhotoDecision::from(photo));
+    Ok(fs::symlink_metadata(path)?.len() == expected.len() as u64
+        && crate::fsutil::read_bounded(path, expected.len())? == expected.as_bytes())
+}
+
+fn protect_edits(
+    photos: &[Photo],
+    plan: &DeletionPlan,
+    keep_for: &mut HashMap<i64, i64>,
+    buffer: &mut [u8],
+) -> Result<()> {
+    let edits = || plan.files.iter().filter(|file| file.kind == "sidecar");
+    if edits().next().is_none() {
+        return Ok(());
+    }
+    let by_id: HashMap<_, _> = photos.iter().map(|p| (p.id, p)).collect();
+    let mut retained = HashMap::<(i64, Role), Option<&DeletionFile>>::new();
+    for file in edits() {
+        for id in &file.photo_ids {
+            if !keep_for.contains_key(id)
+                && let Some(role) = role(by_id[id], &file.path)
+            {
+                retained
+                    .entry((*id, role))
+                    .and_modify(|f| *f = None)
+                    .or_insert(Some(file));
+            }
+        }
+    }
+    let mut hashes = HashMap::<&Path, blake3::Hash>::new();
+    let mut unsafe_ids = HashSet::new();
+    for file in edits() {
+        if file.photo_ids.iter().any(|id| !keep_for.contains_key(id))
+            || plan
+                .preserved_shared_sidecars
+                .binary_search(&file.path)
+                .is_ok()
+        {
+            // The file stays with a retained sibling; protect_keepers also
+            // removes it from the eventual system Trash operations.
+            continue;
+        }
+        let mut hash = None;
+        for id in &file.photo_ids {
+            let photo = by_id[id];
+            if decision_only(photo, &file.path)? {
+                continue;
+            }
+            let counterpart = role(photo, &file.path)
+                .and_then(|role| retained.get(&(keep_for[id], role)).copied().flatten());
+            let Some(other) = counterpart else {
+                unsafe_ids.insert(*id);
+                continue;
+            };
+            let expected = match hashes.entry(&other.path) {
+                std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    *e.insert(digest(&Source::read(&other.path)?, buffer)?)
+                }
+            };
+            let actual = match hash {
+                Some(hash) => hash,
+                None => *hash.insert(digest(&Source::read(&file.path)?, buffer)?),
+            };
+            if actual != expected {
+                unsafe_ids.insert(*id);
+            }
+        }
+    }
+    keep_for.retain(|id, _| !unsafe_ids.contains(id));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{ColorLabel, Flag};
+
+    fn photo(dir: &Path, id: i64, name: &str, bytes: &[u8]) -> Photo {
+        let path = dir.join(name);
+        fs::write(&path, bytes).unwrap();
+        Photo {
+            id,
+            path,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn only_exact_decision_xmp_and_identical_keeper_edits_are_discardable() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut photos: Vec<_> = (1..=9)
+            .map(|id| photo(&root, id, &format!("{id}.ORF"), b"same raw"))
+            .collect();
+        for p in &mut photos[1..=3] {
+            p.rating = 4;
+            p.flag = Flag::Reject;
+            p.label = ColorLabel::Blue;
+        }
+        let canonical = sidecar::render(&PhotoDecision::from(&photos[1]));
+        fs::write(root.join("2.XMP"), &canonical).unwrap();
+        fs::write(
+            root.join("3.xmp"),
+            canonical.replace("rdf:about=", "crs:Exposure=\"1\" rdf:about="),
+        )
+        .unwrap();
+        fs::write(root.join("4.xmp"), canonical.replace("Blue", "Green")).unwrap();
+        fs::write(root.join("5.ORF.pp3"), b"local RawTherapee edits").unwrap();
+        fs::write(root.join("6.dop"), b"local DxO edits").unwrap();
+        fs::write(root.join("7.AAE"), b"unmatched").unwrap();
+        fs::write(root.join("8.ORF.xmp"), b"identical private edits").unwrap();
+        fs::write(root.join("1.ORF.XMP"), b"identical private edits").unwrap();
+        fs::write(root.join("9.xmp"), b"identical private edits").unwrap();
+        let plan = prepare_cleanup(vec![photos]).unwrap();
+        assert_eq!(plan.discard_ids(), [2, 8]);
+        assert_eq!(plan.skipped_sidecars(), 6);
+        let trash = plan.into_system_trash();
+        let files: HashSet<_> = trash.files.iter().map(|f| f.path.clone()).collect();
+        assert_eq!(
+            files,
+            ["2.ORF", "2.XMP", "8.ORF", "8.ORF.xmp"]
+                .map(|p| root.join(p))
+                .into()
+        );
+        fs::write(root.join("1.ORF.XMP"), b"keeper edit was changed").unwrap();
+        assert!(trash.validate_cleanup().is_err());
+    }
+
+    #[test]
+    fn shared_stem_edits_remain_with_the_keeper_and_new_edits_cancel_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let keeper = photo(&root, 1, "frame.ORF", b"same");
+        let extra = photo(&root, 2, "frame.NEF", b"same");
+        let shared = root.join("frame.xmp");
+        fs::write(&shared, b"shared development edits").unwrap();
+        let cleanup = prepare_cleanup(vec![vec![keeper, extra.clone()]]).unwrap();
+        let trash = cleanup.clone().into_system_trash();
+        assert_eq!(trash.preserved_shared_sidecars, [shared]);
+        assert_eq!(trash.files.len(), 1);
+        assert_eq!(trash.files[0].path, extra.path);
+        fs::write(root.join("frame.NEF.xmp"), b"new unique edits").unwrap();
+        assert!(cleanup.validate().is_err());
+    }
+
+    #[test]
+    fn requires_distinct_local_groups_and_equal_companions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut a = photo(&root, 1, "first.ORF", b"same");
+        let mut b = photo(&root, 2, "second.ORF", b"same");
+        assert!(prepare_cleanup(Vec::new()).is_err());
+        assert!(prepare_cleanup(vec![vec![a.clone()]]).is_err());
+        assert!(prepare_cleanup(vec![vec![a.clone(), a.clone()]]).is_err());
+        let mut overlapping = b.clone();
+        overlapping.path.clone_from(&a.path);
+        assert!(prepare_cleanup(vec![vec![a.clone(), overlapping]]).is_err());
+        let mut in_trash = b.clone();
+        in_trash.trashed = true;
+        assert!(prepare_cleanup(vec![vec![a.clone(), in_trash]]).is_err());
+        let jpeg_a = root.join("first.JPG");
+        let jpeg_b = root.join("second.JPG");
+        fs::write(&jpeg_a, b"JPEG 1").unwrap();
+        fs::write(&jpeg_b, b"JPEG 2").unwrap();
+        a.companion_path = Some(jpeg_a);
+        assert!(prepare_cleanup(vec![vec![a.clone(), b.clone()]]).is_err());
+        b.companion_path = Some(jpeg_b.clone());
+        assert!(prepare_cleanup(vec![vec![a.clone(), b.clone()]]).is_err());
+        fs::write(&jpeg_b, b"JPEG 1").unwrap();
+        let plan = prepare_cleanup(vec![vec![a, b]]).unwrap();
+        assert_eq!(plan.discard_ids(), [2]);
+        fs::remove_file(jpeg_b).unwrap();
+        assert!(plan.validate().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_hardlinks_directory_aliases_and_symlinks() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let a = photo(&root, 1, "a.jpg", b"bytes");
+        let b = photo(&root, 2, "b.jpg", b"bytes");
+        let alias = root.join("alias");
+        symlink(&root, &alias).unwrap();
+        let mut linked = b.clone();
+        linked.path = alias.join("b.jpg");
+        assert!(prepare_cleanup(vec![vec![a.clone(), linked]]).is_err());
+        fs::remove_file(&b.path).unwrap();
+        symlink(&a.path, &b.path).unwrap();
+        assert!(prepare_cleanup(vec![vec![a.clone(), b.clone()]]).is_err());
+        fs::remove_file(&b.path).unwrap();
+        fs::hard_link(&a.path, &b.path).unwrap();
+        assert!(prepare_cleanup(vec![vec![a, b]]).is_err());
+    }
+}

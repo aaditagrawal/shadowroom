@@ -348,6 +348,7 @@ enum Cmd {
     /// Show the operating system's Trash in the file manager.
     OpenSystemTrash,
     ScanDuplicates,
+    TrashDuplicates,
     CancelDuplicates,
     ShowDuplicates,
     PreviewDetails,
@@ -389,7 +390,7 @@ struct PaletteCache {
     matches: Vec<usize>,
     query: Option<String>,
     grouping: String,
-    availability: ([bool; 11], u64),
+    availability: ([bool; 12], u64),
     revision: u64,
 }
 
@@ -566,6 +567,44 @@ fn palette_category_rank(detail: &str) -> usize {
         .iter()
         .position(|&c| c == category)
         .unwrap_or(ORDER.len())
+}
+
+/// The scan belongs to its admission scope even if the user browses away
+/// while checks are running. An explicit automation selection has no folder.
+#[derive(Default)]
+enum DuplicateScope {
+    #[default]
+    Library,
+    Folder(String),
+    Selection,
+}
+
+impl DuplicateScope {
+    fn matches(&self, scope: Option<&str>) -> bool {
+        match self {
+            Self::Folder(folder) => scope == Some(folder.as_str()),
+            Self::Library | Self::Selection => scope.is_none(),
+        }
+    }
+
+    fn label(&self, workspace: &Workspace) -> String {
+        match self {
+            Self::Folder(scope) => workspace.scope_display(scope),
+            Self::Library => "Whole library".into(),
+            Self::Selection => "Selected photos".into(),
+        }
+    }
+}
+
+/// The worker reserves an empty ID list for the explicit all-library API.
+/// A UI scan must never submit that sentinel, even for an empty folder.
+fn duplicate_ids_in_view(photos: &[Photo], scope: Option<&str>) -> Option<Vec<i64>> {
+    let ids: Vec<_> = photos
+        .iter()
+        .filter(|photo| !photo.trashed && scope.is_none_or(|s| photo.matches_scope(s)))
+        .map(|photo| photo.id)
+        .collect();
+    (!ids.is_empty()).then_some(ids)
 }
 
 /// Duplicate scanning admits local photos only. Retain just their file
@@ -1533,6 +1572,7 @@ pub struct Workspace {
     export_jobs: Vec<ExportJob>,
     next_job_id: u64,
     duplicate_scan: Option<shadowroom::duplicates::DuplicateScanState>,
+    duplicate_scope: DuplicateScope,
     duplicate_ids: HashSet<i64>,
     duplicate_lookup: HashMap<i64, usize>,
     duplicate_sources: HashMap<i64, SourceIdentity>,
@@ -2204,6 +2244,7 @@ impl Workspace {
             export_jobs: Vec::new(),
             next_job_id: 0,
             duplicate_scan: None,
+            duplicate_scope: DuplicateScope::default(),
             duplicate_ids: HashSet::new(),
             duplicate_lookup: HashMap::new(),
             duplicate_sources: HashMap::new(),
@@ -2872,22 +2913,25 @@ impl Workspace {
                     ));
                 }
                 IoEvent::DuplicateScan(mut scan) => {
-                    if self.duplicate_scan.as_ref().is_none_or(|old| {
-                        old.id < scan.id || (old.id == scan.id && old.phase.is_active())
-                    }) {
+                    if self
+                        .duplicate_scan
+                        .as_ref()
+                        .is_some_and(|old| old.id == scan.id && old.phase.is_active())
+                    {
                         if scan.phase == ScanPhase::Completed
-                            && !self.duplicate_results_valid(&scan.groups)
+                            && !self.duplicate_results_valid(scan.display_groups())
                         {
                             scan.phase = ScanPhase::Stale;
                             scan.groups.clear();
+                            scan.proof = Default::default();
                             self.duplicate_ids.clear();
                             self.duplicate_lookup.clear();
                             self.duplicate_slots.clear();
                         }
                         if scan.phase == ScanPhase::Completed {
-                            self.duplicate_ids = scan.groups.iter().flatten().copied().collect();
-                            self.duplicate_slots = scan
-                                .groups
+                            let groups = scan.display_groups();
+                            self.duplicate_ids = groups.iter().flatten().copied().collect();
+                            self.duplicate_slots = groups
                                 .iter()
                                 .enumerate()
                                 .filter(|(_, ids)| ids.len() > 1)
@@ -2897,35 +2941,25 @@ impl Workspace {
                                         .map(move |(frame, &id)| (id, (g, frame, ids.len())))
                                 })
                                 .collect();
-                            self.duplicate_lookup = scan
-                                .groups
+                            self.duplicate_lookup = groups
                                 .iter()
                                 .enumerate()
                                 .flat_map(|(i, group)| group.iter().map(move |id| (*id, i)))
                                 .collect();
-                            let mut summary = if scan.groups.is_empty() {
-                                format!(
-                                    "No exact duplicates · checked {}",
-                                    plural(scan.total, "photo", "photos")
-                                )
-                            } else {
-                                format!(
-                                    "{} · {}",
-                                    plural(scan.groups.len(), "duplicate set", "duplicate sets"),
-                                    plural(self.duplicate_ids.len(), "photo", "photos")
-                                )
-                            };
+                            let mut summary = copy::duplicate_summary(
+                                &self.duplicate_scope.label(self),
+                                scan.total,
+                                groups.len(),
+                                self.duplicate_ids.len(),
+                            );
                             let errors = scan.errors.len() + scan.errors_omitted;
                             if errors > 0 {
                                 summary
                                     .push_str(&format!(" · {}", plural(errors, "error", "errors")));
                             }
-                            if scan.truncated {
-                                summary.push_str(" · results capped");
-                            }
                             self.announce(
                                 summary,
-                                if errors > 0 || scan.truncated {
+                                if errors > 0 {
                                     Tone::Warning
                                 } else {
                                     Tone::Success
@@ -2933,8 +2967,10 @@ impl Workspace {
                             );
                         } else if scan.phase == ScanPhase::Running {
                             self.status = format!(
-                                "Checking duplicates · {} of {} candidates",
-                                scan.processed, scan.candidates
+                                "{} · Checking duplicates · {} of {} candidates",
+                                self.duplicate_scope.label(self),
+                                copy::count(scan.processed),
+                                copy::count(scan.candidates)
                             );
                         } else if scan.phase == ScanPhase::Cancelled {
                             self.announce("Duplicate scan cancelled", Tone::Info);
@@ -2947,6 +2983,7 @@ impl Workspace {
                         // Admission already removed the old rows. Progress
                         // updates only change the status, never membership.
                         let show_results = self.duplicates_only
+                            && self.duplicate_scope.matches(self.scope.as_deref())
                             && scan.phase == ScanPhase::Completed
                             && !self.duplicate_ids.is_empty();
                         if !scan.phase.is_active() && self.duplicate_ids.is_empty() {
@@ -3258,7 +3295,8 @@ impl Workspace {
                     .review_subset
                     .as_ref()
                     .is_none_or(|ids| ids.contains(&p.id)))
-            && (!self.duplicates_only || self.duplicate_ids.contains(&p.id))
+            && (!self.duplicates_only
+                || (self.duplicate_ids.contains(&p.id) && self.duplicate_results_current()))
             && self.label_filter.is_none_or(|l| p.label == l)
             && (!self.bursts_only || self.bursts.unresolved.contains(&p.id))
             && (!self.eyes.only || self.eyes.closed.contains(&p.id))
@@ -3382,12 +3420,37 @@ impl Workspace {
         if self.duplicates_only {
             self.duplicate_lookup
                 .get(&id)
-                .and_then(|&i| self.duplicate_scan.as_ref()?.groups.get(i))
+                .and_then(|&i| self.duplicate_scan_in_view()?.display_groups().get(i))
         } else {
             self.group_lookup.get(&id).and_then(|&i| self.groups.get(i))
         }
     }
 
+    fn duplicate_scan_in_view(&self) -> Option<&shadowroom::duplicates::DuplicateScanState> {
+        self.duplicate_scan
+            .as_ref()
+            .filter(|_| self.duplicate_scope.matches(self.scope.as_deref()))
+    }
+    /// Keep the serialized group list bounded, but report how many matches
+    /// are actually available for review even when that list is truncated.
+    fn duplicate_snapshot(&self) -> Value {
+        let Some(scan) = &self.duplicate_scan else {
+            return Value::Null;
+        };
+        let mut value = json!(scan);
+        let sets = scan.total_groups();
+        let photos = scan.total_photos();
+        value["total_groups"] = json!(sets);
+        value["total_photos"] = json!(photos);
+        value["extra_copies"] = json!(photos.saturating_sub(sets));
+        value
+    }
+    /// Admission and snapshot changes verify source identities. Repaints
+    /// only need the scan phase and the folder that was actually checked.
+    fn duplicate_results_current(&self) -> bool {
+        self.duplicate_scan_in_view()
+            .is_some_and(|scan| scan.phase == ScanPhase::Completed)
+    }
     fn duplicate_results_valid(&self, groups: &[Vec<i64>]) -> bool {
         groups.iter().flatten().all(|id| {
             self.photo_index
@@ -3405,11 +3468,13 @@ impl Workspace {
 
     fn invalidate_duplicate_results(&mut self) {
         if self.duplicate_scan.as_ref().is_some_and(|scan| {
-            scan.phase == ScanPhase::Completed && !self.duplicate_results_valid(&scan.groups)
+            scan.phase == ScanPhase::Completed
+                && !self.duplicate_results_valid(scan.display_groups())
         }) {
             if let Some(scan) = &mut self.duplicate_scan {
                 scan.phase = ScanPhase::Stale;
                 scan.groups.clear();
+                scan.proof = Default::default();
             }
             self.duplicate_ids.clear();
             self.duplicate_lookup.clear();
@@ -3860,13 +3925,64 @@ impl Workspace {
         Ok(())
     }
 
-    fn start_duplicate_scan(&mut self, ids: Vec<i64>) -> std::result::Result<u64, String> {
+    /// The sidebar keeps the current scope. A folder menu can target a
+    /// different row without first navigating to it or changing the selection.
+    fn show_duplicates(&mut self, folder: Option<String>, cx: &mut gpui::Context<Self>) {
+        self.duplicates_only = true;
+        self.label_filter = None;
+        self.bursts_only = false;
+        self.eyes.only = false;
+        self.filter = Filter::All;
+        self.min_rating = 0;
+        self.reference_focus = false;
+        self.review_subset = None;
+        self.review_selection = None;
+        self.settings.filter = "all".into();
+        self.settings.min_rating = 0;
+        if let Some(scope) = folder {
+            self.scope_folder(scope);
+        } else {
+            self.rebuild(None);
+        }
+        if self.mode == ViewMode::Grid {
+            self.save_settings();
+        } else {
+            self.change_photo_view(ViewMode::Grid, false, cx);
+        }
+    }
+
+    fn scan_duplicates_in_view(&mut self, folder: Option<String>, cx: &mut gpui::Context<Self>) {
+        let scope = folder.as_deref().or(self.scope.as_deref());
+        let Some(ids) = duplicate_ids_in_view(&self.photos, scope) else {
+            if folder.is_some() {
+                self.show_duplicates(folder, cx);
+            }
+            self.announce("No photos to scan in this view", Tone::Warning);
+            return;
+        };
+        let target = scope.map_or(DuplicateScope::Library, |s| {
+            DuplicateScope::Folder(s.to_owned())
+        });
+        match self.start_duplicate_scan(ids, target) {
+            Ok(_) => self.show_duplicates(folder, cx),
+            Err(error) => self.error = Some(error.into()),
+        }
+    }
+
+    fn start_duplicate_scan(
+        &mut self,
+        ids: Vec<i64>,
+        scope: DuplicateScope,
+    ) -> std::result::Result<u64, String> {
         if self
             .duplicate_scan
             .as_ref()
             .is_some_and(|s| s.phase.is_active())
         {
             return Err("A duplicate scan is already running".into());
+        }
+        if ids.is_empty() && !matches!(scope, DuplicateScope::Library) {
+            return Err("No photos to scan in this view".into());
         }
         let sources = duplicate_sources_for(&self.photos, &self.photo_index, &ids)?;
         let id = self.next_job_id + 1;
@@ -3877,6 +3993,7 @@ impl Workspace {
             ));
         }
         self.next_job_id = id;
+        self.duplicate_scope = scope;
         self.duplicate_sources = sources;
         self.duplicate_ids.clear();
         self.duplicate_lookup.clear();
@@ -3885,15 +4002,7 @@ impl Workspace {
             id,
             phase: ScanPhase::Queued,
             stage: ScanStage::Sizing,
-            total: 0,
-            candidates: 0,
-            processed: 0,
-            bytes_read: 0,
-            cache_hits: 0,
-            groups: Vec::new(),
-            errors: Vec::new(),
-            truncated: false,
-            errors_omitted: 0,
+            ..Default::default()
         });
         Ok(id)
     }
@@ -4210,52 +4319,12 @@ impl Workspace {
             Cmd::Rename => self.request_rename(),
             Cmd::ConfirmRename => self.confirm_rename(),
             Cmd::CancelRename => self.renaming.cancel(),
-            Cmd::ScanDuplicates => {
-                let ids: Vec<_> = self
-                    .photos
-                    .iter()
-                    .filter(|p| {
-                        !p.trashed && self.scope.as_ref().is_none_or(|s| p.matches_scope(s))
-                    })
-                    .map(|p| p.id)
-                    .collect();
-                if ids.is_empty() {
-                    self.announce("No photos to scan in this view", Tone::Warning);
-                    cx.notify();
-                    return;
-                }
-                if let Err(error) = self.start_duplicate_scan(ids) {
-                    self.error = Some(error.into());
-                } else {
-                    self.duplicates_only = true;
-                    self.label_filter = None;
-                    self.bursts_only = false;
-                    self.eyes.only = false;
-                    self.filter = Filter::All;
-                    self.min_rating = 0;
-                    self.reference_focus = false;
-                    self.settings.filter = "all".into();
-                    self.settings.min_rating = 0;
-                    self.save_settings();
-                    self.rebuild(None);
-                }
-            }
+            Cmd::ScanDuplicates => self.scan_duplicates_in_view(None, cx),
+            Cmd::TrashDuplicates => self.request_duplicate_cleanup(cx),
             Cmd::CancelDuplicates => {
                 self.enqueue(IoCommand::CancelDuplicates);
             }
-            Cmd::ShowDuplicates => {
-                self.duplicates_only = true;
-                self.label_filter = None;
-                self.bursts_only = false;
-                self.eyes.only = false;
-                self.filter = Filter::All;
-                self.min_rating = 0;
-                self.scope = None;
-                self.settings.filter = "all".into();
-                self.settings.min_rating = 0;
-                self.save_settings();
-                self.rebuild(None);
-            }
+            Cmd::ShowDuplicates => self.show_duplicates(None, cx),
             Cmd::AddRemoteHost
                 if self
                     .preferences_draft
@@ -4745,9 +4814,8 @@ impl Workspace {
             Cmd::NextGroup | Cmd::PreviousGroup => {
                 let direction = if matches!(cmd, Cmd::NextGroup) { 1 } else { -1 };
                 let groups = if self.duplicates_only {
-                    self.duplicate_scan
-                        .as_ref()
-                        .map(|s| s.groups.as_slice())
+                    self.duplicate_scan_in_view()
+                        .map(|s| s.display_groups())
                         .unwrap_or(&[])
                 } else {
                     self.groups.as_slice()
@@ -5351,6 +5419,13 @@ impl Workspace {
                 Cmd::ScanDuplicates,
             ),
             item(
+                "Trash Duplicate Copies",
+                "Library · keep one photo from each verified set",
+                "",
+                "trash",
+                Cmd::TrashDuplicates,
+            ),
+            item(
                 "Show Duplicates",
                 "Library · review verified matches",
                 "",
@@ -5865,6 +5940,7 @@ impl Workspace {
             Cmd::CancelImport => self.busy,
             Cmd::RetryPreview => preview_failed,
             Cmd::CancelDuplicates => scanning,
+            Cmd::TrashDuplicates => self.can_clean_duplicates(),
             Cmd::RetrySaves => save_failed,
             Cmd::OpenSystemTrash => self.settings.trash_mode == "system",
             Cmd::Trash(restore) => *restore != in_trash,
@@ -5947,6 +6023,7 @@ impl Workspace {
             self.import_ui.active(),
             self.import_ui.job_here(),
             self.review_subset.is_some(),
+            self.can_clean_duplicates(),
         ];
         // Catalog rebuilds and trash/restore decisions can change search
         // results under the same query, even when the photo count is unchanged.
@@ -8244,13 +8321,14 @@ impl Workspace {
                 "duplicates",
                 "Duplicates".into(),
                 // A count only means something once a scan has completed.
-                self.duplicate_scan
-                    .as_ref()
-                    .filter(|scan| scan.phase == ScanPhase::Completed)
-                    .map(|_| self.duplicate_ids.len()),
+                self.duplicate_results_current()
+                    .then_some(self.duplicate_ids.len()),
                 self.duplicates_only,
             )
-            .tooltip(self.tip("Review exact duplicates; scan from the command palette", ""))
+            .tooltip(self.tip(
+                "Review exact matches in this folder or the whole library",
+                "",
+            ))
             .on_click(
                 cx.listener(|this, _, window, cx| this.execute(Cmd::ShowDuplicates, window, cx)),
             ),
@@ -8613,11 +8691,26 @@ impl Workspace {
                     .duplicate_scan
                     .as_ref()
                     .is_some_and(|s| s.phase.is_active());
-                row.child(
+                let cleanup = self.can_clean_duplicates();
+                row.when(cleanup, |row| {
+                    row.child(self.toggle_button(
+                        "trash-duplicate-copies",
+                        if self.compact { "Trash Copies" } else { "Trash Duplicate Copies" },
+                        "trash",
+                        Cmd::TrashDuplicates,
+                        false,
+                        cx,
+                    ).tooltip(self.tip(
+                        "Review all extra copies in this scan. Keep one per set, preferring picks and higher ratings.",
+                        "",
+                    )))
+                }).child(
                     self.toggle_button(
                         "duplicate-scan",
                         if running {
-                            "Stop scan"
+                            "Stop Scan"
+                        } else if cleanup {
+                            "Rescan"
                         } else {
                             copy::SCAN_DUPLICATES
                         },
@@ -8637,7 +8730,7 @@ impl Workspace {
                 )
             })
             // An empty library has nothing to group or filter (CAT-21).
-            .when(!self.photos.is_empty(), |toolbar| {
+            .when(!self.photos.is_empty() && !self.duplicates_only, |toolbar| {
                 toolbar
                     .child(
                         self.toggle_button(
@@ -11836,7 +11929,7 @@ impl Workspace {
             "min_rating":self.min_rating,"folder":self.scope,"remote_hosts":self.remote_hosts,"grouping":self.settings.grouping_mode,"group_count":self.groups.len(),"similarity_analysis":{"visited":self.analysis_cursor,"total":self.photos.len(),"pending":self.analysis_pending.len(),"errors":self.analysis_errors},
             "groups":self.groups.iter().filter(|g|g.len()>1).take(200).collect::<Vec<_>>(),
             "theme":self.theme.name,"theme_diagnostics":self.theme_diagnostics,"interface_font":self.settings.interface_font,"sidebar":self.sidebar,"inspector":self.inspector,"histogram":self.histogram,
-            "trash_count":self.counts.trash,"duplicates_only":self.duplicates_only,"duplicate_scan":self.duplicate_scan,
+            "trash_count":self.counts.trash,"duplicates_only":self.duplicates_only,"duplicate_scan":self.duplicate_snapshot(),
             "recovery":{"pending":self.recovery_pending,"needs_repair":self.recovery_broken},"persistence":self.persistence_state(),"indexing":self.busy,"status":self.status,"error":self.error,"export_jobs":self.export_jobs,
             "closing":self.quit.closing(),"settings_writable":self.settings_writable,"settings_persistence":{"state":if self.settings_failure.is_some(){"failed"}else if self.prefs_sync.dirty(){"pending"}else{"durable"},"error":self.settings_failure}});
         state["notice"] = json!(self.feedback.flash.as_ref().map(|flash| &flash.text));
@@ -12036,7 +12129,9 @@ impl Workspace {
         cx: &mut gpui::Context<Self>,
     ) -> std::result::Result<Value, String> {
         if method == "duplicates" && p["action"] == "status" {
-            return Ok(json!({"scan":self.duplicate_scan,"duplicates_only":self.duplicates_only}));
+            return Ok(
+                json!({"scan":self.duplicate_snapshot(),"duplicates_only":self.duplicates_only}),
+            );
         }
         if self.deletion.open()
             && !matches!(
@@ -12262,13 +12357,13 @@ impl Workspace {
             }
             "duplicates" => match p["action"].as_str() {
                 Some("scan") => {
-                    let ids = if p.get("ids").is_some() {
-                        self.api_ids(p)?
+                    let (ids, scope) = if p.get("ids").is_some() {
+                        (self.api_ids(p)?, DuplicateScope::Selection)
                     } else {
-                        Vec::new()
+                        (Vec::new(), DuplicateScope::Library)
                     };
                     let clear_results = self.duplicates_only && !self.duplicate_ids.is_empty();
-                    let id = self.start_duplicate_scan(ids)?;
+                    let id = self.start_duplicate_scan(ids, scope)?;
                     if clear_results {
                         self.rebuild(self.selected_id());
                     }
@@ -15970,6 +16065,41 @@ mod ui_tests {
         selected.retain(|_| true);
         selected.select_range(3..5, false, 2, |i| &photos[10 - i]);
         assert_eq!(selected.ids, HashSet::from([6, 7]));
+    }
+
+    #[test]
+    fn duplicate_scan_folder_membership_is_recursive_only_for_tree_scopes() {
+        use super::duplicate_ids_in_view;
+        let mut photos = sample_photos();
+        photos.truncate(5);
+        photos[0].folder = "/Shoot/Trash".into();
+        photos[1].folder = "/Shoot".into();
+        photos[2].folder = "/Shoot/Roll".into();
+        photos[3].folder = "/Shoot/Roll/Day 1".into();
+        photos[4].folder = "/Shoot 2".into();
+
+        let ids = |scope| duplicate_ids_in_view(&photos, scope);
+        assert_eq!(ids(None), Some(vec![1, 2, 3, 4]));
+        assert_eq!(ids(Some("/Shoot")), Some(vec![1]));
+        assert_eq!(ids(Some("folder-tree:/Shoot")), Some(vec![1, 2, 3]));
+        assert_eq!(ids(Some("folder-tree:/Shoot/Roll")), Some(vec![2, 3]));
+        assert_eq!(ids(Some("folder-tree:/Shoot/Trash")), None);
+        assert_eq!(ids(Some("folder-tree:/Missing")), None);
+        assert_eq!(duplicate_ids_in_view(&[], None), None);
+    }
+
+    #[test]
+    fn duplicate_results_cannot_cross_folder_or_library_boundaries() {
+        use super::DuplicateScope;
+        let tree = DuplicateScope::Folder("folder-tree:/Shoot".into());
+        assert!(tree.matches(Some("folder-tree:/Shoot")));
+        for other in [None, Some("/Shoot"), Some("folder-tree:/Shoot/Roll")] {
+            assert!(!tree.matches(other));
+        }
+        for unscoped in [DuplicateScope::Library, DuplicateScope::Selection] {
+            assert!(unscoped.matches(None));
+            assert!(!unscoped.matches(Some("folder-tree:/Shoot")));
+        }
     }
 
     #[test]

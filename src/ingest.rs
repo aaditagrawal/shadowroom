@@ -1,6 +1,7 @@
 //! Read-only source scanning, pure naming plans, durable verified ingest.
 mod copy;
 pub mod naming;
+mod relocate;
 pub mod store;
 #[cfg(test)]
 mod tests;
@@ -702,6 +703,7 @@ fn scan_internal<'a>(
     for root in &result.additional_sources {
         decisions.extend(catalog.ingest_source_decisions(root)?);
     }
+    let mut moves = relocate::Search::new(&sources, control);
     let mut published = 0;
     // Each directory is enumerated once. Queue its children in filesystem order
     // for the same depth-first IDs, publishing complete groups before descending.
@@ -983,7 +985,8 @@ fn scan_internal<'a>(
                     selected: true,
                     warning,
                 };
-                group.seen = catalog.ingest_match(&group, || missing(group.id))?;
+                group.seen =
+                    catalog.ingest_match(&group, Some(&mut moves), || missing(group.id))?;
                 group.selected = group.seen.is_none();
                 result.groups.push(group);
                 if result.groups.len() - published >= 128 {
@@ -1002,6 +1005,7 @@ fn scan_internal<'a>(
         }
         control.checkpoint()?;
     }
+    moves.save(catalog)?;
     // File times are host-epoch; without evidence of a UTC camera clock, render
     // them as local wall time (camera cards store local time, as RPD assumes).
     if result.clock != DeviceClock::Utc {

@@ -25,20 +25,20 @@ versions and system codecs.
 
 ### Other Linux distributions (x86_64)
 
-Download the [AppImage](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.7/Shadowroom-0.2.7-x86_64.AppImage).
+Download the [AppImage](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.8/Shadowroom-0.2.8-x86_64.AppImage).
 Run these commands in the download folder.
 
 ```sh
-chmod +x Shadowroom-0.2.7-x86_64.AppImage
-./Shadowroom-0.2.7-x86_64.AppImage
+chmod +x Shadowroom-0.2.8-x86_64.AppImage
+./Shadowroom-0.2.8-x86_64.AppImage
 ```
 
-If AppImage mounting is unavailable, download the [Linux archive](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.7/shadowroom-0.2.7-linux-x86_64.tar.gz)
+If AppImage mounting is unavailable, download the [Linux archive](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.8/shadowroom-0.2.8-linux-x86_64.tar.gz)
 and install it under `~/.local` with Python 3 available.
 
 ```sh
-tar -xzf shadowroom-0.2.7-linux-x86_64.tar.gz
-cd shadowroom-0.2.7-linux-x86_64
+tar -xzf shadowroom-0.2.8-linux-x86_64.tar.gz
+cd shadowroom-0.2.8-linux-x86_64
 ./install.sh
 ~/.local/bin/shadowroom
 ```
@@ -48,7 +48,7 @@ They include the [RAW and HEIF codecs](docs/MEDIA.md).
 
 ### macOS (Apple silicon)
 
-Download the [macOS archive](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.7/Shadowroom-0.2.7-macos-arm64.zip),
+Download the [macOS archive](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.8/Shadowroom-0.2.8-macos-arm64.zip),
 unzip it, and drag **Shadowroom.app** into **Applications**. Open Shadowroom
 from Applications. The app requires macOS 12 or later and is signed ad hoc
 without Apple notarization.
@@ -90,9 +90,10 @@ On macOS, use Cmd in place of Ctrl. Press **P** to pick a photo, then use
 - **Import with a plan.** Browse a card or folder by day and session, show only new photos,
   preview names and folders, send videos to their own folder, copy to a library
   and backup destinations, verify copies, and resume interrupted work.
-- **Delete deliberately.** Confirm the photo/file counts and source locations
-  before moving files to OS Trash. Optional in-app Trash leaves files in place;
-  exact-duplicate scans return matches for review.
+- **Clean up duplicates.** Right-click a folder and choose **Scan for Duplicates**.
+  Review all the exact matches, then use **Trash Duplicate Copies** to keep one
+  per set with a single confirmation. [See how keepers are chosen](docs/DUPLICATES_TRASH.md).
+  Optional in-app Trash leaves files in place.
 - **Take your decisions onward.** Decisions are saved to XMP sidecars beside your
   photos, and your folders stay the source of truth. Copy picks with their
   companions or export XMP sidecars to a separate destination. Existing

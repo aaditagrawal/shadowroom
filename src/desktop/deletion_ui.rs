@@ -1,6 +1,7 @@
 //! Explicit, frozen deletion confirmations. No filesystem work runs while rendering.
 use super::*;
 use shadowroom::deletion::{DeletionMode, DeletionPlan, DeletionReport};
+mod duplicates;
 
 /// Deletion dialog lifecycle.
 ///
@@ -30,6 +31,7 @@ enum Stage {
 pub(super) struct State {
     stage: Stage,
     confirm_focused: bool,
+    cleaning_duplicates: bool,
     pub report: Option<DeletionReport>,
 }
 
@@ -53,10 +55,12 @@ struct Subject {
     name: Option<String>,
     picks: usize,
     rated: usize,
+    cleanup: Option<duplicates::Cleanup>,
 }
 impl Subject {
     fn of(photos: &[Photo]) -> Self {
         Self {
+            cleanup: None,
             ids: photos.iter().map(|p| p.id).collect(),
             name: match photos {
                 [photo] => photo
@@ -77,6 +81,12 @@ impl Subject {
 impl Confirmation {
     /// "Move “03-forest.jpg” to Trash?" / "Permanently delete 3 photos?"
     fn title(&self) -> String {
+        if self.subject.cleanup.is_some() {
+            return format!(
+                "Trash {}?",
+                plural(self.photos, "duplicate copy", "duplicate copies")
+            );
+        }
         let what = match &self.subject.name {
             Some(name) if self.photos == 1 => format!("“{name}”"),
             _ => plural(self.photos, "photo", "photos"),
@@ -173,8 +183,8 @@ impl State {
         }
     }
 
-    /// Ends a preparation that failed; ignored if it was already superseded.
-    fn preparation_failed(&mut self, token: u64) -> bool {
+    /// Return to idle on failure or after validation, unless superseded.
+    fn end_preparation(&mut self, token: u64) -> bool {
         if matches!(self.stage, Stage::Preparing { token: live } if live == token) {
             self.stage = Stage::Idle;
             true
@@ -212,12 +222,15 @@ impl State {
     fn finished(&mut self) {
         self.stage = Stage::Idle;
         self.confirm_focused = false;
+        self.cleaning_duplicates = false;
     }
 
     pub fn snapshot(&self) -> Value {
         let confirmation = self.confirmation().map(|c| json!({
             "photo_count":c.photos,"file_count":c.files,"sources":c.sources,
             "destination":c.destination,"permanent":c.permanent,"preserved_shared_sidecars":c.preserved,
+            "duplicate_sets":c.subject.cleanup.as_ref().map(|c| c.sets),
+            "duplicate_skipped":c.subject.cleanup.as_ref().map(|c| c.skipped),
             "mode":match &c.action {Action::InApp(_)=>"in_app", Action::Files(p)=>match p.mode {DeletionMode::SystemTrash=>"system",DeletionMode::Permanent=>"permanent"}}
         }));
         json!({"open":self.open(),"executing":self.executing(),"confirmation":confirmation,"report":self.report})
@@ -330,7 +343,7 @@ impl Workspace {
                         );
                     }
                     Err(error) => {
-                        if !this.deletion.preparation_failed(token) {
+                        if !this.deletion.end_preparation(token) {
                             return;
                         }
                         this.error = Some(format!("Cannot prepare deletion: {error:#}").into());
@@ -354,6 +367,21 @@ impl Workspace {
         let Some(confirmation) = self.deletion.take_confirmation() else {
             return;
         };
+        if let Some(cleanup) = confirmation.subject.cleanup {
+            if !self.cleanup_current(&cleanup) {
+                self.deletion.finished();
+                self.error = Some(
+                    "Duplicate results or ratings changed. Scan again before moving copies.".into(),
+                );
+                cx.notify();
+                return;
+            }
+            if let Action::InApp(ids) = confirmation.action {
+                self.confirm_duplicate_catalog_trash(cleanup, ids, cx);
+                return;
+            }
+            self.deletion.cleaning_duplicates = true;
+        }
         match confirmation.action {
             Action::InApp(ids) => {
                 if let Err(error) = self.trash_photos(&ids, true) {
@@ -417,6 +445,9 @@ impl Workspace {
                 )
                 .into(),
             );
+        }
+        if self.deletion.cleaning_duplicates && completed > 0 {
+            self.leave_cleaned_duplicates();
         }
         self.deletion.finished();
         // File deletion cannot be undone by restoring a decision snapshot.
@@ -523,6 +554,9 @@ impl Workspace {
                 .gap(px(space::MD))
                 .when_some(thumbnails, |s, row| s.child(row))
                 .child(c.files_line())
+                .when_some(c.subject.cleanup.as_ref(), |s, cleanup| {
+                    s.child(div().whitespace_normal().child(cleanup.description()))
+                })
                 .when_some(c.keepers_warning(), |s, text| {
                     s.child(
                         div()
@@ -766,7 +800,7 @@ mod tests {
         let second = state.begin().unwrap();
         assert!(!state.prepared(first, in_app(vec![1])));
         assert!(state.confirmation().is_none());
-        assert!(!state.preparation_failed(first));
+        assert!(!state.end_preparation(first));
         assert!(state.open());
         state.cancel();
         assert!(!state.prepared(second, in_app(vec![2])));

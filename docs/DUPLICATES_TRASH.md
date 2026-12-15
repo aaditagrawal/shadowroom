@@ -13,6 +13,30 @@ not enable automatic metadata writes.
 | Delete with In-app | Hide photo groups in the catalog; originals, companions, and sidecars stay in place | Restore from Shadowroom's Trash or decision Undo |
 | Shift+Delete | Permanently remove the confirmed local files, bypassing either Trash mode | No Shadowroom Undo or Trash recovery |
 
+## Clean up one shoot
+
+1. Right-click the shoot in **Folders** and choose **Scan for Duplicates**.
+   The scan includes its subfolders. To compare two imports, scan their
+   common parent. To check everything, clear the folder selection and scan
+   from **Duplicates**.
+2. Review the matches. Two identical photos make one set with one extra
+   copy. To keep a particular photo, mark it as a Pick and leave the other
+   copies unflagged. Switching folders takes the old results out of view.
+3. Choose **Trash Duplicate Copies** (**Trash Copies** in a narrow window).
+   Review the count, locations and Trash destination, then confirm once.
+   This applies to the entire scan, regardless of selection. To remove
+   only particular copies, select those photos and use **Delete** instead.
+
+Shadowroom keeps a Pick ahead of an unflagged photo, and an unflagged
+photo ahead of a Reject. Ties favor more stars, then a color label, then the
+first path in sorted order. The cleanup preserves extra copies with separate
+edits it cannot safely account for. It checks the keepers as well as the
+copies before taking action. If the files changed since the scan, scan again.
+
+The bulk action uses the configured Trash destination. With **In-app**, one
+Undo restores the batch. With **OS Trash**, restore from the file manager.
+The bulk action never permanently deletes files.
+
 ## Confirmation and file scope
 
 Delete/Backspace, Shift+Delete, and the image context menu first open a
@@ -100,7 +124,19 @@ The worker:
 
 Different RAW/JPEG/HEIF representations of one exposure are not exact duplicates merely because they are paired or visually alike. Ratings, flags, labels, XMP, and AAE sidecars are not media-byte identity inputs. Review the matches before choosing a Trash action. The desktop uses the configured destination and confirms it; the MCP `trash` tool always leaves originals and sidecars in place.
 
-Results are deterministic, ordered by smallest ID, with IDs sorted inside each group. Output is capped at 1,000 groups and 10,000 total IDs. A whole group exceeding the remaining limit is omitted and `truncated` becomes true. Errors retain at most 64 messages, with an `errors_omitted` counter. A completed scan can have source errors or omitted changed assets; inspect those fields rather than interpreting completion as proof every source was readable. The desktop clears prior result IDs and group lookup as soon as another scan is admitted, including when that rescan is later cancelled. It captures primary/companion path, indexed mtime, and size at admission; a changed completed result becomes `stale` and clears the duplicate collection. Reimporting a RAW that promotes an already-scanned JPEG ID therefore cannot leave its former standalone duplicate set visible.
+The desktop shows every verified set. Results are ordered by smallest ID,
+with IDs sorted inside each group. Automation reports the complete counts in
+`total_groups`, `total_photos` and `extra_copies`. Its `groups` list includes
+up to 1,000 groups and 10,000 total IDs. When a whole group no longer fits,
+the list omits it and `truncated` becomes true. The desktop and the bulk
+action still include those groups.
+
+Errors retain up to 64 messages with an `errors_omitted` counter. A completed
+scan can have unreadable or changed assets. A new scan clears prior results
+immediately, even if cancelled later. Shadowroom captures the primary and
+companion paths, indexed mtime and size at admission. A changed result
+becomes `stale` and clears the collection. Pairing a previously standalone
+JPEG with a RAW therefore clears its old duplicate set.
 
 ## Cache, progress, and shutdown
 
@@ -120,6 +156,8 @@ Run the real desktop acceptance harness separately from Cargo builds:
 
 ```sh
 env -u WAYLAND_DISPLAY uv run --no-project python scripts/native-features.py
+env -u WAYLAND_DISPLAY uv run --no-project python scripts/native-duplicate-cleanup.py
+env -u WAYLAND_DISPLAY uv run --no-project python scripts/native-duplicate-cleanup.py --large
 ```
 
 The harness owns private XDG directories, checks its own endpoint PID, launches/restarts only its own app, and records binary provenance plus JSON-RPC transcripts. It checks full Trash decision durability and undo/redo, live-filter/export exclusions, invalid requests, exact groups and sample-collision rejection, persisted warm scans, explicit subsets, duplicate collection navigation, streamed-scan cancellation/quit, and original SHA256/mtime preservation. Cancellation sources are valid BMPs with sparse zero trailers, not a camera-drive performance workload. Verification hashes add separate read traffic and are not counted as worker `bytes_read`.

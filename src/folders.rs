@@ -294,7 +294,7 @@ pub(crate) fn migrate(transaction: &rusqlite::Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
-static RENAME_CANDIDATES: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+pub(crate) static RENAME_CANDIDATES: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     format!(
         "SELECT id,path FROM photos WHERE source_device IS NULL
          AND size_bytes=?1 AND modified_at=?2 AND {BASENAME}=?3"

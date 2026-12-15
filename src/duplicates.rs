@@ -23,6 +23,10 @@ const MAX_ERRORS: usize = 64;
 const MAX_GROUPS: usize = 1000;
 const MAX_RESULT_IDS: usize = 10_000;
 
+mod cleanup;
+pub(crate) use cleanup::confirmation_digest;
+pub use cleanup::{CleanupPlan, CleanupProof, prepare_cleanup, prepare_cleanup_for_scan};
+
 /// Lifecycle of one duplicate scan, as seen by the UI.
 ///
 /// `Queued ─▶ Running ─▶ Completed | Cancelled | Failed`, and a `Completed` result
@@ -84,8 +88,36 @@ pub struct DuplicateScanState {
     pub errors: Vec<String>,
     pub errors_omitted: usize,
     pub truncated: bool,
+    /// The native UI can review all matches. Automation keeps its bounded
+    /// response, and serialized scan results cannot authorize a cleanup.
+    #[serde(skip)]
+    pub proof: CleanupProof,
 }
 impl DuplicateScanState {
+    pub fn display_groups(&self) -> &[Vec<i64>] {
+        if self.phase == ScanPhase::Completed && !self.proof.groups().is_empty() {
+            self.proof.groups()
+        } else {
+            &self.groups
+        }
+    }
+    pub fn total_groups(&self) -> usize {
+        self.display_groups().len()
+    }
+    pub fn total_photos(&self) -> usize {
+        if self.phase == ScanPhase::Completed && !self.proof.groups().is_empty() {
+            self.proof.photo_count()
+        } else {
+            self.groups.iter().map(Vec::len).sum()
+        }
+    }
+    pub fn cleanup_proof(&self) -> CleanupProof {
+        if self.phase == ScanPhase::Completed {
+            self.proof.clone()
+        } else {
+            CleanupProof::default()
+        }
+    }
     fn error(&mut self, error: impl std::fmt::Display) {
         if self.errors.len() < MAX_ERRORS {
             self.errors.push(error.to_string());
@@ -224,7 +256,7 @@ impl Source {
         Ok(file)
     }
 }
-fn fingerprint(metadata: &Metadata) -> Result<String> {
+pub(crate) fn fingerprint(metadata: &Metadata) -> Result<String> {
     let modified = metadata.modified()?.duration_since(UNIX_EPOCH).map_or_else(
         |e| format!("-{}", e.duration().as_nanos()),
         |d| d.as_nanos().to_string(),
@@ -623,7 +655,8 @@ fn scan(
     }
     cache.flush()?;
     let mut result_ids = 0;
-    for bucket in verified.into_values().filter(|values| values.len() > 1) {
+    let mut proof = CleanupProof::default();
+    for (digests, bucket) in verified.into_iter().filter(|(_, values)| values.len() > 1) {
         if stopped(cancelled) {
             return Ok(());
         }
@@ -635,7 +668,7 @@ fn scan(
                     // to RAW+companion while this snapshot was being scanned.
                     // SQL errors fail the scan; stale identities are omitted.
                     if cache.is_current_asset(&candidate)? {
-                        group.push(candidate.id);
+                        group.push(candidate);
                     } else {
                         state.error(format!("Photo {} changed catalog identity or moved to Trash during scan; omitted",candidate.id));
                     }
@@ -646,14 +679,17 @@ fn scan(
         if group.len() < 2 {
             continue;
         }
+        let group = proof.record(group, digests)?;
         if state.groups.len() >= MAX_GROUPS || result_ids + group.len() > MAX_RESULT_IDS {
             state.truncated = true;
             continue;
         }
         result_ids += group.len();
-        state.groups.push(group);
+        state.groups.push(group.to_vec());
     }
     state.groups.sort_unstable_by_key(|group| group[0]);
+    proof.sort();
+    state.proof = proof;
     Ok(())
 }
 
@@ -683,6 +719,83 @@ mod tests {
         )
         .unwrap();
         state
+    }
+
+    #[test]
+    fn full_scan_and_cleanup_cover_1131_pairs_while_automation_stays_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let media = root.join("originals");
+        fs::create_dir(&media).unwrap();
+        let photos: Vec<_> = (0..2262_i64)
+            .map(|i| {
+                let path = media.join(format!("{i:04}.jpg"));
+                fs::write(&path, (i / 2).to_le_bytes()).unwrap();
+                photo(i + 1, path)
+            })
+            .collect();
+        let mut state = run(photos.clone(), &root.join("catalog.db"));
+        state.phase = ScanPhase::Completed;
+        assert!(state.truncated);
+        assert_eq!(state.groups.len(), 1000);
+        assert_eq!(state.total_groups(), 1131);
+        assert_eq!(state.total_photos(), 2262);
+        assert_eq!(state.display_groups().last().unwrap(), &[2261, 2262]);
+        let serialized = serde_json::to_value(&state).unwrap();
+        assert!(serialized.get("proof").is_none());
+        assert_eq!(serialized["groups"].as_array().unwrap().len(), MAX_GROUPS);
+        assert_eq!(serialized["truncated"], true);
+        let restored: DuplicateScanState = serde_json::from_value(serialized).unwrap();
+        assert!(restored.cleanup_proof().groups().is_empty());
+        assert_eq!(restored.total_photos(), 2000);
+        let groups = photos.chunks_exact(2).map(|pair| pair.to_vec()).collect();
+        let plan = prepare_cleanup_for_scan(groups, state.cleanup_proof()).unwrap();
+        assert_eq!(
+            plan.discard_ids(),
+            (2..=2262_i64).step_by(2).collect::<Vec<_>>()
+        );
+        assert_eq!(plan.skipped_count(), 0);
+        assert_eq!(plan.into_system_trash().photo_count(), 1131);
+        state.phase = ScanPhase::Stale;
+        assert!(state.cleanup_proof().groups().is_empty());
+    }
+
+    #[test]
+    fn cleanup_proof_rejects_regrouping_and_replaced_media_even_if_new_bytes_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let photos: Vec<_> = (1..=4)
+            .map(|id| {
+                let path = root.join(format!("{id}.jpg"));
+                fs::write(&path, if id <= 2 { b"abc" } else { b"def" }).unwrap();
+                photo(id, path)
+            })
+            .collect();
+        let mut state = run(photos.clone(), &root.join("catalog.db"));
+        state.phase = ScanPhase::Completed;
+        let proof = state.cleanup_proof();
+        let mut groups: Vec<_> = photos.chunks_exact(2).map(|pair| pair.to_vec()).collect();
+        groups[0].reverse();
+        assert_eq!(
+            prepare_cleanup_for_scan(groups.clone(), proof.clone())
+                .unwrap()
+                .discard_ids(),
+            [1, 4]
+        );
+        assert!(prepare_cleanup_for_scan(vec![photos.clone()], proof.clone()).is_err());
+        assert!(prepare_cleanup_for_scan(vec![groups[0].clone()], proof.clone()).is_err());
+        for photo in &photos[..2] {
+            let modified = fs::metadata(&photo.path).unwrap().modified().unwrap();
+            fs::rename(&photo.path, photo.path.with_extension("old")).unwrap();
+            fs::write(&photo.path, b"new").unwrap();
+            File::options()
+                .write(true)
+                .open(&photo.path)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+        }
+        assert!(prepare_cleanup_for_scan(groups, proof).is_err());
     }
     #[test]
     #[ignore]

@@ -140,6 +140,16 @@ old copies, choose **All**, check the items again and enter a different
 code. When the template uses that code to change the destination, Import
 creates a new set of copies. Existing files keep their names and contents.
 
+If you already moved the shoot into a different job folder under the same
+library root, leave its filenames unchanged and scan the card again. Import
+looks up missing destinations by name, checks sizes and verifies the bytes of
+each candidate against the original BLAKE3 hashes, including the paired JPEG.
+It checks the catalog and nearby matches first. If needed it lists the
+library once per scan, skipping hidden folders, symlinks, other mounted
+filesystems and the selected source folders. Unrelated photos are never
+hashed for this search. Subsequent scans reuse verified locations while the
+file identities are unchanged. The original manifest and backups stay intact.
+
 **Options** lets you limit the checked items to picks, everything except
 rejects, or a minimum rating. You can include or skip videos and choose
 whether an existing name gets a suffix or is skipped. **Mark selected as

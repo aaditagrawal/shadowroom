@@ -36,6 +36,69 @@ def dependency_key(root):
     ).hexdigest()
 
 
+def fedora_spec_inputs(spec):
+    """Omit only literal runtime dependencies at the end of the RPM preamble."""
+    header, marker, body = spec.partition(b"\n%description\n")
+    if not marker or b"\\\n" in header:
+        return spec
+    # Even RPM comments can expand macros. Keep the whole spec for unfamiliar
+    # syntax, including anything except the conventional architecture suffix.
+    runtime = re.compile(
+        rb"#[^%\\]*|(?:Requires|Recommends):[ \t]+[a-zA-Z0-9+_.-]+(?:%\{\?_isa\})?"
+        rb"(?:[ \t]+(?:>=?|<=?|=)[ \t]+[a-zA-Z0-9+_.:~-]+)?[ \t]*"
+    )
+    lines = header.splitlines(keepends=True)
+    while lines and (
+        not lines[-1].strip() or runtime.fullmatch(lines[-1].rstrip(b"\n"))
+    ):
+        lines.pop()
+    if not lines or not lines[-1].startswith(b"BuildRequires:"):
+        return spec
+    return b"".join(lines) + marker + body
+
+
+def fedora_compile_key(root):
+    """Fingerprint Fedora's offline build recipe and every vendored patch file."""
+    spec = "packaging/rpm/shadowroom.spec.in"
+    build = "scripts/ci-fedora-build.sh"
+    paths = {
+        root / name
+        for name in (
+            spec,
+            build,
+            BUILDERS["fedora44"],
+            "packaging/linux/release.toml",
+            "scripts/rpm-build-srpm.sh",
+            "scripts/rpm-prepare.py",
+            "vendor/xattr/Cargo.toml",
+        )
+    }
+    for folder in ("packaging/rpm", "vendor"):
+        paths.update((root / folder).rglob("*"))
+    digest = hashlib.sha256()
+    for path in sorted(paths):
+        if path.is_symlink():
+            raise ValueError(f"Unexpected symlink in Fedora build inputs: {path}")
+        if path.is_dir():
+            continue
+        name = path.relative_to(root).as_posix()
+        data = path.read_bytes()
+        if name == spec:
+            data = fedora_spec_inputs(data)
+        elif name == build:
+            # Ignore only the single-quoted command in the separate clean
+            # runtime container. Hash the entire offline rebuild and mounts.
+            data = re.sub(
+                rb'(?m)(^"\$engine" run --rm --security-opt label=disable -v '
+                rb'"\$work/rpm/RPMS/x86_64:/artifacts:ro" \\\n'
+                rb"""    "\$runtime_image" bash -euo pipefail -c '\n)[^']*(^    '$)""",
+                rb"\1\2",
+                data,
+            )
+        digest.update(name.encode() + b"\0" + hashlib.sha256(data).digest())
+    return digest.hexdigest()
+
+
 def builder_artifact(name, api=publisher.github):
     """Only accept a builder produced by our successful main push workflow."""
     results = api(f"actions/artifacts?name={name}&per_page=30")
@@ -208,6 +271,7 @@ def main():
         else:
             data = plan(os.environ["GITHUB_SHA"])
             data["dependency_key"] = dependency_key(Path.cwd())
+            data["fedora_compile_key"] = fedora_compile_key(Path.cwd())
         with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
             output.writelines(f"{k}={v}\n" for k, v in data.items())
     print(json.dumps(data))

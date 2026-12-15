@@ -625,7 +625,11 @@ impl Workspace {
     ) -> AnyElement {
         let hover = self.hover_bg();
         let clear = constraint.clear.clone();
-        let label = constraint.label.clone();
+        let clear_label = if self.duplicates_only && constraint.id == "chip-scope" {
+            "Show the whole library".to_owned()
+        } else {
+            format!("Remove “{}”", constraint.label)
+        };
         div()
             .id(constraint.id)
             .flex()
@@ -660,7 +664,7 @@ impl Workspace {
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover))
                     .child(icon("close", self.icon_muted()).size(px(12.)))
-                    .tooltip(self.tip(&format!("Remove “{label}”"), ""))
+                    .tooltip(self.tip(&clear_label, ""))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.execute(clear.clone(), window, cx)
                     })),
@@ -786,6 +790,7 @@ impl Workspace {
             });
         let mut remote_action = None;
         let mut trash_link = false;
+        let mut duplicate_button = None;
         let (title, body): (String, String) = if let Some((id, host, root)) = remote_drive {
             let label = format!("{} / {}", host.config.display_name, root.label);
             match host.state() {
@@ -841,8 +846,38 @@ impl Workspace {
                 "Import copies and verifies photos in your library.\nOpen Folder lets you review photos where they are.".into(),
             )
         } else if self.duplicates_only {
-            let (title, body, _) = copy::duplicates_empty(self.duplicate_scan.as_ref(), &scope);
-            (title, body)
+            let scan = self.duplicate_scan_in_view();
+            if scan.is_none()
+                && self
+                    .duplicate_scan
+                    .as_ref()
+                    .is_some_and(|s| s.phase.is_active())
+            {
+                (
+                    "Another duplicate scan is running".into(),
+                    format!(
+                        "Checking {}. Stop that scan or wait for it to finish before scanning {scope}.",
+                        self.duplicate_scope.label(self)
+                    ),
+                )
+            } else {
+                let target = if scan.is_some()
+                    && matches!(self.duplicate_scope, DuplicateScope::Selection)
+                {
+                    "the selected photos".to_owned()
+                } else if self
+                    .scope
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with(FOLDER_TREE_SCOPE))
+                {
+                    format!("{scope} and its subfolders")
+                } else {
+                    scope
+                };
+                let (title, body, button) = copy::duplicates_empty(scan, &target);
+                duplicate_button = button;
+                (title, body)
+            }
         } else if self.eyes.only {
             self.eyes_empty(&scope)
         } else if self.filter == Filter::Trash && self.settings.trash_mode == "system" {
@@ -978,12 +1013,21 @@ impl Workspace {
                 drives = Some(list);
             }
         } else if self.duplicates_only {
-            let (_, _, button) = copy::duplicates_empty(self.duplicate_scan.as_ref(), &scope);
-            if let Some(label) = button {
+            if let Some(label) = duplicate_button {
                 actions = actions.child(self.action_button(
                     "empty-scan-duplicates",
                     label,
                     Cmd::ScanDuplicates,
+                    ButtonKind::Secondary,
+                    false,
+                    cx,
+                ));
+            }
+            if self.scope.is_some() {
+                actions = actions.child(self.action_button(
+                    "empty-duplicates-library",
+                    "Whole Library",
+                    Cmd::ClearScope,
                     ButtonKind::Secondary,
                     false,
                     cx,

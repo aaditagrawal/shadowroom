@@ -616,7 +616,8 @@ fn run(
                     if jobs.sources.contains(&scan.source) {
                         return Ok(());
                     }
-                    let groups = refresh_seen(scan, &catalog, &mut missing, removed)?;
+                    let groups =
+                        refresh_seen(scan, &catalog, &mut missing, removed, &scan_control)?;
                     if !groups.is_empty() {
                         planned = None;
                         emit(
@@ -810,8 +811,13 @@ fn refresh_seen(
     catalog: &Catalog,
     missing: &mut HashSet<usize>,
     removed: Option<Vec<PathBuf>>,
+    control: &Control,
 ) -> Result<Vec<(usize, Option<SeenRecord>)>> {
     let removed = removed.map(|paths| paths.into_iter().collect::<HashSet<_>>());
+    let sources: Vec<_> = std::iter::once(scan.source.clone())
+        .chain(scan.additional_sources.iter().cloned())
+        .collect();
+    let mut moves = relocate::Search::new(&sources, control);
     let mut changes = Vec::new();
     for (index, group) in scan.groups.iter().enumerate() {
         let path = group.seen.as_ref().and_then(|s| s.destination.as_ref());
@@ -827,11 +833,18 @@ fn refresh_seen(
         }
         // There may be another verified import of this file, or an explicit
         // mark, in an older job. Never erase history to make an item new.
-        let seen = catalog.ingest_seen(group)?;
+        // Our own deletion already identified the removed paths. Avoid
+        // walking a whole library in response to an ordinary Trash action.
+        // A previous scan already searched for missing originals. Refresh
+        // their receipts and cached paths cheaply on each view switch. A
+        // newly missing path or a fresh source scan can search for moves.
+        let search = (removed.is_none() && path.is_some()).then_some(&mut moves);
+        let seen = catalog.ingest_match(group, search, || {})?;
         if seen != group.seen {
             changes.push((index, seen));
         }
     }
+    moves.save(catalog)?;
     // Apply only after every lookup succeeded. The worker and UI must see
     // the same set of updates, even if a query fails halfway through.
     for (index, seen) in &mut changes {

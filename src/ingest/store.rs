@@ -23,6 +23,9 @@ pub(crate) fn migrate(connection: &Transaction<'_>) -> Result<()> {
         CREATE INDEX IF NOT EXISTS ingest_hash ON ingest_log(content_hash) WHERE content_hash IS NOT NULL;
         CREATE INDEX IF NOT EXISTS ingest_capture ON ingest_log(original_filename,size,capture_ms);
         CREATE INDEX IF NOT EXISTS ingest_mtime ON ingest_log(original_filename,size,mtime_ns);
+        CREATE TABLE IF NOT EXISTS ingest_locations(
+          record_id INTEGER PRIMARY KEY REFERENCES ingest_log(id) ON DELETE CASCADE,
+          path TEXT NOT NULL, fingerprint TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS ingest_jobs(
           id TEXT PRIMARY KEY, started INTEGER NOT NULL, finished INTEGER, source TEXT NOT NULL,
           options TEXT NOT NULL, counts TEXT NOT NULL, bytes INTEGER NOT NULL DEFAULT 0,
@@ -113,13 +116,14 @@ impl Catalog {
     /// backup cannot hide a missing primary. Explicit marks and temporarily
     /// unavailable drives still count. See docs/LIBRARY.md.
     pub fn ingest_seen(&self, group: &IngestGroup) -> Result<Option<SeenRecord>> {
-        self.ingest_match(group, || {})
+        self.ingest_match(group, None, || {})
     }
     /// Remember missing matches so an open scan can notice a file restored
     /// from Trash without querying history again for every new photo.
     pub(super) fn ingest_match(
         &self,
         group: &IngestGroup,
+        mut search: Option<&mut super::relocate::Search<'_>>,
         mut missing: impl FnMut(),
     ) -> Result<Option<SeenRecord>> {
         const DAY: i64 = 86_400_000_000_000;
@@ -154,7 +158,7 @@ impl Catalog {
         };
         // Do not hold the shared SQLite connection while touching a
         // potentially slow or disconnected filesystem.
-        let candidates = {
+        let mut candidates = {
             let connection = self
                 .connection
                 .lock()
@@ -179,17 +183,28 @@ impl Catalog {
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
-        Ok(candidates.into_iter().find(|candidate| {
-            if candidate
+        // Prefer an intact original or an explicit mark. Only look for moves
+        // if every matching job's primary has actually gone missing.
+        if let Some(index) = candidates.iter().position(|candidate| {
+            !candidate
                 .destination
                 .as_deref()
                 .is_some_and(crate::library::verifiably_missing)
-            {
-                missing();
-                return false;
+        }) {
+            return Ok(Some(candidates.swap_remove(index)));
+        }
+        if !candidates.is_empty() {
+            for mut candidate in candidates {
+                if let Some(path) =
+                    super::relocate::find(self, &candidate, group, search.as_deref_mut())?
+                {
+                    candidate.destination = Some(path);
+                    return Ok(Some(candidate));
+                }
             }
-            true
-        }))
+            missing();
+        }
+        Ok(None)
     }
     pub fn ingest_previous(&self, group: &IngestGroup) -> Result<Option<ImportRecord>> {
         let Some(seen) = self.ingest_seen(group)? else {
@@ -204,7 +219,12 @@ impl Catalog {
             [seen.record_id],
             |row| row.get(0),
         )?;
-        Ok(Some(serde_json::from_str(&data)?))
+        drop(connection);
+        let mut record: ImportRecord = serde_json::from_str(&data)?;
+        if let Some(path) = seen.destination {
+            super::relocate::use_location(&mut record, &path);
+        }
+        Ok(Some(record))
     }
     /// Read only the job code, folder template and file template. A job's
     /// selected_ids can contain every photo on the card. Missing, malformed

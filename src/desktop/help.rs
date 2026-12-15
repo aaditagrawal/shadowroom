@@ -139,6 +139,10 @@ fn guide_sections() -> Vec<(&'static str, String)> {
             ),
         ),
         (
+            "Clean up duplicate photos",
+            "Right-click a folder and choose Scan for Duplicates to check that folder and its subfolders. Mark the photo you want to keep as a Pick. Trash Duplicate Copies covers every set in this scan with one confirmation. To remove only selected copies, use Delete.".into(),
+        ),
+        (
             "Delete deliberately",
             format!(
                 "Delete defaults to OS Trash. {settings} → Culling → Trash destination also offers in-app Trash, which keeps files in place and supports Restore or Undo. Shift+Delete requests permanent deletion. Check the photo/file counts, source folders and destination in every confirmation. RAWs, companions and recognized sidecars are included. Restore OS-trashed files through your file manager. Trash failures never silently cause permanent deletion; partial failures are reported. Physical deletion is local-only and cannot be undone in Shadowroom."

@@ -36,6 +36,7 @@ jobs:
       actions: read
     outputs:
       dependency_key: ${{ steps.plan.outputs.dependency_key }}
+      fedora_compile_key: ${{ steps.plan.outputs.fedora_compile_key }}
       reuse_run_id: ${{ steps.plan.outputs.reuse_run_id }}
       native: ${{ steps.plan.outputs.native }}
     steps:
@@ -321,7 +322,8 @@ jobs:
         env:
           CARGO_BUILD_JOBS: '2'
         with:
-          shared-key: release-fedora44-${{ steps.builder.outputs.packages }}-${{ hashFiles('packaging/linux/release.toml', 'packaging/rpm/Containerfile', 'packaging/rpm/shadowroom.spec.in', 'scripts/rpm-build-srpm.sh', 'scripts/ci-fedora-build.sh', 'vendor/**') }}
+          # rust-cache tracks Cargo inputs separately for partial dependency reuse.
+          shared-key: release-fedora44-${{ steps.builder.outputs.packages }}-${{ env.RUST_VERSION }}-${{ needs.preflight.outputs.fedora_compile_key }}
           workspaces: '. -> .local/ci-rpm/target'
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
@@ -333,7 +335,7 @@ jobs:
             .local/ci-rpm/target/release/deps/*xattr*
             .local/ci-rpm/target/release/.fingerprint/xattr-*
             .local/ci-rpm/target/release/build/xattr-*
-          key: xattr-v2-${{ steps.builder.outputs.packages }}-${{ runner.os }}-${{ runner.arch }}-fedora44-${{ env.RUST_VERSION }}-${{ needs.preflight.outputs.dependency_key }}-${{ hashFiles('packaging/linux/release.toml', 'vendor/**', 'packaging/rpm/**', 'scripts/ci-fedora-build.sh', 'scripts/rpm-build-srpm.sh') }}
+          key: xattr-v2-${{ steps.builder.outputs.packages }}-${{ runner.os }}-${{ runner.arch }}-fedora44-${{ env.RUST_VERSION }}-${{ needs.preflight.outputs.dependency_key }}-${{ needs.preflight.outputs.fedora_compile_key }}
       - name: Source RPM tools
         run: |
           sudo apt-get update

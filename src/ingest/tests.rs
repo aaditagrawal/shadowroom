@@ -264,6 +264,164 @@ fn missing_primary_ignores_sidecars_and_backups_but_respects_other_jobs_and_mark
 }
 
 #[test]
+fn reorganization_walks_once_and_only_hashes_moved_media_once() {
+    let f = Fixture::new();
+    for i in 0..64 {
+        f.write(&format!("frame-{i}.ORF"), format!("raw-{i}").as_bytes());
+        f.write(&format!("frame-{i}.JPG"), format!("jpg-{i}").as_bytes());
+    }
+    let plan = f.plan();
+    let report = f.run(&plan, &DefaultHooks);
+    assert_eq!(report.records.len(), 64);
+    let root = &plan.options.library_root;
+    let other = root.join("unrelated");
+    fs::create_dir_all(&other).unwrap();
+    for i in 0..160 {
+        fs::write(other.join(format!("other-{i}.JPG")), b"jpg-1").unwrap();
+    }
+    relocate::WORK.set((0, 0));
+    assert!(f.scan().groups.iter().all(|g| g.seen.is_some()));
+    assert_eq!(relocate::WORK.get(), (0, 0));
+    for (n, record) in report.records.iter().enumerate() {
+        let to = root.join(format!("job/roll-{}", n % 8));
+        fs::create_dir_all(&to).unwrap();
+        for old in &record.destinations {
+            fs::rename(old, to.join(old.file_name().unwrap())).unwrap();
+        }
+    }
+    let moved = f.scan();
+    assert_eq!(moved.groups.len(), 64);
+    assert!(moved.groups.iter().all(|g| g.seen.is_some() && !g.selected));
+    assert_eq!(relocate::WORK.replace((0, 0)), (1, 128));
+    let reopened = Catalog::open(f.catalog.path()).unwrap();
+    let warm = scan(&f.source, &reopened, |_| {}, &Control::default()).unwrap();
+    assert_eq!(warm.groups.len(), 64);
+    assert!(warm.groups.iter().all(|g| g.seen.is_some() && !g.selected));
+    assert_eq!(relocate::WORK.get(), (0, 0));
+}
+
+#[test]
+fn reorganized_pairs_keep_the_receipt_retries_and_backups() {
+    let f = Fixture::new();
+    f.write("A.ORF", b"camera original");
+    f.write("A.JPG", b"jpeg companion");
+    f.write("A.xmp", b"sidecar");
+    let mut options = f.plan().options;
+    options.file_template = "Taken-{original}".into();
+    options.folder_template = "2026".into();
+    options.backup_roots = vec![f.temp.path().join("backup")];
+    let first = plan(&f.scan(), options, SequenceState::default()).unwrap();
+    let report = f.run(&first, &DefaultHooks);
+    let record = &report.records[0];
+    let root = &first.options.library_root;
+    let to = root.join("2026/Work/June/Group · \"A\"");
+    fs::create_dir_all(&to).unwrap();
+    let mut paths = Vec::new();
+    for old in &record.destinations {
+        let new = to.join(old.file_name().unwrap());
+        fs::rename(old, &new).unwrap();
+        paths.push(new);
+    }
+    let original_history = f.catalog.ingest_history(5).unwrap();
+    let scan = f.scan();
+    let pair = &scan.groups[0];
+    let found = pair.seen.as_ref().unwrap();
+    assert_eq!(found.destination.as_ref(), Some(&paths[0]));
+    assert!(!pair.selected);
+    let previous = f.catalog.ingest_previous(pair).unwrap().unwrap();
+    assert_eq!(previous.destinations, paths);
+    assert_eq!(previous.backups, record.backups);
+    assert_eq!(f.catalog.ingest_history(5).unwrap(), original_history);
+    let restarted = Catalog::open(f.catalog.path()).unwrap();
+    assert_eq!(restarted.ingest_seen(pair).unwrap().as_ref(), Some(found));
+    let again = f.run(&first, &DefaultHooks);
+    assert_eq!((again.progress.skipped, again.progress.completed), (1, 0));
+    assert!(record.destinations.iter().all(|path| !path.exists()));
+    assert_eq!(f.catalog.ingest_sequences().unwrap().stored, 1);
+
+    // Never infer a move from an unchanged filename, length or mtime.
+    let timestamp = fs::metadata(&paths[1]).unwrap().modified().unwrap();
+    let mut changed = File::create(&paths[1]).unwrap();
+    changed.write_all(b"jpeg impostor!").unwrap();
+    changed
+        .set_times(fs::FileTimes::new().set_modified(timestamp))
+        .unwrap();
+    drop(changed);
+    assert_eq!(fs::metadata(&paths[1]).unwrap().len(), record.files[1].size);
+    assert!(f.scan().groups[0].selected);
+    fs::write(&paths[1], b"jpeg companion").unwrap();
+    assert!(!f.scan().groups[0].selected);
+    fs::remove_file(&paths[0]).unwrap();
+    assert!(f.scan().groups[0].selected);
+    assert!(record.backups.iter().all(|p| p.is_file()));
+}
+
+#[test]
+fn reorganization_never_uses_trash_another_library_or_a_symlink() {
+    let f = Fixture::new();
+    f.write("A.jpg", b"test image");
+    let first = f.plan();
+    let report = f.run(&first, &DefaultHooks);
+    let path = &report.records[0].destinations[0];
+    let root = &first.options.library_root;
+    let other = f.temp.path().join("library-older");
+    fs::create_dir_all(&other).unwrap();
+    let name = path.file_name().unwrap();
+    fs::rename(path, other.join(name)).unwrap();
+    for hidden in [".Trash-1000/files", "$RECYCLE.BIN", ".Trash/files"] {
+        fs::create_dir_all(root.join(hidden)).unwrap();
+        fs::write(root.join(hidden).join(name), b"test image").unwrap();
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&other, root.join("linked")).unwrap();
+        fs::create_dir_all(root.join("new")).unwrap();
+        std::os::unix::fs::symlink(other.join(name), root.join("new").join(name)).unwrap();
+    }
+    assert!(f.scan().groups[0].selected);
+    // A different selected source in the library is not a valid destination.
+    let selected = root.join("another source");
+    fs::create_dir_all(&selected).unwrap();
+    fs::write(selected.join(name), b"test image").unwrap();
+    let scan = scan_internal(
+        [f.source.as_path(), selected.as_path()],
+        &f.catalog,
+        |_| {},
+        &Control::default(),
+        false,
+        |_| {},
+    )
+    .unwrap();
+    assert!(scan.groups.iter().all(|g| g.seen.is_none()));
+}
+
+#[test]
+fn relocated_video_uses_the_routed_primary_root_and_can_be_moved_again() {
+    let f = Fixture::new();
+    f.write("Video.MOV", b"video stream");
+    let mut options = f.plan().options;
+    let videos = f.temp.path().join("videos");
+    options.video_folder = videos.display().to_string();
+    let plan = plan(&f.scan(), options, SequenceState::default()).unwrap();
+    let record = f.run(&plan, &DefaultHooks).records.remove(0);
+    let mut old = record.destinations[0].clone();
+    assert!(old.starts_with(&videos));
+    for dir in ["first", "second/shoot"] {
+        let new = videos.join(dir).join(old.file_name().unwrap());
+        fs::create_dir_all(new.parent().unwrap()).unwrap();
+        fs::rename(&old, &new).unwrap();
+        let scan = f.scan();
+        assert_eq!(
+            scan.groups[0].seen.as_ref().unwrap().destination,
+            Some(new.clone())
+        );
+        old = new;
+    }
+    fs::remove_file(old).unwrap();
+    assert!(f.scan().groups[0].selected);
+}
+
+#[test]
 fn missing_library_mount_keeps_the_imported_status() {
     let f = Fixture::new();
     f.write("A.jpg", b"original");
