@@ -39,7 +39,8 @@ Shadowroom receives normal keyboard shortcuts from the focused application windo
 | `H` / `I` | Toggle histogram / inspector |
 | Shift+A | Toggle automatic advance |
 | Ctrl+O or Cmd+O | Open Folder…: cull a folder where it is; nothing is copied |
-| Ctrl+Shift+I or Cmd+Shift+I | Import from Card…: copy and verify into the library (the mounted card, else a chosen folder) |
+| Ctrl+I or Cmd+I | Import from Folder… opens the source picker, even with a mounted card or another scan open |
+| Ctrl+Shift+I or Cmd+Shift+I | Import from Card… scans a mounted card, or asks for a folder when no card is available |
 | Ctrl+, or Cmd+, | Settings |
 | Ctrl+Q or Cmd+Q | Quit from any view, field, menu or dialog, Focus mode and lights out included; waits for pending saves, exports and imports, and says so (in Focus mode, in the bottom bar or above the lights-out ledger). Escape while it waits keeps Shadowroom open and lets the work continue. With unsaved decisions it asks first; a second press quits anyway from the recovery journal |
 | Escape | Keep Shadowroom open while a quit waits for writes, exports or an import; dismiss the error notice when one is showing (nothing else that press); in an Import field, leave the field; otherwise close the topmost menu or dialog (Import is a tab and stays), then cancel a held batch decision, collapse a Catalog multi-selection, return zoom to Fit, step back from lights out to Focus mode and leave Focus mode, one step per press |

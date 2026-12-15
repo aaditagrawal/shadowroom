@@ -9,18 +9,19 @@ use std::path::Path;
 
 #[derive(Clone)]
 pub(super) enum Purpose {
-    Workspace { export: Option<bool>, ids: Vec<i64> },
+    OpenFolder,
+    ImportFolder,
+    Export { picks: bool, ids: Vec<i64> },
     Ingest(usize),
     Theme(u64),
 }
 impl Purpose {
     fn title(&self) -> &'static str {
         match self {
-            Self::Workspace { export: None, .. } => "Open photo folder",
-            Self::Workspace {
-                export: Some(true), ..
-            } => "Export picks",
-            Self::Workspace { .. } => "Export XMP sidecars",
+            Self::OpenFolder => "Open photo folder",
+            Self::ImportFolder => "Import from folder",
+            Self::Export { picks: true, .. } => "Export picks",
+            Self::Export { .. } => "Export XMP sidecars",
             Self::Ingest(0) => "Choose photo library",
             Self::Ingest(super::ingest_ui::VIDEO_FIELD) => "Choose folder for imported videos",
             Self::Ingest(super::ingest_ui::EXPORT_VIDEO_FIELD) => {
@@ -112,11 +113,10 @@ impl Purpose {
     /// The native dialog's accept button.
     fn accept_label(&self) -> &'static str {
         match self {
-            Self::Workspace { export: None, .. } => "Open",
-            Self::Workspace {
-                export: Some(true), ..
-            } => "Export Here",
-            Self::Workspace { .. } => "Write XMP Here",
+            Self::OpenFolder => "Open to Cull",
+            Self::ImportFolder => "Scan Folder",
+            Self::Export { picks: true, .. } => "Export Here",
+            Self::Export { .. } => "Write XMP Here",
             Self::Ingest(_) => "Choose",
             Self::Theme(_) => "Import",
         }
@@ -201,18 +201,6 @@ mod portal {
 }
 
 impl Workspace {
-    /// The native chooser's accept button: names the verb that opened it.
-    fn accept_label(&self, purpose: &Purpose) -> &'static str {
-        match (purpose, self.folder_intent) {
-            (Purpose::Workspace { export: None, .. }, super::ingest_ui::FolderIntent::Cull) => {
-                "Open to Cull"
-            }
-            (Purpose::Workspace { export: None, .. }, super::ingest_ui::FolderIntent::Import) => {
-                "Import"
-            }
-            _ => purpose.accept_label(),
-        }
-    }
     /// Asks for a folder (or a theme file) for `purpose`. The platform's own
     /// chooser opens first, titled with what will happen ("Export 3 picks in
     /// this view"), with the verb on its accept button and opening at
@@ -243,7 +231,7 @@ impl Workspace {
     pub(super) fn chooser_request(&self, purpose: &Purpose, initial: &Path) -> ChooserRequest {
         ChooserRequest {
             title: self.picker_copy(purpose).0,
-            accept_label: self.accept_label(purpose).into(),
+            accept_label: purpose.accept_label().into(),
             directory: !purpose.files(),
             current_folder: (!initial.as_os_str().is_empty() && initial.is_dir())
                 .then(|| initial.to_path_buf()),
@@ -276,7 +264,7 @@ impl Workspace {
                 files,
                 directories: !files,
                 multiple: false,
-                prompt: Some(self.accept_label(&purpose).into()),
+                prompt: Some(purpose.accept_label().into()),
             })
         };
         let photo_folders = self.export_photo_folders(&purpose);
@@ -347,11 +335,7 @@ impl Workspace {
 
     /// Photo folders an export must stay outside of (empty for other purposes).
     fn export_photo_folders(&self, purpose: &Purpose) -> Vec<PathBuf> {
-        let Purpose::Workspace {
-            export: Some(picks),
-            ids,
-        } = purpose
-        else {
+        let Purpose::Export { picks, ids } = purpose else {
             return Vec::new();
         };
         self.export_candidates(*picks, ids)
@@ -367,14 +351,12 @@ impl Workspace {
     /// Hands a validated choice to whoever asked for it.
     fn apply_path_choice(&mut self, purpose: Purpose, path: PathBuf, theme: Option<ThemeFamily>) {
         match purpose {
-            Purpose::Workspace {
-                export: Some(picks),
-                ids,
-            } => self.start_export(path, picks, ids),
-            Purpose::Workspace { export: None, .. } => {
+            Purpose::Export { picks, ids } => self.start_export(path, picks, ids),
+            Purpose::OpenFolder => {
                 self.status = format!("Opening {}", path.display());
-                self.open_ingest(path);
+                self.open_in_place(path);
             }
+            Purpose::ImportFolder => self.scan_for_import(path, ImportSource::Folder),
             Purpose::Ingest(field) => self.apply_ingest_path(field, &path),
             Purpose::Theme(id) => {
                 if let Some(draft) = self
@@ -425,10 +407,7 @@ impl Workspace {
 
     /// Counts, off the UI thread, the sidecars a picks export would copy.
     fn count_export_sidecars(&mut self, cx: &mut Context<Self>) {
-        let Some(Purpose::Workspace {
-            export: Some(true),
-            ids,
-        }) = self
+        let Some(Purpose::Export { picks: true, ids }) = self
             .folder_picker
             .as_ref()
             .map(|state| state.purpose.clone())
@@ -713,10 +692,7 @@ impl Workspace {
             .and_then(|path| path.file_name().map(|n| n.to_string_lossy().into_owned()))
             .unwrap_or_else(|| "this folder".into());
         match purpose {
-            Purpose::Workspace {
-                export: Some(true),
-                ids,
-            } => {
+            Purpose::Export { picks: true, ids } => {
                 let picks = self.export_picks_in(ids);
                 let pairs = picks.iter().filter(|p| p.companion_path.is_some()).count();
                 let sidecars = state.and_then(|state| state.sidecars).unwrap_or(0);
@@ -754,10 +730,7 @@ impl Workspace {
                     format!("Export to “{target}”"),
                 )
             }
-            Purpose::Workspace {
-                export: Some(false),
-                ids,
-            } => {
+            Purpose::Export { picks: false, ids } => {
                 let photos = if self.multi.is_empty() {
                     format!("{} in this view", plural(ids.len(), "photo", "photos"))
                 } else {
@@ -773,19 +746,19 @@ impl Workspace {
                 )
             }
             Purpose::Theme(_) => (purpose.title().into(), None, "Use Theme".into()),
-            // The two entry verbs share this purpose; say which one is running.
-            Purpose::Workspace { export: None, .. } => match self.folder_intent {
-                super::ingest_ui::FolderIntent::Cull => (
-                    "Open folder to cull in place".into(),
-                    Some("Photos stay where they are; nothing is copied.".into()),
-                    format!("Open “{target}”"),
+            Purpose::OpenFolder => (
+                "Open folder to cull in place".into(),
+                Some("Photos stay where they are. Nothing is copied.".into()),
+                format!("Open “{target}”"),
+            ),
+            Purpose::ImportFolder => (
+                purpose.title().into(),
+                Some(
+                    "Scan this folder and its subfolders. Choose what to copy in the Import tab."
+                        .into(),
                 ),
-                super::ingest_ui::FolderIntent::Import => (
-                    "Import from card or folder".into(),
-                    Some("Copies and verifies photos into your library; the source is never modified.".into()),
-                    format!("Import “{target}”"),
-                ),
-            },
+                format!("Scan “{target}”"),
+            ),
             _ => (purpose.title().into(), None, format!("Use “{target}”")),
         }
     }
@@ -1186,14 +1159,16 @@ mod chooser_tests {
         // SHADOWROOM_FILE_CHOOSER wins either way.
         assert_eq!(chooser_for(Some(Chooser::Native), true), Chooser::Native);
         assert_eq!(chooser_for(Some(Chooser::Builtin), false), Chooser::Builtin);
-        let picks = Purpose::Workspace {
-            export: Some(true),
+        let picks = Purpose::Export {
+            picks: true,
             ids: vec![1, 2],
         };
-        let xmp = Purpose::Workspace {
-            export: Some(false),
+        let xmp = Purpose::Export {
+            picks: false,
             ids: vec![1],
         };
+        assert_eq!(Purpose::OpenFolder.accept_label(), "Open to Cull");
+        assert_eq!(Purpose::ImportFolder.accept_label(), "Scan Folder");
         assert_eq!(picks.accept_label(), "Export Here");
         assert_eq!(xmp.accept_label(), "Write XMP Here");
         assert_eq!(Purpose::Theme(1).accept_label(), "Import");

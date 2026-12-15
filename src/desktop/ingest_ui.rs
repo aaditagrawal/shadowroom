@@ -311,14 +311,20 @@ pub(super) struct ImportUi {
     pub last_root: Option<PathBuf>,
 }
 
-/// What a folder chosen in the picker is for.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum FolderIntent {
-    /// "Import from Card…": copy and verify through the Import view.
-    #[default]
-    Import,
-    /// "Open Folder…": index in place and cull; nothing is copied.
-    Cull,
+/// Where the user asked to look, independently of where the source is mounted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ImportSource {
+    Card,
+    Folder,
+}
+
+impl ImportSource {
+    fn command(self, path: PathBuf) -> IoCommand {
+        match self {
+            Self::Card => IoCommand::IngestScanCard(path),
+            Self::Folder => IoCommand::IngestScan(path),
+        }
+    }
 }
 
 /// Actions that ask once, inline, before they run.
@@ -1185,6 +1191,10 @@ impl ImportUi {
             return false;
         }
         self.error = None;
+        self.menu = None;
+        self.confirm = None;
+        self.start_when_planned = false;
+        self.expected_plan = None;
         self.scan_state = ScanState::Scanning;
         self.source = path;
         self.plan = None;
@@ -1429,8 +1439,10 @@ impl Workspace {
         self.import_ui
             .elsewhere
             .retain(|o| o.source != outcome.source);
+        // A folder import may have selected a mount root and included files
+        // outside DCIM. Only the recorded failed paths will be checked.
         self.import_ui.retry_sources = Some((location.clone(), wanted));
-        self.scan_for_import(location);
+        self.scan_for_import(location, ImportSource::Folder);
     }
     /// A desktop notification for a finished import or export, only while the
     /// window is in the background (the in-window notice covers the rest) and
@@ -1491,14 +1503,6 @@ impl Workspace {
             "timeline_rows":self.import_ui.timeline_rows.len()})
     }
 
-    /// The folder picker's choice (Linux picker and macOS panel): Open
-    /// Folder culls in place, Import from Card scans it for import.
-    pub(super) fn open_ingest(&mut self, path: PathBuf) {
-        match std::mem::take(&mut self.folder_intent) {
-            FolderIntent::Cull => self.open_in_place(path),
-            FolderIntent::Import => self.scan_for_import(path),
-        }
-    }
     /// "Open Folder…": index the folder where it is and show it for culling.
     /// Nothing is copied; Import can still copy it later (cull first).
     pub(super) fn open_in_place(&mut self, path: PathBuf) {
@@ -1524,44 +1528,42 @@ impl Workspace {
             Tone::Info,
         );
     }
-    /// "Import from Card…": the mounted card when there is one, else a
-    /// folder chosen in the picker, opens in the Import view.
+    /// Always ask, even if a card is already being previewed. Cancelling
+    /// leaves that scan, its checks, and the current tab intact.
+    pub(super) fn import_from_folder(&mut self, cx: &mut gpui::Context<Self>) {
+        let initial = directories::UserDirs::new()
+            .and_then(|dirs| dirs.picture_dir().map(Path::to_path_buf))
+            .filter(|path| path.is_dir())
+            .unwrap_or_default();
+        self.show_path_picker(folder_picker::Purpose::ImportFolder, initial, cx);
+    }
+
+    fn removable_root(&self, path: &Path) -> bool {
+        self.drives
+            .iter()
+            .any(|drive| drive.removable && drive.path == path)
+    }
+
+    /// "Import from Card…" keeps its folder fallback when no card is available.
     pub(super) fn import_from_card(&mut self, cx: &mut gpui::Context<Self>) {
         let card = self
             .drives
             .iter()
-            .filter(|drive| drive.removable)
-            .find(|drive| !self.import_ui.copying_card(&drive.path))
+            .find(|drive| drive.removable && !self.import_ui.copying_card(&drive.path))
             .map(|drive| drive.path.clone());
-        match card {
-            Some(path) if self.import_ui.source == path && self.import_ui.scan.is_some() => {
-                self.ingest_action("show", cx)
-            }
-            Some(path) => self.scan_for_import(path),
-            None => {
-                // The picker opens over the Import tab, which lists sources too.
-                self.ingest_action("show", cx);
-                self.folder_intent = FolderIntent::Import;
-                self.choose_folder(None, cx);
-            }
+        if let Some(path) = card {
+            self.show_import_source(path, cx);
+        } else {
+            self.import_from_folder(cx);
         }
     }
-    /// Opens the Import view on `path` (a card or a folder) and scans it.
-    pub(super) fn scan_for_import(&mut self, path: PathBuf) {
-        if self.import_ui.request_scan(path.clone()) {
-            let command = if self
-                .drives
-                .iter()
-                .any(|drive| drive.removable && drive.path == path)
-            {
-                IoCommand::IngestScanCard(path)
-            } else {
-                IoCommand::IngestScan(path)
-            };
-            if !self.enqueue(command) {
-                self.import_ui
-                    .scan_failed("The scan could not be queued; try again".into());
-            }
+
+    /// A folder can be a mount root too. Only a device request limits the
+    /// scan to DCIM, PRIVATE and MP_ROOT.
+    pub(super) fn scan_for_import(&mut self, path: PathBuf, source: ImportSource) {
+        if self.import_ui.request_scan(path.clone()) && !self.enqueue(source.command(path)) {
+            self.import_ui
+                .scan_failed("The scan could not be queued; try again".into());
         }
         self.palette_revision = self.palette_revision.wrapping_add(1);
     }
@@ -1880,6 +1882,7 @@ impl Workspace {
                     self.import_ui.last_root = root.clone();
                     if self.settings.eject_after_ingest
                         && let Some(source) = source
+                        && self.removable_root(&source)
                     {
                         self.enqueue(IoCommand::Eject(source));
                     }
@@ -1986,7 +1989,12 @@ impl Workspace {
                 if self.import_ui.copying_card(&path) {
                     return Err("This source is importing now".into());
                 }
-                self.scan_for_import(path);
+                let source = if self.removable_root(&path) {
+                    ImportSource::Card
+                } else {
+                    ImportSource::Folder
+                };
+                self.scan_for_import(path, source);
                 if !self.import_ui.scanning() {
                     return Err(self
                         .import_ui
@@ -4073,11 +4081,14 @@ impl Workspace {
             ),
             (
                 "cull",
-                "Cull on card first",
-                "Open the card in place (nothing is copied) to pick and rate, then import Picks or Rated photos",
+                "Cull in place first",
+                "Pick and rate photos in place before importing your picks or rated photos",
             ),
             ("eject", "Eject card", "Safely eject the source volume"),
         ] {
+            if action == "eject" && !self.removable_root(&self.import_ui.source) {
+                continue;
+            }
             more = more.child(
                 self.button(
                     SharedString::from(format!("ingest-{action}")),
@@ -4105,7 +4116,7 @@ impl Workspace {
         if marking {
             mark = mark
                 .child(div().text_size(ui::font(ui::text::LABEL)).whitespace_normal().child(format!(
-                    "Mark {} as already imported? Nothing is copied, and they appear dimmed and unchecked next time this card is scanned.",
+                    "Mark {} as already imported? Nothing is copied. These photos appear dimmed and unchecked on the next scan.",
                     plural(count, "photo", "photos")
                 )))
                 .child(
@@ -4246,9 +4257,9 @@ impl Workspace {
                         .child(
                             self.button(
                                 "ingest-history-import",
-                                copy::IMPORT_FROM_CARD,
-                                "import",
-                                Cmd::Import,
+                                copy::IMPORT_FROM_FOLDER,
+                                "folder",
+                                Cmd::ImportFolder,
                                 false,
                                 cx,
                             )
@@ -4385,6 +4396,7 @@ impl Workspace {
             .unwrap_or_default()
             .to_string_lossy();
         let short = self.center_size.1 < 360.;
+        let split_controls = self.center_size.0 < ui::scaled(880.) || short;
         let source_label = format!(
             "Import from {title}{}",
             if self.import_ui.scanning() {
@@ -4458,6 +4470,17 @@ impl Workspace {
                     .child(destination);
             }
         }
+        let folder_button = || {
+            self.button(
+                "ingest-import-folder",
+                copy::IMPORT_FROM_FOLDER,
+                "folder",
+                Cmd::ImportFolder,
+                false,
+                cx,
+            )
+            .tooltip(self.tip("Choose another folder to scan for import", "⌘I"))
+        };
         let mut controls = div()
             .flex()
             .flex_wrap()
@@ -4468,7 +4491,10 @@ impl Workspace {
             .p(px(ui::BAR_INSET))
             .border_b_1()
             .border_color(self.border());
-        if narrow || short {
+        if short {
+            controls = controls.child(folder_button());
+        }
+        if split_controls {
             controls = controls.child(self.ingest_selection_controls(cx));
         }
         if layout.timeline == 0. {
@@ -4536,7 +4562,10 @@ impl Workspace {
                                 .line_clamp(1)
                                 .child(source_label.clone()),
                         )
-                        .when(!narrow, |s| s.child(self.ingest_selection_controls(cx)))
+                        .child(folder_button())
+                        .when(!split_controls, |s| {
+                            s.child(self.ingest_selection_controls(cx))
+                        })
                         .child(
                             self.button(
                                 "ingest-history-open",
@@ -4550,7 +4579,7 @@ impl Workspace {
                         ),
                 )
             })
-            .when(narrow || short || layout.timeline == 0., |s| {
+            .when(split_controls || layout.timeline == 0., |s| {
                 s.child(controls)
             })
             .child(body)
@@ -5345,7 +5374,7 @@ impl Workspace {
                             .min_w(px(0.))
                             .whitespace_normal()
                             .line_clamp(2)
-                            .child("Copies are read back and checked · nothing on the card is changed · existing files are never overwritten"),
+                            .child("Copies are read back and checked · originals stay unchanged · existing files are never overwritten"),
                     )
                     .tooltip(self.tip(
                         "Every copy is verified with BLAKE3 after writing, on the library and each backup. The source is opened read-only, and names that are taken get a suffix (or are skipped).",
@@ -5907,7 +5936,9 @@ impl Workspace {
                 ),
             ));
         // The scanned card's rule, named, instead of an anonymous toggle.
-        if let Some(scan) = &self.import_ui.scan {
+        if let Some(scan) = &self.import_ui.scan
+            && scan.card
+        {
             let denied = settings
                 .ingest_volumes
                 .get(&scan.volume)
@@ -6207,6 +6238,35 @@ mod responsive_tests {
         }
         state.set_timeline(ingest::timeline(&scan, 60));
         state
+    }
+
+    #[test]
+    fn choosing_a_mounted_folder_requests_a_full_scan_without_starting_a_copy() {
+        use super::{ImportSource, IngestConfirm, IoCommand};
+        let path = std::path::PathBuf::from("/run/media/me/Camera");
+        let mut state = ImportUi::new(&shadowroom::settings::Settings::default());
+        assert!(state.card_detected(path.clone(), "uuid:camera".into(), false));
+        state.scanned(
+            std::sync::Arc::new(ingest::Scan {
+                source: path.clone(),
+                card: true,
+                ..Default::default()
+            }),
+            60,
+        );
+        state.arm(IngestConfirm::Mark);
+        state.start_when_planned = true;
+        assert!(state.request_scan(path.clone()));
+        assert!(state.open && state.scanning());
+        assert!(!state.start_when_planned && state.confirm.is_none());
+        assert!(matches!(
+            ImportSource::Folder.command(path.clone()),
+            IoCommand::IngestScan(root) if root == path
+        ));
+        assert!(matches!(
+            ImportSource::Card.command(path.clone()),
+            IoCommand::IngestScanCard(root) if root == path
+        ));
     }
 
     #[test]

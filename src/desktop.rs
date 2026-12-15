@@ -31,6 +31,7 @@ use crossbeam_channel::{Receiver, Sender};
 use dialog::{ButtonKind, FocusScope, FocusTarget};
 use feedback::Tone;
 use gpui::{prelude::*, *};
+use ingest_ui::ImportSource;
 use layout as ui;
 use layout::DockSide;
 use layout::{
@@ -195,6 +196,8 @@ enum Cmd {
     EjectDrive(PathBuf),
     /// "Import from Card…": copy and verify into the library (Import view).
     Import,
+    /// Choose a source folder even when a card is mounted.
+    ImportFolder,
     /// "Open Folder…": index a folder where it is and cull it; nothing is copied.
     OpenFolder,
     AddRemoteHost,
@@ -1380,9 +1383,6 @@ pub struct Workspace {
     recovery_settings: Option<Settings>,
     quit: QuitState,
     import_ui: ingest_ui::ImportUi,
-    /// What the folder picker's choice does: Open Folder culls in place,
-    /// Import from Card copies through the Import view.
-    folder_intent: ingest_ui::FolderIntent,
     /// The window has focus: desktop notifications are only for walk-away.
     window_active: bool,
     export_jobs: Vec<ExportJob>,
@@ -1901,7 +1901,6 @@ impl Workspace {
             recovery_settings,
             quit: QuitState::Open,
             import_ui,
-            folder_intent: ingest_ui::FolderIntent::Import,
             window_active: true,
             export_jobs: Vec::new(),
             next_job_id: 0,
@@ -3628,11 +3627,11 @@ impl Workspace {
             );
             return;
         }
-        self.choose_destination(Some(true), Vec::new(), cx);
+        self.choose_destination(true, Vec::new(), cx);
     }
 
-    fn choose_folder(&mut self, export: Option<bool>, cx: &mut gpui::Context<Self>) {
-        let ids = if export == Some(true) {
+    fn choose_export(&mut self, picks: bool, cx: &mut gpui::Context<Self>) {
+        let ids = if picks {
             // Export picks the current view; the whole catalog is a palette command.
             let picks = self.view_pick_ids();
             if picks.is_empty() {
@@ -3645,7 +3644,7 @@ impl Workspace {
         } else {
             self.multi.iter().copied().collect()
         };
-        self.choose_destination(export, ids, cx);
+        self.choose_destination(picks, ids, cx);
     }
 
     /// Queues an export chosen in a picker and remembers its folder for next time.
@@ -3701,23 +3700,11 @@ impl Workspace {
             .unwrap_or_default()
     }
 
-    fn choose_destination(
-        &mut self,
-        export: Option<bool>,
-        ids: Vec<i64>,
-        cx: &mut gpui::Context<Self>,
-    ) {
+    fn choose_destination(&mut self, picks: bool, ids: Vec<i64>, cx: &mut gpui::Context<Self>) {
         if cfg!(target_os = "linux") {
-            let initial = if export.is_some() {
-                self.export_start()
-            } else if self.folder_intent == ingest_ui::FolderIntent::Cull {
-                self.open_folder_start()
-            } else {
-                self.settings.ingest_library_root.clone()
-            };
             self.show_path_picker(
-                folder_picker::Purpose::Workspace { export, ids },
-                initial,
+                folder_picker::Purpose::Export { picks, ids },
+                self.export_start(),
                 cx,
             );
             return;
@@ -3727,14 +3714,10 @@ impl Workspace {
             directories: true,
             multiple: false,
             prompt: Some(
-                match export {
-                    Some(true) if ids.is_empty() => "Export all catalog picks".into(),
-                    Some(true) => format!("Export {}", plural(ids.len(), "pick", "picks")),
-                    Some(false) => "Choose export destination".into(),
-                    None if self.folder_intent == ingest_ui::FolderIntent::Cull => {
-                        "Open folder to cull in place".into()
-                    }
-                    None => "Import from card or folder".into(),
+                match picks {
+                    true if ids.is_empty() => "Export all catalog picks".into(),
+                    true => format!("Export {}", plural(ids.len(), "pick", "picks")),
+                    false => "Choose export destination".into(),
                 }
                 .into(),
             ),
@@ -3743,12 +3726,7 @@ impl Workspace {
             Ok(Ok(Some(paths))) => {
                 if let Some(path) = paths.into_iter().next() {
                     let _ = this.update(cx, |this, cx| {
-                        if let Some(picks) = export {
-                            this.start_export(path, picks, ids);
-                        } else {
-                            this.status = format!("Opening {}", path.display());
-                            this.open_ingest(path);
-                        }
+                        this.start_export(path, picks, ids);
                         cx.notify();
                     });
                 }
@@ -4083,13 +4061,15 @@ impl Workspace {
                 self.enqueue(IoCommand::Eject(path));
             }
             Cmd::Import => self.import_from_card(cx),
-            Cmd::OpenFolder => {
-                self.folder_intent = ingest_ui::FolderIntent::Cull;
-                self.choose_folder(None, cx);
-            }
-            Cmd::ExportPicks => self.choose_folder(Some(true), cx),
+            Cmd::ImportFolder => self.import_from_folder(cx),
+            Cmd::OpenFolder => self.show_path_picker(
+                folder_picker::Purpose::OpenFolder,
+                self.open_folder_start(),
+                cx,
+            ),
+            Cmd::ExportPicks => self.choose_export(true, cx),
             Cmd::ExportAllPicks => self.choose_export_all_picks(cx),
-            Cmd::ExportXmp => self.choose_folder(Some(false), cx),
+            Cmd::ExportXmp => self.choose_export(false, cx),
             Cmd::Palette => {
                 // The palette layers over Preferences and the import form: an
                 // unapplied preferences draft and the import field's focus and
@@ -4940,6 +4920,13 @@ impl Workspace {
                 "⌘O",
                 "folder-opened",
                 Cmd::OpenFolder,
+            ),
+            item(
+                copy::IMPORT_FROM_FOLDER,
+                "File · choose a folder and verify copies in your library",
+                "⌘I",
+                "folder",
+                Cmd::ImportFolder,
             ),
             item(
                 copy::IMPORT_FROM_CARD,
@@ -5794,6 +5781,20 @@ impl Workspace {
                 return;
             }
         }
+        // Source shortcuts work from the Import tab too, including after a
+        // background card scan. Plain I still toggles the inspector.
+        if primary && !modifiers.alt && key == "i" && !self.palette && self.add_host.is_none() {
+            self.execute(
+                if modifiers.shift {
+                    Cmd::Import
+                } else {
+                    Cmd::ImportFolder
+                },
+                window,
+                cx,
+            );
+            return;
+        }
         if !self.palette && self.add_host.is_none() && self.import_tab_key(event, window, cx) {
             return;
         }
@@ -5978,7 +5979,6 @@ impl Workspace {
             match key {
                 "q" => Some(Cmd::Quit),
                 "o" => Some(Cmd::OpenFolder),
-                "i" if modifiers.shift => Some(Cmd::Import),
                 "b" => Some(if modifiers.alt {
                     Cmd::Inspector
                 } else {
@@ -7727,37 +7727,46 @@ impl Workspace {
         let row = |id, glyph, label, count, active| {
             self.sidebar_row(id, glyph, label, count, active, cursor.as_ref())
         };
+        let import_button = |id: &'static str, label, glyph, cmd, tip: &str, keys: &str| {
+            div()
+                .h(px(ui::CONTROL_ROW_HEIGHT))
+                .flex()
+                .items_center()
+                .p(px(ui::BAR_INSET))
+                .child(
+                    self.button(id, label, glyph, cmd, false, cx)
+                        .w_full()
+                        .justify_start()
+                        .px(px(space::SM))
+                        .border_color(self.c("border.variant", "#333333"))
+                        .bg(self.c("element.background", "#222222"))
+                        .tooltip(self.tip(tip, keys)),
+                )
+        };
         let mut body = div()
             .id("library-scroll")
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll()
             .pb(px(ui::PANEL_INSET))
-            .child(
-                div()
-                    .h(px(ui::CONTROL_ROW_HEIGHT))
-                    .flex()
-                    .items_center()
-                    .p(px(ui::BAR_INSET))
-                    .child(
-                        self.button(
-                            "catalog-add-photos",
-                            copy::IMPORT_FROM_CARD,
-                            "import",
-                            Cmd::Import,
-                            false,
-                            cx,
-                        )
-                        .h(px(ui::CONTROL_HEIGHT))
-                        .w_full()
-                        .justify_start()
-                        .px(px(space::SM))
-                        .border_1()
-                        .border_color(self.c("border.variant", "#333333"))
-                        .bg(self.c("element.background", "#222222"))
-                        .tooltip(self.tip("Copy and verify photos into your library", "⌘⇧I")),
-                    ),
-            );
+            .child(import_button(
+                "catalog-import-folder",
+                copy::IMPORT_FROM_FOLDER,
+                "folder",
+                Cmd::ImportFolder,
+                "Choose a folder to copy and verify into your library",
+                "⌘I",
+            ))
+            .when(!self.drives.is_empty(), |s| {
+                s.child(import_button(
+                    "catalog-add-photos",
+                    copy::IMPORT_FROM_CARD,
+                    "import",
+                    Cmd::Import,
+                    "Copy and verify photos from a card into your library",
+                    "⌘⇧I",
+                ))
+            });
         body = body.child(self.section("Library"));
         for (n, (f, g, count)) in [
             (Filter::All, "library", counts.all),

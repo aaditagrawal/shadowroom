@@ -23,7 +23,7 @@ After a successful COPR build, install and receive updates with:
 ```sh
 sudo dnf copr enable aaditagrawal/apps
 sudo dnf install shadowroom
-sudo dnf upgrade shadowroom
+sudo dnf --refresh upgrade shadowroom
 ```
 
 If you previously enabled `aaditagrawal/shadowroom`, enable `aaditagrawal/apps` once to receive subsequent releases.
@@ -83,7 +83,7 @@ release. This recipe disables debuginfo and debugsource packages.
 For a downloaded, verified GitHub release RPM:
 
 ```sh
-sudo dnf install ./shadowroom-0.2.1-1.fc44.x86_64.rpm
+sudo dnf install ./shadowroom-0.2.2-1.fc44.x86_64.rpm
 ```
 
 A directly downloaded RPM is installed locally; it does not configure a package

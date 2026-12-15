@@ -836,9 +836,9 @@ impl Workspace {
             )
         } else if library_empty {
             (
-                "Insert a card or open a folder".into(),
+                "Choose a folder or insert a card".into(),
                 // One line per verb, at a readable measure (R4-catalog-03).
-                "Import from Card copies and verifies photos into your library.\nOpen Folder culls them where they are; nothing is copied or modified.".into(),
+                "Import copies and verifies photos in your library.\nOpen Folder lets you review photos where they are.".into(),
             )
         } else if self.duplicates_only {
             let (title, body, _) = copy::duplicates_empty(self.duplicate_scan.as_ref(), &scope);
@@ -928,13 +928,13 @@ impl Workspace {
                 .child(
                     self.action_button(
                         "empty-import",
-                        copy::IMPORT_FROM_CARD,
-                        Cmd::Import,
+                        copy::IMPORT_FROM_FOLDER,
+                        Cmd::ImportFolder,
                         ButtonKind::Primary,
                         false,
                         cx,
                     )
-                    .tooltip(self.tip("Copy and verify into your library", "⌘⇧I")),
+                    .tooltip(self.tip("Copy and verify into your library", "⌘I")),
                 )
                 .child(
                     self.action_button(
@@ -947,19 +947,8 @@ impl Workspace {
                     )
                     .tooltip(self.tip("Cull where the files are; nothing is copied", "⌘O")),
                 );
-            // Two decisions, two buttons (R4-catalog-03). Other drives are a
-            // quiet list below; the card Import from Card opens is not repeated.
-            let card = self
-                .drives
-                .iter()
-                .position(|drive| drive.removable && !self.import_ui.active());
-            let others: Vec<_> = self
-                .drives
-                .iter()
-                .enumerate()
-                .filter(|(n, _)| Some(*n) != card)
-                .collect();
-            if !others.is_empty() {
+            // Every connected card is available by name below the folder actions.
+            if !self.drives.is_empty() {
                 let mut list = div()
                     .w_full()
                     .flex()
@@ -970,7 +959,7 @@ impl Workspace {
                     .text_size(ui::font(ui::text::LABEL))
                     .text_color(self.muted())
                     .child("or import from");
-                for (n, drive) in others {
+                for (n, drive) in self.drives.iter().enumerate() {
                     let path = drive.path.clone();
                     list = list.child(
                         div()
@@ -981,7 +970,7 @@ impl Workspace {
                             .child(drive.name.clone())
                             .tooltip(self.tip(&format!("Copy and verify {}", drive.name), ""))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.scan_for_import(path.clone());
+                                this.show_import_source(path.clone(), cx);
                                 cx.notify();
                             })),
                     );

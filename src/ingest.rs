@@ -68,6 +68,10 @@ impl IngestGroup {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Scan {
     pub source: PathBuf,
+    /// Card scans only include camera directories. A folder picker can
+    /// explicitly select the very same mount root for a full folder scan.
+    #[serde(default)]
+    pub card: bool,
     pub volume: String,
     pub groups: Vec<IngestGroup>,
     pub warnings: Vec<String>,
@@ -571,6 +575,7 @@ fn scan_internal(
     let volume = volume_identity(&source);
     let mut result = Scan {
         source: source.clone(),
+        card,
         volume: volume.clone(),
         ..Default::default()
     };
@@ -582,7 +587,9 @@ fn scan_internal(
         .follow_links(false)
         .into_iter()
         .filter_entry(|entry| {
-            allowed(entry)
+            // A folder explicitly chosen by the user (e.g. Screenshots)
+            // is a valid root even when skipped inside a larger tree.
+            (entry.depth() == 0 || allowed(entry))
                 && (!card
                     || entry.depth() != 1
                     || entry.file_type().is_dir()

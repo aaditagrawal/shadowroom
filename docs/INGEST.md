@@ -1,6 +1,43 @@
 # Importing a shoot
 
-Shadowroom has two ways in. **Open Folder…** (Ctrl/Cmd+O, the sidebar's Folders **+**) indexes a folder where it is for culling; nothing is copied. Its picker starts in the folder opened last, else on a mounted card, else in Pictures (never in the import library). **Import from Card…** (Ctrl/Cmd+Shift+I, the sidebar button and the empty library) copies into your library: it switches to the **Import** tab on the mounted card, or on a folder you choose when no card is mounted. Import is the first tab in the title bar (M), before Catalog, Review, Compare and Survey; with no source chosen yet it lists the mounted cards and drives and **Choose a folder…**. Clicking a card's row under Drives also switches to the Import tab on that card; a card already scanned there is shown as it was left, checked photos and all. Inserting a card while another tab is shown scans it in the background without leaving that tab: a notice offers **Show Import**, and the Import tab shows the number of new photos on it until they are imported or the card leaves (Import automatically still opens the Import tab on the job it starts). Switching to another tab keeps everything Import shows (the scan, the checked photos, the sessions, the Destination and Naming fields), so you can look at Catalog mid-selection and come back. The Import tab scans originals read-only. Device imports walk DCIM, PRIVATE and MP_ROOT; a folder import walks the selected folder tree. Scanning lists files and reads bounded EXIF headers; it does not decode full RAWs or hash whole videos. Visible thumbnails use the regular asynchronous media pipeline, including sensor fallback when a RAW lacks a paired or supported embedded preview. JPEG XL, Classic TIFF/BigTIFF, HEIC/HEIF/HIF and recognized RAW extensions use the format limits in [Media](MEDIA.md). Videos have filename/size tiles, a Video badge, and a THM preview when available; playback and video culling are outside this feature.
+## Choose a source
+
+- **Import from Folder…** (Ctrl+I, Cmd+I on macOS) opens a folder picker from
+  the sidebar, the Import tab or the command palette. It works even when a card
+  is mounted or a previous scan is on screen. Cancel keeps the previous scan
+  and its checked photos. To use a folder already in the catalog, right-click
+  its sidebar row or breadcrumb and select **Import from This Folder…**.
+- **Import from Card…** (Ctrl/Cmd+Shift+I) opens the first available card or
+  asks for a folder if there is no card. Click a card under **Drives** to pick
+  a specific one. Reopening a scanned card keeps the photos you checked.
+- **Open Folder…** (Ctrl/Cmd+O or the **+** beside Folders) indexes a folder
+  for review in place without copying. Its picker starts in the last opened
+  folder, then tries a mounted card or Pictures.
+
+A folder scan includes the selected folder and its subfolders, even if you
+choose a drive's root. A card scan only searches `DCIM`, `PRIVATE` and
+`MP_ROOT`. Linux checks the device for removable media or a USB connection.
+An internal disk mounted under `/mnt`, `/media` or `/run/media` stays out of
+**Drives**. Use **Import from Folder…** to access it.
+
+Scanning reads the originals without changing them. Check the photos to copy,
+choose a library destination outside the source folder, and click **Import**.
+Shadowroom reads back and verifies the copies. You can also set backup
+destinations and naming templates before importing.
+
+## Review the scan
+
+Press **M** to switch to Import. Switching tabs keeps the scan, checked photos,
+sessions and destination settings. Inserting a card while reviewing photos
+starts a background scan by default. Click **Show Import** to see it. The tab
+shows the number of new photos until you view them, import them or remove the
+card. Automatic import opens the tab on the job it starts.
+
+The scanner lists files and reads bounded EXIF headers. Visible thumbnails load
+asynchronously, including sensor fallback for a RAW without a usable companion
+or embedded preview. See [Media](MEDIA.md) for format limits. Videos have a
+filename, size, Video badge and THM preview when available. Video playback and
+culling are outside this feature.
 
 The timeline groups files by day and session, initially using a 60-minute gap. Each day row ("Sun 26 Oct 2026 · 12 photos") has a checkbox at its left edge that checks or unchecks the whole day; the session rows indented under it ("15:00 · 6 photos") check or uncheck that session. Clicking either also scrolls the grid to its first photo. The header segment **All 612 | New 598** shows every photo or only those not yet imported; **Check All** includes every shown photo (hidden ones keep their state) and **Uncheck All** leaves out everything. Previously imported files start unchecked and dimmed with a chip such as "Imported 12 Oct" (or "Marked imported"); their tooltip shows the import date and destination. Photos this job has copied and verified show a **Verified** check at full strength. A RAW and its JPEG/HEIF companion share a checkbox, sequence number and destination stem. XMP, AAE, THM, WAV, MP3, LOG and LRV companions travel with their group. A standalone LRV is a video.
 
@@ -26,7 +63,7 @@ The Import view is fully keyboard operable: arrows move the current tile, Space 
 
 For **shoot → import → cull**, select the new shoot, start Import, and wait for all destinations to verify. While it runs the footer and the status bar read "Copying 37 of 612 · 8.4 of 48 GB · 142 MB/s · about 4 min left" over a bar weighted by bytes, so one large video never stalls it; photos already in the library (identical files, skipped) follow in muted text and failures in the error colour. Speed is a moving average of one-second windows and time left counts only time spent copying, so a pause does not distort either; "estimating…" shows for the first seconds. Pause/Resume and Cancel remain available with the pane closed. Cancel asks once, inline, and waits for the answer: **Cancel Import** (or Enter) cancels, **Keep importing** (or Escape) continues; Cancel Import in the palette opens Import with the same question. Afterwards the footer keeps the outcome, such as "Cancelled · 120 of 612 imported and verified (120 photos) · 492 still selected" with **Import Remaining**, or "Imported 600 photos, 12 videos · verified · 14 already in library". Photos and videos are counted the same way in the outcome, the status bar, the queue notice, the desktop notification and History. When the job completes, an open Import view stays on that outcome, with **Reveal** and **Cull Imported Photos**, so the summary is still there after walking away. Behind it, committed destination groups appear in Grid scoped to the imported folder, ready for picks and ratings, shown as soon as Import closes; finalization failures can still leave the job marked failed. Open Import History for durable job results and inspect the manifest for exact destination paths and BLAKE3 digests.
 
-For **shoot → cull → import**, choose **Cull on card first** (or open the card with **Open Folder…**). Shadowroom indexes the card in place and stores decisions in its own catalog. Rate/pick/reject normally, return to the Import tab, then choose All photos, Picks, Everything except rejects or Rated photos (with a minimum rating) from the Import dropdown. Planning snapshots saved source decisions; destination rows inherit those decisions when their group commits. The source files and source sidecars are never written. Use Import Picks from This Card to select the Picks filter quickly. Decisions made after a job starts belong to the next import snapshot.
+For **shoot → cull → import**, choose **Cull in place first** (or open the card with **Open Folder…**). Shadowroom indexes the card in place and stores decisions in its own catalog. Rate/pick/reject normally, return to the Import tab, then choose All photos, Picks, Everything except rejects or Rated photos (with a minimum rating) from the Import dropdown. Planning snapshots saved source decisions; destination rows inherit those decisions when their group commits. The source files and source sidecars are never written. Use Import Picks from This Card to select the Picks filter quickly. Decisions made after a job starts belong to the next import snapshot.
 
 ## Two cards, a pulled card, and failures
 

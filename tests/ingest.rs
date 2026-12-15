@@ -977,13 +977,35 @@ fn card_scan_limits_camera_roots_while_folder_scan_includes_whole_source() {
     fs::write(f.source.join("PRIVATE/clip.mov"), b"video").unwrap();
     fs::write(f.source.join("MP_ROOT/clip2.mts"), b"video2").unwrap();
     let card = ingest::scan_card(&f.source, &f.catalog, |_| {}, &Control::default()).unwrap();
+    assert!(card.card);
     assert_eq!(card.groups.len(), 3);
     assert!(
         card.groups
             .iter()
             .all(|g| g.relative_path.components().count() == 2)
     );
-    assert_eq!(f.scan().groups.len(), 4);
+    let folder = f.scan();
+    assert!(!folder.card);
+    assert_eq!(folder.groups.len(), 4);
+}
+
+#[test]
+fn selected_folder_includes_nested_photos_but_never_its_siblings() {
+    let f = Fixture::new();
+    let folder = f.source.join("Screenshots");
+    fs::create_dir_all(folder.join("Day 1")).unwrap();
+    f.jpeg("outside.jpg");
+    f.jpeg("Screenshots/first.jpg");
+    f.jpeg("Screenshots/Day 1/second.jpg");
+    let selected = ingest::scan(&folder, &f.catalog, |_| {}, &Control::default()).unwrap();
+    assert_eq!(selected.groups.len(), 2);
+    assert!(
+        selected
+            .groups
+            .iter()
+            .all(|g| g.primary.path.starts_with(&folder))
+    );
+    assert_eq!(f.scan().groups.len(), 1);
 }
 
 #[cfg(unix)]

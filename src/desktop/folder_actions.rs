@@ -1,5 +1,5 @@
 //! Folder actions from the Folders sidebar and the breadcrumb's folder chip:
-//! inline rename (double-click, F2 or the context menu), Show in Files, and
+//! inline rename (double-click, F2 or the context menu), Show in Files, import and
 //! Move Photos to Trash. A rename moves the folder on disk through the IO
 //! actor (`shadowroom::folders`); photo IDs never change, so ratings, labels,
 //! selection and decision undo carry over. The rename itself joins Undo/Redo.
@@ -46,15 +46,17 @@ pub(super) struct FolderMenu {
 enum MenuAction {
     Rename,
     Reveal,
+    Import,
     Trash,
 }
 
 impl MenuAction {
-    const ALL: [Self; 3] = [Self::Rename, Self::Reveal, Self::Trash];
+    const ALL: [Self; 4] = [Self::Rename, Self::Reveal, Self::Import, Self::Trash];
     fn label(self) -> &'static str {
         match self {
             Self::Rename => "Rename…",
             Self::Reveal => reveal_label(),
+            Self::Import => "Import from This Folder…",
             Self::Trash => "Move Photos to Trash…",
         }
     }
@@ -62,6 +64,7 @@ impl MenuAction {
         match self {
             Self::Rename => "files",
             Self::Reveal => "folder-opened",
+            Self::Import => "import",
             Self::Trash => "trash",
         }
     }
@@ -420,6 +423,7 @@ impl Workspace {
         match action {
             MenuAction::Rename => self.begin_folder_rename(menu.folder, menu.origin, cx),
             MenuAction::Reveal => cx.reveal_path(&menu.folder),
+            MenuAction::Import => self.scan_for_import(menu.folder, ImportSource::Folder),
             MenuAction::Trash => self.trash_folder_photos(&menu.folder, cx),
         }
         cx.notify();

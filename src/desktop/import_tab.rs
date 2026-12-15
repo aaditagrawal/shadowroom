@@ -112,7 +112,7 @@ impl Workspace {
             .any(|drive| drive.removable && drive.path == ui.source);
         (!ui.open
             && on_card
-            && ui.scan.is_some()
+            && ui.scan.as_ref().is_some_and(|scan| scan.card)
             && !ui.scanning()
             && !ui.job_here()
             && ui.new_count > 0)
@@ -137,11 +137,12 @@ impl Workspace {
     /// all; any other is scanned.
     pub(super) fn show_import_source(&mut self, path: PathBuf, cx: &mut gpui::Context<Self>) {
         if self.import_ui.source == path
-            && (self.import_ui.scan.is_some() || self.import_ui.scanning())
+            && (self.import_ui.scan.as_ref().is_some_and(|scan| scan.card)
+                || self.import_ui.scanning())
         {
             self.ingest_action("show", cx);
         } else {
-            self.scan_for_import(path);
+            self.scan_for_import(path, ImportSource::Card);
         }
     }
 
@@ -155,7 +156,7 @@ impl Workspace {
         if !self.import_ui.card_detected(path.clone(), volume, auto) {
             return;
         }
-        self.scan_for_import(path.clone());
+        self.scan_for_import(path.clone(), ImportSource::Card);
         if showing || auto {
             return;
         }
@@ -275,12 +276,10 @@ impl Workspace {
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover))
                 .child(icon("folder", self.icon_muted()))
-                .child("Choose a folder…")
-                .tooltip(self.tip("Copy and verify photos from a folder on disk", ""))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.folder_intent = ingest_ui::FolderIntent::Import;
-                    this.choose_folder(None, cx);
-                    cx.notify();
+                .child(copy::IMPORT_FROM_FOLDER)
+                .tooltip(self.tip("Copy and verify photos from a folder on disk", "⌘I"))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.execute(Cmd::ImportFolder, window, cx);
                 })),
         );
         div()

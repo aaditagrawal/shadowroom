@@ -1,16 +1,77 @@
 # Shadowroom
 
-**Find the photographs worth keeping. Make every decision deliberate.**
+Shadowroom is a native photo culling app for Linux and macOS. Review a shoot,
+compare frames, flag picks, and carry your decisions into the next editor.
 
-A native photo culling workspace for Linux and macOS, built in Rust with
-[GPUI](https://www.gpui.rs/). Review a shoot, compare frames, flag picks, and carry
-your decisions into the next editor.
+[Install](#install) · [Get started](#get-started) · [Latest release](https://github.com/aaditagrawal/shadowroom/releases/latest) · [Documentation](docs/README.md)
+
+## Install
+
+### Fedora (x86_64)
+
+Enable the [aaditagrawal/apps COPR](https://copr.fedorainfracloud.org/coprs/aaditagrawal/apps/) once, then install and launch Shadowroom.
+
+```sh
+sudo dnf copr enable aaditagrawal/apps
+sudo dnf install shadowroom
+shadowroom
+```
+
+If DNF doesn't recognize `copr`, run `sudo dnf install dnf5-plugins` and retry.
+To update an existing installation, run `sudo dnf --refresh upgrade shadowroom`.
+If you used the old `aaditagrawal/shadowroom` repository, enable
+`aaditagrawal/apps` first. See [Fedora packages](docs/FEDORA.md) for supported
+versions and system codecs.
+
+### Other Linux distributions (x86_64)
+
+Download the [AppImage](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.2/Shadowroom-0.2.2-x86_64.AppImage).
+Run these commands in the download folder.
+
+```sh
+chmod +x Shadowroom-0.2.2-x86_64.AppImage
+./Shadowroom-0.2.2-x86_64.AppImage
+```
+
+If AppImage mounting is unavailable, download the [Linux archive](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.2/shadowroom-0.2.2-linux-x86_64.tar.gz)
+and install it under `~/.local` with Python 3 available.
+
+```sh
+tar -xzf shadowroom-0.2.2-linux-x86_64.tar.gz
+cd shadowroom-0.2.2-linux-x86_64
+./install.sh
+~/.local/bin/shadowroom
+```
+
+Both packages require glibc 2.28 or newer, a desktop session and a Vulkan driver.
+They include the [RAW and HEIF codecs](docs/MEDIA.md).
+
+### macOS (Apple silicon)
+
+Download the [macOS archive](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.2/Shadowroom-0.2.2-macos-arm64.zip),
+unzip it, and drag **Shadowroom.app** into **Applications**. Open Shadowroom
+from Applications. The app requires macOS 12 or later and is signed ad hoc
+without Apple notarization.
+
+The [release page](https://github.com/aaditagrawal/shadowroom/releases/latest)
+includes SHA-256 checksums and source archives. To compile Shadowroom yourself,
+follow the [build guide](docs/BUILD.md).
+
+## Get started
+
+- **Import from Folder…** (Ctrl+I) scans a folder and its subfolders, even with a
+  card connected. You can also right-click a folder in the sidebar and choose
+  **Import from This Folder…**. Check the photos you want, choose a destination
+  outside the source folder, then click **Import** to copy and verify them.
+- **Import from Card…** (Ctrl+Shift+I) scans camera folders on a mounted card.
+  Select a specific card under **Drives**.
+- **Open Folder…** (Ctrl+O) lets you review photos in place without copying.
+  Passing a folder on the command line does the same.
+
+On macOS, use Cmd in place of Ctrl. Press **P** to pick a photo, then use
+**Export** to copy your picks. **Ctrl+K** opens the command palette.
 
 ![Shadowroom reviewing a lakeside photograph, with histogram, five-star rating, pick flag, and filmstrip](docs/images/review.png)
-
-**Early release · 0.2.1 · Apache-2.0**
-
-[Get started](#get-started) · [Performance](#performance) · [Documentation](docs/README.md) · [Contributing](CONTRIBUTING.md)
 
 ## A workspace for the first pass
 
@@ -19,7 +80,7 @@ your decisions into the next editor.
   On-device closed-eye detection can flag, and optionally reject, blinks.
 - **Keep a shoot together.** Pair RAW+JPEG/HEIF companions and group nearby frames
   by time or visual similarity. Burst grouping refines as previews arrive.
-- **Import with a plan.** Browse a card by day and session, show only new photos,
+- **Import with a plan.** Browse a card or folder by day and session, show only new photos,
   preview names and folders, send videos to their own folder, copy to a library
   and backup destinations, verify copies, and resume interrupted work.
 - **Delete deliberately.** Confirm the photo/file counts and source locations
@@ -51,49 +112,7 @@ your decisions into the next editor.
 
 </details>
 
-## Get started
-
-[Download v0.2.1](https://github.com/aaditagrawal/shadowroom/releases/tag/v0.2.1)
-for the Linux x86_64 AppImage/archive, macOS arm64 archive, Fedora 44 RPM, and source release.
-The portable Linux AppImage and archive target glibc 2.28 or newer and include
-the documented RAW/HEIF codecs; a desktop session and Vulkan driver remain
-required. The macOS build is signed ad hoc and is not notarized. Each asset
-includes a SHA-256 checksum.
-
-Folder, export and theme choosers use the desktop's file-chooser portal on Linux, with a
-built-in picker when no portal is available; OS Trash runs inside the app without
-requiring GIO. See [Linux portability](docs/PORTABILITY.md) for the
-experimental Rust media backends and static CPU/X11 browsing prototype.
-
-Fedora 43 (while available), 44 and 45 x86_64 packages are built in the
-[Shadowroom COPR repository](https://copr.fedorainfracloud.org/coprs/aaditagrawal/apps/).
-After its release build succeeds, enable it with `sudo dnf copr enable
-aaditagrawal/apps`, then `sudo dnf install shadowroom`; subsequent versions
-arrive through DNF updates. See [Fedora packaging and publication](docs/FEDORA.md)
-for current build availability and the system-codec differences.
-
-Install a current stable Rust toolchain and the
-[native prerequisites for your platform](docs/BUILD.md), then build both binaries:
-
-```sh
-LCMS2_STATIC=1 cargo build --locked --release --bins
-./target/release/shadowroom /path/to/photos
-```
-
-For source edits, use `scripts/dev.sh`; the [development workflow](docs/BUILD.md#local-development)
-covers fast profiles, shared MBX caching and optional Wild linking.
-
-On macOS, the default build needs Xcode's Metal tools. Command Line Tools users
-can add `--features runtime-shaders`. Linux needs a desktop session and Vulkan
-drivers. Native package and AppImage instructions are in the [build guide](docs/BUILD.md).
-
-Two verbs get photos in. **Open Folder…** (**Cmd/Ctrl+O**) culls a folder where it
-is; nothing is copied. **Import from Card…** (**Cmd/Ctrl+Shift+I**) copies a card or
-folder into your library and verifies every copy. Passing a folder on the command
-line opens it in place. Pick or rate frames as you review,
-then use **Export** to copy picks. Export XMP sidecars and other commands are in
-the command palette (**Cmd/Ctrl+K**), which also finds photos by filename and
-folders by name; **Cmd/Ctrl+F** opens it for photos only.
+## Keyboard shortcuts
 
 | Key | Action |
 | --- | --- |
@@ -172,10 +191,10 @@ and saved changes. Normal quit waits for saves and accepted exports; failed writ
 remain visible for retry, and quitting with them offers Retry, Cancel or Quit
 Anyway (restored from the recovery journal at next launch). See [recovery and durability](docs/RECOVERY.md).
 
-Ratings, flags, and labels do not edit source photographs. Decisions remain in
-the local catalog until you explicitly export XMP to a chosen destination; there
-is no automatic synchronization with another editor. Back up the catalog to
-preserve staged decisions independently of your image backups.
+Shadowroom saves ratings, flags and labels in the catalog and writes XMP
+sidecars beside local photos. It leaves original images, other applications’
+sidecars and removable media untouched. See [Library on disk](docs/LIBRARY.md)
+for sidecar ownership and backup details.
 
 **Delete** defaults to the operating system's Trash. The confirmation freezes the
 selected photo groups and shows photo/file counts, source folders, and the
@@ -200,6 +219,10 @@ commits and stays open; **Apply & Close** also closes the pane. Cancel
 discards only changes made since the last Apply; Escape asks before discarding.
 
 ## Documentation and development
+
+Shadowroom is built in Rust with [GPUI](https://www.gpui.rs/). Follow the
+[build guide](docs/BUILD.md) for native prerequisites, source builds and
+the local development workflow.
 
 [Import](docs/INGEST.md) · [Export](docs/EXPORT.md) · [Themes](docs/THEMES.md) ·
 [Remote access](docs/NETWORK.md) · [MCP](docs/MCP.md) · [All guides](docs/README.md)

@@ -1202,41 +1202,11 @@ pub fn discover_drives() -> Vec<Drive> {
             .get_or_init(Mutex::default)
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let mut live = HashSet::new();
-        for line in mounts.lines() {
-            let Some((left, right)) = line.split_once(" - ") else {
-                continue;
-            };
-            let source = right.split_whitespace().nth(1).unwrap_or("");
-            // Pseudo mounts can never be source drives. Avoid their sysfs probes.
-            if !source.starts_with("/dev/") {
-                continue;
-            }
-            let mut fields = left.split_whitespace();
-            let Some(id) = fields.next() else {
-                continue;
-            };
-            let Some(device) = fields.nth(1) else {
-                continue;
-            };
-            let Some(mount) = fields.nth(1) else {
-                continue;
-            };
-            let path = PathBuf::from(unescape_mount(mount));
-            let external = path.starts_with("/media")
-                || path.starts_with("/run/media")
-                || path.starts_with("/mnt");
-            let key = (id.to_owned(), device.to_owned());
-            let removable = external
-                || *cached
-                    .entry(key.clone())
-                    .or_insert_with(|| removable_device(device));
-            live.insert(key);
-            if removable {
-                paths.push((path, true));
-            }
-        }
-        cached.retain(|key, _| live.contains(key));
+        paths.extend(
+            removable_mounts(&mounts, &mut cached, Path::new("/sys/dev/block"))
+                .into_iter()
+                .map(|path| (path, true)),
+        );
     }
     #[cfg(target_os = "macos")]
     if let Ok(entries) = fs::read_dir("/Volumes") {
@@ -1300,19 +1270,83 @@ pub fn discover_drives() -> Vec<Drive> {
     drives
 }
 #[cfg(target_os = "linux")]
-fn removable_device(device: &str) -> bool {
-    let Ok(sys_path) = PathBuf::from("/sys/dev/block").join(device).canonicalize() else {
-        return false;
-    };
-    if sys_path.to_string_lossy().contains("/usb") {
+fn removable_mounts(
+    mounts: &str,
+    cached: &mut HashMap<(String, String), bool>,
+    sys_block: &Path,
+) -> Vec<PathBuf> {
+    let mut live = HashSet::new();
+    let mut paths = Vec::new();
+    for line in mounts.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let Some(source) = right
+            .split_whitespace()
+            .nth(1)
+            .filter(|s| s.starts_with("/dev/"))
+        else {
+            continue;
+        };
+        let mut fields = left.split_whitespace();
+        let (Some(id), Some(device), Some(mount)) = (fields.next(), fields.nth(1), fields.nth(1))
+        else {
+            continue;
+        };
+        // Internal disks also live under /mnt, /media and /run/media. Only
+        // hardware evidence should opt a volume into auto-import and eject.
+        let key = (id.to_owned(), device.to_owned());
+        if *cached.entry(key.clone()).or_insert_with(|| {
+            let block = sys_block.join(device).canonicalize().or_else(|_| {
+                // Filesystems such as Btrfs can report an anonymous device
+                // number in mountinfo. Resolve the source block node instead.
+                use std::os::unix::fs::MetadataExt;
+                let dev = fs::metadata(unescape_mount(source))?.rdev();
+                sys_block
+                    .join(format!("{}:{}", libc::major(dev), libc::minor(dev)))
+                    .canonicalize()
+            });
+            block.is_ok_and(|path| removable_device(&path))
+        }) {
+            paths.push(PathBuf::from(unescape_mount(mount)));
+        }
+        live.insert(key);
+    }
+    cached.retain(|key, _| live.contains(key));
+    paths
+}
+#[cfg(target_os = "linux")]
+fn removable_device(sys_path: &Path) -> bool {
+    // A USB SSD may report removable=0. For a partition the removable
+    // attribute belongs to its parent disk.
+    if sys_path.components().any(|part| {
+        part.as_os_str()
+            .to_str()
+            .and_then(|s| s.strip_prefix("usb"))
+            .is_some_and(|n| n.parse::<u32>().is_ok())
+    }) || sys_path
+        .ancestors()
+        .take(2)
+        .any(|node| fs::read_to_string(node.join("removable")).is_ok_and(|s| s.trim() == "1"))
+    {
         return true;
     }
-    for ancestor in sys_path.ancestors().take(4) {
-        if fs::read_to_string(ancestor.join("removable")).is_ok_and(|s| s.trim() == "1") {
-            return true;
+    // Device mapper (e.g. an unlocked encrypted SD card) hides the bus.
+    // Require every backing device to be external before offering eject.
+    let Ok(entries) = fs::read_dir(sys_path.join("slaves")) else {
+        return false;
+    };
+    let mut found = false;
+    for entry in entries {
+        let Ok(path) = entry.and_then(|e| e.path().canonicalize()) else {
+            return false;
+        };
+        if !removable_device(&path) {
+            return false;
         }
+        found = true;
     }
-    false
+    found
 }
 fn unescape_mount(text: &str) -> String {
     let bytes = text.as_bytes();
@@ -1338,6 +1372,50 @@ fn unescape_mount(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn drive_discovery_uses_backing_devices_even_under_media_mounts() {
+        use std::os::unix::fs::symlink;
+
+        let sys = tempfile::tempdir().unwrap();
+        let root = sys.path();
+        let block = |device: &str, dir: &str, removable: &str| {
+            let node = root.join(dir);
+            fs::create_dir_all(&node).unwrap();
+            fs::write(node.parent().unwrap().join("removable"), removable).unwrap();
+            symlink(&node, root.join(device)).unwrap();
+            node
+        };
+        let fixed = block("259:1", "pci/nvme0n1/nvme0n1p1", "0\n");
+        block("8:1", "pci/ata1/sda/sda1", "0\n");
+        let usb = block("8:17", "pci/usb2/2-1/sdb/sdb1", "0\n");
+        block("179:1", "pci/mmcblk0/mmcblk0p1", "1\n");
+        let mapped = root.join("253:0/slaves");
+        fs::create_dir_all(&mapped).unwrap();
+        symlink(&usb, mapped.join("sdb1")).unwrap();
+        let mounts = r"11 1 259:1 / /mnt/nvme1 rw - ext4 /dev/nvme0n1p1 rw
+12 1 8:1 / /media/sata1 rw - ext4 /dev/sda1 rw
+13 1 8:1 / /run/media/me/sata2 rw - ext4 /dev/sda1 rw
+14 1 8:17 / /run/media/me/Photo\040SSD rw - ext4 /dev/sdb1 rw
+15 1 179:1 / /cards/SD rw - vfat /dev/mmcblk0p1 rw
+16 1 253:0 / /mnt/Unlocked rw - ext4 /dev/mapper/photos rw
+17 1 0:23 / /media/unknown rw - ext4 /dev/shadowroom-test-missing rw
+18 1 0:24 / /mnt/fake rw - tmpfs tmpfs rw";
+        let mut cache = HashMap::new();
+        assert_eq!(
+            removable_mounts(mounts, &mut cache, root),
+            ["/run/media/me/Photo SSD", "/cards/SD", "/mnt/Unlocked"].map(PathBuf::from)
+        );
+        // A volume mapped over both internal and external disks isn't ejectable.
+        symlink(fixed, mapped.join("nvme0n1p1")).unwrap();
+        assert!(removable_mounts("", &mut cache, root).is_empty());
+        assert!(cache.is_empty());
+        assert_eq!(
+            removable_mounts(mounts, &mut cache, root),
+            ["/run/media/me/Photo SSD", "/cards/SD"].map(PathBuf::from)
+        );
+    }
+
     // Run serially so /proc/self/io counts only this workload's metadata reads.
     #[cfg(target_os = "linux")]
     #[test]

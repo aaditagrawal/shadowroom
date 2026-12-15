@@ -37,6 +37,7 @@ def main():
     )
     env = os.environ.copy()
     env.pop("WAYLAND_DISPLAY", None)
+    env["SHADOWROOM_FILE_CHOOSER"] = "builtin"
     for key in ("config", "data", "cache", "state"):
         env[f"XDG_{key.upper()}_HOME"] = str(root / key)
     config = root / "config/shadowroom"
@@ -45,9 +46,19 @@ def main():
     child = folders / "photo folder"
     nested = child / "nested"
     nested.mkdir(parents=True)
+    library = root / "library"
+    library.mkdir()
+    (root / "config/user-dirs.dirs").write_text(f'XDG_PICTURES_DIR="{folders}"\n')
     photo = child / "photo.bmp"
+    second = nested / "second.bmp"
+    outside = folders / "outside.bmp"
     s.bmp(photo, 80, 50, 7)
-    original = (s.digest(photo), photo.stat().st_mtime_ns)
+    s.bmp(second, 80, 50, 8)
+    s.bmp(outside, 80, 50, 9)
+    originals = {
+        path: (s.digest(path), path.stat().st_mtime_ns)
+        for path in (photo, second, outside)
+    }
     theme = root / "picker-theme.json"
     theme.write_text(
         json.dumps(
@@ -69,7 +80,10 @@ def main():
             {
                 "auto_discover_drives": False,
                 "show_getting_started": False,
-                "ingest_library_root": str(folders),
+                "last_open_dir": str(folders),
+                "ingest_library_root": str(library),
+                "ingest_folder_template": "",
+                "eject_after_ingest": True,
                 "memory_budget_mb": 128,
             }
         )
@@ -107,6 +121,9 @@ def main():
         xd("type", "--clearmodifiers", "--delay", "1", str(path))
         xd("key", "--clearmodifiers", key)
 
+    def ingest():
+        return run.client.call("ingest_status")
+
     try:
         ext.Run.__init__(run, binary, env, root, 1)
         window = s.wait_for(
@@ -117,7 +134,7 @@ def main():
             "own X11 window",
         )
         xd("windowfocus", "--sync", window)
-        run.client.call("import", {"path": str(child)})
+        run.client.call("import", {"path": str(nested)})
         s.wait_for(
             lambda: run.state()["total"] == 1 and not run.state()["indexing"],
             10,
@@ -176,12 +193,97 @@ def main():
             lambda: run.state()["folder_picker"] is None, 10, "folder confirmation"
         )
         s.wait_for(
-            lambda: run.client.call("ingest_status").get("source") == str(child),
+            lambda: run.state()["total"] == 2 and not run.state()["indexing"],
             10,
-            "selected folder reaches ingest",
+            "Open Folder indexes in place",
         )
-        run.client.call("command", {"name": "close_overlay"})
-        checks.append("confirmed folder reaches existing ingest workflow")
+        s.require(
+            not ingest()["source"] and not list(library.iterdir()), "Open copied photos"
+        )
+        checks.append("Open Folder indexes in place without starting an import")
+
+        # Invoke the folder menu using its real keyboard route.
+        for _ in range(4):
+            if run.state()["pane"]["focused"] == "library":
+                break
+            xd("key", "--clearmodifiers", "shift+F6")
+        xd("key", "--clearmodifiers", "shift+F10")
+        menu = s.wait_for(
+            lambda: run.state()["folder_actions"]["menu"], 5, "folder menu"
+        )
+        s.require(menu["folder"] == str(child), "Wrong catalog folder under the cursor")
+        action = menu["actions"].index("Import from This Folder…")
+        xd("key", "--clearmodifiers", "Home", *(["Down"] * action), "Return")
+        s.wait_for(
+            lambda: (
+                (status := ingest())["source"] == str(child)
+                and not status["scanning"]
+                and status["total"] == 2
+            ),
+            10,
+            "import directly from catalog folder",
+        )
+        xd("key", "--clearmodifiers", "Escape")
+        checks.append("the selected catalog folder opens directly in Import")
+
+        # A previous source must not take precedence over an explicit folder.
+        run.client.call("ingest_scan", {"path": str(nested)})
+        s.wait_for(
+            lambda: not ingest()["scanning"] and ingest()["total"] == 1,
+            10,
+            "initial source scan",
+        )
+        xd("key", "--clearmodifiers", "ctrl+i")
+        value = s.wait_for(picker, 10, "source picker while Import is open")
+        s.require(value["purpose"] == "Import from folder", "Wrong folder picker")
+        xd("key", "--clearmodifiers", "Escape")
+        s.wait_for(
+            lambda: run.state()["folder_picker"] is None, 5, "cancel source change"
+        )
+        s.require(
+            ingest()["source"] == str(nested) and ingest()["items"][0]["selected"],
+            "Cancelling lost the current source or selection",
+        )
+        xd("key", "--clearmodifiers", "ctrl+i")
+        s.wait_for(picker, 10, "reopen source picker")
+        enter_path(child, "ctrl+Return")
+        s.wait_for(
+            lambda: (
+                (status := ingest())["source"] == str(child)
+                and not status["scanning"]
+                and (status["plan"] or {}).get("ready")
+            ),
+            10,
+            "plan for the chosen folder",
+        )
+        s.require(
+            {i["path"] for i in ingest()["items"]} == {str(photo), str(second)}
+            and not list(library.iterdir()),
+            "Folder scan must include only the selected tree and wait for confirmation",
+        )
+        subprocess.run(
+            ["magick", "import", "-window", window, str(root / "import.png")],
+            env=env,
+            check=True,
+            timeout=10,
+        )
+        xd("key", "--clearmodifiers", "ctrl+Return")
+        s.wait_for(
+            lambda: ingest()["progress"]["phase"] == "completed", 15, "verified copies"
+        )
+        s.require(
+            sorted(s.digest(path) for path in library.rglob("*.bmp"))
+            == sorted(originals[path][0] for path in (photo, second)),
+            "Destination does not match selected folder",
+        )
+        s.require(not ingest()["error"], "Folder import attempted to eject a directory")
+        checks.append(
+            "Ctrl+I switches sources, scans subfolders and verifies only confirmed copies"
+        )
+        xd("key", "--clearmodifiers", "g")
+        s.wait_for(
+            lambda: "import" not in run.state()["layout"], 10, "return to Catalog"
+        )
 
         run.client.call("command", {"name": "toggle_preferences"})
         run.client.call("command", {"name": "open_theme_picker"})
@@ -193,14 +295,25 @@ def main():
         )
         run.client.call("command", {"name": "close_overlay"})
         s.require(
-            (s.digest(photo), photo.stat().st_mtime_ns) == original,
+            all(
+                (s.digest(path), path.stat().st_mtime_ns) == expected
+                for path, expected in originals.items()
+            ),
             "Picker changed source photo",
         )
         checks.append(
             "theme selection stays in preference draft; original bytes and timestamps unchanged"
         )
-        run.client.call("quit")
+        # Keep Editing has focus. Choose Discard in this private profile.
+        xd("key", "--clearmodifiers", "shift+Tab", "Return")
+        s.wait_for(
+            lambda: not run.state()["overlays"]["preferences"], 5, "discard theme draft"
+        )
+        xd("key", "--clearmodifiers", "ctrl+i")
+        s.wait_for(picker, 10, "source picker for quit")
+        xd("key", "--clearmodifiers", "ctrl+l", "ctrl+q")
         run.finish()
+        checks.append("Ctrl+Q quits while the source picker address field is focused")
         report = {"result": "PASS", "binary_sha256": s.digest(binary), "checks": checks}
         (root / "report.json").write_text(json.dumps(report, indent=2) + "\n")
         for check in checks:

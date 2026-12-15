@@ -482,6 +482,8 @@ pub(super) const SCAN_DUPLICATES: &str = "Scan for Duplicates";
 /// Getting Started, so one action never has two names (R4-catalog-06).
 /// Cull in place: index a folder where it is; nothing is copied.
 pub(super) const OPEN_FOLDER: &str = "Open Folder…";
+/// Choose a folder to copy and verify, even with a mounted card.
+pub(super) const IMPORT_FROM_FOLDER: &str = "Import from Folder…";
 /// Copy and verify a card (or a folder) into the library.
 pub(super) const IMPORT_FROM_CARD: &str = "Import from Card…";
 /// R: clear stars and pick/reject, keep the colour label. The decision bar

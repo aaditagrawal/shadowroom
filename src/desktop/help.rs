@@ -76,9 +76,11 @@ fn guide_sections() -> Vec<(&'static str, String)> {
         (
             "1. Open or import photos",
             format!(
-                "{open} ({}) culls photos where they are; nothing is copied. {import} ({}) copies and verifies a card or folder into your library and optional backups; Import Picks from This Card lets you cull first and copy only what you keep. Originals keep their bytes and metadata; the folder list switches between shoots.",
-                shortcut("⌘O"),
+                "{folder} ({}) scans the folder you choose, including its subfolders. {import} ({}) scans a mounted card. Review the selection and destination in Import, then copy and verify your photos. {open} ({}) lets you review a folder in place without copying. Use Import Picks from This Card to copy just your picks.",
+                shortcut("⌘I"),
                 shortcut("⌘⇧I"),
+                shortcut("⌘O"),
+                folder = copy::IMPORT_FROM_FOLDER,
                 open = copy::OPEN_FOLDER,
                 import = copy::IMPORT_FROM_CARD,
             ),
@@ -173,7 +175,7 @@ impl Workspace {
             "enter" => {
                 self.execute(Cmd::Close, window, cx);
                 if self.photos.is_empty() {
-                    self.execute(Cmd::Import, window, cx);
+                    self.execute(Cmd::ImportFolder, window, cx);
                 }
                 return;
             }
@@ -300,7 +302,7 @@ impl Workspace {
                                     .child(
                                         self.dialog_button(
                                             "guide-done",
-                                            copy::IMPORT_FROM_CARD,
+                                            copy::IMPORT_FROM_FOLDER,
                                             ButtonKind::Primary,
                                             false,
                                         )
@@ -310,7 +312,7 @@ impl Workspace {
                                         .on_click(
                                             cx.listener(|this, _, window, cx| {
                                                 this.execute(Cmd::Close, window, cx);
-                                                this.execute(Cmd::Import, window, cx);
+                                                this.execute(Cmd::ImportFolder, window, cx);
                                             }),
                                         ),
                                     )
@@ -359,8 +361,13 @@ mod tests {
         if cfg!(target_os = "macos") {
             assert!(!text.contains("Preferences"));
         }
-        // The two entry verbs, each with its own shortcut (R4-overlays-01).
+        // The source actions, each with its own shortcut (R4-overlays-01).
         assert!(text.contains(&format!("{} ({})", copy::OPEN_FOLDER, shortcut("⌘O"))));
+        assert!(text.contains(&format!(
+            "{} ({})",
+            copy::IMPORT_FROM_FOLDER,
+            shortcut("⌘I")
+        )));
         assert!(text.contains(&format!("{} ({})", copy::IMPORT_FROM_CARD, shortcut("⌘⇧I"))));
         for stale in [
             "Add Photos",
@@ -392,6 +399,7 @@ mod tests {
         let known = |label: &str| labels.iter().any(|l| l == label);
         for quoted in [
             copy::OPEN_FOLDER,
+            copy::IMPORT_FROM_FOLDER,
             copy::IMPORT_FROM_CARD,
             "Import Picks from This Card",
             copy::SHOW_FULL_FOLDER,
