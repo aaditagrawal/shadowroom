@@ -80,10 +80,16 @@ Opening a folder in place and choosing destinations still use the usual
 platform picker.
 
 Test the default before connecting automation, which can itself select
-the built-in picker. In a private Fedora 45 X11 session with KDE's portal
-and Plasma integration, the fixed app combined A and C. Cancelling the
-system picker preserved the review. The verified import contained two
-photos and one video, excluded B and left all originals unchanged.
+the built-in picker. On private X11 displays, the signed Fedora 45
+0.2.6 package combined A and C through the KDE checkbox flow and through
+the GTK and GNOME system pickers. Cancelling the system picker preserved
+the review. The verified import contained two photos and one video,
+excluded B and left all originals unchanged. On KDE, explicitly selecting
+B in the system picker opened a new review without starting another copy.
+The multi-folder palette command also passed with a non-KDE desktop
+identifier and KDE's portal backend.
+
+### Import legibility
 
 The [contrast audit](../tools/hi-audit/README.md#contrast-and-colour-vision-audit)
 checks the import form in all four built-in themes. The filename example
