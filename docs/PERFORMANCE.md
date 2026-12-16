@@ -1,6 +1,6 @@
 # Performance
 
-## Fedora 45, signed packages, 2026-12-15
+## Fedora 45, signed packages, 15–16 December 2026
 
 The [raw runs](benchmarks/fedora-runtime.json) include the SHA-256 of each
 signed Fedora 45 RPM and its extracted binary, trial order and per-command
@@ -20,6 +20,10 @@ compilation and distribution separately.
 | 0.2.9 | 0.663 s | 581 µs | 196 µs | 672 µs |
 | 0.2.10 | 0.663 s | 557 µs | 195 µs | 584 µs |
 | 0.2.11 | 0.662 s | 562 µs | 193 µs | 565 µs |
+| 0.2.12 | 0.563 s | 562 µs | 205 µs | 592 µs |
+| 0.2.13 | 0.662 s | 583 µs | 205 µs | 572 µs |
+| 0.2.14 | 0.663 s | 575 µs | 200 µs | 603 µs |
+| 0.2.15 | 0.663 s | 580 µs | 200 µs | 576 µs |
 
 The [catalog test](../scripts/native-benchmark.py) opens 10,000 paths in
 40 directories, hardlinked to 16 different 128 × 80 BMPs. All paths share
@@ -35,7 +39,9 @@ grouping off and automatic drive discovery off. Each grid command reports
 the median of 60 MCP round trips, including transport. A response to a rating
 accepts the decision. The test waits separately for durable storage. These
 microsecond timings exclude subsequent rendering. Startup to the first
-successful connection stayed near 156 ms across all six versions.
+successful connection stayed near 156 ms across all ten versions.
+The catalog check polls every 50 ms. Differences of a single poll are
+hard to distinguish from scheduling noise.
 
 ### Importing from a folder or card
 
@@ -92,6 +98,64 @@ as it looked for markers. Both versions search up to 2 MiB because EXIF can
 follow the first scan inside a JPEG. A slow card can still spend substantial
 time reading those bytes.
 
+### Scanning a shoot in 0.2.15
+
+On Fedora, the scan and copy plan finished sooner for all three JPEG
+inputs. Each 0.2.15 scan finished before the fastest 0.2.14 scan of the
+same fixture. The median time to fill the first 30 tiles increased in two
+of the three cases.
+
+| JPEG metadata | First screen | Scan complete | Plan ready | Settled |
+| --- | ---: | ---: | ---: | ---: |
+| EXIF and embedded thumbnail | 84 → 60 ms | 313 → 113 ms | 346 → 127 ms | 585 → 578 ms |
+| EXIF only | 487 → 516 ms | 296 → 107 ms | 331 → 112 ms | 698 → 720 ms |
+| No EXIF | 584 → 589 ms | 1,408 → 952 ms | 1,441 → 988 ms | 1,442 → 992 ms |
+
+The arrows compare **0.2.14 → 0.2.15**. Each number is the median of
+three runs from the same starting point. The stages overlap. We alternated
+the two signed packages on the same 3,337 pairs and Intel GPU. With only
+EXIF and no embedded thumbnail, the plan was ready after 112 ms but
+decoding the first screen still took about half a second. With no EXIF,
+the 5 ms difference in first-screen time is smaller than the sampling
+interval.
+
+Two changes reduced scan time. The [import history lookup](../src/ingest/store.rs)
+now lets Fedora's SQLite reuse one indexed query as the source filename,
+size and timestamp change. The [JPEG reader](../src/indexer.rs) can read
+an early EXIF record in the initial 8 KiB. For later records it checks
+compressed data in larger blocks, up to the same 2 MiB limit. On the test
+JPEG with EXIF at that limit, the reader needed at most 66 reads. On a
+physical card the time spent transferring those bytes can dominate.
+
+### Moving 1,131 duplicate copies to Trash
+
+The median wait after confirming **OS Trash** fell from **26.08 s to
+5.32 s** on XFS. Linux now [saves up to 16 restore records at a
+time](../src/deletion/linux_trash.rs). Shadowroom still rechecks each
+file and moves files one at a time. In-app Trash keeps originals in place
+and saves the decision to the catalog and sidecars. Its median went up by
+80.5 ms in the same runs.
+
+| Action | 0.2.12 | 0.2.13 |
+| --- | ---: | ---: |
+| Scan 2,262 photos for duplicates | 247 ms | 254 ms |
+| Confirm in-app Trash | 350.5 ms | 431 ms |
+| Confirm OS Trash for the photos and their XMP files | 26.08 s | 5.32 s |
+
+Each run used a fresh profile and an isolated Trash directory. We made
+1,131 different 16 × 16 BMPs and an identical copy of each. After the
+first scan we moved the extras to in-app Trash, undid the change, scanned
+again and chose OS Trash. That moved 1,131 photos and 1,131 sidecars.
+We checked the remaining files and the exact restore path of every move.
+All four OS Trash runs on 0.2.13 finished sooner than any run on 0.2.12.
+
+The confirmation timer includes the keystrokes, closing the dialog and
+draining pending writes. It excludes scanning and opening the dialog.
+We reversed the order of the two versions on alternate trials. The app
+ran under nested Weston 15.0.2 at 1280 × 900 with software Vulkan.
+Larger photos, a different filesystem and slower storage can all change
+the result.
+
 ### What reaches the window
 
 A separate check sampled a small region of the Xwayland window after each
@@ -100,18 +164,67 @@ a 1440 × 900 window, reduced motion and a 60 Hz display. Each tap had to
 change the expected selection or zoom state. The probe checked pixels every
 1.6 ms plus readback time and compared them with the previous contents.
 
-| Action | Taps | First changed pixels, 0.2.6 median / p95 | First changed pixels, 0.2.10 median / p95 |
-| --- | ---: | ---: | ---: |
-| Catalog arrow | 24 | 25.4 / 37.3 ms | 24.3 / 35.9 ms |
-| Review arrow | 36 | 25.9 / 38.1 ms | 23.9 / 43.0 ms |
-| Toggle fit and 100% | 24 | 23.6 / 40.8 ms | 25.8 / 38.8 ms |
+Each cell gives the median and 95th percentile for the first changed
+pixels. We ran one sequence per version.
+
+| Action | Taps | 0.2.6 | 0.2.10 | 0.2.15 |
+| --- | ---: | ---: | ---: | ---: |
+| Catalog arrow | 24 | 25.4 / 37.3 ms | 24.3 / 35.9 ms | 24.5 / 34.9 ms |
+| Review arrow | 36 | 25.9 / 38.1 ms | 23.9 / 43.0 ms | 25.3 / 44.1 ms |
+| Toggle fit and 100% | 24 | 23.6 / 40.8 ms | 25.8 / 38.8 ms | 36.0 / 48.2 ms |
 
 These samples include X server readback and exclude physical screen
 scan-out. Warm navigation remains in the tens of milliseconds. The small
 samples and refresh timing leave uncertainty about differences of a few
 milliseconds. In separate [frame traces](../scripts/native-responsiveness.py)
-on 36 paths, the 0.2.10 Catalog, Review and Compare windows drew zero new
-frames during each 10-second idle period.
+on 36 paths, Catalog, Review and Compare drew zero new frames during each
+10-second idle period in both 0.2.10 and 0.2.15.
+
+The [raw results](benchmarks/fedora-runtime.json) also indicate which
+first draws GPUI used to dispatch input. Rechecking the traces corrected
+the label on the sixth Review tap in 0.2.6. The preceding draw had already
+started when Shadowroom received the key. All observed pixel times stayed
+the same.
+
+### Repeating the keyboard test
+
+The 36 ms zoom result prompted two more comparisons on the same hardware.
+We used the [window probe](../scripts/native-window-latency.py) on a
+private 59.87 Hz Xwayland display. The first comparison used fixed pauses.
+The second varied the pauses while preserving the mean. We switched which
+release ran first and started each run with a fresh profile.
+
+| Key and timing | Taps per version | 0.2.14 median / p95 | 0.2.15 median / p95 |
+| --- | ---: | ---: | ---: |
+| Catalog arrow, fixed | 72 | 32.1 / 40.9 ms | 30.4 / 43.0 ms |
+| Review arrow, fixed | 108 | 26.9 / 43.9 ms | 30.1 / 43.6 ms |
+| Zoom, fixed | 72 | 24.6 / 41.8 ms | 35.5 / 50.0 ms |
+| Catalog arrow, varied | 96 | 30.0 / 42.7 ms | 27.9 / 41.5 ms |
+| Review arrow, varied | 144 | 26.7 / 43.2 ms | 31.0 / 47.5 ms |
+| Zoom, varied | 96 | 29.9 / 45.4 ms | 29.8 / 43.9 ms |
+
+Each row pools taps across three fixed or four varied runs per release.
+The gap in zoom medians fell below 0.1 ms with varied pauses. Review took
+longer on 0.2.15 in all seven pairs. With varied pauses, its median time
+from key press to paint rose from 13.72 to 16.63 ms. The median CPU time
+spent drawing that frame was 3.74 ms on both versions. These measurements
+include scheduling delays and cannot isolate the cause of the difference.
+
+To locate the extra wait, we split the varied Review taps into phases.
+These are arithmetic means, so the phases sum to the total before rounding.
+
+| Review phase | 0.2.14 | 0.2.15 |
+| --- | ---: | ---: |
+| Send key to the app's keystroke interceptor | 2.08 ms | 3.64 ms |
+| Handle the key | 0.056 ms | 0.054 ms |
+| Wait for the next draw to start | 7.66 ms | 8.23 ms |
+| Render, lay out and paint | 4.20 ms | 4.26 ms |
+| Paint completion to first changed sample | 15.26 ms | 16.03 ms |
+| Total | 29.25 ms | 32.22 ms |
+
+The largest difference appeared before the key handler. This interval
+includes X11 delivery and any draw GPUI performs to update key bindings.
+The last interval includes presentation, polling and pixel readback.
 
 ### Repeat the Fedora tests
 
@@ -131,9 +244,37 @@ uv run --no-project python scripts/native-import-benchmark.py \
 
 Repeat the first command three times for each version. The second command
 runs all six trials. Use `--variant header` or `--variant untagged` for the
-other JPEG inputs. The warm navigation check above used a separate X11
-pixel probe. The [frame trace](#instrumentation-and-method) measures paint
-and observed presentations.
+other JPEG inputs.
+
+The [duplicate cleanup test](../scripts/native-duplicate-cleanup.py) creates
+its own photos and private Trash. It prints the OS Trash time and verifies
+the keepers and restore paths. Use `--quit-during-move` instead of `--large`
+with a new output directory to exercise **Ctrl+Q** during the batch and
+reopen the catalog.
+
+```sh
+uv run --no-project python scripts/native-duplicate-cleanup.py \
+  --binary "$CURRENT" --large --output /tmp/shadowroom-trash-1
+```
+
+For a key-to-pixel measurement, set `PHOTOS` to a directory containing
+twelve distinct high-resolution landscape JPEGs. We used 4000 × 3000
+images. The [pixel probe](../scripts/native-window-latency.py) requires a
+Wayland session, Xwayland, xrandr, XTEST, XDamage and Python 3.11 or newer.
+It starts a private X server, works on copies and writes a frame trace and
+`result.json` with the last unchanged and first changed sample for each key.
+The [frame trace](#instrumentation-and-method) measures paint and observed
+presentations separately.
+
+```sh
+uv run --no-project python scripts/native-window-latency.py \
+  --binary "$CURRENT" --photos "$PHOTOS" --output /tmp/shadowroom-window-1
+```
+
+The default pauses aim for 410 ms between zoom taps and 290 ms between
+arrows. Add `--vary-gaps` with a new output directory to shift each pause
+by a repeatable offset between −39 and +34 ms. This changes where taps
+fall relative to display refresh while keeping the same mean pause.
 
 ## Historical baseline for 0.1.0
 

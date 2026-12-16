@@ -170,25 +170,27 @@ a hardware test.
 
 ## Performance
 
-We tested the signed **0.2.11 Fedora 45 RPM** on an Intel Core i5-10300H
+We tested the signed **0.2.15 Fedora 45 RPM** on an Intel Core i5-10300H
 with integrated graphics. These medians come from three runs with new
 catalogs and warm local files.
 
 <!-- measured-results:start -->
 | Task | Time |
 | --- | ---: |
-| Index 10,000 small, synthetic photo paths | 0.662 s |
-| Fill the first 30 Import tiles using embedded thumbnails | 71 ms |
-| Finish those previews and prepare the copy plan | 637 ms |
-| Scan all 3,337 pairs when the JPEGs lack EXIF | 1.394 s |
-| Select a photo by command | 562 µs |
-| Accept a star rating by command | 193 µs |
+| Index 10,000 small, synthetic photo paths | 0.663 s |
+| Fill the first 30 Import tiles using embedded thumbnails | 60 ms |
+| Scan all 3,337 pairs with embedded thumbnails | 113 ms |
+| Finish those previews and prepare the copy plan | 578 ms |
+| Scan all 3,337 pairs when the JPEGs lack EXIF | 952 ms |
+| Select a photo by command | 580 µs |
+| Accept a star rating by command | 200 µs |
 <!-- measured-results:end -->
 
-The Import test used 3,337 synthetic RAW+JPEG pairs. A card's read speed
-and the presence of embedded thumbnails can change these timings. The two
-command measurements stop at the response. Displaying a change and saving
-it to disk take additional time.
+Import times start when the scan begins. They overlap. The fixture used
+3,337 synthetic RAW+JPEG pairs. A card's read speed and the presence of
+embedded thumbnails can change these timings. The two command measurements
+stop at the response. Displaying a change and saving it to disk take
+additional time.
 
 See [measurements and reproduction steps](docs/PERFORMANCE.md),
 [raw results](docs/benchmarks/fedora-runtime.json) and

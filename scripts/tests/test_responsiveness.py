@@ -16,6 +16,7 @@ def load(name):
 
 
 driver = load("native-responsiveness")
+window = load("native-window-latency")
 summary = load("summarize-responsiveness")
 MS = 1_000_000
 
@@ -96,3 +97,55 @@ class InputLatency(unittest.TestCase):
         self.assertTrue(a["no_frame"])
         self.assertEqual(b["input_to_paint_ms"], 12)
         self.assertEqual(result["scenarios"]["zoom"]["inputs_without_new_frame"], 1)
+
+
+class PixelLatency(unittest.TestCase):
+    def test_varied_intervals_preserve_spacing_for_both_zoom_directions(self):
+        for scenario, count, gap in (
+            ("zoom", 24, 410),
+            ("loupe", 36, 290),
+            ("grid", 24, 290),
+        ):
+            fixed = [window.tap_gap_ms(scenario, i, False) for i in range(count)]
+            varied = [window.tap_gap_ms(scenario, i, True) for i in range(count)]
+            self.assertEqual(set(fixed), {gap})
+            self.assertGreater(len(set(varied)), 1)
+            for offset in (0, 1):
+                self.assertEqual(sum(varied[offset::2]), sum(fixed[offset::2]))
+
+    def check_sample(self, frames, changed=19, key="right"):
+        event = {"k": "input", "kind": "key", "detail": key, "t": 5 * MS}
+        handled = {"k": "handled", "t": 6 * MS}
+        row = {"sent": 0, "key": "right", "changed_ms": changed}
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp) / "trace.jsonl"
+            trace.write_text(
+                "".join(json.dumps(r) + "\n" for r in [event, handled, *frames])
+            )
+            window.check_paints(trace, [row])
+        return row
+
+    def test_draw_started_before_input_does_not_belong_to_key(self):
+        after = draw(7, True)
+        after["cpu_ns"] = 2 * MS
+        row = self.check_sample([draw(1, False), after])
+        self.assertFalse(row["dispatch"])
+        self.assertEqual(row["paint_ms"], 10)
+        self.assertEqual(row["draw_cpu_ms"], 2)
+        self.assertEqual(row["delivery_ms"], 5)
+        self.assertEqual(row["handler_ms"], 1)
+        self.assertEqual(row["wait_for_draw_ms"], 1)
+        self.assertEqual(row["render_ms"], 3)
+
+    def test_pixels_before_next_submission_can_follow_a_dispatch_draw(self):
+        row = self.check_sample([draw(6, False), draw(50, True)])
+        self.assertTrue(row["dispatch"])
+        self.assertEqual(row["paint_ms"], 9)
+
+    def test_unrelated_pixel_change_is_rejected(self):
+        with self.assertRaisesRegex(AssertionError, "unexpected key"):
+            self.check_sample([draw(6, True)], key="left")
+        with self.assertRaisesRegex(AssertionError, "corresponding paint"):
+            self.check_sample([draw(6, True)], changed=8)
+        with self.assertRaisesRegex(AssertionError, "corresponding paint"):
+            self.check_sample([])

@@ -1451,6 +1451,118 @@
           }
         }
       }
+    },
+    {
+      "version": "0.2.15",
+      "ci_seconds": 1114,
+      "between_runs_seconds": 20,
+      "main": {
+        "run": 49683003617,
+        "sha": "1360edcccfb66af600a8243f372bceed70918ab3",
+        "start": "2026-12-16T00:24:05Z",
+        "elapsed": 355,
+        "fedora44": {
+          "elapsed": 257,
+          "builder": 25,
+          "srpm": 17,
+          "rpm_build_install": 170,
+          "cargo_build": 132,
+          "compile_lines": 1
+        },
+        "el8": {
+          "elapsed": 237,
+          "builder": 29,
+          "build_test_codecs": 153,
+          "cargo_build": 116,
+          "compile_lines": 2
+        },
+        "ubuntu_core": {
+          "elapsed": 228,
+          "core": 63,
+          "native_media": 63,
+          "rust_media": 62
+        },
+        "macos_arm64": {
+          "elapsed": 328
+        }
+      },
+      "tag": {
+        "run": 49683987991,
+        "start": "2026-12-16T00:30:20Z",
+        "elapsed": 759
+      },
+      "copr": {
+        "build": 11505373,
+        "submitted": "2026-12-16T00:31:47Z",
+        "elapsed": 666,
+        "before_first_worker": 64,
+        "fedora43": {
+          "cpus": 4,
+          "start_offset": 64,
+          "elapsed": 542,
+          "cargo_build": 430,
+          "cpu_model": "Intel(R) Xeon(R) Platinum 8488C",
+          "rust_rpm": "1.100.0-1.fc43",
+          "buildroot_extra_packages": 100,
+          "buildroot_extra_mib": 219.0,
+          "signed_rpm_bytes": 24194452,
+          "phases": {
+            "before_remote": 4.27,
+            "vm_allocation": 3.02,
+            "remote": 516.85,
+            "mock_source": 22,
+            "mock_binary": 486,
+            "download_results": 0.57,
+            "sign": 3.37,
+            "pulp": 16.52,
+            "after_pulp": 0.25
+          }
+        },
+        "fedora44": {
+          "cpus": 4,
+          "start_offset": 64,
+          "elapsed": 602,
+          "cargo_build": 475,
+          "cpu_model": "Intel(R) Xeon(R) Platinum 8488C",
+          "rust_rpm": "1.100.0-1.fc44",
+          "buildroot_extra_packages": 119,
+          "buildroot_extra_mib": 243.0,
+          "signed_rpm_bytes": 24149744,
+          "phases": {
+            "before_remote": 4.26,
+            "vm_allocation": 3.02,
+            "remote": 575.48,
+            "mock_source": 32,
+            "mock_binary": 536,
+            "download_results": 0.52,
+            "sign": 3.9,
+            "pulp": 17.26,
+            "after_pulp": 0.24
+          }
+        },
+        "fedora45": {
+          "cpus": 4,
+          "start_offset": 64,
+          "elapsed": 529,
+          "cargo_build": 409,
+          "cpu_model": "Intel(R) Xeon(R) Platinum 8488C",
+          "rust_rpm": "1.100.0-1.fc45",
+          "buildroot_extra_packages": 119,
+          "buildroot_extra_mib": 248.0,
+          "signed_rpm_bytes": 24169655,
+          "phases": {
+            "before_remote": 4.13,
+            "vm_allocation": 3.03,
+            "remote": 503.08,
+            "mock_source": 29,
+            "mock_binary": 466,
+            "download_results": 0.57,
+            "sign": 3.72,
+            "pulp": 17.5,
+            "after_pulp": 0.36
+          }
+        }
+      }
     }
   ],
   "initial_linux_cache_fill": {
