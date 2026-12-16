@@ -1,4 +1,10 @@
-# Shadowroom 0.2.14
+# Shadowroom 0.2.15
+
+**Find new photos sooner.** Import scans large folders and camera cards faster on Fedora, including shoots with JPEGs that have no EXIF data. Use **New** to hide photos recognized from past imports. **All** brings them back.
+
+If you renamed files or copied them to another card, wait for the scan to finish and press **D** for [Deep Check](import.md#check-a-card-for-duplicates-before-importing). It compares the photos themselves. You can still browse the grid while it runs.
+
+## Shadowroom 0.2.14
 
 **See why Deep Check skipped a path.** Press **V** in the results to see which library files couldn't be verified and why. Copy a path to check it in your file manager. Press **Esc** to get back to your matches. This list leaves your import checks alone.
 

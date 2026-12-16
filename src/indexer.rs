@@ -1000,9 +1000,51 @@ pub(crate) fn read_exif_bounded(path: &Path) -> Result<Option<exif::Exif>> {
     read_exif_from(path, &mut fs::File::open(path)?)
 }
 
-// The caller consumed SOI and capped the reader. APP1 can follow a scan,
-// so skipping everything after the first SOS would lose late metadata.
+// Find the first FF that isn't a stuffed FF 00 in the compressed data.
+// Leave a terminal FF to the caller, which can read across a buffer boundary.
+fn jpeg_marker_offset(bytes: &[u8]) -> Option<usize> {
+    let first = memchr::memchr(0xff, bytes)?;
+    if bytes.get(first + 1) != Some(&0) {
+        return Some(first);
+    }
+    // Real scans can contain thousands of FF 00 pairs per MiB. Check 64
+    // adjacent pairs at once so LLVM can vectorize the search. The extra
+    // byte is lookahead and starts the next block.
+    let mut offset = first + 2;
+    while let Some(block) = bytes[offset..].first_chunk::<65>() {
+        let mut found = false;
+        for i in 0..64 {
+            found |= (block[i] == 0xff) & (block[i + 1] != 0);
+        }
+        if found {
+            break;
+        }
+        offset += 64;
+    }
+    let rest = &bytes[offset..];
+    memchr::memchr_iter(0xff, rest)
+        .find(|&i| rest.get(i + 1) != Some(&0))
+        .map(|i| offset + i)
+}
+
+// The caller consumed SOI and capped the reader. Stay on small reads for
+// headers. Only ask for larger blocks once we reach compressed scan data,
+// where APP1 can still occur between scans or before EOI.
 fn jpeg_exif(mut input: impl BufRead) -> Result<exif::Exif, exif::Error> {
+    if let Some(exif) = jpeg_exif_before_scan(&mut input)? {
+        return Ok(exif);
+    }
+    let mut scans = BufReader::with_capacity(32 * 1024, input);
+    loop {
+        if let Some(exif) = jpeg_exif_before_scan(&mut scans)? {
+            return Ok(exif);
+        }
+    }
+}
+
+// None means we consumed a Start of Scan header. EOI and malformed
+// segments still terminate the entire search, even in progressive files.
+fn jpeg_exif_before_scan(input: &mut impl BufRead) -> Result<Option<exif::Exif>, exif::Error> {
     use exif::Error;
     fn marker(input: &mut impl BufRead) -> std::io::Result<u8> {
         loop {
@@ -1016,7 +1058,7 @@ fn jpeg_exif(mut input: impl BufRead) -> Result<exif::Exif, exif::Error> {
             }
             // Skip stuffed FF 00 bytes in place, without a temporary allocation
             // per occurrence. A final FF can straddle the buffer boundary.
-            if let Some(i) = memchr::memchr_iter(0xff, buf).find(|&i| buf.get(i + 1) != Some(&0)) {
+            if let Some(i) = jpeg_marker_offset(buf) {
                 input.consume(i + 1);
                 let mut code = [0xff];
                 while code[0] == 0xff {
@@ -1032,7 +1074,7 @@ fn jpeg_exif(mut input: impl BufRead) -> Result<exif::Exif, exif::Error> {
         _ => Error::Io(err),
     };
     loop {
-        let code = marker(&mut input).map_err(read_error)?;
+        let code = marker(input).map_err(read_error)?;
         match code {
             0 | 1 | 0xd0..=0xd7 => continue,
             0xd8 => return Err(Error::InvalidFormat("Unexpected SOI")),
@@ -1051,25 +1093,39 @@ fn jpeg_exif(mut input: impl BufRead) -> Result<exif::Exif, exif::Error> {
             if id == *b"Exif\0\0" {
                 let mut payload = vec![0; usize::from(len)];
                 input.read_exact(&mut payload).map_err(read_error)?;
-                return exif::Reader::new().read_raw(payload);
+                return exif::Reader::new().read_raw(payload).map(Some);
             }
         }
         // Read through unrelated segments so they count against the budget.
         // A short segment will hit EOF at the start of the next iteration.
         std::io::copy(&mut input.by_ref().take(len.into()), &mut std::io::sink())
             .map_err(read_error)?;
+        if code == 0xda {
+            return Ok(None);
+        }
     }
 }
 
 fn read_exif_from(path: &Path, file: &mut (impl Read + Seek)) -> Result<Option<exif::Exif>> {
-    if extension(path) == "bmp" || crate::jxl::is_jxl(path) {
+    let ext = extension(path);
+    if ext == "bmp" || crate::jxl::is_jxl(path) {
         return Ok(None);
     }
-    let mut magic = [0; 4];
-    let count = file.read(&mut magic)?;
-    if count < 4 {
+    // The initial read usually contains the entire JPEG EXIF segment.
+    // Other containers retain their four-byte probe and their own limits.
+    let mut page;
+    let mut signature = [0; 4];
+    let probe: &mut [u8] = if matches!(ext.as_str(), "jpg" | "jpeg") {
+        page = [0; 8192];
+        &mut page
+    } else {
+        &mut signature
+    };
+    let n = file.read(probe)?;
+    let prefix = &probe[..n];
+    let Some(&magic) = prefix.first_chunk::<4>() else {
         return Ok(None);
-    }
+    };
     // The EXIF reader supports Classic TIFF only. BigTIFF dimensions and
     // orientation are read by the bounded first-IFD inspector instead.
     if magic == [b'I', b'I', 43, 0] || magic == [b'M', b'M', 0, 43] {
@@ -1079,7 +1135,8 @@ fn read_exif_from(path: &Path, file: &mut (impl Read + Seek)) -> Result<Option<e
     let parsed = if magic == [b'I', b'I', 42, 0] || magic == [b'M', b'M', 0, 42] {
         // Start with one page and extend sequentially only to referenced IFDs
         // and tag values. Keep the old 256 KiB ceiling and partial EXIF behavior.
-        let prefix = read_tiff_prefix(file, magic)?;
+        // A TIFF with a JPEG extension may already have supplied IFD data.
+        let prefix = read_tiff_prefix(&mut prefix[4..].chain(file), magic)?;
         let mut reader = reader;
         reader.continue_on_error(true);
         reader
@@ -1090,9 +1147,9 @@ fn read_exif_from(path: &Path, file: &mut (impl Read + Seek)) -> Result<Option<e
         // rewinding the file. Include the probe itself in the read budget.
         let tail = BufReader::new(MetadataReader {
             file,
-            remaining: METADATA_READ_LIMIT - magic.len(),
+            remaining: METADATA_READ_LIMIT - n,
         });
-        jpeg_exif(magic[2..].chain(tail))
+        jpeg_exif(prefix[2..].chain(tail))
     } else {
         file.seek(SeekFrom::Start(0))?;
         reader.read_from_container(&mut BufReader::new(MetadataReader {
@@ -1875,6 +1932,65 @@ mod tests {
     }
 
     #[test]
+    fn jpeg_marker_search_keeps_pairs_across_blocks_and_final_ff() {
+        for spacing in [2, 7, 63, 64, 65, 123] {
+            for end in 0usize..260 {
+                let mut bytes = vec![0; end];
+                for i in (0..end.saturating_sub(1)).step_by(spacing) {
+                    bytes[i] = 0xff;
+                }
+                assert_eq!(jpeg_marker_offset(&bytes), None);
+                bytes.push(0xff);
+                assert_eq!(jpeg_marker_offset(&bytes), Some(end));
+                bytes.extend([0xe1, 0xff, 0xd9]);
+                assert_eq!(jpeg_marker_offset(&bytes), Some(end));
+            }
+        }
+    }
+
+    #[test]
+    fn jpeg_probe_preserves_other_signatures_and_limits_header_reads() {
+        let mut tiff = tiff_with_metadata(33, 23, "model", "", "2026:01:01 01:20:00", "", 100);
+        let read = |name: &str, file: &mut CountReads<'_>| {
+            read_exif_from(Path::new(name), file).unwrap().unwrap()
+        };
+        // The suffix controls the read size, while the bytes decide the format.
+        let mut renamed = CountReads::new(&tiff);
+        assert_eq!(read("frame.jPeG", &mut renamed).buf(), tiff);
+        let mut jpeg = vec![0xff, 0xd8];
+        jpeg.extend(app1(&tiff));
+        assert_eq!(read("frame.orf", &mut CountReads::new(&jpeg)).buf(), tiff);
+
+        // APP1 extends past the first page, but still precedes any scan.
+        tiff.resize(10 * 1024, 0);
+        jpeg.truncate(2);
+        jpeg.extend(app1(&tiff));
+        jpeg.resize(128 * 1024, 0);
+        let mut file = CountReads::new(&jpeg);
+        assert_eq!(read("frame.jpg", &mut file).buf(), tiff);
+        assert!(file.bytes <= 16 * 1024);
+    }
+
+    #[test]
+    fn jpeg_multiple_scans_keep_late_exif_at_refill_boundaries() {
+        let tiff = tiff_with_metadata(33, 23, "late", "", "2026:01:01 01:20:00", "", 100);
+        for end in [8191, 8192, 8193, 40959, 40960, 40961, 106495] {
+            let mut jpeg = vec![0xff, 0xd8, 0xff, 0xda, 0, 2];
+            while jpeg.len() + 2 <= end {
+                jpeg.extend([0xff, 0]);
+            }
+            jpeg.resize(end, 0);
+            jpeg.extend([0xff, 0xd0, 0xff, 0xda, 0, 2, 0xff, 0, 0xe1]);
+            jpeg.extend(app1(&tiff));
+            let mut file = CountReads::new(&jpeg);
+            let exif = read_exif_from(Path::new("scan.jpg"), &mut file)
+                .unwrap()
+                .unwrap();
+            assert_eq!(exif.buf(), tiff, "end {end}");
+        }
+    }
+
+    #[test]
     fn jpeg_exif_matches_container_reader_across_marker_boundaries() {
         let mut jpeg = test_jpeg();
         assert_eq!(jpeg.split_off(jpeg.len() - 2), [0xff, 0xd9]);
@@ -1932,7 +2048,8 @@ mod tests {
             read_exif_from(path, &mut file).unwrap().unwrap().buf(),
             tiff
         );
-        assert!(file.bytes <= 16 * 1024);
+        assert_eq!(file.calls, 1);
+        assert!(file.bytes <= 8192);
         data.splice(2..2, [0xff, 0xd9]);
         assert!(
             read_exif_from(path, &mut CountReads::new(&data))
@@ -1958,6 +2075,7 @@ mod tests {
         let mut file = CountReads::new(&bytes);
         assert!(read_exif_from(path, &mut file).unwrap().is_some());
         assert_eq!(file.bytes, METADATA_READ_LIMIT);
+        assert!(file.calls <= 66, "{} reads", file.calls);
 
         bytes.insert(6, 0);
         let mut file = CountReads::new(&bytes);
@@ -1971,6 +2089,7 @@ mod tests {
     struct CountReads<'a> {
         cursor: std::io::Cursor<&'a [u8]>,
         bytes: usize,
+        calls: usize,
         eof_reads: usize,
     }
     impl<'a> CountReads<'a> {
@@ -1978,6 +2097,7 @@ mod tests {
             Self {
                 cursor: std::io::Cursor::new(bytes),
                 bytes: 0,
+                calls: 0,
                 eof_reads: 0,
             }
         }
@@ -1985,6 +2105,7 @@ mod tests {
     impl Read for CountReads<'_> {
         fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
             let n = self.cursor.read(buffer)?;
+            self.calls += 1;
             self.bytes += n;
             if n == 0 && !buffer.is_empty() {
                 self.eof_reads += 1;

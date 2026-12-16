@@ -172,6 +172,13 @@ def exercise(binary, root, capture):
                 key("ctrl+f")
                 text("video")
                 wait(lambda: "video" in reader()["topic"].lower(), "search videos")
+                for query, topic in (
+                    ("unavailable in library", "What are skipped library paths?"),
+                    ("6003", "A photo has no preview"),
+                ):
+                    key("ctrl+f")
+                    text(query)
+                    wait(lambda: reader()["matches"] and reader()["topic"] == topic, query)
                 key("Escape", "Escape")
                 wait(lambda: not reader(), "close guide")
                 after = c.call("library_list", {"scope": "all"})["photos"]

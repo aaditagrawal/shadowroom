@@ -88,6 +88,21 @@ impl ImportRecord {
         }
     }
 }
+// Bind the source as one row. With parameters directly in the OR predicate,
+// Fedora SQLite can recompile even a cached statement for every new photo.
+// CROSS JOIN keeps that row first and probes the (original_filename, size)
+// index prefix. Exact capture outranks any later timezone-only match.
+const METADATA_MATCH: &str = "WITH probe(filename, bytes, capture, earliest, latest, stamp, step)
+    AS (VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7))
+    SELECT id, imported_at, json_extract(destinations, '$[0]'), job_id,
+           coalesce(capture_ms = probe.capture AND capture_kind <> 'mtime', 0) AS exact_capture
+    FROM probe CROSS JOIN ingest_log
+    WHERE original_filename = probe.filename AND size = probe.bytes
+      AND ((capture_ms = probe.capture AND capture_kind <> 'mtime')
+           OR (mtime_ns BETWEEN probe.earliest AND probe.latest
+               AND (mtime_ns - probe.stamp) % probe.step = 0))
+    ORDER BY exact_capture DESC, imported_at DESC, id DESC";
+
 impl Catalog {
     pub fn ingest_sequences(&self) -> Result<SequenceState> {
         let connection = self
@@ -128,15 +143,6 @@ impl Catalog {
     ) -> Result<Option<SeenRecord>> {
         const DAY: i64 = 86_400_000_000_000;
         const QUARTER: i64 = 900_000_000_000;
-        // Both metadata tests share the (original_filename, size) index
-        // prefix. Check them in one lookup per group, ranking exact capture
-        // ahead of a timezone match, even when the latter was imported later.
-        const METADATA: &str = "SELECT id,imported_at,json_extract(destinations,'$[0]'),job_id,
-            coalesce(capture_ms=?3 AND capture_kind<>'mtime',0) AS exact_capture
-            FROM ingest_log WHERE original_filename=?1 AND size=?2
-            AND ((capture_ms=?3 AND capture_kind<>'mtime') OR
-                 (mtime_ns BETWEEN ?4 AND ?5 AND ((mtime_ns-?6) % ?7)=0))
-            ORDER BY exact_capture DESC,imported_at DESC,id DESC";
         const HASH: &str = "SELECT id,imported_at,json_extract(destinations,'$[0]'),job_id,0
             FROM ingest_log WHERE content_hash=?1 ORDER BY imported_at DESC,id DESC";
         let capture = (group.capture_kind != "mtime").then_some(group.capture_ms);
@@ -144,7 +150,7 @@ impl Catalog {
         let (sql, args): (_, &[&dyn rusqlite::ToSql]) = match &group.content_hash {
             Some(hash) => (HASH, &[hash]),
             None => (
-                METADATA,
+                METADATA_MATCH,
                 &[
                     &group.photo.filename,
                     &group.primary.size,
@@ -475,5 +481,50 @@ impl Catalog {
         let count: u64 =
             connection.query_row("SELECT count(*) FROM ingest_log", [], |row| row.get(0))?;
         Ok(serde_json::json!({"jobs":jobs,"records":records,"total_imported_groups":count}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::{Connection, StatementStatus};
+
+    #[test]
+    fn metadata_lookups_reuse_one_indexed_query_when_the_inputs_change() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        let tx = db.transaction()?;
+        migrate(&tx)?;
+        tx.execute_batch(
+            "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<256)
+             INSERT INTO ingest_log(source_volume,source_relative,original_filename,size,
+                 mtime_ns,capture_ms,capture_kind,destinations,backups,job_id,imported_at,data)
+             SELECT 'card','image','IMG'||n,10000+n,100000+n,2000+n,'exif','[]','[]','job',n,'{}'
+             FROM seq;",
+        )?;
+        let mut lookup = tx.prepare_cached(METADATA_MATCH)?;
+        for index in 1..=512 {
+            let capture = (index % 2 == 0).then_some(2000 + index);
+            let matched = lookup
+                .query_row(
+                    params![
+                        format!("IMG{index}"),
+                        10000 + index,
+                        capture,
+                        0,
+                        200000,
+                        100000 + index,
+                        900_000_000_000i64
+                    ],
+                    |row| Ok((row.get::<_, i32>(1)?, row.get::<_, bool>(4)?)),
+                )
+                .optional()?;
+            assert_eq!(
+                matched,
+                (index <= 256).then_some((index, capture.is_some()))
+            );
+        }
+        assert_eq!(lookup.get_status(StatementStatus::FullscanStep), 0);
+        assert_eq!(lookup.get_status(StatementStatus::RePrepare), 0);
+        Ok(())
     }
 }
