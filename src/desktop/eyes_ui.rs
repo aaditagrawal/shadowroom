@@ -414,7 +414,7 @@ impl Workspace {
             .as_ref()
             .filter(|_| self.eyes.job.is_some())?;
         Some(format!(
-            "Checking eyes · {} of {}",
+            "Checking {} of {}",
             copy::count(p.processed),
             copy::count(p.total)
         ))
@@ -507,7 +507,13 @@ impl Workspace {
                     .items_center()
                     .justify_between()
                     .gap(px(space::SM))
-                    .child(div().text_color(self.muted()).child(progress))
+                    .child(
+                        div()
+                            .max_w_full()
+                            .whitespace_normal()
+                            .text_color(self.muted())
+                            .child(progress),
+                    )
                     .child(self.compact_button(
                         "eyes-cancel",
                         "Cancel",
