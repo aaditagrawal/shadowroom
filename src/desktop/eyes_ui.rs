@@ -503,6 +503,7 @@ impl Workspace {
                 div()
                     .pt(px(space::XS))
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(space::SM))
@@ -594,11 +595,22 @@ impl Workspace {
                 .child(
                     self.compact_button(
                         "eyes-auto-reject",
-                        "Auto-reject closed eyes",
+                        "",
                         "reject",
                         Cmd::Eyes(EyeCmd::AutoReject),
                         false,
                         cx,
+                    )
+                    .w_auto()
+                    .max_w_full()
+                    .px(px(space::SM))
+                    .h_auto()
+                    .min_h(px(ui::COMPACT_CONTROL_HEIGHT))
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .whitespace_normal()
+                            .child("Auto-reject closed eyes"),
                     )
                     .tooltip(self.tip(rule, "")),
                 )
