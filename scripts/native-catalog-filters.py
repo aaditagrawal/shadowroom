@@ -88,6 +88,7 @@ def exercise(binary, root):
                 "auto_advance": False,
                 "show_getting_started": False,
                 "grouping_mode": "off",
+                "eyes_require_better_frame": False,
                 "view_mode": "grid",
                 "trash_mode": "in_app",
             }
@@ -137,9 +138,12 @@ def exercise(binary, root):
 
     def row(target):
         for _ in range(4):
-            if run.state()["pane"]["focused"] == "library":
+            pane = run.state()["pane"]
+            if pane["focused"] == "library" and pane["ring"]:
                 break
             key("shift+F6")
+            # The first F6 can show the focus ring without changing panes.
+            s.wait_for(lambda pane=pane: run.state()["pane"] != pane, 5, "pane focus")
         key("Home")
 
         # Input and workspace_state arrive on different queues. Wait for the
@@ -168,6 +172,11 @@ def exercise(binary, root):
             5,
             f"{expected} frames in {scope}",
         )
+
+    def flags():
+        photos = c.call("library_list", {"scope": "all", "limit": 1000})["photos"]
+        s.require(len(photos) == len(files), "Incomplete fixture")
+        return {p["filename"]: p["flag"] for p in photos}
 
     run = ext.Run.__new__(ext.Run)
     try:
@@ -198,6 +207,7 @@ def exercise(binary, root):
         ]
         c.call("flag", {"ids": picked, "flag": "pick"})
         run.durable()
+        initial = flags()
         row("collection-1")
         visible(2)
         row("collection-0")
@@ -249,6 +259,32 @@ def exercise(binary, root):
         s.wait_for(lambda: run.state()["eyes"]["selected_badge"], 5, "cached badge")
         print(
             "PASS 181 simulated blink badges preserve all 905 frames and the selected photo"
+        )
+        s.require(flags() == initial, "Checking eyes changed decisions")
+        row("smart-camera-0")
+        visible(302)
+        key("Escape")
+        s.require(run.state()["eyes"]["closed"] == 61, "Wrong camera blink count")
+        # Explicitly reject blinks only in this camera and folder. The first
+        # frame is a pick and must survive even with the Always preference.
+        expected = initial.copy()
+        for i, photo in enumerate(files[:905]):
+            if i % 3 == 0 and i % 5 == 0 and initial[photo.name] == "None":
+                expected[photo.name] = "Reject"
+        xd("mousemove", "--window", window, 1449, 549)
+        xd("click", 1)
+        s.wait_for(lambda: flags() == expected, 8, "camera-scoped blink rejections")
+        run.durable()
+        key("ctrl+z")
+        s.wait_for(lambda: flags() == initial, 8, "undo blink rejections")
+        run.durable()
+        visible(302)
+        row("collection-0")
+        visible(905)
+        key("Escape")
+        c.call("select", {"id": first})
+        print(
+            "PASS explicit auto-reject respects picks, folder and camera and undoes in one step"
         )
         state = run.state()
         s.require(
