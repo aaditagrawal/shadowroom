@@ -1,4 +1,8 @@
-# Shadowroom 0.2.17
+# Shadowroom 0.2.18
+
+**Find blink badges with the other eye controls.** Open [Culling → Eyes](review.md#spot-blinks-without-hiding-photos) in the right panel. **Closed-eye badges** and the count now sit beside the eye check and sensitivity controls. Press **Ctrl+K** and choose **Toggle Closed-Eye Badges** to keep the panel closed.
+
+## Shadowroom 0.2.17
 
 **Stay in your shoot.** Choose **Picks** or **Unreviewed**, then **All photos** to see everything in the same folder. To leave the folder, click **×** beside its name above the grid.
 

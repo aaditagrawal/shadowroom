@@ -9,6 +9,15 @@ screenshots of personal libraries or identifying information.
 For the earlier review of the whole application, including keyboard access,
 layout, contrast, and quit behavior, see [Human interface review](HUMAN_INTERFACE.md).
 
+## Eye controls · 17 December 2026
+
+- **Keep closed-eye badges in Culling → Eyes.** Smart filters narrow the
+  visible set. Blink badges leave the surrounding photos in place so a
+  photographer can compare expressions. Keep the count beside the control
+  and the command available with the inspector closed. The
+  [Catalog test](../scripts/native-catalog-filters.py) checks sidebar
+  navigation, badges, camera filtering and undo.
+
 ## Browsing, selection and duplicate checks · 16 December 2026
 
 - **Keep the active photo stable while browsing.** A scroll over the

@@ -6,18 +6,19 @@ no upload. Nothing is ever deleted, and every automatic reject is one Undo step.
 
 ## Using it
 
-- **Smart filters → Closed-eye badges** checks local photos in the current
+- In the right panel, open **Culling → Eyes** and turn on **Closed-eye badges**.
+  Press **I** if the panel is hidden. Shadowroom checks local photos in the current
   view and marks a photo if at least one face appears to have closed eyes.
   The symbol appears on Catalog, Survey and filmstrip thumbnails, with a
-  text label on the large photo in Review and Compare. The count follows
-  the current view. Choose the row again to hide the badges. You can keep
-  comparing neighboring frames as results arrive.
-- **Culling panel → Eyes**: each judged face of the current photo with its
-  closed confidence (`Face 1 · Closed · 87%`), a Low/Medium/High sensitivity
-  switch, **Check eyes** for photos not yet checked, progress with Cancel while
-  a check runs, and **Auto-reject closed eyes**.
-- The **command palette** includes Toggle Closed-Eye Badges, Check Eyes in
-  View and Auto-Reject Closed Eyes.
+  text label on the large photo in Review and Compare.
+- The count beside the checkbox follows the current folder and filters.
+  Hover over it for the number checked. Hiding the badges keeps the results.
+  The checkbox works with one or several photos selected.
+- Select one photo to see the confidence for each face, such as
+  `Face 1 · Closed · 87%`. Use **L**, **M** or **H** to change sensitivity.
+  **Check eyes** checks the view. Use **Cancel** to stop a running check.
+- Press **Ctrl+K** (**Cmd+K** on a Mac) for **Toggle Closed-Eye Badges**,
+  **Check Eyes in View** and **Auto-Reject Closed Eyes**.
 - **Preferences → Culling**:
   - *Closed eyes*: sensitivity. Low counts only clearly shut eyes; High also
     counts heavy squints and half blinks.

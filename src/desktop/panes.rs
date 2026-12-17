@@ -88,7 +88,7 @@ impl Workspace {
             match self.pane {
                 Pane::Library => "Library focused · ↑↓ move, ←→ collapse or expand, Return opens",
                 Pane::Canvas => "Photos focused",
-                Pane::Inspector => "Inspector focused · ←→ switch Review / Info, Esc to return",
+                Pane::Inspector => "Inspector focused · ←→ switch Culling / Info, Esc to return",
             },
             Tone::Info,
         );
@@ -226,11 +226,6 @@ impl Workspace {
             ));
         }
         if !self.photos.is_empty() {
-            targets.push((
-                "smart-eyes".into(),
-                LibraryTarget::Command(Cmd::Eyes(super::eyes_ui::EyeCmd::ToggleBadges)),
-                false,
-            ));
             targets.push((
                 "smart-cameras".into(),
                 LibraryTarget::Command(Cmd::ToggleCameras),

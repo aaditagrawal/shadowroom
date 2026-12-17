@@ -21,7 +21,11 @@ When you select several photos, the bar shows how many you selected. The bracket
 
 ## Spot blinks without hiding photos
 
-Choose **Smart filters → Closed-eye badges**. Shadowroom checks local photos in this view and puts a small closed-eye symbol on possible blinks. You can keep scrolling and compare a marked frame with its neighbors. Click the same row again to hide the badges. This leaves your picks, flags and ratings unchanged.
+1. Open **Culling** in the right panel. If the panel is hidden, press **I**.
+2. Under **Eyes**, turn on **Closed-eye badges**. Shadowroom checks the local photos in this view and marks possible blinks. Keep scrolling to compare marked shots with their neighbors.
+3. The number beside the checkbox counts marked photos in the current view. Hover over it to see how many photos have been checked. Turn the badges off to hide the symbols. Your results, selection and ratings stay intact.
+
+With the panel closed, press **Ctrl+K**, type **Toggle Closed-Eye Badges** and press **Enter**.
 
 Select a marked shot and look under **Culling → Eyes** for the result for each face. **L** marks only the clearest blinks. **H** also catches squints. Turn on **Preferences → Culling → Eye detection → Automatic** to check new photos in the background.
 

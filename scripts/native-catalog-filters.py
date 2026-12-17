@@ -219,6 +219,14 @@ def exercise(binary, root):
         print("PASS Picks and Unreviewed return to the same folder and its descendants")
         row("smart-cameras")
         s.wait_for(lambda: run.state()["camera_choices"], 5, "camera choices")
+        # No burst groups in this fixture. Camera must immediately follow
+        # the star filter, including when navigating with the keyboard.
+        key("Up")
+        s.wait_for(
+            lambda: run.state()["pane"]["library_cursor"] == "smart-rated",
+            5,
+            "no badge control in Smart filters",
+        )
         s.require(
             run.state()["camera_choices"]
             == [["Atlas 5", 302], ["Boreal X", 302], ["", 301]],
@@ -239,7 +247,14 @@ def exercise(binary, root):
         print("PASS EXIF models, unknown camera, scoped counts, stacking and clearing")
         first = c.call("library_list", {"limit": 1})["photos"][0]["id"]
         c.call("select", {"id": first})
-        row("smart-eyes")
+        key("Escape")
+        capture("before-badges")
+
+        def toggle_badges():
+            xd("mousemove", "--window", window, 1410, 523)
+            xd("click", 1)
+
+        toggle_badges()
         s.wait_for(
             lambda: run.state()["eyes"]["checked"] == 905, 18, "cached eye reports"
         )
@@ -252,11 +267,29 @@ def exercise(binary, root):
             f"Badge or selection mismatch {state['eyes']}",
         )
         capture("badges")
-        key("Return")
+        toggle_badges()
         visible(905)
         s.wait_for(lambda: not run.state()["eyes"]["badges"], 5, "hidden badges")
-        key("Return", "Escape")
+        s.require(run.state()["eyes"]["closed"] == 181, "Toggle lost blink results")
+        key("i")
+        s.wait_for(
+            lambda: not run.state()["layout"]["inspector_visible"], 5, "hide inspector"
+        )
+        key("ctrl+k")
+        s.wait_for(lambda: run.state()["overlays"]["palette"], 5, "command palette")
+        xd("type", "--clearmodifiers", "--delay", 18, "toggle closed-eye badges")
+        key("Return")
         s.wait_for(lambda: run.state()["eyes"]["selected_badge"], 5, "cached badge")
+        s.require(
+            not run.state()["layout"]["inspector_visible"], "Palette opened inspector"
+        )
+        key("i")
+        s.wait_for(
+            lambda: run.state()["layout"]["inspector_visible"], 5, "show inspector"
+        )
+        print(
+            "PASS Culling > Eyes and command palette toggle badges independently of filters"
+        )
         print(
             "PASS 181 simulated blink badges preserve all 905 frames and the selected photo"
         )
@@ -271,7 +304,7 @@ def exercise(binary, root):
         for i, photo in enumerate(files[:905]):
             if i % 3 == 0 and i % 5 == 0 and initial[photo.name] == "None":
                 expected[photo.name] = "Reject"
-        xd("mousemove", "--window", window, 1449, 549)
+        xd("mousemove", "--window", window, 1449, 577)
         xd("click", 1)
         s.wait_for(lambda: flags() == expected, 8, "camera-scoped blink rejections")
         run.durable()

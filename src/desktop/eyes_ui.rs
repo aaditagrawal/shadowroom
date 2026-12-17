@@ -67,6 +67,11 @@ impl State {
         self.badges && self.closed.contains(&id)
     }
 
+    /// Entering an unchecked folder leaves the control ready to start a check.
+    fn badges_active(&self) -> bool {
+        self.badges && (self.visible_checked > 0 || self.job.is_some())
+    }
+
     fn record(&mut self, id: i64, report: EyeReport, sensitivity: Sensitivity, visible: bool) {
         let closed = report.verdict(sensitivity).has_closed();
         let changed = if closed {
@@ -303,7 +308,7 @@ impl Workspace {
                 self.eyes.pending_reject = None;
             }
             EyeCmd::ToggleBadges => {
-                if self.eyes.badges && (self.eyes.visible_checked > 0 || self.eyes.job.is_some()) {
+                if self.eyes.badges_active() {
                     self.eyes.badges = false;
                 } else if self.eyes.job.is_some()
                     || (self.eyes.visible_checked > 0
@@ -402,11 +407,6 @@ impl Workspace {
         }
     }
 
-    /// Sidebar count: known once anything was analyzed.
-    pub(super) fn eyes_count(&self) -> Option<usize> {
-        (self.eyes.visible_checked > 0).then_some(self.eyes.visible_closed)
-    }
-
     fn eyes_progress_text(&self) -> Option<String> {
         let p = self
             .eyes
@@ -420,9 +420,19 @@ impl Workspace {
         ))
     }
 
-    /// The Culling panel's Eyes section for photo `p`.
-    pub(super) fn eyes_inspector(&self, p: &Photo, cx: &gpui::Context<Self>) -> Vec<AnyElement> {
+    /// The Culling panel's view controls also work during a multi-selection.
+    pub(super) fn eyes_inspector(
+        &self,
+        photo: Option<&Photo>,
+        cx: &gpui::Context<Self>,
+    ) -> Vec<AnyElement> {
         let sensitivity = self.eye_sensitivity();
+        let active = self.eyes.badges_active();
+        let tip = if active {
+            "Hide blink badges and keep the eye check results"
+        } else {
+            "Check eyes in this view and mark possible blinks without hiding photos"
+        };
         let mut out = vec![
             self.inspector_section("Eyes")
                 .child(
@@ -449,7 +459,68 @@ impl Workspace {
                         )),
                 )
                 .into_any_element(),
+            div()
+                .pt(px(space::XS))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(space::XS))
+                .child(
+                    self.compact_toggle(
+                        "eyes-badges",
+                        "Closed-eye badges",
+                        if active { "selected" } else { "select" },
+                        Cmd::Eyes(EyeCmd::ToggleBadges),
+                        active,
+                        cx,
+                    )
+                    .text_size(ui::font(ui::text::LABEL))
+                    .tooltip(self.tip(tip, "")),
+                )
+                .when(self.eyes.visible_checked > 0, |row| {
+                    let closed = self.eyes.visible_closed;
+                    row.child(
+                        div()
+                            .id("eyes-count")
+                            .text_size(ui::font(ui::text::LABEL))
+                            .text_color(self.muted())
+                            .child(copy::count(closed))
+                            .tooltip(self.tip(
+                                &format!(
+                                    "{} in this view · {} checked",
+                                    copy::plural(closed, "possible blink", "possible blinks"),
+                                    copy::count(self.eyes.visible_checked)
+                                ),
+                                "",
+                            )),
+                    )
+                })
+                .into_any_element(),
         ];
+        if let Some(progress) = self.eyes_progress_text() {
+            out.push(
+                div()
+                    .pt(px(space::XS))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(space::SM))
+                    .child(div().text_color(self.muted()).child(progress))
+                    .child(self.compact_button(
+                        "eyes-cancel",
+                        "Cancel",
+                        "",
+                        Cmd::Eyes(EyeCmd::Cancel),
+                        false,
+                        cx,
+                    ))
+                    .into_any_element(),
+            );
+        }
+        // A batch has no single face report. Avoid offering a view-wide
+        // auto-reject where decisions otherwise apply to the selection.
+        let Some(p) = photo else { return out };
         let note = |text: String| {
             div()
                 .py(px(space::XS))
@@ -490,26 +561,7 @@ impl Workspace {
             None if p.is_remote() => out.push(note("Remote photo · not checked".into())),
             None => {}
         }
-        if let Some(progress) = self.eyes_progress_text() {
-            out.push(
-                div()
-                    .pt(px(space::XS))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::SM))
-                    .child(div().text_color(self.muted()).child(progress))
-                    .child(self.compact_button(
-                        "eyes-cancel",
-                        "Cancel",
-                        "",
-                        Cmd::Eyes(EyeCmd::Cancel),
-                        false,
-                        cx,
-                    ))
-                    .into_any_element(),
-            );
-        } else if !self.eyes.reports.contains_key(&p.id) && !p.is_remote() {
+        if self.eyes_idle() && !self.eyes.reports.contains_key(&p.id) && !p.is_remote() {
             out.push(
                 div()
                     .pt(px(space::XS))
@@ -681,9 +733,11 @@ mod tests {
         );
         state.record(8, EyeReport::default(), sensitivity, true);
         assert_eq!((state.visible_checked, state.visible_closed), (3, 1));
+        assert!(state.badges_active());
         assert!(state.has_badge(5) && state.has_badge(6));
         assert!(!state.has_badge(7) && !state.has_badge(8));
         state.badges = false;
+        assert!(!state.badges_active());
         assert!(!state.has_badge(5));
         assert!(state.closed.contains(&5));
         state.record(5, EyeReport::default(), sensitivity, true);

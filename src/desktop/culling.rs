@@ -76,7 +76,8 @@ impl Workspace {
         let reveal = rows.len().min(3);
         self.camera_rows = Some(rows);
         // Keep the first choices in view even beneath a tall folder tree.
-        let preceding = 6 + 1 + usize::from(!self.groups.is_empty()) + 1;
+        // Six library rows, the rating filter and optionally unresolved bursts.
+        let preceding = 6 + 1 + usize::from(!self.groups.is_empty());
         self.reveal_collection_row(preceding + reveal);
     }
 

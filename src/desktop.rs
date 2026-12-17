@@ -8484,22 +8484,6 @@ impl Workspace {
             );
         }
         if !self.photos.is_empty() {
-            body = body.child(
-                row(
-                    "smart-eyes".into(),
-                    "eyes",
-                    "Closed-eye badges".into(),
-                    self.eyes_count(),
-                    self.eyes.badges && (self.eyes.visible_checked > 0 || !self.eyes_idle()),
-                )
-                .tooltip(self.tip(
-                    "Check eyes and mark possible blinks without hiding photos · click again to hide badges",
-                    "",
-                ))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.execute(Cmd::Eyes(eyes_ui::EyeCmd::ToggleBadges), window, cx)
-                })),
-            );
             body = self.camera_sidebar(body, cursor.as_ref(), cx);
         }
         for (n, label) in [
@@ -11496,6 +11480,9 @@ impl Workspace {
         if let Some(summary) = self.selection_summary() {
             // A batch shows what its members carry, not the primary photo.
             body = body.child(self.selection_inspector(&summary, cx));
+            if !self.inspector_info {
+                body = body.children(self.eyes_inspector(None, cx));
+            }
         } else if let Some(p) = self.review_photo() {
             // The culling line (design R7): what a culler checks between burst
             // frames, under the filename, in the order it is read.
@@ -11782,7 +11769,7 @@ impl Workspace {
                             .child(div().text_color(self.text()).child(label_name)),
                     )
                     .child(labels)
-                    .children(self.eyes_inspector(p, cx));
+                    .children(self.eyes_inspector(Some(p), cx));
             }
             if self.inspector_info {
                 let gear: Vec<(&str, String)> =

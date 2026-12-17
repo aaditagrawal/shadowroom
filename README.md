@@ -25,20 +25,20 @@ versions and system codecs.
 
 ### Other Linux distributions (x86_64)
 
-Download the [AppImage](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.17/Shadowroom-0.2.17-x86_64.AppImage).
+Download the [AppImage](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.18/Shadowroom-0.2.18-x86_64.AppImage).
 Run these commands in the download folder.
 
 ```sh
-chmod +x Shadowroom-0.2.17-x86_64.AppImage
-./Shadowroom-0.2.17-x86_64.AppImage
+chmod +x Shadowroom-0.2.18-x86_64.AppImage
+./Shadowroom-0.2.18-x86_64.AppImage
 ```
 
-If AppImage mounting is unavailable, download the [Linux archive](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.17/shadowroom-0.2.17-linux-x86_64.tar.gz)
+If AppImage mounting is unavailable, download the [Linux archive](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.18/shadowroom-0.2.18-linux-x86_64.tar.gz)
 and install it under `~/.local` with Python 3 available.
 
 ```sh
-tar -xzf shadowroom-0.2.17-linux-x86_64.tar.gz
-cd shadowroom-0.2.17-linux-x86_64
+tar -xzf shadowroom-0.2.18-linux-x86_64.tar.gz
+cd shadowroom-0.2.18-linux-x86_64
 ./install.sh
 ~/.local/bin/shadowroom
 ```
@@ -48,7 +48,7 @@ They include the [RAW and HEIF codecs](docs/MEDIA.md).
 
 ### macOS (Apple silicon)
 
-Download the [macOS archive](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.17/Shadowroom-0.2.17-macos-arm64.zip),
+Download the [macOS archive](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.18/Shadowroom-0.2.18-macos-arm64.zip),
 unzip it, and drag **Shadowroom.app** into **Applications**. Open Shadowroom
 from Applications. The app requires macOS 12 or later and is signed ad hoc
 without Apple notarization.
@@ -100,7 +100,7 @@ On macOS, use Cmd in place of Ctrl. Press **P** to pick a photo, then use
 
 - **Review at your pace.** Grid, loupe, pinned comparison, and Survey views;
   keyboard decisions, optional automatic advance, stars, and color labels.
-  Turn on **Closed-eye badges** to spot possible blinks without hiding other frames.
+  Turn on **Culling → Eyes → Closed-eye badges** to spot possible blinks while keeping nearby frames visible.
 - **Keep a shoot together.** Pair RAW+JPEG/HEIF companions and group nearby frames
   by time or visual similarity. Burst grouping refines as previews arrive.
 - **Import with a plan.** Browse a card or folder by day and session, show only new photos,
