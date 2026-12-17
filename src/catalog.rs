@@ -308,14 +308,30 @@ impl Catalog {
         Ok(entries)
     }
     pub fn photos(&self) -> Result<Vec<Photo>> {
+        self.read_photos(
+            "SELECT id,data,rating,flag,label,trashed FROM photos WHERE offline=0 ORDER BY id",
+            [],
+        )
+    }
+
+    /// Same snapshot as `photos`, restricted to the requested IDs. One bound
+    /// array keeps even large selections in a single SQLite read transaction.
+    /// IN probes the primary key and returns each existing ID at most once.
+    pub(crate) fn photos_by_id(&self, ids: &[i64]) -> Result<Vec<Photo>> {
+        self.read_photos(
+            "SELECT id,data,rating,flag,label,trashed FROM photos
+             WHERE offline=0 AND id IN (SELECT value FROM json_each(?1)) ORDER BY id",
+            [serde_json::to_string(ids)?],
+        )
+    }
+
+    fn read_photos(&self, sql: &str, params: impl rusqlite::Params) -> Result<Vec<Photo>> {
         let conn = self
             .connection
             .lock()
             .map_err(|_| anyhow::anyhow!("Catalog lock poisoned"))?;
-        let mut stmt = conn.prepare_cached(
-            "SELECT id,data,rating,flag,label,trashed FROM photos WHERE offline=0 ORDER BY id",
-        )?;
-        let mut rows = stmt.query([])?;
+        let mut stmt = conn.prepare_cached(sql)?;
+        let mut rows = stmt.query(params)?;
         let mut photos = Vec::new();
         while let Some(row) = rows.next()? {
             photos.push(photo_from_row(row)?);
@@ -2306,6 +2322,51 @@ mod tests {
         assert_eq!(p.flag, Flag::Pick);
         assert_eq!(p.width, 4000);
     }
+    #[test]
+    fn selection_loads_only_requested_online_rows_in_id_order_with_decisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Catalog::open(&dir.path().join("catalog.db")).unwrap();
+        let rows = ["a.jpg", "b.jpg", "offline/c.jpg", "d.jpg"].map(|name| Photo {
+            path: dir.path().join(name),
+            ..Default::default()
+        });
+        catalog.upsert_photos(&rows).unwrap();
+        let photos = catalog.photos().unwrap();
+        let [a, b, offline, other] =
+            rows.map(|row| photos.iter().find(|p| p.path == row.path).unwrap());
+        let mut decision = PhotoDecision::from(b);
+        decision.trashed = true;
+        decision.rating = 4;
+        catalog.set_decisions(&[decision]).unwrap();
+        assert_eq!(
+            catalog
+                .set_offline(&dir.path().join("offline"), true)
+                .unwrap(),
+            1
+        );
+        // A damaged, unrelated record must never be deserialized by this read.
+        catalog
+            .connection
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE photos SET data='{\"width\":\"bad\"}' WHERE id=?1",
+                [other.id],
+            )
+            .unwrap();
+        assert!(catalog.photos().is_err());
+        assert!(catalog.photos_by_id(&[]).unwrap().is_empty());
+        let selected = catalog
+            .photos_by_id(&[b.id, i64::MAX, a.id, b.id, offline.id])
+            .unwrap();
+        let mut expected = [a.id, b.id];
+        expected.sort_unstable();
+        assert_eq!(selected.iter().map(|p| p.id).collect::<Vec<_>>(), expected);
+        let second = selected.iter().find(|p| p.id == b.id).unwrap();
+        assert_eq!(second.rating, 4);
+        assert!(second.trashed);
+    }
+
     #[test]
     fn export_queries_preserve_selection_order_deduplication_and_trash_filter() {
         let dir = tempfile::tempdir().unwrap();

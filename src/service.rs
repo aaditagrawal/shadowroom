@@ -479,6 +479,7 @@ fn run_catalog(
     let mut shutdown = Vec::<Sender<()>>::new();
     let mut active_exports = 0usize;
     let mut duplicate_job: Option<DuplicateJob> = None;
+    let no_scan = crossbeam_channel::never();
     // Disk is the source of truth: reconcile the library on launch, on focus
     // and when the watcher reports changes. These background scans are quiet
     // (no status or busy indication) and give way to user-requested work.
@@ -508,10 +509,17 @@ fn run_catalog(
             && busy.is_none()
             && pending_drives.is_none();
         let wait = Duration::from_millis(if idle { 250 } else { 25 });
-        let first = match commands.recv_timeout(wait) {
-            Ok(command) => Some(command),
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => None,
+        // Sample progress on the timer, but deliver a finished scan immediately.
+        let completion = duplicate_job
+            .as_ref()
+            .map_or(&no_scan, DuplicateJob::completion);
+        let first = crossbeam_channel::select_biased! {
+            recv(commands) -> command => match command {
+                Ok(command) => Some(command),
+                Err(_) => break,
+            },
+            recv(completion) -> _ => None,
+            default(wait) => None,
         };
         // Drain a finite batch so indexing and settings debouncing still progress.
         let mut batch: VecDeque<_> = first
@@ -628,7 +636,7 @@ fn run_catalog(
                         status = Some("Stopping folder indexing…".into());
                     }
                 }
-                IoCommand::ScanDuplicates { id, ids } => {
+                IoCommand::ScanDuplicates { id, mut ids } => {
                     let result = (|| -> Result<DuplicateJob> {
                         if !shutdown.is_empty() {
                             anyhow::bail!("The app is closing");
@@ -638,15 +646,17 @@ fn run_catalog(
                                 "A duplicate scan is already active; cancel it before starting another"
                             );
                         }
-                        let mut snapshot = catalog.photos()?;
-                        if !ids.is_empty() {
-                            let requested: HashSet<_> = ids.into_iter().collect();
-                            let known: HashSet<_> = snapshot.iter().map(|p| p.id).collect();
-                            if requested.iter().any(|id| !known.contains(id)) {
+                        let snapshot = if ids.is_empty() {
+                            catalog.photos()?
+                        } else {
+                            ids.sort_unstable();
+                            ids.dedup();
+                            let selected = catalog.photos_by_id(&ids)?;
+                            if selected.len() != ids.len() {
                                 anyhow::bail!("Duplicate scan contains an unknown photo ID");
                             }
-                            snapshot.retain(|photo| requested.contains(&photo.id));
-                        }
+                            selected
+                        };
                         for photo in &snapshot {
                             photo.require_local("Duplicate scanning")?;
                         }
@@ -654,15 +664,18 @@ fn run_catalog(
                     })();
                     match result {
                         Ok(job) => duplicate_job = Some(job),
-                        Err(error) => reliable(
-                            &events,
-                            IoEvent::DuplicateScan(DuplicateScanState {
-                                id,
-                                phase: ScanPhase::Failed,
-                                errors: vec![format!("{error:#}")],
-                                ..Default::default()
-                            }),
-                        ),
+                        Err(error) => {
+                            reliable(
+                                &events,
+                                IoEvent::DuplicateScan(DuplicateScanState {
+                                    id,
+                                    phase: ScanPhase::Failed,
+                                    errors: vec![format!("{error:#}")],
+                                    ..Default::default()
+                                }),
+                            );
+                            ready.notify();
+                        }
                     }
                 }
                 IoCommand::CancelDuplicates => {
@@ -761,6 +774,7 @@ fn run_catalog(
                     // EXIF and folder reads stay off the actor; the plan is
                     // revalidated against disk when it executes.
                     let (catalog, sender) = (catalog.clone(), events.clone());
+                    let prepared = ready.clone();
                     let spawned = thread::Builder::new()
                         .name("shadowroom-rename-prepare".into())
                         .spawn(move || {
@@ -781,6 +795,7 @@ fn run_catalog(
                                     result: result.map(Arc::new).map_err(|e| format!("{e:#}")),
                                 },
                             );
+                            prepared.notify();
                         });
                     if let Err(error) = spawned {
                         reliable(
@@ -790,6 +805,7 @@ fn run_catalog(
                                 result: Err(format!("Start rename preparation: {error}")),
                             },
                         );
+                        ready.notify();
                     }
                 }
                 IoCommand::RenameFiles(plan) => {
@@ -997,19 +1013,20 @@ fn run_catalog(
         }
 
         if let Some(job) = &duplicate_job {
-            let finished = job.is_finished();
+            let mut finished = job.is_finished();
             if let Some(state) = job.take_update() {
+                finished |= !state.phase.is_active();
                 if state.phase != ScanPhase::Running || events.len() < TELEMETRY_LIMIT {
                     reliable(&events, IoEvent::DuplicateScan(state));
+                    ready.notify();
                 }
             }
-            if finished {
-                if let Err(error) = duplicate_job.take().unwrap().join() {
-                    reliable(
-                        &events,
-                        IoEvent::Error(format!("Duplicate scan: {error:#}")),
-                    );
-                }
+            if finished && let Err(error) = duplicate_job.take().unwrap().join() {
+                reliable(
+                    &events,
+                    IoEvent::Error(format!("Duplicate scan: {error:#}")),
+                );
+                ready.notify();
             }
         }
         for () in export_completions.try_iter() {
@@ -2494,6 +2511,81 @@ mod tests {
         shutdown(&commands);
         assert_eq!(catalog.photos().unwrap()[0].rating, 2);
     }
+    #[test]
+    fn selected_jobs_wake_the_desktop_and_duplicates_respect_the_requested_scope() {
+        let directory = tempfile::tempdir().unwrap();
+        let catalog = Catalog::open(&directory.path().join(CATALOG_FILE)).unwrap();
+        let photos = ["a.jpg", "b.jpg", "c.jpg"].map(|name| {
+            let path = directory.path().join(name);
+            std::fs::write(&path, b"same image").unwrap();
+            Photo {
+                path,
+                ..Default::default()
+            }
+        });
+        catalog.upsert_photos(&photos).unwrap();
+        let ids: Vec<_> = catalog.photos().unwrap().iter().map(|p| p.id).collect();
+        let ready = UiWake::default();
+        let (commands, events, _, _) = spawn_catalog(
+            directory.path().into(),
+            Settings {
+                auto_discover_drives: false,
+                grouping_mode: "off".into(),
+                ..Default::default()
+            },
+            None,
+            Arc::new(ExportPlan::execute),
+            Arc::new(Settings::save_default),
+            false,
+            ready.clone(),
+        );
+        flush(&commands);
+        // Drain only on a wake, just as the desktop does between timer ticks.
+        let result = |command| {
+            ready.begin_poll();
+            commands.send(command).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                while !ready.ready(std::task::Waker::noop()) {
+                    assert!(Instant::now() < deadline, "no wake for command result");
+                    thread::sleep(Duration::from_millis(1));
+                }
+                ready.begin_poll();
+                for event in events.try_iter() {
+                    match &event {
+                        IoEvent::DuplicateScan(scan) if !scan.phase.is_active() => return event,
+                        IoEvent::RenamePrepared { .. } => return event,
+                        _ => {}
+                    }
+                }
+            }
+        };
+        let rename = result(IoCommand::PrepareRename {
+            token: 4,
+            ids: vec![ids[0]],
+            library_root: directory.path().into(),
+        });
+        assert!(
+            matches!(rename, IoEvent::RenamePrepared { token: 4, result: Ok(s) } if s.sources.len() == 1)
+        );
+        let scan = |id, ids| match result(IoCommand::ScanDuplicates { id, ids }) {
+            IoEvent::DuplicateScan(scan) if scan.id == id => scan,
+            _ => panic!("expected scan {id}"),
+        };
+        let selected = scan(1, vec![ids[2], ids[0], ids[2]]);
+        assert_eq!(selected.phase, ScanPhase::Completed);
+        assert_eq!(selected.total, 2);
+        assert_eq!(selected.groups, [vec![ids[0], ids[2]]]);
+        let missing = scan(2, vec![ids[0], i64::MAX]);
+        assert_eq!(missing.phase, ScanPhase::Failed);
+        assert!(missing.errors[0].contains("unknown photo ID"));
+        let all = scan(3, Vec::new());
+        assert_eq!(all.phase, ScanPhase::Completed);
+        assert_eq!(all.total, 3);
+        assert_eq!(all.groups, [ids]);
+        shutdown(&commands);
+    }
+
     #[test]
     fn decisions_stay_responsive_during_duplicate_reads_and_shutdown_joins_scan() {
         let directory = tempfile::tempdir().unwrap();

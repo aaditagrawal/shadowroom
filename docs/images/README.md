@@ -15,9 +15,9 @@ recipe into Repo Thumb to regenerate the cover. It uses Geist, Shadowroom's dark
 background and blue accent, and the Rust language mark.
 
 `review.png`, `compare.png`, `catalog.png`, `light.png`, and `preferences.png` are
-actual captures of Shadowroom's native GPUI window on Linux X11/Xwayland at
-1440 × 900, captured on 2026-10-26. No interface elements were composited or
-redrawn. The catalog is a private demo profile, separate from the user's library.
+captures of Shadowroom 0.2.16 on Fedora 45, made on 2026-12-17 with Xwayland at
+1440 × 900. No interface elements were composited or redrawn. The catalog is a
+private demo profile, separate from the user's library.
 [Provenance](provenance.json) records the executable and image SHA-256 hashes;
 source photo bytes and modification times were unchanged after capture.
 

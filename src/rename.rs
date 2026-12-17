@@ -22,7 +22,7 @@ use anyhow::{Context, Result, bail, ensure};
 use rusqlite::params;
 use serde::Serialize;
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -341,6 +341,135 @@ fn same_file(_: &fs::Metadata, _: &fs::Metadata) -> bool {
     false
 }
 
+/// Consecutive positive suffixes already assigned to one member name, as
+/// start -> exclusive end. Gaps matter: a JPEG alone can block a RAW pair,
+/// and an occupied file may be a later source's own unchanged name.
+#[derive(Default)]
+struct ClaimedNumbers(BTreeMap<usize, usize>);
+
+impl ClaimedNumbers {
+    fn next(&self, number: usize) -> usize {
+        self.0
+            .range(..=number)
+            .next_back()
+            .map_or(number, |(_, &end)| number.max(end))
+    }
+
+    fn claim(&mut self, number: usize) {
+        let end = self.0.remove(&(number + 1)).unwrap_or(number + 1);
+        if let Some((_, left)) = self.0.range_mut(..number).next_back()
+            && *left == number
+        {
+            *left = end;
+        } else {
+            self.0.insert(number, end);
+        }
+    }
+}
+
+#[derive(Default)]
+struct ReservedNames {
+    claimed: HashSet<String>,
+    numbered: HashMap<(String, String), ClaimedNumbers>,
+}
+
+impl ReservedNames {
+    /// Reserve the first free set of targets for the whole photo, including
+    /// its companion and sidecars. Return whether they needed a shared suffix.
+    fn reserve(
+        &mut self,
+        source: &RenameSource,
+        folder: &Path,
+        stem: &str,
+        occupied: &impl Fn(&Path, &Path) -> bool,
+    ) -> Result<(Vec<PathBuf>, bool)> {
+        // Members share the stem; a second member with the same extension
+        // (rare) gets `.alternate-N`, as on import.
+        let mut used = HashSet::new();
+        let bases: Vec<(String, String)> = source
+            .members
+            .iter()
+            .map(|member| {
+                let suffix = naming::member_suffix(&member.path, &source.group);
+                let mut base = stem.to_string();
+                let mut alternate = 0;
+                while source.members.len() > 1
+                    && !used.insert(format!("{base}{suffix}").to_lowercase())
+                {
+                    alternate += 1;
+                    base = format!("{stem}.alternate-{alternate}");
+                }
+                (base, suffix)
+            })
+            .collect();
+        let targets = |number: usize| -> Vec<PathBuf> {
+            bases
+                .iter()
+                .map(|(base, suffix)| {
+                    folder.join(if number == 0 {
+                        format!("{base}{suffix}")
+                    } else {
+                        format!("{base}-{number}{suffix}")
+                    })
+                })
+                .collect()
+        };
+        let free = |paths: &[PathBuf]| {
+            paths.iter().zip(&source.members).all(|(target, member)| {
+                !self
+                    .claimed
+                    .contains(&target.to_string_lossy().to_lowercase())
+                    && (target == &member.path || !occupied(target, &member.path))
+            })
+        };
+        let mut chosen = targets(0);
+        let suffixed = !free(&chosen);
+        if suffixed {
+            // Keep the split at the number: shot-1.ARW.xmp and shot.ARW-1.xmp
+            // have different blockers. Only this plan's reservations are safe
+            // to skip. Always recheck disk and literal names like "shot-2".
+            let keys: Vec<_> = bases
+                .iter()
+                .map(|(base, suffix)| {
+                    (
+                        folder.join(base).to_string_lossy().to_lowercase(),
+                        suffix.to_lowercase(),
+                    )
+                })
+                .collect();
+            let mut number = 1;
+            loop {
+                // A jump past one member’s range can land in another’s.
+                let next = keys
+                    .iter()
+                    .filter_map(|key| self.numbered.get(key))
+                    .fold(number, |n, taken| taken.next(n));
+                if next != number {
+                    number = next;
+                    continue;
+                }
+                ensure!(
+                    number <= 9999,
+                    "No free name for {}",
+                    source.path().display()
+                );
+                chosen = targets(number);
+                if free(&chosen) {
+                    break;
+                }
+                number += 1;
+            }
+            for key in keys {
+                self.numbered.entry(key).or_default().claim(number);
+            }
+        }
+        for target in &chosen {
+            self.claimed.insert(target.to_string_lossy().to_lowercase());
+        }
+        Ok((chosen, suffixed))
+    }
+}
+
 /// Expands the templates for every photo, in capture order. Pure apart from
 /// `occupied(target, source)` ([`occupied_on_disk`] in the app): no file is
 /// read or changed, so the dialog can replan on every keystroke.
@@ -365,7 +494,7 @@ pub fn plan(
     };
     let mut sequences = SequenceState::default();
     let mut seconds = HashMap::<i64, u64>::new();
-    let mut claimed = HashSet::<String>::new();
+    let mut names = ReservedNames::default();
     let mut result = RenamePlan::default();
     for (index, source) in sources.sources.iter().enumerate() {
         let letter = seconds
@@ -391,55 +520,7 @@ pub fn plan(
         };
         let stem = context.expand(&options.file_template, false)?;
         let stem = stem.to_string_lossy();
-        // Members share the stem; a second member with the same extension
-        // (rare) gets `.alternate-N`, as on import.
-        let mut used = HashSet::new();
-        let bases: Vec<(String, String)> = source
-            .members
-            .iter()
-            .map(|member| {
-                let suffix = naming::member_suffix(&member.path, &source.group);
-                let mut base = stem.to_string();
-                let mut alternate = 0;
-                while !used.insert(format!("{base}{suffix}").to_lowercase()) {
-                    alternate += 1;
-                    base = format!("{stem}.alternate-{alternate}");
-                }
-                (base, suffix)
-            })
-            .collect();
-        let targets = |number: usize| -> Vec<PathBuf> {
-            bases
-                .iter()
-                .map(|(base, suffix)| {
-                    folder.join(if number == 0 {
-                        format!("{base}{suffix}")
-                    } else {
-                        format!("{base}-{number}{suffix}")
-                    })
-                })
-                .collect()
-        };
-        let free = |paths: &[PathBuf]| {
-            paths.iter().zip(&source.members).all(|(target, member)| {
-                !claimed.contains(&target.to_string_lossy().to_lowercase())
-                    && (target == &member.path || !occupied(target, &member.path))
-            })
-        };
-        let mut number = 0;
-        let mut chosen = targets(0);
-        while !free(&chosen) {
-            number += 1;
-            ensure!(
-                number <= 9999,
-                "No free name for {}",
-                source.path().display()
-            );
-            chosen = targets(number);
-        }
-        for target in &chosen {
-            claimed.insert(target.to_string_lossy().to_lowercase());
-        }
+        let (chosen, suffixed) = names.reserve(source, &folder, &stem, &occupied)?;
         sequences.stored += 1;
         *sequences
             .days
@@ -479,7 +560,7 @@ pub fn plan(
             photo_id: source.photo_id,
             from: source.path().to_path_buf(),
             to,
-            suffixed: number > 0,
+            suffixed,
             moves,
         });
     }
@@ -882,14 +963,7 @@ impl Catalog {
 
     /// The current records of these photos, in ID order; missing IDs are skipped.
     pub fn rename_candidates(&self, ids: &[i64]) -> Result<Vec<Photo>> {
-        let mut wanted: HashSet<i64> = ids.iter().copied().collect();
-        let mut photos: Vec<Photo> = self
-            .photos()?
-            .into_iter()
-            .filter(|photo| wanted.remove(&photo.id))
-            .collect();
-        photos.sort_by_key(|photo| photo.id);
-        Ok(photos)
+        self.photos_by_id(ids)
     }
 
     /// Every folder indexed as a source; subfolder templates start from the
@@ -1021,6 +1095,91 @@ mod tests {
         assert_eq!(fs::read(&taken).unwrap(), b"keep me");
         assert_eq!(fs::read(root.join("shot-1.jpg")).unwrap(), b"a");
         assert_eq!(fs::read(root.join("shot-2.jpg")).unwrap(), b"b");
+    }
+
+    #[test]
+    fn suffixes_leave_gaps_for_other_extensions_and_later_owners() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut photos = Vec::new();
+        for (name, pair) in [
+            ("a.JPG", None),
+            ("b.JPG", None),
+            ("c.ARW", Some("c.JPG")),
+            ("trip-1.JPG", None),
+            ("d.ARW", None),
+            ("e.ARW", None),
+            ("f.ARW", None),
+            ("g.ARW", Some("g.JPG")),
+            ("other/h.JPG", None),
+        ] {
+            let path = root.join(name);
+            let companion = pair.map(|name| root.join(name));
+            write(&path, b"original");
+            if let Some(jpeg) = &companion {
+                write(jpeg, b"companion");
+            }
+            let id = photos.len() as i64 + 1;
+            photos.push(photo(id, &path, companion.as_deref(), NOON + id));
+        }
+        let sources = prepare(&photos, &[]).unwrap();
+        let preview = plan(&sources, &options("trip"), occupied_on_disk).unwrap();
+        // b must skip the existing -1.JPG, but its owner can keep it. The
+        // pair at -3 doesn't prevent later RAWs from filling -1 and -2.
+        assert_eq!(preview.unchanged, 1);
+        let targets: Vec<_> = preview
+            .groups
+            .iter()
+            .map(|g| (g.photo_id, g.to.clone()))
+            .collect();
+        assert_eq!(
+            targets,
+            [
+                (1, root.join("trip.JPG")),
+                (2, root.join("trip-2.JPG")),
+                (3, root.join("trip-3.ARW")),
+                (5, root.join("trip.ARW")),
+                (6, root.join("trip-1.ARW")),
+                (7, root.join("trip-2.ARW")),
+                (8, root.join("trip-4.ARW")),
+                (9, root.join("other/trip.JPG")),
+            ]
+        );
+        assert!(
+            preview.groups[6]
+                .moves
+                .iter()
+                .any(|m| m.to == root.join("trip-4.JPG"))
+        );
+    }
+
+    #[test]
+    fn suffixes_respect_literal_names_case_and_the_existing_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let photos: Vec<_> = ["trip-2", "TRIP", "trip", "Trip"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, camera)| {
+                let path = root.join(format!("IMG_{index}.jpg"));
+                write(&path, b"original");
+                let mut p = photo(index as i64 + 1, &path, None, NOON + index as i64);
+                p.camera = camera.to_string();
+                p
+            })
+            .collect();
+        let mut sources = prepare(&photos, &[]).unwrap();
+        let preview = plan(&sources, &options("{camera}"), occupied_on_disk).unwrap();
+        assert_eq!(
+            names(&preview),
+            ["TRIP.jpg", "Trip-3.jpg", "trip-1.jpg", "trip-2.jpg"]
+        );
+        sources.sources.truncate(1);
+        let last = root.join("trip-9999.jpg");
+        let preview = plan(&sources, &options("trip"), |path, _| path != last).unwrap();
+        assert_eq!(preview.groups[0].to, last);
+        let err = plan(&sources, &options("trip"), |_, _| true).unwrap_err();
+        assert!(err.to_string().contains("No free name"));
     }
 
     #[test]

@@ -131,6 +131,7 @@ impl DuplicateScanState {
 pub struct DuplicateJob {
     cancelled: Arc<AtomicBool>,
     updates: Arc<Mutex<Option<DuplicateScanState>>>,
+    completion: crossbeam_channel::Receiver<()>,
     worker: Option<JoinHandle<()>>,
 }
 impl DuplicateJob {
@@ -142,6 +143,7 @@ impl DuplicateJob {
         let updates = Arc::new(Mutex::new(None));
         let stop = cancelled.clone();
         let output = updates.clone();
+        let (done, completion) = crossbeam_channel::bounded(0);
         let worker = thread::Builder::new()
             .name("shadowroom-duplicates".into())
             .spawn(move || {
@@ -174,16 +176,23 @@ impl DuplicateJob {
                     }
                 }
                 *output.lock().unwrap_or_else(|p| p.into_inner()) = Some(state);
+                // Closing the channel wakes the actor without blocking this
+                // worker, including when the actor is already shutting down.
+                drop(done);
             })
             .context("Start duplicate scan worker")?;
         Ok(Self {
             cancelled,
             updates,
+            completion,
             worker: Some(worker),
         })
     }
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
+    }
+    pub(crate) fn completion(&self) -> &crossbeam_channel::Receiver<()> {
+        &self.completion
     }
     pub fn take_update(&self) -> Option<DuplicateScanState> {
         self.updates

@@ -1,5 +1,83 @@
 # Performance
 
+## Local release builds, 17 December 2026
+
+Editing the filename template for 2,048 photos from the same day took
+**76 ms instead of 763 ms** with the new planner. The test alternated
+`{date}` and `{date}x` in the Shift+F2 dialog. Each template gave all the
+photos the same initial name. A template with a sequence number already
+produced distinct names and saw little change.
+
+| Desktop action | Original | Updated | Samples per build |
+| --- | ---: | ---: | ---: |
+| Edit the template and see the new filenames | 763 ms | 76 ms | 20 |
+| Open Rename for 2,048 photos | 1,027 ms | 131 ms | 10 |
+| Open Rename for one photo | 258 ms | 126 ms | 10 |
+
+The [window test](../scripts/native-rename-benchmark.py) timed each key
+press until the Rename button was fully enabled. For edits, it also checked
+the first two destination names against the pixels from a warm-up edit.
+The sampled pixels matched across builds. The opening times include the
+default animation. All times include X11 readback with a 2 ms pause
+between samples and exclude physical display scan-out.
+
+The [planner](../src/rename.rs) used to build 2,098,176 candidate names
+per edit in this example. Tracking the reserved suffix ranges cuts that
+to 4,095. Each file in a RAW, JPEG and sidecar set can rule out a number.
+Only names claimed by this plan can be skipped. An existing file can
+still keep its own name.
+
+### Time spent outside the UI
+
+| Operation | Original | Updated |
+| --- | ---: | ---: |
+| Prepare one photo for Rename | 208 ms | 5.2 ms |
+| Prepare 2,048 photos for Rename | 236 ms | 45.6 ms |
+| Plan 2,048 names with `{date}` | 659 ms | 8.3 ms |
+| Plan 2,048 names with `{date}_{seq_day:4}` | 8.4 ms | 7.7 ms |
+| Scan 128 selected files and verify 64 duplicate pairs | 221 ms | 17.3 ms |
+| Paint focus peaking on 24 megapixels | 244 ms | 55.3 ms |
+
+The [catalog](../src/catalog.rs) now looks up selected IDs by primary
+key. The old path loaded and decoded all 100,000 records even for a single
+selection. The desktop wakes when preparation or a duplicate scan finishes.
+[Focus peaking](../src/peaking.rs) reuses three luminance rows in strips up
+to 8,192 pixels wide. The output hash matched across all runs.
+
+The [raw samples](benchmarks/selection-runtime.json) compare
+`e171507` with the changes here, built locally with Rust 1.99.1 on
+Fedora 45 and an i5-10300H. Each table reports medians. The four desktop
+runs alternated which build went first, each with a fresh 100,000-path
+catalog on a private Xwayland display using Intel UHD Graphics. The
+[core test](../tests/runtime.rs) used six pairs of runs with the same
+catalog size, 2,048 generated 16 × 16 BMP files, and a separate synthetic
+6,000 × 4,000 image for the overlay. Setup, image decoding and GPU upload
+are outside the overlay timing. Real duplicate scans also depend on file
+size and storage speed.
+
+After the version bump and guide update, a separate run on the locally
+packaged 0.2.16 build took a median of **72 ms** across 20 template edits.
+The sampled filenames matched the signed Fedora 45 build of 0.2.15 on
+the same display. The 24 MP overlay also matched the original pixel hash.
+The tables above use only the paired runs before the version bump.
+
+The [10,000-path control](../scripts/native-benchmark.py) on Xvfb took
+155 ms to start in both builds. Time to finish indexing was 665 ms versus
+663 ms. Both grid selection medians were about 0.5 ms. Installing each
+unpacked Linux archive to a fresh private directory took about 120 ms.
+
+To repeat, use the same test files in both source trees. Run the desktop
+test only on a dedicated X11 display at 1920 × 1200. It sends keystrokes
+and needs a new output directory on a filesystem supporting hard links.
+
+```sh
+mkdir -p .local/runtime-tmp
+TMPDIR="$PWD/.local/runtime-tmp" LCMS2_STATIC=1 scripts/check-linux-local.sh \
+  test --locked --release --test runtime -- --ignored --nocapture --test-threads=1
+uv run --no-project python scripts/native-rename-benchmark.py \
+  --binary target/release/shadowroom --private-display "$DISPLAY" --output .local/rename-run
+```
+
 ## Fedora 45, signed packages, 15–16 December 2026
 
 The [raw runs](benchmarks/fedora-runtime.json) include the SHA-256 of each

@@ -1,4 +1,12 @@
-# Shadowroom 0.2.15
+# Shadowroom 0.2.16
+
+**Preview batch renames faster.** Select photos in Catalog and press **Shift+F2**. Try `{date}` to group photos by day. The preview now spends less time finding available numbers when many photos share a date. Paired files and sidecars still follow the photo.
+
+**Check one folder for duplicates.** Right-click a folder and choose [Scan for Duplicates](duplicates.md#scan-one-folder). Shadowroom now loads just the photos in that scan, which saves time when the rest of your catalog is large.
+
+**Check sharpness in Review.** Press **F** to toggle [focus peaking](review.md#check-focus-and-compare-near-misses). The same highlights now take less time to draw on large photos.
+
+## Shadowroom 0.2.15
 
 **Find new photos sooner.** Import scans large folders and camera cards faster on Fedora, including shoots with JPEGs that have no EXIF data. Use **New** to hide photos recognized from past imports. **All** brings them back.
 

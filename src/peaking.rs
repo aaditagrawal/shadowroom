@@ -84,7 +84,7 @@ impl PeakingSensitivity {
 
     /// Sobel response (on 8-bit luma) a pixel must reach. Higher sensitivity
     /// marks softer edges too.
-    fn threshold(self) -> i32 {
+    fn threshold(self) -> i16 {
         match self {
             Self::Low => 300,
             Self::Medium => 240,
@@ -249,9 +249,21 @@ pub fn clipping(rgba: &[u8], bgra: &mut [u8], width: u32, period: u32) {
     }
 }
 
+// Three rows let each pixel contribute to all its neighbors after one luma
+// conversion. Bound the working space even for extremely wide panoramas.
+const PEAKING_STRIP: usize = 8192;
+
+fn luma_row(pixels: &[[u8; 4]], row: &mut [i16]) {
+    for (&[r, g, b, a], value) in pixels.iter().zip(row) {
+        // The weights sum to 256, so even white fits in u16 before shifting.
+        let luma = (54 * u16::from(r) + 183 * u16::from(g) + 19 * u16::from(b)) >> 8;
+        *value = if a < 128 { -1 } else { luma as i16 };
+    }
+}
+
 /// Highlight strong, local luminance edges in a BGRA display copy of RGBA pixels.
 /// A Sobel response favors fine, abrupt detail over gradual tonal transitions.
-/// Transparent neighborhoods never contribute an edge. No scratch image is needed.
+/// Transparent neighborhoods never contribute an edge.
 pub fn highlight_with(rgba: &[u8], bgra: &mut [u8], width: u32, height: u32, style: PeakingStyle) {
     let (w, h) = (width as usize, height as usize);
     assert_eq!(rgba.len(), w * h * 4);
@@ -259,34 +271,44 @@ pub fn highlight_with(rgba: &[u8], bgra: &mut [u8], width: u32, height: u32, sty
     if w < 3 || h < 3 {
         return;
     }
-    let ink = style.color.bgr();
+    let [b, g, r] = style.color.bgr();
+    let ink = u32::from_le_bytes([b, g, r, 0]);
     let threshold = style.sensitivity.threshold();
-    let luma = |x: usize, y: usize| -> i32 {
-        let p = &rgba[(y * w + x) * 4..][..4];
-        if p[3] < 128 {
-            // Alpha edges and hidden RGB values are not photographic detail.
-            -1
-        } else {
-            (54 * i32::from(p[0]) + 183 * i32::from(p[1]) + 19 * i32::from(p[2])) >> 8
-        }
-    };
-    for y in 1..h - 1 {
-        let column = |x| [luma(x, y - 1), luma(x, y), luma(x, y + 1)];
-        let mut left = column(0);
-        let mut center = column(1);
-        for x in 1..w - 1 {
-            // Reuse the preceding columns: only three new samples per pixel.
-            let right = column(x + 1);
-            let offset = (y * w + x) * 4;
-            if left.iter().chain(&center).chain(&right).all(|&v| v >= 0) {
-                let dx = right[0] + 2 * right[1] + right[2] - left[0] - 2 * left[1] - left[2];
-                let dy = left[2] + 2 * center[2] + right[2] - left[0] - 2 * center[0] - right[0];
-                if dx.abs().max(dy.abs()) >= threshold {
-                    bgra[offset..offset + 3].copy_from_slice(&ink);
+    let (source, _) = rgba.as_chunks::<4>();
+    let (display, _) = bgra.as_chunks_mut::<4>();
+    let mut scratch = [[0_i16; PEAKING_STRIP + 2]; 3];
+    for start in (0..w - 2).step_by(PEAKING_STRIP) {
+        // Read one extra column on each side. Only the interiors are painted.
+        let end = (start + PEAKING_STRIP + 2).min(w);
+        let len = end - start;
+        let mut band = scratch.each_mut().map(|row| &mut row[..len]);
+        let mut rows = source.chunks_exact(w).map(|row| &row[start..end]);
+        luma_row(rows.next().unwrap(), band[0]);
+        luma_row(rows.next().unwrap(), band[1]);
+        for (row, out) in rows.zip(display.chunks_exact_mut(w).skip(1)) {
+            let [top, middle, bottom] = &mut band;
+            luma_row(row, bottom);
+            let out = &mut out[start..end];
+            for x in 1..len - 1 {
+                let [tl, tc, tr] = [top[x - 1], top[x], top[x + 1]];
+                let [ml, mc, mr] = [middle[x - 1], middle[x], middle[x + 1]];
+                let [bl, bc, br] = [bottom[x - 1], bottom[x], bottom[x + 1]];
+                let dx = tr + 2 * mr + br - tl - 2 * ml - bl;
+                let dy = bl + 2 * bc + br - tl - 2 * tc - tr;
+                // Any -1 sets the sign bit, including a hidden center pixel.
+                let opaque = (tl | tc | tr | ml | mc | mr | bl | bc | br) >= 0;
+                let mark = opaque & (dx.abs().max(dy.abs()) >= threshold);
+                // Selecting packed pixels lets LLVM vectorize the row while
+                // preserving the display copy's alpha on every painted pixel.
+                let pixel = u32::from_le_bytes(out[x]);
+                out[x] = if mark {
+                    (pixel & 0xff00_0000) | ink
+                } else {
+                    pixel
                 }
+                .to_le_bytes();
             }
-            left = center;
-            center = right;
+            band.rotate_left(1);
         }
     }
 }
@@ -294,6 +316,56 @@ pub fn highlight_with(rgba: &[u8], bgra: &mut [u8], width: u32, height: u32, sty
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peaking_matches_scalar_sobel_across_strip_boundaries_for_every_style() {
+        use rand::{RngCore, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(73);
+        for w in [3, 17, PEAKING_STRIP + 3, 2 * PEAKING_STRIP + 21] {
+            let h = 7;
+            let mut src = vec![0; w * h * 4];
+            rng.fill_bytes(&mut src);
+            for (i, pixel) in src.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                pixel[3] = if i % 23 == 17 { 127 } else { 128 };
+            }
+            // Independent convolution, including the center's alpha.
+            let mut scores = vec![0; w * h];
+            for y in 1..h - 1 {
+                for x in 1..w - 1 {
+                    let (mut dx, mut dy) = (0_i32, 0_i32);
+                    let mut opaque = true;
+                    for j in 0..3 {
+                        for i in 0..3 {
+                            let p = &src[4 * ((y + j - 1) * w + x + i - 1)..];
+                            opaque &= p[3] >= 128;
+                            let v = (54 * p[0] as i32 + 183 * p[1] as i32 + 19 * p[2] as i32) / 256;
+                            dx += v * [-1, 0, 1][i] * [1, 2, 1][j];
+                            dy += v * [-1, 0, 1][j] * [1, 2, 1][i];
+                        }
+                    }
+                    if opaque {
+                        scores[y * w + x] = dx.abs().max(dy.abs());
+                    }
+                }
+            }
+            let mut plain = vec![0; src.len()];
+            rng.fill_bytes(&mut plain);
+            for color in PeakingColor::ALL {
+                for sensitivity in PeakingSensitivity::ALL {
+                    let style = PeakingStyle { color, sensitivity };
+                    let mut out = plain.clone();
+                    highlight_with(&src, &mut out, w as u32, h as u32, style);
+                    for (i, &pixel) in out.as_chunks::<4>().0.iter().enumerate() {
+                        let mut expected = plain.as_chunks::<4>().0[i];
+                        if scores[i] >= i32::from(sensitivity.threshold()) {
+                            expected[..3].copy_from_slice(&color.bgr());
+                        }
+                        assert_eq!(pixel, expected, "{style:?} at pixel {i}, width {w}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn sharp_edges_peak_but_flat_and_gradual_detail_do_not() {

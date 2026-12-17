@@ -1,0 +1,590 @@
+{
+  "date": "2026-12-17",
+  "base": "e171507b0a4e02aeb170aa01996902e2e01bcc32",
+  "environment": "Local release builds on Fedora Linux 45, rustc 1.99.1, i5-10300H, XFS, warm OS cache. Other desktop apps open. No concurrent builds or tests.",
+  "units": "Milliseconds unless specified. Each section lists trials in execution order. Median over individual samples per build.",
+  "desktop_sha256": {
+    "before": "28fab1079b332ce980c5fe4200f88667906a305effa9de68a35702048f084976",
+    "after": "632873c976f17fe7e0b1b87ba98f0eb530476bc5f95b8f95c359d1d95d738486"
+  },
+  "harness_sha256": {
+    "scripts/native-rename-benchmark.py": "ee23bf87748ccd94b79a17157f4de20e5bc5422972cd5966b5fafd4925b3e922",
+    "tests/runtime.rs": "c18fccd426c191c00c2caab7f95e121d2f3346fcbd79d449914cb1dc5ce27397",
+    "scripts/native-benchmark.py": "9020f2a7c0a4ba650d846e26c6dea7a758d5c1c1a4a183471c6270d7fb127eae"
+  },
+  "rename_method": "Private 1920 x 1200 Xwayland on headless Sway, Intel UHD Graphics (CML GT2), Mesa 26.2.8, 1440 x 900 window. Default motion. 100,000 paths. One opening per selection and an edit pair warmed up before measurement.",
+  "preview_sha256": {
+    "x": "54263e37d68d4dd963291219174e1244c9cfef8e37e483e5f7b04ec9c11e5eec",
+    "BackSpace": "f18860363b2cec6121f34203bcdd422186ea21b2a06322d64612ed339fa91a8d"
+  },
+  "rename": [
+    {
+      "build": "before",
+      "one_ms": [
+        276.032,
+        238.511,
+        234.515,
+        294.401,
+        237.892
+      ],
+      "batch_ms": [
+        995.901,
+        1000.933,
+        1031.66,
+        1013.305,
+        1027.521
+      ],
+      "edit_ms": [
+        730.206,
+        732.114,
+        765.494,
+        732.115,
+        764.545,
+        749.947,
+        829.11,
+        793.219,
+        799.486,
+        780.113
+      ]
+    },
+    {
+      "build": "after",
+      "one_ms": [
+        122.961,
+        125.783,
+        133.003,
+        119.29,
+        125.472
+      ],
+      "batch_ms": [
+        147.434,
+        130.516,
+        131.053,
+        130.97,
+        132.593
+      ],
+      "edit_ms": [
+        68.183,
+        63.708,
+        79.457,
+        87.5,
+        74.893,
+        63.824,
+        77.495,
+        81.841,
+        79.74,
+        82.561
+      ]
+    },
+    {
+      "build": "after",
+      "one_ms": [
+        124.749,
+        126.029,
+        127.126,
+        129.317,
+        129.924
+      ],
+      "batch_ms": [
+        128.879,
+        129.494,
+        130.7,
+        138.139,
+        146.775
+      ],
+      "edit_ms": [
+        60.631,
+        63.904,
+        64.84,
+        66.954,
+        84.22,
+        77.239,
+        60.553,
+        62.792,
+        80.947,
+        79.956
+      ]
+    },
+    {
+      "build": "before",
+      "one_ms": [
+        252.996,
+        281.146,
+        255.917,
+        262.354,
+        260.681
+      ],
+      "batch_ms": [
+        1029.899,
+        1043.732,
+        1026.621,
+        1048.637,
+        1009.849
+      ],
+      "edit_ms": [
+        744.821,
+        782.241,
+        732.239,
+        796.616,
+        734.383,
+        784.726,
+        760.603,
+        728.993,
+        731.725,
+        780.805
+      ]
+    }
+  ],
+  "core_method": "100,000 rows, 2,048 BMPs on disk, 128 files in 64 pairs for duplicate scanning, fresh SQLite database in each run. Focus peaking on one 6,000 x 4,000 RGBA image. Peak KiB covers the entire test process.",
+  "core_test_sha256": {
+    "before": "addafe050c55b382347a8210e83518e6fbf919abc20168b1496052908fd989e2",
+    "after": "ec8266bc28aaa26916ec1467fb74d85c85cef97b5de53df9e41ce960cd566062"
+  },
+  "peaking_bgra_blake3": "18d46b6662dc395095d31f7613801c327dc2f87ddffecc09f8aa4e9dda1c04d7",
+  "core": [
+    {
+      "build": "before",
+      "Peaking 24MP": 243.77332,
+      "Catalog startup": 339.725581,
+      "Scan 128": 210.72385,
+      "Prepare 1": 197.133322,
+      "Preview 1 {date}_{seq_day:4}": 0.114986,
+      "Preview 1 {date}": 0.035947,
+      "Prepare 128": 192.065299,
+      "Preview 128 {date}_{seq_day:4}": 0.577776,
+      "Preview 128 {date}": 2.711633,
+      "Prepare 2048": 233.16827,
+      "Preview 2048 {date}_{seq_day:4}": 8.377542,
+      "Preview 2048 {date}": 683.001755,
+      "peak_kib": 454696
+    },
+    {
+      "build": "after",
+      "Peaking 24MP": 59.192183,
+      "Catalog startup": 351.188415,
+      "Scan 128": 20.343166,
+      "Prepare 1": 5.317976,
+      "Preview 1 {date}_{seq_day:4}": 0.05861,
+      "Preview 1 {date}": 0.021037,
+      "Prepare 128": 4.468919,
+      "Preview 128 {date}_{seq_day:4}": 0.552395,
+      "Preview 128 {date}": 0.532842,
+      "Prepare 2048": 45.349103,
+      "Preview 2048 {date}_{seq_day:4}": 7.67279,
+      "Preview 2048 {date}": 8.27117,
+      "peak_kib": 362964
+    },
+    {
+      "build": "after",
+      "Peaking 24MP": 52.892165,
+      "Catalog startup": 330.774849,
+      "Scan 128": 13.478878,
+      "Prepare 1": 5.118256,
+      "Preview 1 {date}_{seq_day:4}": 0.074625,
+      "Preview 1 {date}": 0.020066,
+      "Prepare 128": 4.412678,
+      "Preview 128 {date}_{seq_day:4}": 0.513781,
+      "Preview 128 {date}": 0.527535,
+      "Prepare 2048": 44.315139,
+      "Preview 2048 {date}_{seq_day:4}": 7.380271,
+      "Preview 2048 {date}": 8.192362,
+      "peak_kib": 362924
+    },
+    {
+      "build": "before",
+      "Peaking 24MP": 231.952713,
+      "Catalog startup": 326.800935,
+      "Scan 128": 210.381444,
+      "Prepare 1": 210.358868,
+      "Preview 1 {date}_{seq_day:4}": 0.070061,
+      "Preview 1 {date}": 0.0225,
+      "Prepare 128": 191.461777,
+      "Preview 128 {date}_{seq_day:4}": 0.628033,
+      "Preview 128 {date}": 2.842895,
+      "Prepare 2048": 239.967648,
+      "Preview 2048 {date}_{seq_day:4}": 8.336402,
+      "Preview 2048 {date}": 680.256438,
+      "peak_kib": 455336
+    },
+    {
+      "build": "before",
+      "Peaking 24MP": 243.719411,
+      "Catalog startup": 339.084964,
+      "Scan 128": 243.265293,
+      "Prepare 1": 207.632246,
+      "Preview 1 {date}_{seq_day:4}": 0.072452,
+      "Preview 1 {date}": 0.023623,
+      "Prepare 128": 201.425609,
+      "Preview 128 {date}_{seq_day:4}": 0.618611,
+      "Preview 128 {date}": 2.837927,
+      "Prepare 2048": 239.518681,
+      "Preview 2048 {date}_{seq_day:4}": 8.26417,
+      "Preview 2048 {date}": 638.520605,
+      "peak_kib": 455244
+    },
+    {
+      "build": "after",
+      "Peaking 24MP": 53.609032,
+      "Catalog startup": 335.524759,
+      "Scan 128": 16.629163,
+      "Prepare 1": 5.216389,
+      "Preview 1 {date}_{seq_day:4}": 0.064714,
+      "Preview 1 {date}": 0.027429,
+      "Prepare 128": 4.363165,
+      "Preview 128 {date}_{seq_day:4}": 0.519492,
+      "Preview 128 {date}": 0.602304,
+      "Prepare 2048": 45.839619,
+      "Preview 2048 {date}_{seq_day:4}": 7.57128,
+      "Preview 2048 {date}": 8.292402,
+      "peak_kib": 362848
+    },
+    {
+      "build": "after",
+      "Peaking 24MP": 57.56279,
+      "Catalog startup": 333.644005,
+      "Scan 128": 17.436165,
+      "Prepare 1": 4.545188,
+      "Preview 1 {date}_{seq_day:4}": 0.062665,
+      "Preview 1 {date}": 0.020585,
+      "Prepare 128": 4.521692,
+      "Preview 128 {date}_{seq_day:4}": 0.531058,
+      "Preview 128 {date}": 0.593405,
+      "Prepare 2048": 46.539711,
+      "Preview 2048 {date}_{seq_day:4}": 7.709121,
+      "Preview 2048 {date}": 8.318499,
+      "peak_kib": 362756
+    },
+    {
+      "build": "before",
+      "Peaking 24MP": 232.273785,
+      "Catalog startup": 358.393741,
+      "Scan 128": 220.955708,
+      "Prepare 1": 223.883888,
+      "Preview 1 {date}_{seq_day:4}": 0.084613,
+      "Preview 1 {date}": 0.029713,
+      "Prepare 128": 215.082256,
+      "Preview 128 {date}_{seq_day:4}": 0.64074,
+      "Preview 128 {date}": 2.759251,
+      "Prepare 2048": 259.938507,
+      "Preview 2048 {date}_{seq_day:4}": 8.676399,
+      "Preview 2048 {date}": 642.679203,
+      "peak_kib": 454968
+    },
+    {
+      "build": "before",
+      "Peaking 24MP": 244.43724,
+      "Catalog startup": 344.978799,
+      "Scan 128": 244.043364,
+      "Prepare 1": 208.614162,
+      "Preview 1 {date}_{seq_day:4}": 0.067496,
+      "Preview 1 {date}": 0.022077,
+      "Prepare 128": 191.835124,
+      "Preview 128 {date}_{seq_day:4}": 0.578539,
+      "Preview 128 {date}": 2.7666,
+      "Prepare 2048": 229.047038,
+      "Preview 2048 {date}_{seq_day:4}": 8.462723,
+      "Preview 2048 {date}": 644.320537,
+      "peak_kib": 455500
+    },
+    {
+      "build": "after",
+      "Peaking 24MP": 56.905274,
+      "Catalog startup": 330.101186,
+      "Scan 128": 18.318777,
+      "Prepare 1": 5.39581,
+      "Preview 1 {date}_{seq_day:4}": 0.05712,
+      "Preview 1 {date}": 0.020638,
+      "Prepare 128": 4.366496,
+      "Preview 128 {date}_{seq_day:4}": 0.524143,
+      "Preview 128 {date}": 0.544512,
+      "Prepare 2048": 46.191561,
+      "Preview 2048 {date}_{seq_day:4}": 7.679723,
+      "Preview 2048 {date}": 8.139208,
+      "peak_kib": 362924
+    },
+    {
+      "build": "after",
+      "Peaking 24MP": 53.358608,
+      "Catalog startup": 335.412918,
+      "Scan 128": 17.137557,
+      "Prepare 1": 5.214489,
+      "Preview 1 {date}_{seq_day:4}": 0.077418,
+      "Preview 1 {date}": 0.054243,
+      "Prepare 128": 4.393856,
+      "Preview 128 {date}_{seq_day:4}": 0.505112,
+      "Preview 128 {date}": 0.611136,
+      "Prepare 2048": 44.702515,
+      "Preview 2048 {date}_{seq_day:4}": 7.99904,
+      "Preview 2048 {date}": 8.587986,
+      "peak_kib": 363220
+    },
+    {
+      "build": "before",
+      "Peaking 24MP": 243.68865,
+      "Catalog startup": 338.982889,
+      "Scan 128": 220.490297,
+      "Prepare 1": 197.974756,
+      "Preview 1 {date}_{seq_day:4}": 0.061948,
+      "Preview 1 {date}": 0.021156,
+      "Prepare 128": 196.266037,
+      "Preview 128 {date}_{seq_day:4}": 0.60883,
+      "Preview 128 {date}": 2.878777,
+      "Prepare 2048": 225.863554,
+      "Preview 2048 {date}_{seq_day:4}": 8.00521,
+      "Preview 2048 {date}": 672.930778,
+      "peak_kib": 455176
+    }
+  ],
+  "control_method": "scripts/native-benchmark.py on isolated Xvfb, software Vulkan, three LLVM threads. Fresh catalog, 10,000 BMP hard links, 20 grid selections per trial. Startup is time to a successful client connection. Selection is a command round trip.",
+  "controls": [
+    {
+      "build": "after",
+      "startup_ms": 155.1619,
+      "index_ms": 662.5454,
+      "grid_select_ms": [
+        0.830738,
+        0.527834,
+        0.522287,
+        0.529362,
+        0.516128,
+        0.551927,
+        0.528007,
+        0.566618,
+        0.511943,
+        0.5049,
+        0.489831,
+        0.472603,
+        0.469021,
+        0.469572,
+        0.478318,
+        0.471093,
+        0.462432,
+        0.470879,
+        0.470393,
+        0.488648
+      ]
+    },
+    {
+      "build": "before",
+      "startup_ms": 155.0683,
+      "index_ms": 611.7199,
+      "grid_select_ms": [
+        0.891178,
+        0.609238,
+        0.643739,
+        0.626731,
+        0.603423,
+        0.484147,
+        0.536772,
+        0.570647,
+        0.527822,
+        0.494658,
+        0.489722,
+        0.477406,
+        0.477267,
+        0.483486,
+        0.491131,
+        0.489305,
+        0.491463,
+        0.468832,
+        0.475317,
+        0.475129
+      ]
+    },
+    {
+      "build": "before",
+      "startup_ms": 155.1041,
+      "index_ms": 717.9127,
+      "grid_select_ms": [
+        0.957678,
+        0.667511,
+        0.587565,
+        0.662208,
+        0.571336,
+        0.609853,
+        0.479129,
+        0.497299,
+        0.490837,
+        0.501064,
+        0.513558,
+        0.52467,
+        0.510353,
+        0.500819,
+        0.469276,
+        0.479984,
+        0.478741,
+        0.474635,
+        0.48224,
+        0.475338
+      ]
+    },
+    {
+      "build": "after",
+      "startup_ms": 154.9908,
+      "index_ms": 662.5386,
+      "grid_select_ms": [
+        0.940706,
+        0.696295,
+        0.648404,
+        0.579216,
+        0.519387,
+        0.585943,
+        0.578468,
+        0.530367,
+        0.53927,
+        0.571499,
+        0.536064,
+        0.550444,
+        0.535705,
+        0.561411,
+        0.530526,
+        0.528758,
+        0.528616,
+        0.550908,
+        0.547528,
+        0.570471
+      ]
+    }
+  ],
+  "install_method": "Isolated install.sh to a new private prefix, starting with the local Linux package unpacked. Wall clock through process exit. Both installed executable hashes verified separately.",
+  "install": [
+    {
+      "build": "after",
+      "install_ms": 193.6284
+    },
+    {
+      "build": "before",
+      "install_ms": 126.6492
+    },
+    {
+      "build": "before",
+      "install_ms": 117.1004
+    },
+    {
+      "build": "after",
+      "install_ms": 120.9671
+    },
+    {
+      "build": "after",
+      "install_ms": 115.1125
+    },
+    {
+      "build": "before",
+      "install_ms": 159.4564
+    },
+    {
+      "build": "before",
+      "install_ms": 129.9362
+    },
+    {
+      "build": "after",
+      "install_ms": 117.2675
+    },
+    {
+      "build": "after",
+      "install_ms": 158.3852
+    },
+    {
+      "build": "before",
+      "install_ms": 119.6432
+    },
+    {
+      "build": "before",
+      "install_ms": 134.2435
+    },
+    {
+      "build": "after",
+      "install_ms": 177.3182
+    },
+    {
+      "build": "after",
+      "install_ms": 112.0666
+    },
+    {
+      "build": "before",
+      "install_ms": 111.9118
+    },
+    {
+      "build": "before",
+      "install_ms": 109.9801
+    },
+    {
+      "build": "after",
+      "install_ms": 109.7459
+    }
+  ],
+  "release_check": {
+    "version": "0.2.16",
+    "method": "Separate run on the final local Linux package. Same fixtures and settings. The sampled names matched a fresh run of the signed Fedora 45 0.2.15 binary on this display. The overlay matched peaking_bgra_blake3. These samples are excluded from the paired medians.",
+    "reference_desktop_sha256": "c0e27fdc092af0398b13d179274eb6e83559a8b0b5cef8247d727adf740a53b0",
+    "desktop": {
+      "one_ms": [
+        127.208,
+        125.079,
+        145.593,
+        118.436,
+        129.214,
+        126.827,
+        120.691,
+        125.248,
+        120.019,
+        119.777
+      ],
+      "preview_sha256": {
+        "x": "d0967524491bb9bbf256ca8189db498bf58bc7613eff9a9c3b7f466ddf06d0b7",
+        "BackSpace": "7c0cbfbafe139d4c3485c37de59869ac7b7f63cd2f86dc7c34bf45b0252ec4a6"
+      },
+      "edit_ms": [
+        75.039,
+        80.143,
+        80.789,
+        81.524,
+        79.552,
+        75.54,
+        64.0,
+        65.506,
+        66.754,
+        54.559,
+        81.564,
+        57.025,
+        65.941,
+        67.978,
+        76.751,
+        79.668,
+        64.295,
+        63.953,
+        63.381,
+        79.483
+      ],
+      "batch_ms": [
+        128.829,
+        127.5,
+        142.365,
+        133.367,
+        130.831,
+        130.634,
+        132.656,
+        134.166,
+        135.206,
+        131.335
+      ],
+      "binary_sha256": "83112ffdee3333e44a74303a4f8174cbab30b469e47bee6a70733b0b22b8ac03"
+    },
+    "core_test_sha256": "2d74af9bd2a4af82fc83a8eddca6894bcd32c38af6268e5c6c119315b05eb075",
+    "core": {
+      "Peaking 24MP": 54.617326,
+      "Catalog startup": 349.542874,
+      "Scan 128": 16.691031,
+      "Prepare 1": 6.481614,
+      "Preview 1 {date}_{seq_day:4}": 0.063901,
+      "Preview 1 {date}": 0.025986,
+      "Prepare 128": 4.588281,
+      "Preview 128 {date}_{seq_day:4}": 0.583638,
+      "Preview 128 {date}": 0.540655,
+      "Prepare 2048": 46.504681,
+      "Preview 2048 {date}_{seq_day:4}": 7.666799,
+      "Preview 2048 {date}": 8.352295,
+      "peak_kib": 373488
+    }
+  }
+}
