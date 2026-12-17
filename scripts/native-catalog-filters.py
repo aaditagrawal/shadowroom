@@ -1,0 +1,334 @@
+#!/usr/bin/env python3
+"""Exercise real Catalog sidebar keys and scrolling with an isolated synthetic shoot."""
+
+import argparse
+import importlib.util
+import json
+import math
+import os
+import sqlite3
+import struct
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+SPEC = importlib.util.spec_from_file_location(
+    "extended", Path(__file__).with_name("native-extended.py")
+)
+ext = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(ext)
+s = ext.smoke
+
+
+def jpeg(pixels, model):
+    if not model:
+        return pixels
+    value = model.encode("ascii") + b"\0"
+    # One little-endian TIFF IFD entry for EXIF Model, then the string.
+    tiff = b"II*\0" + struct.pack("<IHHHIII", 8, 1, 272, 2, len(value), 26, 0) + value
+    exif = b"Exif\0\0" + tiff
+    return (
+        pixels[:2] + b"\xff\xe1" + struct.pack(">H", len(exif) + 2) + exif + pixels[2:]
+    )
+
+
+def seed_eye_cache(root, files):
+    """Simulate cached detector results. No real faces or photos are involved."""
+    path = root / "cache/shadowroom/eyes.sqlite3"
+    path.parent.mkdir(parents=True)
+    with sqlite3.connect(path) as db:
+        db.executescript("""
+            CREATE TABLE eye_reports(content_hash TEXT PRIMARY KEY, version INTEGER, report TEXT);
+            CREATE TABLE eye_sources(path TEXT PRIMARY KEY, fingerprint TEXT, content_hash TEXT);
+        """)
+        for kind, ear in [("blink", 0.1), ("open", 0.3)]:
+            face = {
+                "bbox": [0.1, 0.1, 0.5, 0.5],
+                "detection": 1,
+                "presence": 1,
+                "ear": [ear, ear],
+                "yaw": 0,
+                "eye_distance": 60,
+            }
+            report = {"version": 1, "width": 160, "height": 100, "faces": [face]}
+            db.execute(
+                "INSERT INTO eye_reports VALUES (?,1,?)", (kind, json.dumps(report))
+            )
+        for i, photo in enumerate(files):
+            st = photo.stat()
+            ctime, ns = divmod(st.st_ctime_ns, 1_000_000_000)
+            stamp = (
+                f"v1:{st.st_size}:{st.st_mtime_ns}:{st.st_dev}:{st.st_ino}:{ctime}:{ns}"
+            )
+            db.execute(
+                "INSERT INTO eye_sources VALUES (?,?,?)",
+                (str(photo), stamp, "blink" if i % 5 == 0 else "open"),
+            )
+
+
+def exercise(binary, root):
+    env = os.environ.copy()
+    env.pop("WAYLAND_DISPLAY", None)
+    env.update(
+        HOME=str(root / "home"),
+        TMPDIR=str(root / "tmp"),
+        XDG_RUNTIME_DIR=str(root / "runtime"),
+        DBUS_SESSION_BUS_ADDRESS="unix:path=/nonexistent",
+        GPUI_X11_SCALE_FACTOR="1",
+    )
+    for key in ("config", "cache", "data", "state"):
+        env[f"XDG_{key.upper()}_HOME"] = str(root / key)
+    for name in ("home", "tmp", "runtime", "data", "config/shadowroom"):
+        (root / name).mkdir(mode=0o700, parents=True)
+    (root / "config/shadowroom/settings.json").write_text(
+        json.dumps(
+            {
+                "auto_discover_drives": False,
+                "auto_advance": False,
+                "show_getting_started": False,
+                "grouping_mode": "off",
+                "view_mode": "grid",
+                "trash_mode": "in_app",
+            }
+        )
+    )
+    source = root / "photos"
+    album, outside = source / "Shoot", source / "Shoot-backup"
+    nested = album / "Day 2"
+    for folder in (nested, outside):
+        folder.mkdir(parents=True)
+    data = subprocess.check_output(
+        ["magick", "-size", "160x100", "gradient:#225252-#eeeabb", "jpeg:-"]
+    )
+    models = ["Atlas 5", "Boreal X", ""]
+    variants = [jpeg(data, name) for name in models]
+    files = []
+    for index in range(910):
+        parent = album if index < 898 else nested if index < 905 else outside
+        path = parent / f"frame-{index:04}.jpg"
+        path.write_bytes(variants[index % 3])
+        files.append(path)
+    seed_eye_cache(root, files)
+    originals = {p: (s.digest(p), p.stat().st_mtime_ns) for p in files}
+    tool = s.xdotool_path(None)
+    s.require(tool and env.get("DISPLAY"), "Private X11 and xdotool required")
+    tenv = env.copy()
+    libraries = tool.parent.parent / "lib64"
+    if libraries.is_dir():
+        tenv["LD_LIBRARY_PATH"] = str(libraries) + ":" + tenv.get("LD_LIBRARY_PATH", "")
+
+    def xd(*args):
+        return subprocess.check_output(
+            [str(tool), *map(str, args)], env=tenv, text=True, timeout=10
+        ).strip()
+
+    def key(*keys):
+        xd("key", "--clearmodifiers", "--delay", 48, *keys)
+
+    def capture(name):
+        time.sleep(0.25)
+        subprocess.run(
+            ["magick", "import", "-window", window, str(root / f"{name}.png")],
+            env=env,
+            check=True,
+            timeout=12,
+        )
+
+    def row(target):
+        for _ in range(4):
+            if run.state()["pane"]["focused"] == "library":
+                break
+            key("shift+F6")
+        key("Home")
+        for _ in range(25):
+            if run.state()["pane"]["library_cursor"] == target:
+                key("Return")
+                return
+            key("Down")
+        raise AssertionError(
+            f"Could not reach {target} from Library, {run.state()['pane']}"
+        )
+
+    def visible(expected):
+        state = run.state()
+        s.require(
+            state["folder"] == scope and state["filtered_count"] == expected,
+            f"Expected {expected} frames in {scope}, got {state['filtered_count']} in {state['folder']}",
+        )
+
+    run = ext.Run.__new__(ext.Run)
+    try:
+        ext.Run.__init__(run, binary, env, root, 1)
+        c = run.client
+        s.require(run.state()["total"] == 0, "Private catalog required")
+        c.call("import", {"path": str(source)})
+        s.wait_for(
+            lambda: (
+                (state := run.state())["total"] == len(files) and not state["indexing"]
+            ),
+            30,
+            "generated catalog",
+        )
+        window = xd("search", "--onlyvisible", "--pid", run.process.pid).splitlines()[0]
+        s.require(
+            xd("getwindowpid", window) == str(run.process.pid), "Wrong X11 window"
+        )
+        xd("windowsize", "--sync", window, 1600, 1000)
+        xd("windowfocus", "--sync", window)
+        scope = f"folder-tree:{album}"
+        c.call("filter", {"filter": "all", "folder": scope, "min_rating": 0})
+        visible(905)
+        photos = c.call("library_list", {"limit": 20})["photos"]
+        picked = [
+            next(p["id"] for p in photos if p["camera"] == model)
+            for model in models[:2]
+        ]
+        c.call("flag", {"ids": picked, "flag": "pick"})
+        run.durable()
+        row("collection-1")
+        visible(2)
+        row("collection-0")
+        visible(905)
+        row("collection-2")
+        visible(903)
+        row("collection-0")
+        visible(905)
+        print("PASS Picks and Unreviewed return to the same folder and its descendants")
+        row("smart-cameras")
+        s.require(
+            run.state()["camera_choices"]
+            == [["Atlas 5", 302], ["Boreal X", 302], ["", 301]],
+            f"Wrong scoped EXIF counts {run.state()['camera_choices']}",
+        )
+        row("smart-camera-0")
+        visible(302)
+        row("collection-1")
+        visible(1)
+        s.require(run.state()["selected_id"] == picked[0], "Wrong camera in Picks")
+        row("smart-camera-2")
+        visible(0)
+        capture("missing-camera")
+        row("smart-camera-2")
+        visible(2)
+        row("collection-0")
+        visible(905)
+        print("PASS EXIF models, unknown camera, scoped counts, stacking and clearing")
+        first = c.call("library_list", {"limit": 1})["photos"][0]["id"]
+        c.call("select", {"id": first})
+        row("smart-eyes")
+        s.wait_for(
+            lambda: run.state()["eyes"]["checked"] == 905, 18, "cached eye reports"
+        )
+        visible(905)
+        state = run.state()
+        s.require(
+            state["selected_id"] == first
+            and state["eyes"]["closed"] == 181
+            and state["eyes"]["selected_badge"],
+            f"Badge or selection mismatch {state['eyes']}",
+        )
+        capture("badges")
+        key("Return")
+        visible(905)
+        s.require(not run.state()["eyes"]["badges"], "Badges should be hidden")
+        key("Return", "Escape")
+        s.require(
+            run.state()["eyes"]["selected_badge"], "Cached badges should reappear"
+        )
+        print(
+            "PASS 181 simulated blink badges preserve all 905 frames and the selected photo"
+        )
+        state = run.state()
+        s.require(
+            state["catalog_scroll"]["visible_photos"][0] == 1,
+            "Expected first visible row",
+        )
+        xd("mousemove", "--window", window, 840, 500)
+        xd("click", "--repeat", 12, "--delay", 22, 5)
+        s.wait_for(
+            lambda: run.state()["catalog_scroll"]["visible_photos"][0] > 1,
+            5,
+            "wheel scroll",
+        )
+        state = run.state()
+        scroll = state["catalog_scroll"]
+        height = state["layout"]["grid_row_height"]
+        a = math.floor(-scroll["offset"] / height)
+        b = math.ceil((-scroll["offset"] + state["layout"]["photo_height"]) / height)
+        s.require(
+            scroll["visible_photos"]
+            == [a * scroll["columns"] + 1, min(905, b * scroll["columns"])]
+            and state["selected_id"] == first,
+            f"Scroll changed selection or misreported range {scroll}",
+        )
+        capture("scroll")
+        x = 1600 - state["layout"]["inspector_width"] - 7
+        xd("mousemove", "--window", window, int(x), 93)
+        xd("mousedown", 1)
+        for y in range(100, 941, 70):
+            xd("mousemove", "--window", window, int(x), y)
+            time.sleep(0.03)
+        xd("mouseup", 1)
+        s.wait_for(
+            lambda: run.state()["catalog_scroll"]["visible_photos"][1] == 905,
+            5,
+            "last row",
+        )
+        s.require(
+            run.state()["selected_id"] == first,
+            "Dragging the scrollbar moved selection",
+        )
+        capture("last")
+        # Click the playhead for the still-selected first photo. This should
+        # bring it back into view even though the selection does not change.
+        xd(
+            "mousemove",
+            "--window",
+            window,
+            int(state["layout"]["sidebar_width"]) + 17,
+            962,
+        )
+        xd("click", 1)
+        s.wait_for(
+            lambda: run.state()["catalog_scroll"]["visible_photos"][0] == 1,
+            5,
+            "playhead jump",
+        )
+        s.require(
+            run.state()["selected_id"] == first, "Playhead did not keep the first photo"
+        )
+        print(
+            "PASS wheel and scrollbar follow visible rows through the final partial row"
+        )
+        key("Return")
+        s.wait_for(lambda: run.state()["view"] == "loupe", 5, "Review")
+        capture("review")
+        key("ctrl+q")
+        run.finish()
+        s.require(
+            all(
+                (s.digest(p), p.stat().st_mtime_ns) == prior
+                for p, prior in originals.items()
+            ),
+            "Original JPEG changed",
+        )
+        print("PASS Review, Ctrl+Q and untouched originals")
+    finally:
+        if hasattr(run, "process") and run.process.poll() is None:
+            run.abort()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", default="target/release/shadowroom")
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args()
+    root = (
+        args.output.resolve()
+        if args.output
+        else Path(tempfile.mkdtemp(prefix="shadowroom-catalog-"))
+    )
+    if args.output:
+        root.mkdir(mode=0o700, parents=True, exist_ok=False)
+    exercise(Path(args.binary).resolve(), root)

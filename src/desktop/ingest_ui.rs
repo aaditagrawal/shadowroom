@@ -2423,7 +2423,7 @@ impl Workspace {
         self.duplicates_only = false;
         self.label_filter = None;
         self.bursts_only = false;
-        self.eyes.only = false;
+        self.camera_filter = None;
         self.reference_focus = false;
         let folder = folder.to_string_lossy();
         self.folder_toggles.insert(folder.to_string());

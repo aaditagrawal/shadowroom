@@ -1,5 +1,5 @@
 //! Closed-eye detection in the desktop: a background scan with progress, the
-//! "Closed eyes" smart filter, the Culling panel's Eyes section and the
+//! closed-eye badges, the Culling panel's Eyes section and the
 //! undoable, burst-aware auto-reject. Analysis itself is `shadowroom::eyes`.
 use super::*;
 use shadowroom::eyes::{
@@ -13,8 +13,8 @@ pub(super) enum EyeCmd {
     /// Analyze the photos in view that have no result yet.
     Detect,
     Cancel,
-    /// Toggle the "Closed eyes" smart filter (and detect what is missing).
-    ToggleFilter,
+    /// Check for blinks or hide their badges without changing membership.
+    ToggleBadges,
     /// Reject undecided closed-eye frames in view; one Undo step.
     AutoReject,
     Sensitivity(Sensitivity),
@@ -30,8 +30,18 @@ pub(super) struct State {
     pub reports: HashMap<i64, EyeReport>,
     /// Photos whose eyes are closed at the current sensitivity.
     pub closed: HashSet<i64>,
-    /// The "Closed eyes" smart filter is on.
-    pub only: bool,
+    /// A display preference, independent of the filters and the scan.
+    pub badges: bool,
+    /// Counts in the current view. Updated in the existing filter pass and
+    /// as individual reports arrive, never by walking the catalog on paint.
+    pub visible_checked: usize,
+    pub visible_closed: usize,
+    /// Only photos in this scan count toward its completion notice.
+    job_ids: Vec<i64>,
+    /// The filtered order and half-open range last sent to the workers.
+    priority: Option<(u64, usize, usize)>,
+    auto_enabled: bool,
+    pub auto_pending: bool,
     job: Option<EyeJob>,
     /// Last progress update (its results already merged).
     pub progress: Option<EyeScanState>,
@@ -52,6 +62,30 @@ impl State {
             ..Default::default()
         }
     }
+
+    pub fn has_badge(&self, id: i64) -> bool {
+        self.badges && self.closed.contains(&id)
+    }
+
+    fn record(&mut self, id: i64, report: EyeReport, sensitivity: Sensitivity, visible: bool) {
+        let closed = report.verdict(sensitivity).has_closed();
+        let changed = if closed {
+            self.closed.insert(id)
+        } else {
+            self.closed.remove(&id)
+        };
+        let first = self.reports.insert(id, report).is_none();
+        if visible {
+            self.visible_checked += usize::from(first);
+            if changed {
+                if closed {
+                    self.visible_closed += 1;
+                } else {
+                    self.visible_closed -= 1;
+                }
+            }
+        }
+    }
 }
 
 impl Workspace {
@@ -59,13 +93,12 @@ impl Workspace {
         Sensitivity::parse(&self.settings.eyes_sensitivity)
     }
 
-    /// Local, untrashed photos in the folder in view: what detection and
-    /// auto-reject act on (the same scope as a duplicate scan).
+    /// Never auto-reject a photo hidden by a camera or collection filter.
     fn eye_scope_ids(&self) -> Vec<i64> {
-        self.photos
+        self.filtered
             .iter()
+            .map(|&i| &self.photos[i])
             .filter(|p| !p.trashed && !p.is_remote())
-            .filter(|p| self.scope.as_ref().is_none_or(|s| p.matches_scope(s)))
             .map(|p| p.id)
             .collect()
     }
@@ -82,6 +115,12 @@ impl Workspace {
             })
             .map(|(id, _)| *id)
             .collect();
+        self.eyes.visible_closed = self
+            .eyes
+            .closed
+            .iter()
+            .filter(|&&id| self.visible_position(id).is_some())
+            .count();
     }
 
     /// Starts analyzing `ids` that have no report yet. False when nothing
@@ -103,12 +142,17 @@ impl Workspace {
         if targets.is_empty() {
             return false;
         }
-        self.eyes.submitted.extend(targets.iter().map(|t| t.id));
+        let job_ids = targets.iter().map(|t| t.id).collect::<Vec<_>>();
         self.eyes.next_id += 1;
         let threads = eyes::scan::default_threads();
         match EyeJob::start(self.eyes.next_id, targets, self.eyes.cache.clone(), threads) {
             Ok(job) => {
+                self.eyes.submitted.extend(job_ids.iter().copied());
+                self.eyes.job_ids = job_ids;
+                self.eyes.progress = None;
                 self.eyes.job = Some(job);
+                self.eyes.priority = None;
+                self.prioritize_eye_scan();
                 true
             }
             Err(error) => {
@@ -121,48 +165,69 @@ impl Workspace {
         }
     }
 
+    fn prioritize_eye_scan(&mut self) {
+        let Some(job) = &self.eyes.job else { return };
+        if self.import_ui.open {
+            return;
+        }
+        let (start, end) = self
+            .grid_window()
+            .unwrap_or((self.selected, self.selected + 1));
+        let priority = (self.decision_epoch, start, end);
+        if self.eyes.priority == Some(priority) {
+            return;
+        }
+        let ids: Vec<_> = self
+            .filtered
+            .get(start..end)
+            .unwrap_or_default()
+            .iter()
+            .map(|&i| self.photos[i].id)
+            .collect();
+        if job.prioritize(&ids) {
+            self.eyes.priority = Some(priority);
+        }
+    }
+
     /// Merges finished reports and progress; true when the view should redraw.
     pub(super) fn poll_eyes(&mut self) -> bool {
         let mut dirty = false;
         if !self.eyes.reports.is_empty() && self.eyes.applied != Some(self.eye_sensitivity()) {
             self.recompute_closed_eyes();
-            if self.eyes.only {
-                self.rebuild(self.selected_id());
-            }
             dirty = true;
         }
-        if self.eyes.job.is_none()
-            && self.settings.eyes_auto_detect
-            && self
-                .photos
-                .iter()
-                .any(|p| !p.trashed && !p.is_remote() && !self.eyes.submitted.contains(&p.id))
-        {
+        if self.eyes.auto_enabled != self.settings.eyes_auto_detect {
+            self.eyes.auto_enabled = self.settings.eyes_auto_detect;
+            if self.eyes.auto_enabled {
+                self.eyes.auto_pending = true;
+                self.eyes.badges = true;
+                dirty = true;
+            }
+        }
+        if self.eyes.job.is_none() && self.eyes.auto_enabled && self.eyes.auto_pending {
+            self.eyes.auto_pending = false;
             let ids: Vec<i64> = self
                 .photos
                 .iter()
-                .filter(|p| !self.eyes.submitted.contains(&p.id))
+                .filter(|p| !p.trashed && !p.is_remote() && !self.eyes.submitted.contains(&p.id))
                 .map(|p| p.id)
                 .collect();
-            self.eyes.submitted.extend(ids.iter().copied());
             self.start_eye_scan(&ids);
         }
-        let Some(update) = self.eyes.job.as_ref().and_then(EyeJob::take_update) else {
+        self.prioritize_eye_scan();
+        let Some(mut update) = self.eyes.job.as_ref().and_then(EyeJob::take_update) else {
             return dirty;
         };
-        let new = !update.results.is_empty();
-        for (id, report) in &update.results {
-            self.eyes.reports.insert(*id, report.clone());
+        let sensitivity = self.eye_sensitivity();
+        self.eyes.applied = Some(sensitivity);
+        for (id, report) in update.results.drain(..) {
+            let visible = self.visible_position(id).is_some();
+            self.eyes.record(id, report, sensitivity, visible);
         }
         let finished = !update.phase.is_active();
-        if new || finished {
-            self.recompute_closed_eyes();
-            if self.eyes.only {
-                self.rebuild(self.selected_id());
-            }
-        }
         if finished {
             self.eyes.job = None;
+            let completed_ids = std::mem::take(&mut self.eyes.job_ids);
             let errors = update.errors.len() + update.errors_omitted;
             if let Some(ids) = self.eyes.pending_reject.take()
                 && update.phase == ScanPhase::Completed
@@ -182,7 +247,10 @@ impl Workspace {
                     self.auto_reject_closed_eyes(&ids);
                 }
             } else if update.phase == ScanPhase::Completed && update.total > 0 {
-                let closed = self.eyes.closed.len();
+                let closed = completed_ids
+                    .iter()
+                    .filter(|id| self.eyes.closed.contains(id))
+                    .count();
                 let mut text = format!(
                     "Closed eyes in {} · checked {}",
                     plural(closed, "photo", "photos"),
@@ -213,6 +281,7 @@ impl Workspace {
     pub(super) fn eyes_command(&mut self, cmd: EyeCmd, cx: &mut gpui::Context<Self>) {
         match cmd {
             EyeCmd::Detect => {
+                self.eyes.badges = true;
                 let ids = self.eye_scope_ids();
                 if self.eyes.job.is_some() {
                     self.announce("Already detecting closed eyes", Tone::Info);
@@ -233,17 +302,18 @@ impl Workspace {
                 }
                 self.eyes.pending_reject = None;
             }
-            EyeCmd::ToggleFilter => {
-                let id = self.selected_id();
-                self.eyes.only = !self.eyes.only;
-                if self.eyes.only {
-                    self.bursts_only = false;
-                    self.label_filter = None;
-                    self.duplicates_only = false;
-                    let ids = self.eye_scope_ids();
-                    self.start_eye_scan(&ids);
+            EyeCmd::ToggleBadges => {
+                if self.eyes.badges && (self.eyes.visible_checked > 0 || self.eyes.job.is_some()) {
+                    self.eyes.badges = false;
+                } else if self.eyes.job.is_some()
+                    || (self.eyes.visible_checked > 0
+                        && self.eyes.visible_checked == self.filtered.len())
+                {
+                    self.eyes.badges = true;
+                } else {
+                    self.eyes_command(EyeCmd::Detect, cx);
+                    return;
                 }
-                self.rebuild(id);
             }
             EyeCmd::AutoReject => {
                 let ids = self.eye_scope_ids();
@@ -271,9 +341,6 @@ impl Workspace {
                 self.settings.eyes_sensitivity = level.as_str().into();
                 self.save_settings();
                 self.recompute_closed_eyes();
-                if self.eyes.only {
-                    self.rebuild(self.selected_id());
-                }
             }
             // Preferences edits go through the draft (`preferences::Draft::edit`).
             EyeCmd::RequireBetterFrame(_) | EyeCmd::AutoDetect(_) => {}
@@ -335,33 +402,9 @@ impl Workspace {
         }
     }
 
-    /// Breadcrumb chip for the smart filter.
-    pub(super) fn eyes_constraint(&self) -> Option<culling::Constraint> {
-        self.eyes.only.then(|| culling::Constraint {
-            id: "chip-eyes",
-            label: "Closed eyes".into(),
-            dot: None,
-            clear: Cmd::Eyes(EyeCmd::ToggleFilter),
-        })
-    }
-
-    /// Empty-state copy while the "Closed eyes" filter shows nothing.
-    pub(super) fn eyes_empty(&self, scope: &str) -> (String, String) {
-        if let Some(progress) = self.eyes_progress_text() {
-            return (
-                "Looking for closed eyes…".into(),
-                format!("{progress} · photos appear here as they are found"),
-            );
-        }
-        (
-            format!("No closed eyes in {scope}"),
-            "Photos without faces are ignored. Raise the sensitivity in the Culling panel to include squints.".into(),
-        )
-    }
-
     /// Sidebar count: known once anything was analyzed.
     pub(super) fn eyes_count(&self) -> Option<usize> {
-        (!self.eyes.reports.is_empty()).then_some(self.eyes.closed.len())
+        (self.eyes.visible_checked > 0).then_some(self.eyes.visible_closed)
     }
 
     fn eyes_progress_text(&self) -> Option<String> {
@@ -605,6 +648,48 @@ mod tests {
     use super::*;
     // The glob above brings in `gpui::test`; the built-in attribute wins.
     use core::prelude::v1::test;
+
+    #[test]
+    fn badge_updates_only_touch_the_reported_photos_and_keep_other_results() {
+        let mut state = State {
+            badges: true,
+            ..State::default()
+        };
+        let face = eyes::FaceEyes {
+            bbox: [0., 0., 0.5, 0.5],
+            detection: 1.,
+            presence: 1.,
+            ear: [0.10, 0.10],
+            yaw: 0.,
+            eye_distance: 60.,
+        };
+        let report = |face| EyeReport {
+            faces: vec![face],
+            ..EyeReport::default()
+        };
+        let sensitivity = Sensitivity::Medium;
+        state.record(5, report(face.clone()), sensitivity, true);
+        state.record(6, report(face.clone()), sensitivity, false);
+        state.record(
+            7,
+            report(eyes::FaceEyes {
+                eye_distance: 5.,
+                ..face
+            }),
+            sensitivity,
+            true,
+        );
+        state.record(8, EyeReport::default(), sensitivity, true);
+        assert_eq!((state.visible_checked, state.visible_closed), (3, 1));
+        assert!(state.has_badge(5) && state.has_badge(6));
+        assert!(!state.has_badge(7) && !state.has_badge(8));
+        state.badges = false;
+        assert!(!state.has_badge(5));
+        assert!(state.closed.contains(&5));
+        state.record(5, EyeReport::default(), sensitivity, true);
+        assert_eq!((state.visible_checked, state.visible_closed), (3, 0));
+        assert_eq!(state.reports.len(), 4);
+    }
 
     #[test]
     fn closed_eye_preferences_edit_only_the_draft_on_the_culling_tab() {

@@ -309,7 +309,11 @@ enum Cmd {
     NextGroup,
     PreviousGroup,
     Group(String),
+    /// Reset the photo filters, keeping the selected folder.
+    AllPhotos,
     Filter(Filter),
+    ToggleCameras,
+    CameraFilter(Option<String>),
     SetMinRating(u8),
     AutoAdvance,
     SetAutoAdvance(bool),
@@ -360,7 +364,7 @@ enum Cmd {
     PreviewDetails,
     LabelFilter(ColorLabel),
     BurstsOnly,
-    /// Closed-eye detection, its smart filter and auto-reject (`eyes_ui.rs`).
+    /// Closed-eye detection, its badges and auto-reject (`eyes_ui.rs`).
     Eyes(eyes_ui::EyeCmd),
     RatedAtLeast(u8),
     /// Catalog thumbnail size S / M / L (0–2), and a step through them.
@@ -375,7 +379,7 @@ enum Cmd {
     ApplyBulk,
     CancelBulk,
     ClearScope,
-    /// Whole library: no scope, collection, label, rating or burst filter.
+    /// Whole library: no folder or filters.
     ClearFilters,
 }
 struct PaletteItem {
@@ -1449,6 +1453,7 @@ pub struct Workspace {
     folder_tree: folder_tree::FolderTree,
     folder_toggles: folder_tree::FolderToggles,
     source_scroll: UniformListScrollHandle,
+    library_scroll: ScrollHandle,
     groups: Vec<Vec<i64>>,
     group_lookup: HashMap<i64, usize>,
     mode: ViewMode,
@@ -1481,7 +1486,11 @@ pub struct Workspace {
     /// Session-only smart collections layered over the main filter.
     label_filter: Option<ColorLabel>,
     bursts_only: bool,
-    /// Closed-eye reports, scan and the "Closed eyes" smart filter.
+    /// Camera model from the catalog. An empty model means missing metadata.
+    camera_filter: Option<String>,
+    /// Expanded camera choices and their counts in the current scope.
+    camera_rows: Option<Vec<(String, usize)>>,
+    /// Closed-eye reports, scan and badges.
     eyes: eyes_ui::State,
     /// Centre pane is too narrow for labelled controls; set each frame.
     compact: bool,
@@ -1637,7 +1646,7 @@ pub struct Workspace {
     pending_bulk: Option<PendingBulk>,
     /// Counts for the current folder scope; `counts` stays library-wide.
     scope_counts: Option<CollectionCounts>,
-    /// With a rating filter: in-scope counts of photos it lets through.
+    /// In-scope counts after applying the rating and camera filters.
     rated_counts: Option<CollectionCounts>,
     /// Bumped whenever a photo's decision changes; keys derived caches.
     decision_epoch: u64,
@@ -2158,6 +2167,7 @@ impl Workspace {
             folder_tree: folder_tree::FolderTree::default(),
             folder_toggles: folder_tree::FolderToggles::default(),
             source_scroll: UniformListScrollHandle::new(),
+            library_scroll: ScrollHandle::new(),
             groups: Vec::new(),
             group_lookup: HashMap::new(),
             mode,
@@ -2186,6 +2196,8 @@ impl Workspace {
             label_filter: None,
             bursts_only: false,
             eyes: eyes_ui::State::new(dirs.cache_dir()),
+            camera_filter: None,
+            camera_rows: None,
             compact: false,
             last_grid_cols: 0,
             center_size: (800., 600.),
@@ -3117,6 +3129,7 @@ impl Workspace {
                 }
                 if changed {
                     self.analysis_cursor = 0;
+                    self.eyes.auto_pending = true;
                     self.photo_index = shadowroom::snapshot::positions(&self.photos);
                     self.counts = CollectionCounts::from_photos(&self.photos);
                     self.bursts = BurstIndex::new(&self.groups, &self.photos, &self.photo_index);
@@ -3313,7 +3326,9 @@ impl Workspace {
         p.rating >= self.min_rating && self.accepts_ignoring_rating(p)
     }
     fn accepts_ignoring_rating(&self, p: &Photo) -> bool {
-        self.scope.as_ref().is_none_or(|s| p.matches_scope(s)) && self.matches_collection(p)
+        self.scope.as_ref().is_none_or(|s| p.matches_scope(s))
+            && self.matches_camera(p)
+            && self.matches_collection(p)
     }
     fn matches_collection(&self, p: &Photo) -> bool {
         self.filter.accepts(p)
@@ -3327,7 +3342,6 @@ impl Workspace {
                 || (self.duplicate_ids.contains(&p.id) && self.duplicate_results_current()))
             && self.label_filter.is_none_or(|l| p.label == l)
             && (!self.bursts_only || self.bursts.unresolved.contains(&p.id))
-            && (!self.eyes.only || self.eyes.closed.contains(&p.id))
     }
     fn visible_position(&self, id: i64) -> Option<usize> {
         let &index = self.photo_index.get(&id)?;
@@ -3352,8 +3366,11 @@ impl Workspace {
         filtered.clear();
         let mut reviewed = 0;
         // Sidebar counts follow the folder scope; the same pass collects them.
+        let (mut checked, mut closed) = (0, 0);
         let mut scoped = self.scope.as_ref().map(|_| CollectionCounts::default());
-        let mut rated = (self.min_rating > 0).then(CollectionCounts::default);
+        let mut rated =
+            (self.min_rating > 0 || self.camera_filter.is_some()).then(CollectionCounts::default);
+        let mut cameras = self.camera_rows.is_some().then(HashMap::new);
         filtered.extend(self.photos.iter().enumerate().filter_map(|(i, p)| {
             if self.scope.as_ref().is_some_and(|s| !p.matches_scope(s)) {
                 return None;
@@ -3361,7 +3378,12 @@ impl Workspace {
             if let Some(counts) = &mut scoped {
                 counts.adjust(Decision::from(p), true);
             }
-            if p.rating < self.min_rating {
+            if let Some(cameras) = &mut cameras
+                && p.trashed == (self.filter == Filter::Trash)
+            {
+                *cameras.entry(p.camera.trim()).or_insert(0) += 1;
+            }
+            if p.rating < self.min_rating || !self.matches_camera(p) {
                 return None;
             }
             if let Some(counts) = &mut rated {
@@ -3369,6 +3391,10 @@ impl Workspace {
             }
             if !self.matches_collection(p) {
                 return None;
+            }
+            if !self.eyes.reports.is_empty() && self.eyes.reports.contains_key(&p.id) {
+                checked += 1;
+                closed += usize::from(self.eyes.closed.contains(&p.id));
             }
             reviewed += usize::from(!Filter::Unrated.accepts(p));
             Some(i)
@@ -3387,8 +3413,12 @@ impl Workspace {
         index_filtered_positions(&mut self.filtered_positions, self.photos.len(), &filtered);
         self.scope_counts = scoped;
         self.rated_counts = rated;
+        self.camera_rows =
+            cameras.map(|counts| culling::camera_rows(counts, self.camera_filter.as_deref()));
         self.decision_epoch = self.decision_epoch.wrapping_add(1);
         self.filtered_reviewed = reviewed;
+        self.eyes.visible_checked = checked;
+        self.eyes.visible_closed = closed;
         self.filtered = filtered;
         self.retain_selection(keep);
         self.retain_visible_selection();
@@ -3757,6 +3787,7 @@ impl Workspace {
             };
             let before = Decision::from(&self.photos[i]);
             let accepted_before = self.accepts_photo(&self.photos[i]);
+            let matches_camera = self.matches_camera(&self.photos[i]);
             let reviewed_before = !Filter::Unrated.accepts(&self.photos[i]);
             let mark_before = ledger::Mark::of(&self.photos[i]);
             self.counts.adjust(before, false);
@@ -3774,7 +3805,11 @@ impl Workspace {
                 counts.adjust(before, false);
                 counts.adjust(*d, true);
             }
-            if let Some(counts) = self.rated_counts.as_mut().filter(|_| in_scope) {
+            if let Some(counts) = self
+                .rated_counts
+                .as_mut()
+                .filter(|_| in_scope && matches_camera)
+            {
                 if before.rating >= self.min_rating {
                     counts.adjust(before, false);
                 }
@@ -3783,6 +3818,9 @@ impl Workspace {
                 }
             }
             if before.trashed != d.trashed {
+                self.eyes.auto_pending |= !d.trashed;
+                // A hidden camera can gain or lose its last photo, too.
+                self.decision_membership_changed |= in_scope && self.camera_rows.is_some();
                 adjust_folder(&mut self.folders, &p.folder_key(), !d.trashed);
                 folders_changed = true;
             }
@@ -3962,7 +4000,7 @@ impl Workspace {
         self.duplicates_only = true;
         self.label_filter = None;
         self.bursts_only = false;
-        self.eyes.only = false;
+        self.camera_filter = None;
         self.filter = Filter::All;
         self.min_rating = 0;
         self.reference_focus = false;
@@ -4263,6 +4301,9 @@ impl Workspace {
             cmd,
             Cmd::View(_)
                 | Cmd::ReviewSelection
+                | Cmd::AllPhotos
+                | Cmd::ClearFilters
+                | Cmd::CameraFilter(_)
                 | Cmd::Filter(_)
                 | Cmd::LabelFilter(_)
                 | Cmd::ScopeFolder(_)
@@ -4306,6 +4347,7 @@ impl Workspace {
                 self.rebuild(id);
             }
             Cmd::ClearFilters => self.clear_filters(),
+            Cmd::AllPhotos => self.show_all_photos(),
             Cmd::SearchPhotos => self.open_photo_search(),
             Cmd::RevealPhoto(id) => self.reveal_photo(id, cx),
             Cmd::ScopeFolder(scope) => self.open_catalog_folder(scope, cx),
@@ -4876,12 +4918,22 @@ impl Workspace {
                 self.regroup();
                 self.save_settings();
             }
+            Cmd::ToggleCameras => {
+                if self.camera_rows.take().is_none() {
+                    self.open_camera_choices();
+                }
+            }
+            Cmd::CameraFilter(model) => {
+                self.duplicates_only = false;
+                self.reference_focus = false;
+                self.camera_filter = model;
+                self.rebuild(self.selected_id());
+            }
             Cmd::Filter(f) => {
                 // Collections compose with the folder scope and a label filter
                 // (breadcrumb chips show and clear each one).
                 self.duplicates_only = false;
                 self.bursts_only = false;
-                self.eyes.only = false;
                 self.reference_focus = false;
                 let id = self.selected_id();
                 self.filter = f;
@@ -4897,14 +4949,12 @@ impl Workspace {
                 let id = self.selected_id();
                 self.label_filter = (self.label_filter != Some(label)).then_some(label);
                 self.bursts_only = false;
-                self.eyes.only = false;
                 self.duplicates_only = false;
                 self.rebuild(id);
             }
             Cmd::BurstsOnly => {
                 let id = self.selected_id();
                 self.bursts_only = !self.bursts_only;
-                self.eyes.only = false;
                 self.label_filter = None;
                 self.duplicates_only = false;
                 self.rebuild(id);
@@ -5691,17 +5741,17 @@ impl Workspace {
             ),
             item(
                 "Clear All Filters",
-                "Filter · whole library, no folder, label or rating filter",
+                "Filter · show the whole library",
                 "",
                 "library",
                 Cmd::ClearFilters,
             ),
             item(
                 "Show All Photos",
-                "Filter",
+                "Filter · keep the selected folder",
                 "",
                 "library",
-                Cmd::Filter(Filter::All),
+                Cmd::AllPhotos,
             ),
             item(
                 "Show Picks",
@@ -5739,11 +5789,11 @@ impl Workspace {
                 Cmd::BurstsOnly,
             ),
             item(
-                "Show Closed Eyes",
-                "Filter · someone's eyes are closed; checks photos in view first",
+                "Toggle Closed-Eye Badges",
+                "Culling · check eyes without hiding other photos",
                 "",
                 "eyes",
-                Cmd::Eyes(eyes_ui::EyeCmd::ToggleFilter),
+                Cmd::Eyes(eyes_ui::EyeCmd::ToggleBadges),
             ),
             item(
                 "Check Eyes in View",
@@ -6556,6 +6606,24 @@ fn grid_measurement(
         .last_item_size
         .is_none_or(|size| size.item.height - scroll.base_handle.offset().y > px(row_height))
 }
+/// Translate GPUI's half-open visible rows into positions in the filtered
+/// sequence. The trailing row may be partial or disappear during a resize.
+fn grid_positions(rows: (usize, usize), columns: usize, total: usize) -> Option<(usize, usize)> {
+    let first = rows.0.saturating_mul(columns);
+    let end = rows.1.saturating_mul(columns).min(total);
+    (first < end).then_some((first, end))
+}
+
+/// GPUI offsets are negative when scrolling down. Read the scroll handle
+/// before building the bar, since the list callback runs later in prepaint.
+fn grid_rows(offset: f32, height: f32, row: f32, count: usize) -> (usize, usize) {
+    let top = (-offset).clamp(0., (count as f32 * row - height).max(0.));
+    (
+        (top / row).floor() as usize,
+        (((top + height) / row).ceil() as usize).min(count),
+    )
+}
+
 /// Inner cell of a thumbnail badge plate (glyph or label chip); the plate
 /// adds 2 px of scrim around it, keeping badges 18 px tall.
 const BADGE_CELL: f32 = 14.;
@@ -8276,6 +8344,7 @@ impl Workspace {
         };
         let mut body = div()
             .id("library-scroll")
+            .track_scroll(&self.library_scroll)
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll()
@@ -8315,24 +8384,26 @@ impl Workspace {
             let active = !self.duplicates_only
                 && if f == Filter::All {
                     self.filter == Filter::All
-                        && self.scope.is_none()
                         && self.label_filter.is_none()
                         && !self.bursts_only
-                        && !self.eyes.only
+                        && self.camera_filter.is_none()
                         && self.min_rating == 0
                 } else {
                     self.filter == f
                 };
-            // Under a rating filter: "0 of 1", what the filter lets through.
+            // Under a rating or camera filter: "0 of 1", what the filters let through.
             let rated = self
                 .rated_counts
                 .as_ref()
-                .filter(|_| f != Filter::Trash)
+                .filter(|_| {
+                    f != Filter::Trash || (self.camera_filter.is_some() && self.min_rating == 0)
+                })
                 .map(|rc| match f {
                     Filter::All => rc.all,
                     Filter::Picks => rc.picks,
                     Filter::Unrated => rc.unrated,
-                    _ => rc.rejects,
+                    Filter::Rejects => rc.rejects,
+                    Filter::Trash => rc.trash,
                 });
             body = body.child(
                 row(
@@ -8350,12 +8421,11 @@ impl Workspace {
                             .child(format!("{} of {}", copy::count(rated), copy::count(count))),
                     )
                 })
-                // A collection composes with the folder and label in view;
-                // "All photos" means the whole library.
+                // All photos clears the other filters within the current folder.
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.execute(
                         if f == Filter::All {
-                            Cmd::ClearFilters
+                            Cmd::AllPhotos
                         } else {
                             Cmd::Filter(f)
                         },
@@ -8418,18 +8488,19 @@ impl Workspace {
                 row(
                     "smart-eyes".into(),
                     "eyes",
-                    "Closed eyes".into(),
+                    "Closed-eye badges".into(),
                     self.eyes_count(),
-                    self.eyes.only,
+                    self.eyes.badges && (self.eyes.visible_checked > 0 || !self.eyes_idle()),
                 )
                 .tooltip(self.tip(
-                    "Photos where someone's eyes are closed · checked on this computer",
+                    "Check eyes and mark possible blinks without hiding photos · click again to hide badges",
                     "",
                 ))
                 .on_click(cx.listener(|this, _, window, cx| {
-                    this.execute(Cmd::Eyes(eyes_ui::EyeCmd::ToggleFilter), window, cx)
+                    this.execute(Cmd::Eyes(eyes_ui::EyeCmd::ToggleBadges), window, cx)
                 })),
             );
+            body = self.camera_sidebar(body, cursor.as_ref(), cx);
         }
         for (n, label) in [
             ColorLabel::Red,
@@ -9731,10 +9802,25 @@ impl Workspace {
             .floor()
             .clamp(1., 64.) as usize
     }
+    fn grid_window(&self) -> Option<(usize, usize)> {
+        if self.mode != ViewMode::Grid || self.import_ui.open {
+            return None;
+        }
+        let cols = self.grid_cols();
+        let scroll = self.grid_scroll.0.borrow();
+        let visible = grid_rows(
+            f32::from(scroll.base_handle.offset().y),
+            f32::from(scroll.last_item_size?.item.height),
+            self.grid_metrics().2,
+            self.filtered.len().div_ceil(cols),
+        );
+        grid_positions(visible, cols, self.filtered.len())
+    }
     fn grid(&self, cx: &mut gpui::Context<Self>) -> AnyElement {
         let cols = self.grid_cols();
         let (_, image_height, row_height) = self.grid_metrics();
         let rows = self.filtered.len().div_ceil(cols);
+        let bar_window = self.grid_window();
         let handle = self.grid_scroll.clone();
         // Equal cells (placeholders share the box), so the well width is known
         // and badges can be pinned to each photo's contained rectangle.
@@ -9745,11 +9831,20 @@ impl Workspace {
         let list = uniform_list(
             "photo-grid",
             rows,
-            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+            cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
                 if grid_measurement(&range, rows, row_height, &this.grid_scroll) {
                     return vec![div().h(px(row_height)).w_full()];
                 }
                 let visible = (range.start, range.end);
+                if this.grid_range != Some(visible) {
+                    this.grid_range = Some(visible);
+                    this.grid_contents_changed = true;
+                    // A deferred jump or resize can change the window in layout.
+                    // Ordinary scrolling already read this offset above.
+                    if grid_positions(visible, cols, this.filtered.len()) != bar_window {
+                        window.request_animation_frame();
+                    }
+                }
                 let requests = this
                     .filtered
                     .get(range.start * cols..(range.end * cols).min(this.filtered.len()))
@@ -9757,12 +9852,11 @@ impl Workspace {
                     .iter()
                     .map(|&index| &this.photos[index])
                     .filter(|photo| this.needs_preview(photo, PreviewKind::Thumbnail));
-                if this.media.request_catalog_thumbnails(
-                    requests,
-                    this.grid_contents_changed || this.grid_range != Some(visible),
-                ) {
+                if this
+                    .media
+                    .request_catalog_thumbnails(requests, this.grid_contents_changed)
+                {
                     this.grid_contents_changed = false;
-                    this.grid_range = Some(visible);
                 } else {
                     this.texture_retry = true;
                 }
@@ -10391,8 +10485,9 @@ impl Workspace {
     /// last while that photo's decision failed to save (gone once it saves).
     fn decision_badges(&self, id: i64, flag: Flag, label: ColorLabel) -> Option<Div> {
         let label = self.label_badge(label);
+        let blink = self.eyes.has_badge(id);
         let unsaved = self.save_state() == SaveState::Failed && self.unsaved.contains_key(&id);
-        if flag == Flag::None && label.is_none() && !unsaved {
+        if flag == Flag::None && label.is_none() && !unsaved && !blink {
             return None;
         }
         Some(
@@ -10426,6 +10521,21 @@ impl Workspace {
                     )
                 })
                 .children(label)
+                .when(blink, |s| {
+                    s.child(
+                        div()
+                            .id("closed-eye-badge")
+                            .size(px(BADGE_CELL))
+                            .flex_shrink_0()
+                            .child(icon("eyes", self.scrim_rating()).size(px(BADGE_CELL)))
+                            .tooltip(
+                                self.tip(
+                                    "Possible closed eyes · check Eyes in the Culling panel",
+                                    "",
+                                ),
+                            ),
+                    )
+                })
                 .when(unsaved, |s| {
                     s.child(
                         div()
@@ -10919,8 +11029,17 @@ impl Workspace {
         let tight = width < 760.;
         let gap = if tight { space::TINY } else { space::XS };
         let control = ui::CONTROL_HEIGHT + gap;
+        let range = self.grid_window().map(|(first, end)| {
+            if first + 1 == end {
+                copy::count(end)
+            } else {
+                format!("{}–{}", copy::count(first + 1), copy::count(end))
+            }
+        });
         let position = if self.multi.len() > 1 {
             format!("{} selected", copy::count(self.multi.len()))
+        } else if let Some(range) = &range {
+            format!("{range} / {}", copy::count(self.filtered.len()))
         } else {
             format!(
                 "{} / {}",
@@ -11074,6 +11193,18 @@ impl Workspace {
         }
         let pinned = self.reference == self.selected_id() && self.reference.is_some();
         let share = reviewed as f32 / self.filtered.len().max(1) as f32;
+        let progress_tip = format!(
+            "{}{} of {} reviewed ({:.0}%)",
+            range
+                .map(|range| format!(
+                    "Showing {range} · selected photo {}\n",
+                    copy::count(self.selected + 1)
+                ))
+                .unwrap_or_default(),
+            copy::count(reviewed),
+            copy::count(self.filtered.len()),
+            100. * share
+        );
         div()
             .id("decision-bar")
             .h(px(DECISION_HEIGHT))
@@ -11158,15 +11289,7 @@ impl Workspace {
                         .text_color(self.muted())
                         .child(div().text_color(self.text()).child(position))
                         .when(progress && self.multi.len() < 2, |s| s.child(reviewed_text))
-                        .tooltip(self.tip(
-                            &format!(
-                                "{} of {} reviewed ({:.0}%)",
-                                copy::count(reviewed),
-                                copy::count(self.filtered.len()),
-                                100. * share
-                            ),
-                            "",
-                        )),
+                        .tooltip(self.tip(&progress_tip, "")),
                 )
             })
             .child(self.control_divider())
@@ -11976,6 +12099,11 @@ impl Workspace {
         state["grid_size"] = json!(grid_zoom::preset(self.grid_size));
         state["pending_bulk"] = json!(self.pending_bulk.as_ref().map(|bulk| bulk.count));
         state["label_filter"] = json!(self.label_filter.map(ColorLabel::as_str));
+        state["camera_filter"] = json!(self.camera_filter);
+        state["camera_choices"] = json!(self.camera_rows);
+        state["eyes"] = json!({"badges":self.eyes.badges,"checked":self.eyes.visible_checked,
+            "closed":self.eyes.visible_closed,"scanning":!self.eyes_idle(),
+            "selected_badge":self.selected_id().is_some_and(|id| self.eyes.has_badge(id))});
         state["image_context"] = self.image_context_state();
         state["folder_actions"] = self.folder_actions_state();
         state["pane"] = json!({"focused":self.focused_pane().as_str(),"ring":self.pane_ring,
@@ -11993,7 +12121,8 @@ impl Workspace {
         } else {
             Value::Null
         };
-        state["catalog_scroll"] = json!({"offset":f32::from(self.grid_scroll.0.borrow().base_handle.offset().y),"visible_rows":self.grid_range,"columns":self.grid_cols()});
+        state["catalog_scroll"] = json!({"offset":f32::from(self.grid_scroll.0.borrow().base_handle.offset().y),"visible_rows":self.grid_range,"columns":self.grid_cols(),
+            "visible_photos":self.grid_window().map(|(start,end)| [start+1,end])});
         state["layout"] = json!({"workspace_width":self.workspace_size.0,"workspace_height":self.workspace_size.1,"center_width":self.docks.center,"photo_height":self.center_size.1,"sidebar_width":self.docks.library,"inspector_width":self.docks.inspector,"preferred_sidebar_width":self.settings.sidebar_width,"preferred_inspector_width":self.settings.inspector_width,"sidebar_visible":self.docks.library>0.,"inspector_visible":self.docks.inspector>0.,"resizing":self.dock_drag.is_some()});
         state["layout"]["grid_size_step"] = json!(self.grid_size);
         state["layout"]["grid_columns"] = json!(self.grid_cols());
@@ -14950,6 +15079,21 @@ mod ui_tests {
                 assert_eq!(mode.read_ahead_distances(zoom).first(), Some(&1));
             }
         }
+    }
+
+    #[test]
+    fn visible_grid_positions_follow_scrolling_and_clip_partial_rows() {
+        use super::{grid_positions, grid_rows};
+        assert_eq!(grid_rows(-576., 819., 216., 227), (2, 7));
+        assert_eq!(grid_rows(-432., 864., 216., 227), (2, 6));
+        assert_eq!(grid_rows(-48_213., 819., 216., 227), (223, 227));
+        assert_eq!(grid_rows(-48_213., 819., 216., 1), (0, 1));
+        assert_eq!(grid_rows(-48_213., 819., 216., 0), (0, 0));
+        assert_eq!(grid_positions((55, 61), 8, 905), Some((440, 488)));
+        assert_eq!(grid_positions((110, 114), 8, 905), Some((880, 905)));
+        assert_eq!(grid_positions((0, 1), 6, 1), Some((0, 1)));
+        assert_eq!(grid_positions((1, 3), 8, 5), None);
+        assert_eq!(grid_positions((0, 1), 8, 0), None);
     }
 
     #[test]

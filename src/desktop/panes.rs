@@ -197,7 +197,7 @@ impl Workspace {
         .enumerate()
         {
             let cmd = if filter == Filter::All {
-                Cmd::ClearFilters
+                Cmd::AllPhotos
             } else {
                 Cmd::Filter(filter)
             };
@@ -228,9 +228,23 @@ impl Workspace {
         if !self.photos.is_empty() {
             targets.push((
                 "smart-eyes".into(),
-                LibraryTarget::Command(Cmd::Eyes(super::eyes_ui::EyeCmd::ToggleFilter)),
-                self.eyes.only,
+                LibraryTarget::Command(Cmd::Eyes(super::eyes_ui::EyeCmd::ToggleBadges)),
+                false,
             ));
+            targets.push((
+                "smart-cameras".into(),
+                LibraryTarget::Command(Cmd::ToggleCameras),
+                false,
+            ));
+            if let Some(rows) = &self.camera_rows {
+                for (index, (model, _)) in rows.iter().enumerate() {
+                    targets.push((
+                        ("smart-camera", index).into(),
+                        LibraryTarget::Command(self.camera_choice(model)),
+                        self.camera_filter.as_ref() == Some(model),
+                    ));
+                }
+            }
         }
         for (n, label) in [
             ColorLabel::Red,
@@ -315,20 +329,31 @@ impl Workspace {
     }
 
     fn reveal_source_cursor(&self) {
-        if let Some((row, _)) = self
-            .source_rows()
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| {
-                !matches!(
-                    row,
-                    folder_tree::SourceRow::Network | folder_tree::SourceRow::Folders
-                )
-            })
-            .nth(self.library_cursor)
-        {
+        let rows = self.source_rows();
+        let mut sources = rows.iter().enumerate().filter(|(_, row)| {
+            !matches!(
+                row,
+                folder_tree::SourceRow::Network | folder_tree::SourceRow::Folders
+            )
+        });
+        let count = sources.clone().count();
+        if let Some((row, _)) = sources.nth(self.library_cursor) {
             self.source_scroll.scroll_to_item(row, ScrollStrategy::Top);
+        } else {
+            self.reveal_collection_row(self.library_cursor.saturating_sub(count));
         }
+    }
+
+    pub(super) fn reveal_collection_row(&self, index: usize) {
+        // Include the Library and Smart filters headings and any source
+        // buttons above the six collection rows.
+        let buttons = if self.import_ui.open {
+            1 + usize::from(!self.drives.is_empty())
+        } else {
+            0
+        };
+        self.library_scroll
+            .scroll_to_item(buttons + 1 + index + usize::from(index >= 6));
     }
 
     /// The library row under the keyboard cursor, while the library has focus

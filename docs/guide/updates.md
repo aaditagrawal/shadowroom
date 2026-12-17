@@ -1,4 +1,14 @@
-# Shadowroom 0.2.16
+# Shadowroom 0.2.17
+
+**Stay in your shoot.** Choose **Picks** or **Unreviewed**, then **All photos** to see everything in the same folder. To leave the folder, click **×** beside its name above the grid.
+
+**See one camera at a time.** Open [Smart filters → Camera](review.md#browse-one-folder-or-camera) and choose a model. Choose it again to remove the filter.
+
+**Check for blinks while browsing.** Choose [Closed-eye badges](review.md#spot-blinks-without-hiding-photos) to mark possible blinks while keeping the surrounding frames visible.
+
+**Find your place.** As you scroll, the [Catalog counter and brackets](review.md#find-your-place-while-scrolling) follow the visible rows. The colored marker stays on the selected photo.
+
+## Shadowroom 0.2.16
 
 **Preview batch renames faster.** Select photos in Catalog and press **Shift+F2**. Try `{date}` to group photos by day. The preview now spends less time finding available numbers when many photos share a date. Paired files and sidecars still follow the photo.
 

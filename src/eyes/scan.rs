@@ -12,6 +12,7 @@ use crate::{duplicates::ScanPhase, media::PreviewKind};
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -214,6 +215,55 @@ pub fn default_threads() -> usize {
 struct Shared {
     state: EyeScanState,
     changed: bool,
+    queue: ScanQueue,
+}
+
+/// Keep the scan's original order as a fallback. Only the latest viewport
+/// gets priority. A worker takes ownership before releasing the lock so a
+/// jump, reversal or repeated row can never submit the same target twice.
+struct ScanQueue {
+    pending: Vec<Option<EyeTarget>>,
+    positions: HashMap<i64, usize>,
+    visible: Vec<usize>,
+    next: usize,
+}
+impl ScanQueue {
+    fn new(targets: Vec<EyeTarget>) -> Self {
+        Self {
+            positions: targets
+                .iter()
+                .enumerate()
+                .map(|(i, target)| (target.id, i))
+                .collect(),
+            pending: targets.into_iter().map(Some).collect(),
+            visible: Vec::new(),
+            next: 0,
+        }
+    }
+
+    fn prioritize(&mut self, ids: &[i64]) {
+        self.visible.clear();
+        self.visible.extend(
+            ids.iter()
+                .rev()
+                .filter_map(|id| self.positions.get(id).copied()),
+        );
+    }
+
+    fn take(&mut self) -> Option<EyeTarget> {
+        while let Some(i) = self.visible.pop() {
+            if let Some(target) = self.pending[i].take() {
+                return Some(target);
+            }
+        }
+        while let Some(slot) = self.pending.get_mut(self.next) {
+            self.next += 1;
+            if let Some(target) = slot.take() {
+                return Some(target);
+            }
+        }
+        None
+    }
 }
 
 /// A running scan. Dropping it cancels and joins the workers.
@@ -246,6 +296,7 @@ impl EyeJob {
                 ..Default::default()
             },
             changed: true,
+            queue: ScanQueue::new(targets),
         }));
         let cache = match cache.map(|path| EyeCache::open(&path)).transpose() {
             Ok(cache) => cache.map(Arc::new),
@@ -257,12 +308,10 @@ impl EyeJob {
                 None
             }
         };
-        let targets = Arc::new(targets);
-        let next = Arc::new(AtomicUsize::new(0));
         let running = Arc::new(AtomicUsize::new(threads.max(1).min(total.max(1))));
         let mut workers = Vec::new();
         for n in 0..running.load(Ordering::Acquire) {
-            let (targets, next, running) = (targets.clone(), next.clone(), running.clone());
+            let running = running.clone();
             let (shared, cancelled, cache) = (shared.clone(), cancelled.clone(), cache.clone());
             let worker = thread::Builder::new()
                 .name(format!("shadowroom-eyes-{n}"))
@@ -272,8 +321,12 @@ impl EyeJob {
                         if cancelled.load(Ordering::Acquire) {
                             break;
                         }
-                        let i = next.fetch_add(1, Ordering::AcqRel);
-                        let Some(target) = targets.get(i) else {
+                        let target = shared
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .queue
+                            .take();
+                        let Some(target) = target else {
                             break;
                         };
                         let started = Instant::now();
@@ -330,6 +383,15 @@ impl EyeJob {
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
     }
+    /// Prefer pending photos on screen. On contention the UI can retry at
+    /// the next progress update without waiting for a worker.
+    pub fn prioritize(&self, visible: &[i64]) -> bool {
+        let Ok(mut shared) = self.shared.try_lock() else {
+            return false;
+        };
+        shared.queue.prioritize(visible);
+        true
+    }
     /// The latest state if anything changed, with new results drained.
     pub fn take_update(&self) -> Option<EyeScanState> {
         let mut s = self.shared.lock().unwrap_or_else(|p| p.into_inner());
@@ -363,5 +425,33 @@ fn lower_priority() {
     // PRIO_PROCESS names the calling thread, whose nice value is per thread.
     unsafe {
         libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EyeTarget, ScanQueue};
+
+    #[test]
+    fn scrolling_prioritizes_new_rows_then_finishes_every_original_target_once() {
+        let mut queue = ScanQueue::new(
+            (1..=9)
+                .map(|id| EyeTarget {
+                    id,
+                    path: format!("{id}.jpg").into(),
+                })
+                .collect(),
+        );
+        assert_eq!(queue.take().unwrap().id, 1);
+        queue.prioritize(&[7, 8, 9]);
+        assert_eq!(queue.take().unwrap().id, 7);
+        // Reverse, include an unknown id, a repeat and an in-flight target.
+        queue.prioritize(&[42, 7, 6, 6, 5]);
+        assert_eq!(queue.take().unwrap().id, 6);
+        assert_eq!(queue.take().unwrap().id, 5);
+        let rest: Vec<_> = std::iter::from_fn(|| queue.take().map(|t| t.id)).collect();
+        assert_eq!(rest, [2, 3, 4, 8, 9]);
+        queue.prioritize(&[1, 9]);
+        assert!(queue.take().is_none());
     }
 }

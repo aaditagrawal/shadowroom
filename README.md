@@ -25,20 +25,20 @@ versions and system codecs.
 
 ### Other Linux distributions (x86_64)
 
-Download the [AppImage](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.16/Shadowroom-0.2.16-x86_64.AppImage).
+Download the [AppImage](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.17/Shadowroom-0.2.17-x86_64.AppImage).
 Run these commands in the download folder.
 
 ```sh
-chmod +x Shadowroom-0.2.16-x86_64.AppImage
-./Shadowroom-0.2.16-x86_64.AppImage
+chmod +x Shadowroom-0.2.17-x86_64.AppImage
+./Shadowroom-0.2.17-x86_64.AppImage
 ```
 
-If AppImage mounting is unavailable, download the [Linux archive](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.16/shadowroom-0.2.16-linux-x86_64.tar.gz)
+If AppImage mounting is unavailable, download the [Linux archive](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.17/shadowroom-0.2.17-linux-x86_64.tar.gz)
 and install it under `~/.local` with Python 3 available.
 
 ```sh
-tar -xzf shadowroom-0.2.16-linux-x86_64.tar.gz
-cd shadowroom-0.2.16-linux-x86_64
+tar -xzf shadowroom-0.2.17-linux-x86_64.tar.gz
+cd shadowroom-0.2.17-linux-x86_64
 ./install.sh
 ~/.local/bin/shadowroom
 ```
@@ -48,7 +48,7 @@ They include the [RAW and HEIF codecs](docs/MEDIA.md).
 
 ### macOS (Apple silicon)
 
-Download the [macOS archive](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.16/Shadowroom-0.2.16-macos-arm64.zip),
+Download the [macOS archive](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.17/Shadowroom-0.2.17-macos-arm64.zip),
 unzip it, and drag **Shadowroom.app** into **Applications**. Open Shadowroom
 from Applications. The app requires macOS 12 or later and is signed ad hoc
 without Apple notarization.
@@ -66,6 +66,7 @@ follow the [build guide](docs/BUILD.md).
 | Install or update on Fedora, other Linux distributions or macOS | [Installation](docs/guide/install.md) |
 | Copy selected folders, set a job code or verify a backup | [Import a shoot](docs/guide/import.md) |
 | Check or skip a run of photos before copying | [Select a range](docs/guide/import.md#check-or-skip-a-range) |
+| Browse one folder, filter by camera model or spot blinks | [Catalog filters and badges](docs/guide/review.md#browse-one-folder-or-camera) |
 | Look ahead without changing the active photo | [Browse the filmstrip](docs/guide/review.md#browse-the-filmstrip) |
 | Find an earlier copy of a photo before importing it | [Deep Check](docs/guide/import.md#check-a-card-for-duplicates-before-importing) |
 | See video thumbnails or open a clip in your player | [Preview a video](docs/guide/import.md#preview-a-video) |
@@ -99,7 +100,7 @@ On macOS, use Cmd in place of Ctrl. Press **P** to pick a photo, then use
 
 - **Review at your pace.** Grid, loupe, pinned comparison, and Survey views;
   keyboard decisions, optional automatic advance, stars, and color labels.
-  On-device closed-eye detection can flag, and optionally reject, blinks.
+  Turn on **Closed-eye badges** to spot possible blinks without hiding other frames.
 - **Keep a shoot together.** Pair RAW+JPEG/HEIF companions and group nearby frames
   by time or visual similarity. Burst grouping refines as previews arrive.
 - **Import with a plan.** Browse a card or folder by day and session, show only new photos,

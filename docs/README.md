@@ -21,7 +21,7 @@
 | [Keyboard and controllers](CONTROLS.md) | Shortcuts and Creator Micro mapping |
 | [Themes and preferences](THEMES.md) | Fonts, Zed themes, live reload, and budgets |
 | [Grouping](GROUPING.md) | Time, Visual, and Burst matching |
-| [Closed eyes](CLOSED_EYES.md) | On-device closed-eye detection, the smart filter, and burst-aware auto-reject |
+| [Closed eyes](CLOSED_EYES.md) | On-device closed-eye detection, badges and burst-aware auto-reject |
 | [Trash and duplicates](DUPLICATES_TRASH.md) | OS/in-app Trash, confirmed permanent deletion, and exact-byte matching |
 | [Media](MEDIA.md) | RAW/HEIF/JXL/TIFF support, color, alpha, and caches |
 | [Recovery](RECOVERY.md) | Pending saves, retries, shutdown, and journals |

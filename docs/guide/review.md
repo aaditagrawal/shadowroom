@@ -2,7 +2,30 @@
 
 [User guide](README.md) · [Import a shoot](import.md) · [Duplicates and Trash](duplicates.md)
 
-Start in **Catalog**. Select a folder or choose **All photos**. If you have a lot to go through, choose **Unreviewed** for a first pass. On a Mac, use **Command** wherever you see **Ctrl**.
+Start in **Catalog**. On a Mac, use **Command** wherever you see **Ctrl**.
+
+## Browse one folder or camera
+
+1. Choose a shoot under **Folders**. Click **Unreviewed** for a first pass or **Picks** to see your keepers.
+2. Open **Smart filters → Camera**. Choose the model you want. The numbers beside the models count photos in the folder, including its subfolders when you select a parent. **Unknown camera** groups photos with no recorded model.
+3. Choose the same model again or click **×** beside its name above the grid to remove just the camera filter. Your other filters stay in place.
+4. Choose **All photos** to see the whole shoot again. The folder stays selected. Click **×** beside the folder name to leave it. **Ctrl+K → Clear All Filters** returns to the entire library in one step.
+
+To do this with the keyboard, press **F6** until the sidebar has focus. Use **Up** and **Down** to move, **Enter** to open a row and **Esc** to return to the photos.
+
+## Find your place while scrolling
+
+In Catalog, **441–488 / 905** means photos 441 through 488 are on screen out of 905 in this view. The brackets on the thin bar below follow the visible rows. The colored marker stays on the selected photo. Click the marker to bring that photo back into view, or click elsewhere on the bar to jump there.
+
+When you select several photos, the bar shows how many you selected. The brackets still track the grid. In Review the counter follows the photo you are viewing.
+
+## Spot blinks without hiding photos
+
+Choose **Smart filters → Closed-eye badges**. Shadowroom checks local photos in this view and puts a small closed-eye symbol on possible blinks. You can keep scrolling and compare a marked frame with its neighbors. Click the same row again to hide the badges. This leaves your picks, flags and ratings unchanged.
+
+Select a marked shot and look under **Culling → Eyes** for the result for each face. **L** marks only the clearest blinks. **H** also catches squints. Turn on **Preferences → Culling → Eye detection → Automatic** to check new photos in the background.
+
+**Auto-reject closed eyes** is a separate action that can change undecided photos. Check the results and press **Ctrl+Z** to undo the batch. [How detection works](../CLOSED_EYES.md)
 
 ## Choose the frames to review
 

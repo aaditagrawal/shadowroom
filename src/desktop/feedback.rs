@@ -516,7 +516,12 @@ impl Workspace {
     /// arriving by navigation shows its chip at once.
     pub(super) fn decision_chip(&self, photo: &Photo) -> Option<Div> {
         let appeared = self.feedback.chip_appeared(photo);
-        if photo.flag == Flag::None && photo.rating == 0 && photo.label == ColorLabel::None {
+        let blink = self.eyes.has_badge(photo.id);
+        if photo.flag == Flag::None
+            && photo.rating == 0
+            && photo.label == ColorLabel::None
+            && !blink
+        {
             return None;
         }
         let opacity = appeared.map_or(1., |at| self.entrance_opacity(at, motion::CHIP, 0.6));
@@ -542,7 +547,11 @@ impl Workspace {
                             .child(stars(photo.rating)),
                     )
                 })
-                .children(self.label_badge(photo.label)),
+                .children(self.label_badge(photo.label))
+                .when(blink, |s| {
+                    s.child(icon("eyes", self.scrim_rating()))
+                        .child("Closed eyes")
+                }),
         )
     }
     /// The trailing "Pick · ★★★★★ · 02-lakeside.jpg" note after auto-advance.
@@ -603,7 +612,7 @@ impl Workspace {
                     "compare-show-all",
                     "Show All Photos",
                     "library",
-                    Cmd::ClearFilters,
+                    Cmd::AllPhotos,
                     false,
                     cx,
                 ),

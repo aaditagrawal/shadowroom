@@ -6,16 +6,18 @@ no upload. Nothing is ever deleted, and every automatic reject is one Undo step.
 
 ## Using it
 
-- **Closed eyes** (sidebar, Smart filters): shows photos in which at least one
-  judged face has closed eyes. Turning it on checks the photos in the current
-  folder (or the whole library) that have not been checked yet, and the list
-  fills in as results arrive. The count appears once anything has been checked.
+- **Smart filters → Closed-eye badges** checks local photos in the current
+  view and marks a photo if at least one face appears to have closed eyes.
+  The symbol appears on Catalog, Survey and filmstrip thumbnails, with a
+  text label on the large photo in Review and Compare. The count follows
+  the current view. Choose the row again to hide the badges. You can keep
+  comparing neighboring frames as results arrive.
 - **Culling panel → Eyes**: each judged face of the current photo with its
   closed confidence (`Face 1 · Closed · 87%`), a Low/Medium/High sensitivity
   switch, **Check eyes** for photos not yet checked, progress with Cancel while
   a check runs, and **Auto-reject closed eyes**.
-- **Command palette**: Show Closed Eyes, Check Eyes in View, Auto-Reject Closed
-  Eyes.
+- The **command palette** includes Toggle Closed-Eye Badges, Check Eyes in
+  View and Auto-Reject Closed Eyes.
 - **Preferences → Culling**:
   - *Closed eyes*: sensitivity. Low counts only clearly shut eyes; High also
     counts heavy squints and half blinks.
@@ -61,8 +63,9 @@ first used; see `assets/models/README.md` for sources, licenses and SHA-256.
 
 ## Background work and cache
 
-Checks run on up to four low-priority worker threads (half the cores), never on
-the UI thread. Results are cached in `eyes.sqlite3` in Shadowroom's cache
+Checks run on up to four low-priority worker threads (half the cores). When
+you scroll, the workers check visible photos in the scan first, then continue
+through the remaining files. Results are cached in `eyes.sqlite3` in Shadowroom's cache
 directory, keyed by the BLAKE3 hash of the analyzed file, so a copied, renamed
 or re-imported file reuses its result. A second table remembers the hash for a
 path with its size, modification time and inode, so unchanged files are not
@@ -80,7 +83,7 @@ photos, clearly shut eyes scored 86–100%, but some smiling, narrow-eyed faces
 did too. That is why Better frame is the default: it compares frames of the
 same burst, so a person whose eyes always measure narrow counts the same in
 every frame and never causes a reject on their own. Use Always only after
-reviewing the Closed eyes filter. Faces that are very small in the frame are
+reviewing the marked photos. Faces that are very small in the frame are
 ignored rather than guessed. Remote photos are not checked.
 
 ## Tests and evaluation

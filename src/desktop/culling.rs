@@ -21,7 +21,122 @@ pub(super) struct Constraint {
     pub clear: Cmd,
 }
 
+/// Keep missing EXIF separate from any real model name. A camera that's
+/// absent in a newly selected folder stays removable, even with zero matches.
+pub(super) fn camera_rows<'a>(
+    mut counts: HashMap<&'a str, usize>,
+    selected: Option<&'a str>,
+) -> Vec<(String, usize)> {
+    if let Some(model) = selected {
+        counts.entry(model).or_default();
+    }
+    let mut rows: Vec<_> = counts
+        .into_iter()
+        .map(|(model, count)| (model.to_owned(), count))
+        .collect();
+    rows.sort_unstable_by(|(a, _), (b, _)| (a.is_empty(), a).cmp(&(b.is_empty(), b)));
+    rows
+}
+
+fn camera_name(model: &str) -> &str {
+    if model.is_empty() {
+        "Unknown camera"
+    } else {
+        model
+    }
+}
+
 impl Workspace {
+    pub(super) fn matches_camera(&self, photo: &Photo) -> bool {
+        self.camera_filter
+            .as_deref()
+            .is_none_or(|model| photo.camera.trim() == model)
+    }
+
+    pub(super) fn camera_choice(&self, model: &str) -> Cmd {
+        Cmd::CameraFilter((self.camera_filter.as_deref() != Some(model)).then(|| model.to_owned()))
+    }
+
+    /// Expanding the list should not invalidate a selection, a duplicate
+    /// confirmation or any preview requests. Rebuilds thereafter refresh
+    /// the counts while already walking the scoped photos.
+    pub(super) fn open_camera_choices(&mut self) {
+        let mut counts = HashMap::new();
+        for photo in &self.photos {
+            if photo.trashed == (self.filter == Filter::Trash)
+                && self
+                    .scope
+                    .as_ref()
+                    .is_none_or(|scope| photo.matches_scope(scope))
+            {
+                *counts.entry(photo.camera.trim()).or_insert(0) += 1;
+            }
+        }
+        let rows = camera_rows(counts, self.camera_filter.as_deref());
+        let reveal = rows.len().min(3);
+        self.camera_rows = Some(rows);
+        // Keep the first choices in view even beneath a tall folder tree.
+        let preceding = 6 + 1 + usize::from(!self.groups.is_empty()) + 1;
+        self.reveal_collection_row(preceding + reveal);
+    }
+
+    pub(super) fn camera_sidebar(
+        &self,
+        body: Stateful<Div>,
+        cursor: Option<&ElementId>,
+        cx: &gpui::Context<Self>,
+    ) -> Stateful<Div> {
+        let expanded = self.camera_rows.is_some();
+        let mut body = body.child(
+            self.sidebar_row(
+                "smart-cameras".into(),
+                "camera",
+                "Camera".into(),
+                None,
+                self.camera_filter.is_some() && !expanded,
+                cursor,
+            )
+            .child(icon(if expanded { "down" } else { "chevron" }, self.icon_muted()).size(px(12.)))
+            .tooltip(self.tip("Filter by camera model in this folder", ""))
+            .on_click(
+                cx.listener(|this, _, window, cx| this.execute(Cmd::ToggleCameras, window, cx)),
+            ),
+        );
+        if let Some(rows) = &self.camera_rows {
+            for (index, (model, count)) in rows.iter().enumerate() {
+                let active = self.camera_filter.as_ref() == Some(model);
+                let command = self.camera_choice(model);
+                let name = camera_name(model);
+                body = body.child(
+                    self.sidebar_row(
+                        ("smart-camera", index).into(),
+                        if active { "check" } else { "camera" },
+                        name.into(),
+                        Some(*count),
+                        active,
+                        cursor,
+                    )
+                    .pl(px(ui::PANEL_INSET + space::MD))
+                    .tooltip(self.tip(
+                        &format!(
+                            "{name} · {}",
+                            if active {
+                                "clear camera filter"
+                            } else {
+                                "show this camera"
+                            }
+                        ),
+                        "",
+                    ))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.execute(command.clone(), window, cx)
+                    })),
+                );
+            }
+        }
+        body
+    }
+
     /// Pans/geometry index of the active pane: 0 = Compare reference, 1 = current.
     pub(super) fn active_pane(&self) -> usize {
         usize::from(!self.reference_focused())
@@ -612,7 +727,14 @@ impl Workspace {
                 clear: Cmd::BurstsOnly,
             });
         }
-        out.extend(self.eyes_constraint());
+        if let Some(model) = &self.camera_filter {
+            out.push(Constraint {
+                id: "chip-camera",
+                label: camera_name(model).to_owned(),
+                dot: None,
+                clear: Cmd::CameraFilter(None),
+            });
+        }
         out
     }
 
@@ -682,12 +804,18 @@ impl Workspace {
 
     /// Clears every filter and the folder scope: the whole library.
     pub(super) fn clear_filters(&mut self) {
-        let id = self.selected_id();
         self.scope = None;
+        self.show_all_photos();
+    }
+
+    /// Only the explicit whole-library action drops the folder.
+    pub(super) fn show_all_photos(&mut self) {
+        let id = self.selected_id();
         self.duplicates_only = false;
         self.label_filter = None;
         self.bursts_only = false;
-        self.eyes.only = false;
+        self.camera_filter = None;
+        self.review_subset = None;
         self.reference_focus = false;
         self.filter = Filter::All;
         self.min_rating = 0;
@@ -754,6 +882,7 @@ impl Workspace {
         let counts = self.scope_counts.as_ref().unwrap_or(&self.counts);
         let only_unreviewed = self.filter == Filter::Unrated
             && !self.duplicates_only
+            && self.camera_filter.is_none()
             && self.label_filter.is_none()
             && !self.bursts_only
             && self.min_rating == 0
@@ -878,8 +1007,11 @@ impl Workspace {
                 duplicate_button = button;
                 (title, body)
             }
-        } else if self.eyes.only {
-            self.eyes_empty(&scope)
+        } else if let Some(model) = &self.camera_filter {
+            (
+                format!("No {collection} from {}", camera_name(model)),
+                "Clear the camera filter to see other cameras in this view.".into(),
+            )
         } else if self.filter == Filter::Trash && self.settings.trash_mode == "system" {
             // Deleting goes to the system Trash in this mode: this view only
             // holds photos trashed in-app earlier, so say where the rest went.
@@ -1033,6 +1165,15 @@ impl Workspace {
                     cx,
                 ));
             }
+        } else if self.camera_filter.is_some() {
+            actions = actions.child(self.action_button(
+                "empty-clear-camera",
+                "Clear Camera Filter",
+                Cmd::CameraFilter(None),
+                ButtonKind::Primary,
+                false,
+                cx,
+            ));
         } else if self.filter == Filter::Trash {
             if self.settings.trash_mode == "system" {
                 actions = actions.child(self.action_button(
@@ -1079,7 +1220,7 @@ impl Workspace {
             actions = actions.child(self.action_button(
                 "empty-show-all",
                 "Show All Photos",
-                Cmd::ClearFilters,
+                Cmd::AllPhotos,
                 ButtonKind::Secondary,
                 false,
                 cx,
@@ -1264,5 +1405,31 @@ impl Workspace {
                 flash.key = Some(key);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{camera_name, camera_rows};
+
+    #[test]
+    fn camera_choices_are_stable_and_keep_a_missing_selection_removable() {
+        let counts = [("X-T5", 3), ("", 7), ("EOS R6", 1)].into_iter().collect();
+        let rows = camera_rows(counts, Some("OM-1"));
+        assert_eq!(
+            rows,
+            [
+                ("EOS R6".into(), 1),
+                ("OM-1".into(), 0),
+                ("X-T5".into(), 3),
+                ("".into(), 7)
+            ]
+        );
+        assert_eq!(camera_name(""), "Unknown camera");
+        assert_eq!(camera_name("OM-1"), "OM-1");
+        assert_eq!(
+            camera_rows([("", 1)].into_iter().collect(), Some("")),
+            [("".into(), 1)]
+        );
     }
 }

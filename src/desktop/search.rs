@@ -187,10 +187,6 @@ impl Workspace {
             self.clear_filters();
             widened = true;
         }
-        if self.visible_position(id).is_none() && self.review_subset.is_some() {
-            self.review_subset = None;
-            self.rebuild(Some(id));
-        }
         let Some(position) = self.visible_position(id) else {
             self.announce(format!("{name} isn't in this view"), Tone::Warning);
             return;

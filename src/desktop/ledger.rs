@@ -6,7 +6,7 @@
 //! (the accent's only use here); the selected frames (the multi-selection, or
 //! the current frame alone) sit on a neutral grey plate, the same plate the
 //! filmstrip puts behind selected thumbnails. When the track is not laid out over the
-//! filmstrip's cells, a hairline bracket shows which frames the strip holds.
+//! filmstrip's cells, a hairline bracket shows the visible strip or grid rows.
 //! Clicking or dragging along the track jumps to that frame.
 //!
 //! Cost is bounded by the track's width, not the catalog: frames fold into at
@@ -215,6 +215,19 @@ impl Track {
     /// Whether `frames` frames keep their own cells (and gaps) at this width.
     fn per_frame(self, frames: usize, cells: usize) -> bool {
         cells == frames && frames > 0 && self.width / frames as f32 >= FRAME_MIN
+    }
+    /// Keep both ends of the bracket legible even when a whole screen of
+    /// thumbnails maps to less than one pixel in a large library.
+    fn bracket(self, start: usize, end: usize, frames: usize, cells: usize) -> (f32, f32) {
+        let (left, right) = self.span(start, end, frames, cells);
+        let width = 7_f32.min(self.width);
+        if right - left >= width {
+            return (left, right);
+        }
+        let x = ((left + right - width) / 2.)
+            .round()
+            .clamp(0., self.width - width);
+        (x, x + width)
     }
     /// Distance between per-frame cell starts.
     fn pitch(self, frames: usize) -> f32 {
@@ -518,6 +531,10 @@ impl Workspace {
         let (left, track) = self.ledger_track.get();
         let frame = track.frame_at(x - left, self.filtered.len());
         if frame == self.selected && self.multi.len() < 2 {
+            if self.mode == ViewMode::Grid {
+                self.reveal_grid_row(frame / self.grid_cols(), true);
+                cx.notify();
+            }
             return;
         }
         self.select(frame, false, false, cx);
@@ -549,13 +566,16 @@ impl Workspace {
             .border_t_1()
             .border_color(self.border())
             .bg(self.panel())
-            .child(self.ledger(
-                Track::free(width, self.filtered.len()),
-                None,
-                TRACK_TOP,
-                BAND,
-                cx,
-            ))
+            .child(
+                self.ledger(
+                    Track::free(width, self.filtered.len()),
+                    self.grid_window()
+                        .filter(|&range| range != (0, self.filtered.len())),
+                    TRACK_TOP,
+                    BAND,
+                    cx,
+                ),
+            )
             .into_any_element()
     }
 
@@ -655,7 +675,8 @@ impl Workspace {
         let bracket_color = self.muted();
         let geometry = self.ledger_track.clone();
         let painted = ledger.painted_marks(track);
-        let bracket = window.map(|(start, end)| track.span(start, end, frames, ledger.cells.len()));
+        let bracket =
+            window.map(|(start, end)| track.bracket(start, end, frames, ledger.cells.len()));
         let selection = self.multi.selection_plates(
             track,
             frames,
@@ -715,7 +736,7 @@ impl Workspace {
                     quad(window, x, 0., 1., TRACK, gap);
                     quad(window, x, RAIL, 1., 1., line);
                 }
-                // The strip's frames on a minimap: a hairline bracket.
+                // The visible grid or filmstrip, independent of selection.
                 if let Some((x0, x1)) = bracket
                     && x1 - x0 >= 3.
                 {
@@ -1095,6 +1116,15 @@ mod tests {
         };
         assert_eq!(wide.span(0, 10, 50_000, 500), (0., 0.));
         assert_eq!(wide.span(25_000, 30_000, 50_000, 500), (500., 600.));
+    }
+
+    #[test]
+    fn window_bracket_stays_visible_and_inside_the_track_at_both_edges() {
+        let track = Track::free(1_000., 50_000);
+        assert_eq!(track.bracket(0, 25, 50_000, 500), (0., 7.));
+        assert_eq!(track.bracket(49_980, 50_000, 50_000, 500), (993., 1_000.));
+        assert_eq!(track.bracket(25_000, 30_000, 50_000, 500), (500., 600.));
+        assert_eq!(Track::free(2., 100).bracket(1, 8, 100, 1), (0., 2.));
     }
 
     #[test]
