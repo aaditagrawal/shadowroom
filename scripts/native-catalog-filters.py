@@ -141,20 +141,32 @@ def exercise(binary, root):
                 break
             key("shift+F6")
         key("Home")
+
+        # Input and workspace_state arrive on different queues. Wait for the
+        # cursor before sending another Down, or we can skip the target row.
+        def cursor():
+            return run.state()["pane"]["library_cursor"]
+
+        s.wait_for(lambda: cursor() == f"folder-row:{source}", 5, "first folder")
         for _ in range(25):
-            if run.state()["pane"]["library_cursor"] == target:
+            prior = cursor()
+            if prior == target:
                 key("Return")
                 return
             key("Down")
+            s.wait_for(lambda prior=prior: cursor() != prior, 5, f"row after {prior}")
         raise AssertionError(
             f"Could not reach {target} from Library, {run.state()['pane']}"
         )
 
     def visible(expected):
-        state = run.state()
-        s.require(
-            state["folder"] == scope and state["filtered_count"] == expected,
-            f"Expected {expected} frames in {scope}, got {state['filtered_count']} in {state['folder']}",
+        s.wait_for(
+            lambda: (
+                (state := run.state())["folder"] == scope
+                and state["filtered_count"] == expected
+            ),
+            5,
+            f"{expected} frames in {scope}",
         )
 
     run = ext.Run.__new__(ext.Run)
@@ -196,6 +208,7 @@ def exercise(binary, root):
         visible(905)
         print("PASS Picks and Unreviewed return to the same folder and its descendants")
         row("smart-cameras")
+        s.wait_for(lambda: run.state()["camera_choices"], 5, "camera choices")
         s.require(
             run.state()["camera_choices"]
             == [["Atlas 5", 302], ["Boreal X", 302], ["", 301]],
@@ -231,11 +244,9 @@ def exercise(binary, root):
         capture("badges")
         key("Return")
         visible(905)
-        s.require(not run.state()["eyes"]["badges"], "Badges should be hidden")
+        s.wait_for(lambda: not run.state()["eyes"]["badges"], 5, "hidden badges")
         key("Return", "Escape")
-        s.require(
-            run.state()["eyes"]["selected_badge"], "Cached badges should reappear"
-        )
+        s.wait_for(lambda: run.state()["eyes"]["selected_badge"], 5, "cached badge")
         print(
             "PASS 181 simulated blink badges preserve all 905 frames and the selected photo"
         )

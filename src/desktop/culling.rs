@@ -755,14 +755,20 @@ impl Workspace {
         div()
             .id(constraint.id)
             .flex()
-            .flex_shrink_0()
-            .min_w(px(0.))
+            // Let the name yield before the remove button, especially for
+            // long camera models alongside a folder and a collection.
+            .flex_shrink()
+            .when(constraint.id == "chip-collection", |s| s.flex_shrink_0())
+            .min_w(px(ui::COMPACT_CONTROL_HEIGHT * 2.))
             .max_w(px(max_width))
             .h(px(ui::COMPACT_CONTROL_HEIGHT))
             .items_center()
             .gap(px(space::XS))
             .pl(px(space::SM))
             .bg(self.selected_bg())
+            .when(constraint.id == "chip-camera", |s| {
+                s.tooltip(self.tip(&constraint.label, ""))
+            })
             .when_some(
                 constraint.dot.and_then(|l| self.label_color(l)),
                 |s, color| s.child(div().size(px(8.)).flex_shrink_0().bg(color)),

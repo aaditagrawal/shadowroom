@@ -8657,6 +8657,11 @@ impl Workspace {
             .filter(|c| !(place && c.id == "chip-collection"))
             .collect();
         let chips = constraints.len();
+        // On narrow panes the bottom bar already carries the count. Give
+        // that space to the removable filters, keeping Trash and Duplicates
+        // explicit even when the generic All photos label would be redundant.
+        let concise = chips >= 2 && self.center_size.0 < 760.;
+        let show_root = !concise || place;
         let chip_width = (self.center_size.0 * 0.3).clamp(96., 200.);
         let separator = || div().flex_shrink_0().text_color(self.muted()).child("·");
         let mut crumb = div()
@@ -8667,15 +8672,18 @@ impl Workspace {
             .items_center()
             .gap(px(space::XS))
             .overflow_hidden()
+            .overflow_x_scroll()
             .whitespace_nowrap()
-            .child(
-                div()
-                    .id("breadcrumb-scope")
-                    .flex_shrink_0()
-                    .pr(px(space::XS))
-                    .child(root),
-            );
-        if chips > 0 {
+            .when(show_root, |s| {
+                s.child(
+                    div()
+                        .id("breadcrumb-scope")
+                        .flex_shrink_0()
+                        .pr(px(space::XS))
+                        .child(root),
+                )
+            });
+        if show_root && chips > 0 {
             crumb = crumb.child(separator());
         }
         for constraint in constraints {
@@ -8698,6 +8706,7 @@ impl Workspace {
             }
         }
         match (self.mode, self.selected_photo()) {
+            (ViewMode::Grid, _) | (_, None) if concise => {}
             (ViewMode::Grid, _) | (_, None) => {
                 crumb = crumb.child(separator()).child(
                     div().flex_shrink_0().text_color(self.muted()).child(plural(
