@@ -74,6 +74,19 @@ bun scripts/build-guide.ts --check
 uv run --no-project python scripts/check-docs.py
 ```
 
+When changing the builder, run its CLI tests and bounded checks (Node 26):
+
+```sh
+bun test scripts/tests/build-guide.test.ts
+npx --yes tla@0.0.22 'scripts/tests/guide-*.tla.ts' -strictThrows -noTE
+```
+
+The TLA-ts models import the rules in `scripts/guide.ts`. They check sequences
+of Markdown lines and installation headings, plus individual links and template
+inputs. The literal unions in each model define its bounds. The Bun tests run the
+full builder on temporary copies of the chapters, including invalid inputs and
+`--check` mode.
+
 Open `docs/guide/index.html` directly. No server is required. The optional
 offline test accepts a packaged HTML path as its argument. Set `CHROME_PATH`
 to the path of an installed Chrome or Chromium executable, or use the
