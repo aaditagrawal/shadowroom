@@ -473,12 +473,15 @@ impl Workspace {
             .get(&id)
             .map_or_else(String::new, |&i| self.photos[i].filename.clone());
         self.announce_action(
-            format!("Reference: {name}"),
+            format!("Keeping {name} on the left"),
             Tone::Info,
             "Swap",
             Cmd::SwapPanes,
             "⇧B",
         );
+        if let Some(flash) = self.feedback.flash.as_mut() {
+            flash.key = Some("comparison");
+        }
     }
 
     /// Compare Shift+B: exchange reference and candidate in place.
@@ -501,7 +504,10 @@ impl Workspace {
             .photo_index
             .get(&current)
             .map_or_else(String::new, |&i| self.photos[i].filename.clone());
-        self.announce(format!("Swapped · reference {name}"), Tone::Info);
+        self.announce(format!("Swapped · {name} on the left"), Tone::Info);
+        if let Some(flash) = self.feedback.flash.as_mut() {
+            flash.key = Some("comparison");
+        }
     }
 
     /// The selection, or the photo being reviewed, that a decision targets.
@@ -513,39 +519,111 @@ impl Workspace {
         }
     }
 
-    /// Holds a batch decision on very many photos until Enter (true), so a
-    /// stray key after Select All can't rewrite a whole library.
-    pub(super) fn hold_bulk(
-        &mut self,
-        count: usize,
-        rating: Option<u8>,
-        flag: Option<Flag>,
-        label: Option<ColorLabel>,
-    ) -> bool {
-        if count < BULK_CONFIRM_AT {
-            return false;
+    /// Survey resolves the displayed set. Review resolves the visible part
+    /// of a burst, and Compare never rejects a photo outside its two panes.
+    fn burst_targets(&mut self) -> Option<(i64, HashSet<i64>)> {
+        if self.mode == ViewMode::Grid || self.filter == Filter::Trash {
+            return None;
         }
-        self.pending_bulk = Some(PendingBulk {
-            rating,
-            flag,
-            label,
-            count,
-        });
-        true
+        let winner = self.review_photo()?.id;
+        let survey;
+        let members = if self.mode == ViewMode::Survey {
+            survey = self.survey_members()?;
+            &survey
+        } else {
+            self.groups.get(*self.group_lookup.get(&winner)?)?
+        };
+        let mut visible = 0;
+        let mut targets = HashSet::new();
+        for &id in members {
+            if self.visible_position(id).is_none()
+                || (self.mode == ViewMode::Compare
+                    && Some(id) != self.reference
+                    && Some(id) != self.selected_id())
+                || (self.multi.len() > 1 && !self.multi.contains(&id))
+            {
+                continue;
+            }
+            visible += 1;
+            if id == winner || Filter::Unrated.accepts(&self.photos[self.photo_index[&id]]) {
+                targets.insert(id);
+            }
+        }
+        (visible >= 2 && targets.contains(&winner)).then_some((winner, targets))
+    }
+
+    pub(super) fn resolve_burst(&mut self) {
+        let Some((winner, targets)) = self.burst_targets() else {
+            self.announce("No other burst frames in this view", Tone::Warning);
+            return;
+        };
+        if targets.len() >= BULK_CONFIRM_AT {
+            self.pending_bulk = Some(PendingBulk {
+                targets,
+                action: BulkAction::KeepWinner(winner),
+            });
+        } else {
+            self.keep_winner(winner, &targets);
+        }
+    }
+
+    fn keep_winner(&mut self, winner: i64, targets: &HashSet<i64>) {
+        let before = self.decisions_for(targets);
+        let after: Vec<_> = before
+            .iter()
+            .map(|d| Decision {
+                flag: if d.id == winner {
+                    Flag::Pick
+                } else {
+                    Flag::Reject
+                },
+                ..*d
+            })
+            .collect();
+        if before != after && self.apply_decisions(after.clone()) {
+            self.history.push(before, after);
+            // Keep the right pane in place when the winner is on the left.
+            self.rebuild_after_decisions(self.selected_id());
+            let kept = &self.photos[self.photo_index[&winner]].filename;
+            self.announce_action(
+                format!(
+                    "Kept {kept} · rejected {} · decided frames unchanged",
+                    plural(targets.len() - 1, "other frame", "other frames")
+                ),
+                Tone::Info,
+                "Undo",
+                Cmd::Undo,
+                "⌘Z",
+            );
+        }
     }
 
     pub(super) fn apply_bulk(&mut self, cx: &mut gpui::Context<Self>) {
         let Some(bulk) = self.pending_bulk.take() else {
             return;
         };
-        if self.decision_targets().len() != bulk.count {
-            self.announce(
+        // A different set can have the very same count. Check the identities
+        // and, for a burst, who wins and who is still undecided.
+        match bulk.action {
+            BulkAction::Edit {
+                rating,
+                flag,
+                label,
+            } if self.decision_targets() == bulk.targets => {
+                self.decide_now(&bulk.targets, rating, flag, label, false, cx);
+            }
+            BulkAction::KeepWinner(winner)
+                if self
+                    .burst_targets()
+                    .is_some_and(|(id, targets)| id == winner && targets == bulk.targets) =>
+            {
+                self.keep_winner(winner, &bulk.targets)
+            }
+            _ => self.announce(
                 "Selection changed · batch decision cancelled",
                 Tone::Warning,
-            );
-            return;
+            ),
         }
-        self.decide_now(bulk.rating, bulk.flag, bulk.label, false, cx);
     }
 
     /// Enter applies a held batch decision; other keys wait (Escape cancels
@@ -589,12 +667,20 @@ impl Workspace {
                         .overflow_hidden()
                         .text_ellipsis()
                         .whitespace_nowrap()
-                        .child(copy::batch_question(
-                            bulk.rating,
-                            bulk.flag,
-                            bulk.label,
-                            bulk.count,
-                        )),
+                        .child(match bulk.action {
+                            BulkAction::Edit {
+                                rating,
+                                flag,
+                                label,
+                            } => copy::batch_question(rating, flag, label, bulk.targets.len()),
+                            BulkAction::KeepWinner(id) => format!(
+                                "Pick {} and reject {}?",
+                                self.photo_index
+                                    .get(&id)
+                                    .map_or("this photo", |&i| self.photos[i].filename.as_str()),
+                                plural(bulk.targets.len() - 1, "other frame", "other frames")
+                            ),
+                        }),
                 )
                 .child(self.action_button(
                     "bulk-cancel",

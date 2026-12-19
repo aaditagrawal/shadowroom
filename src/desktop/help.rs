@@ -109,7 +109,13 @@ fn guide_sections() -> Vec<(&'static str, String)> {
         (
             "4. Inspect fine detail",
             format!(
-                "Scroll over the filmstrip to look ahead. Shift+scroll or Left/Right switches frames and preserves zoom and pan. Click the photo, or press Z or Space with the pointer on it, to see 100% right there; click again or press Esc for Fit. - and = change magnification, and {primary}+scroll zooms around the pointer. Drag, scroll, {alt}+arrows or the navigator inset move the view; Home re-centres it. B pins a reference and C compares: in Compare, B keeps the better frame as the reference and brings in the next one, Shift+B swaps the panes, Tab changes the active pane and Shift+C links or unlinks their pans. F toggles focus peaking (red by default; color and sensitivity in {settings} → Culling), a detail aid rather than a focus guarantee, and J shows clipped highlights in red and shadows in blue. {alt}+1, +2 and +4 jump to 100%, 200% and 400%; {alt}+0 returns to Fit."
+                "Scroll over the filmstrip to look ahead. Shift+scroll or Left/Right switches frames and preserves zoom and pan. Click the photo, or press Z or Space with the pointer on it, to see 100% right there; click again or press Esc for Fit. - and = change magnification, and {primary}+scroll zooms around the pointer. Drag, scroll, {alt}+arrows or the navigator inset move the view; Home re-centres it. F toggles focus peaking (red by default; color and sensitivity in {settings} → Culling), a detail aid rather than a focus guarantee, and J shows clipped highlights in red and shadows in blue. {alt}+1, +2 and +4 jump to 100%, 200% and 400%; {alt}+0 returns to Fit."
+            ),
+        ),
+        (
+            "Compare two photos",
+            format!(
+                "Click the first photo, {primary}-click the second and press C. The first stays on the left. From a single photo in Review, press C to keep it on the left and click a thumbnail to change the right photo. Tab switches which side you rate. Swap Sides (Shift+B) exchanges the photos. B keeps the right photo and brings in the next one. Shift+C links or unlinks the two pans."
             ),
         ),
         (

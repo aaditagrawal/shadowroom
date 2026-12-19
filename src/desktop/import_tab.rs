@@ -37,6 +37,15 @@ impl Workspace {
                     |name| name.to_string_lossy().into_owned(),
                 )
             ),
+            None if matches!(cmd, Cmd::View(ViewMode::Compare)) => {
+                if self.multi.len() == 2 {
+                    "Compare the two selected photos".into()
+                } else if self.reference.is_some() {
+                    "Compare with the pinned photo".into()
+                } else {
+                    "Keep this photo on the left and choose another on the right".into()
+                }
+            }
             None => format!("{label} view"),
         };
         div()

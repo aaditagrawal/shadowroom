@@ -1,4 +1,12 @@
-# Shadowroom 0.2.20
+# Shadowroom 0.2.21
+
+**Compare the two photos you choose.** Click one photo, **Ctrl+click** the other and press **C**. The first stays on the left. From one photo in Review, press **C** and choose a match in the filmstrip. **Swap Sides** exchanges them. [Compare photos and rate one at a time](review.md#check-focus-and-compare-near-misses).
+
+**Keep decisions in scope.** **Shift+P** in Review skips burst members outside your view. Large batches ask for confirmation and cancel if the selected photos change. [Make a first pass](review.md#make-a-first-pass).
+
+**Check the export folder.** When you type a path into the built-in chooser, the button now names that destination.
+
+## Shadowroom 0.2.20
 
 **Export without marking Picks.** Right-click a photo and choose **Export Photo…**. To copy several, select them and press **Ctrl+E** or choose **Export Selection…** from their right-click menu. **Ctrl+Shift+E** still copies the Picks in this view. [Check the export scope and files](review.md#export-the-photos).
 

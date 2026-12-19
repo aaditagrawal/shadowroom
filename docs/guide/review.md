@@ -63,15 +63,24 @@ Click a thumbnail to switch to it. To step through frames directly, press **Left
 
 Press **P** to keep a shot, **X** to reject it, or **U** to clear either flag. Reject leaves the file where it is. A mistake is easy to reverse with **Ctrl+Z**. If every decision moves you to the next frame, **Shift+A** turns automatic advance off.
 
+**Picking on the first pass?** Turn on automatic advance with **Shift+A**. Press **P** for a keeper or **Right** to move on without deciding. In Catalog, **Unreviewed** shows photos with no flag and no stars. Color labels alone still appear here. Check the folder and count before using **Ctrl+A** and **X** to reject everything shown. Returning to Catalog from a selection can bring the rest of the folder back into view.
+
+**One winner from a burst.** Press **Shift+P** in Review to pick the current shot and reject undecided alternatives from the same burst in this view. In Compare, only the other side of the same burst is eligible. In Survey the action applies to displayed frames. One **Ctrl+Z** reverses the batch.
+
 Return to Catalog with **G** and choose **Picks**. Now rate your favorites with **1** through **5**. Giving a photo five stars doesn't automatically mark it as a Pick. Use **P** as well if you want to export it with the other picks.
 
 Shadowroom saves decisions in its catalog. For writable local photos it can also create or update its own `.xmp` sidecar beside the picture. A sidecar is a separate file containing metadata. Shadowroom leaves the pixels, other editors' sidecars and removable media alone when you rate a photo. Keep the sidecars with the photos when you move or back up a shoot. [How decisions are saved](../LIBRARY.md)
 
 ## Check focus and compare near misses
 
-1. Put the pointer over the detail that matters, such as an eye. Press **Z** or click to see it at 100%. Drag to pan. Arrows switch frames while keeping your zoom and position.
-2. Press **B** to pin your favorite. Press **C** for Compare and use the arrows to try other candidates against it. **Shift+B** swaps the two. **Shift+C** links or unlinks pan and zoom.
-3. To look at several frames side by side, select them in Catalog and press **S** for Survey. Return with **G**.
+**Already know the pair?** Click the first photo, **Ctrl+click** the second and press **C** or choose **Compare**. This works in Catalog, the Review filmstrip and Survey. The first photo opens on the left, even if you right-click it to choose Compare. Use **Show Full Folder** to try other shots.
+
+**Looking for a match?** In Review, press **C** on the photo you want to keep on the left. The next shot opens on the right, or the previous shot if you're at the end. Click a thumbnail or use **Left** and **Right** to change the right photo. To pin a favorite before browsing for a second photo, press **B**, find the second photo and press **C**.
+
+1. Put the pointer over a detail such as an eye. Press **Z** or click to see it at 100%. Drag to pan. **Shift+C** lets you move the two views independently or together.
+2. Look for the underlined filename. That's the photo you'll rate or flag. Click the other photo or press **Tab** to switch sides.
+3. Choose **Swap Sides** or press **Shift+B** to exchange the photos. When comparing a longer sequence, **B** moves the right photo to the left and brings in the next shot.
+4. Press **L** to review the active photo or **G** to return to Catalog. To see several frames together, select them in Catalog and press **S** for Survey.
 
 RAW inspection may show the paired JPEG or the camera's embedded preview. If color or fine detail is critical, check the RAW in your editor before discarding a close runner-up.
 

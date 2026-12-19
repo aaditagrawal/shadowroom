@@ -2418,6 +2418,7 @@ impl Workspace {
         let canonical = folder.canonicalize().ok();
         let folder = canonical.as_deref().unwrap_or(folder);
         self.mode = ViewMode::Grid;
+        self.reference = None;
         self.filter = Filter::All;
         self.min_rating = 0;
         self.duplicates_only = false;

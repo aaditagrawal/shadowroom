@@ -48,6 +48,14 @@ impl Purpose {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct ExportSummary {
+    photos: usize,
+    videos: usize,
+    pairs: usize,
+    bytes: u64,
+}
+
 pub(super) struct State {
     purpose: Purpose,
     directory: PathBuf,
@@ -67,8 +75,24 @@ pub(super) struct State {
     /// Sidecars an export would copy beside the originals, once counted
     /// (off the UI thread), so the header's file count matches the manifest.
     sidecars: Option<usize>,
+    /// A picker has a fixed export scope. Typing a path or hovering a row
+    /// must not rescan every selected photo on every frame.
+    summary: Cell<Option<(u64, ExportSummary)>>,
 }
 impl State {
+    /// The label and Ctrl+Enter must agree even before the user presses Go.
+    fn choice(&self) -> anyhow::Result<PathBuf> {
+        if self.address_focused && self.address != self.directory.to_string_lossy() {
+            return address(&self.address, &self.directory);
+        }
+        if !self.address_focused
+            && let Some(entry) = self.selected.and_then(|i| self.entries.get(i))
+        {
+            return Ok(entry.path.clone());
+        }
+        Ok(self.directory.clone())
+    }
+
     fn mark(&mut self, index: usize, range: bool) {
         if !self.purpose.multiple() || !self.entries.get(index).is_some_and(|e| e.directory) {
             return;
@@ -334,7 +358,7 @@ impl Workspace {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) fn chooser_request(&self, purpose: &Purpose, initial: &Path) -> ChooserRequest {
         ChooserRequest {
-            title: self.picker_copy(purpose).0,
+            title: self.picker_copy(purpose, None).0,
             accept_label: purpose.accept_label().into(),
             directory: !purpose.files(),
             multiple: purpose.multiple(),
@@ -520,6 +544,7 @@ impl Workspace {
             request: 0,
             edit: text_input::Edit::default(),
             sidecars: None,
+            summary: Cell::new(None),
         });
         self.count_export_sidecars(cx);
         self.picker_navigate(initial, cx);
@@ -654,16 +679,15 @@ impl Workspace {
         let state = self.folder_picker.as_ref().unwrap();
         let path = if let Action::Enter(index) = action {
             state.entries.get(index).map(|entry| entry.path.clone())
-        } else if !state.address_focused {
-            state
-                .selected
-                .and_then(|index| state.entries.get(index))
-                .map(|entry| entry.path.clone())
-                .or_else(|| Some(state.directory.clone()))
-        } else if state.address == state.directory.to_string_lossy() {
-            Some(state.directory.clone())
         } else {
-            address(&state.address, &state.directory).ok()
+            match state.choice() {
+                Ok(path) => Some(path),
+                Err(error) => {
+                    self.folder_picker.as_mut().unwrap().error = Some(error.to_string());
+                    cx.notify();
+                    return;
+                }
+            }
         };
         let Some(path) = path else {
             return;
@@ -753,8 +777,8 @@ impl Workspace {
         } else if state.address_focused {
             if key == "enter" {
                 self.picker_action(Action::Go, cx);
-            } else {
-                state.edit.key(&mut state.address, event, cx);
+            } else if state.edit.key(&mut state.address, event, cx) {
+                state.error = None;
             }
         } else {
             match key {
@@ -802,37 +826,51 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// Title, explanation and confirm label: exports say what they will
-    /// write and for how many photos.
-    fn picker_copy(&self, purpose: &Purpose) -> (String, Option<String>, String) {
-        let state = self.folder_picker.as_ref();
-        // The folder the confirm button will use: the highlighted row, else the
-        // folder being shown.
+    fn export_summary(
+        &self,
+        kind: ExportKind,
+        ids: &[i64],
+        state: Option<&State>,
+    ) -> ExportSummary {
+        if let Some((epoch, summary)) = state.and_then(|s| s.summary.get())
+            && epoch == self.decision_epoch
+        {
+            return summary;
+        }
+        let mut summary = ExportSummary::default();
+        for photo in self.export_candidates(kind, ids) {
+            summary.photos += 1;
+            if kind == ExportKind::Selection && shadowroom::videos::is_video(&photo.path) {
+                summary.videos += 1;
+            }
+            summary.pairs += usize::from(photo.companion_path.is_some());
+            summary.bytes += photo.size_bytes + photo.companion_size_bytes;
+        }
+        if let Some(picker) = state {
+            picker.summary.set(Some((self.decision_epoch, summary)));
+        }
+        summary
+    }
+
+    /// The native chooser only needs its title. The built-in picker also
+    /// shows the destination and a breakdown of the files to export.
+    fn picker_copy(
+        &self,
+        purpose: &Purpose,
+        state: Option<&State>,
+    ) -> (String, Option<String>, String) {
         let target = state
-            .and_then(|state| {
-                (!state.address_focused)
-                    .then(|| state.selected.and_then(|i| state.entries.get(i)))
-                    .flatten()
-                    .filter(|entry| entry.directory)
-                    .map(|entry| entry.path.clone())
-                    .or_else(|| Some(state.directory.clone()))
+            .and_then(|state| state.choice().ok())
+            .map(|path| {
+                path.file_name()
+                    .unwrap_or(path.as_os_str())
+                    .to_string_lossy()
+                    .into_owned()
             })
-            .and_then(|path| path.file_name().map(|n| n.to_string_lossy().into_owned()))
             .unwrap_or_else(|| "this folder".into());
         match purpose {
             Purpose::Export { kind: kind @ (ExportKind::Picks | ExportKind::Selection), ids } => {
-                let mut photos = 0;
-                let mut videos = 0;
-                let mut pairs = 0;
-                let mut bytes = 0;
-                for photo in self.export_candidates(*kind, ids) {
-                    photos += 1;
-                    if *kind == ExportKind::Selection && shadowroom::videos::is_video(&photo.path) {
-                        videos += 1;
-                    }
-                    pairs += usize::from(photo.companion_path.is_some());
-                    bytes += photo.size_bytes + photo.companion_size_bytes;
-                }
+                let ExportSummary { photos, videos, pairs, bytes } = self.export_summary(*kind, ids, state);
                 let sidecars = state.and_then(|state| state.sidecars).unwrap_or(0);
                 let files = photos + pairs + sidecars;
                 let title = if *kind == ExportKind::Selection {
@@ -967,7 +1005,7 @@ impl Workspace {
     }
     pub(super) fn picker_view(&self, cx: &Context<Self>) -> AnyElement {
         let state = self.folder_picker.as_ref().unwrap();
-        let (title, subtitle, confirm) = self.picker_copy(&state.purpose);
+        let (title, subtitle, confirm) = self.picker_copy(&state.purpose, Some(state));
         let mut rows = div()
             .id("path-picker-entries")
             .flex_1()
@@ -1372,6 +1410,39 @@ fn validate_choice(
 mod chooser_tests {
     use super::{Chooser, ChooserRequest, ExportKind, Purpose, chooser_for, import_default};
     use std::path::PathBuf;
+
+    #[test]
+    fn typed_target_takes_priority_over_the_highlighted_folder() {
+        let mut picker = super::State {
+            purpose: Purpose::OpenFolder,
+            directory: "/photos".into(),
+            address: "/photos".into(),
+            entries: vec![super::Entry {
+                path: "/photos/Press".into(),
+                directory: true,
+            }],
+            selected: Some(0),
+            marked: vec![],
+            address_focused: false,
+            loading: false,
+            truncated: false,
+            unreadable: 0,
+            error: None,
+            request: 0,
+            edit: Default::default(),
+            sidecars: None,
+            summary: Default::default(),
+        };
+        assert_eq!(picker.choice().unwrap(), PathBuf::from("/photos/Press"));
+        picker.address_focused = true;
+        assert_eq!(picker.choice().unwrap(), picker.directory);
+        picker.address = "Contact".into();
+        assert_eq!(picker.choice().unwrap(), PathBuf::from("/photos/Contact"));
+        picker.address = "/delivery/Client".into();
+        assert_eq!(picker.choice().unwrap(), PathBuf::from("/delivery/Client"));
+        picker.address.clear();
+        assert!(picker.choice().is_err());
+    }
 
     #[test]
     fn kde_import_uses_checkboxes_even_with_a_working_portal() {

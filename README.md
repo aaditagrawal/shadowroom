@@ -25,20 +25,20 @@ versions and system codecs.
 
 ### Other Linux distributions (x86_64)
 
-Download the [AppImage](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.20/Shadowroom-0.2.20-x86_64.AppImage).
+Download the [AppImage](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.21/Shadowroom-0.2.21-x86_64.AppImage).
 Run these commands in the download folder.
 
 ```sh
-chmod +x Shadowroom-0.2.20-x86_64.AppImage
-./Shadowroom-0.2.20-x86_64.AppImage
+chmod +x Shadowroom-0.2.21-x86_64.AppImage
+./Shadowroom-0.2.21-x86_64.AppImage
 ```
 
-If AppImage mounting is unavailable, download the [Linux archive](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.20/shadowroom-0.2.20-linux-x86_64.tar.gz)
+If AppImage mounting is unavailable, download the [Linux archive](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.21/shadowroom-0.2.21-linux-x86_64.tar.gz)
 and install it under `~/.local` with Python 3 available.
 
 ```sh
-tar -xzf shadowroom-0.2.20-linux-x86_64.tar.gz
-cd shadowroom-0.2.20-linux-x86_64
+tar -xzf shadowroom-0.2.21-linux-x86_64.tar.gz
+cd shadowroom-0.2.21-linux-x86_64
 ./install.sh
 ~/.local/bin/shadowroom
 ```
@@ -48,7 +48,7 @@ They include the [RAW and HEIF codecs](docs/MEDIA.md).
 
 ### macOS (Apple silicon)
 
-Download the [macOS archive](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.20/Shadowroom-0.2.20-macos-arm64.zip),
+Download the [macOS archive](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.21/Shadowroom-0.2.21-macos-arm64.zip),
 unzip it, and drag **Shadowroom.app** into **Applications**. Open Shadowroom
 from Applications. The app requires macOS 12 or later and is signed ad hoc
 without Apple notarization.
@@ -126,7 +126,7 @@ palette. On macOS, use Cmd in place of Ctrl.
     <td><img src="docs/images/catalog.png" alt="Photo catalog with picks, ratings, and labels" width="680"></td>
   </tr>
   <tr>
-    <td><strong>Compare</strong> — keep a reference beside the next candidate.</td>
+    <td><strong>Compare</strong> — Ctrl-click a second photo and press C, or press C in Review to keep the current shot on the left.</td>
     <td><strong>Catalog</strong> — see the shoot and its decisions together.</td>
   </tr>
 </table>

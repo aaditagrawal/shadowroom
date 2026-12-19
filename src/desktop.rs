@@ -402,7 +402,7 @@ struct PaletteCache {
     matches: Vec<usize>,
     query: Option<String>,
     grouping: String,
-    availability: ([bool; 13], u64),
+    availability: ([bool; 14], u64),
     revision: u64,
 }
 
@@ -1429,6 +1429,8 @@ pub struct Workspace {
     counts: CollectionCounts,
     filtered_positions: Vec<usize>,
     filtered_reviewed: usize,
+    /// Title-bar export count, maintained alongside filtered_reviewed.
+    filtered_picks: usize,
     decision_membership_changed: bool,
     bursts: BurstIndex,
     duplicate_slots: HashMap<i64, (usize, usize, usize)>,
@@ -1761,10 +1763,18 @@ impl PaneGeometry {
 /// Enter applies it or Escape cancels.
 #[derive(Clone, Debug)]
 struct PendingBulk {
-    rating: Option<u8>,
-    flag: Option<Flag>,
-    label: Option<ColorLabel>,
-    count: usize,
+    targets: HashSet<i64>,
+    action: BulkAction,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum BulkAction {
+    Edit {
+        rating: Option<u8>,
+        flag: Option<Flag>,
+        label: Option<ColorLabel>,
+    },
+    KeepWinner(i64),
 }
 
 /// Keep both projections with their exact membership. Replacing a selection
@@ -1772,6 +1782,9 @@ struct PendingBulk {
 #[derive(Default)]
 struct CatalogSelection {
     ids: HashSet<i64>,
+    /// The first click of a pair survives a right-click on either member.
+    /// Range selection keeps its own Shift anchor, which can be different.
+    compare_first: Option<i64>,
     /// Only set when the entire selection is one known range of the current
     /// view. Rebuilding the view always calls retain, invalidating this span.
     span: Option<std::ops::Range<usize>>,
@@ -1806,6 +1819,24 @@ impl FromIterator<i64> for CatalogSelection {
 }
 
 impl CatalogSelection {
+    fn compare_pair(&self, position: impl Fn(i64) -> Option<usize>) -> Option<[i64; 2]> {
+        if self.len() != 2 {
+            return None;
+        }
+        let mut ids = self.iter().copied();
+        let (a, b) = (ids.next()?, ids.next()?);
+        let (i, j) = (position(a)?, position(b)?);
+        // A larger selection can shrink to two as filters change. Fall
+        // back to their visible order, never the iteration order of the set.
+        Some(
+            if self.compare_first == Some(a) || (self.compare_first != Some(b) && i < j) {
+                [a, b]
+            } else {
+                [b, a]
+            },
+        )
+    }
+
     fn summary(
         &self,
         epoch: u64,
@@ -2144,6 +2175,7 @@ impl Workspace {
             counts: CollectionCounts::default(),
             filtered_positions: Vec::new(),
             filtered_reviewed: 0,
+            filtered_picks: 0,
             decision_membership_changed: false,
             bursts: BurstIndex::default(),
             duplicate_slots: HashMap::new(),
@@ -3382,6 +3414,9 @@ impl Workspace {
             self.selected,
             self.filtered.len(),
         );
+        if self.mode == ViewMode::Compare {
+            self.reconcile_comparison();
+        }
     }
     fn rebuild(&mut self, keep: Option<i64>) {
         self.film.follow();
@@ -3391,6 +3426,7 @@ impl Workspace {
         let mut filtered = std::mem::take(&mut self.filtered);
         filtered.clear();
         let mut reviewed = 0;
+        let mut picks = 0;
         // Sidebar counts follow the folder scope; the same pass collects them.
         let (mut checked, mut closed) = (0, 0);
         let mut scoped = self.scope.as_ref().map(|_| CollectionCounts::default());
@@ -3423,6 +3459,7 @@ impl Workspace {
                 closed += usize::from(self.eyes.closed.contains(&p.id));
             }
             reviewed += usize::from(!Filter::Unrated.accepts(p));
+            picks += usize::from(Filter::Picks.accepts(p));
             Some(i)
         }));
         if self.duplicates_only {
@@ -3443,6 +3480,7 @@ impl Workspace {
             cameras.map(|counts| culling::camera_rows(counts, self.camera_filter.as_deref()));
         self.decision_epoch = self.decision_epoch.wrapping_add(1);
         self.filtered_reviewed = reviewed;
+        self.filtered_picks = picks;
         self.eyes.visible_checked = checked;
         self.eyes.visible_closed = closed;
         self.filtered = filtered;
@@ -3672,11 +3710,15 @@ impl Workspace {
             .selected_photo()
             .is_some_and(|p| Filter::Unrated.accepts(p));
         if unreviewed > usize::from(current_unreviewed) {
-            text.push_str(&format!(
-                " · {} unreviewed · {} finds them",
-                copy::count(unreviewed),
-                shortcut(if last { "Shift ←" } else { "Shift →" })
-            ));
+            text.push_str(&format!(" · {} unreviewed", copy::count(unreviewed)));
+            if self.mode == ViewMode::Grid {
+                text.push_str(" · choose Unreviewed in the sidebar");
+            } else {
+                text.push_str(&format!(
+                    " · {} finds them",
+                    shortcut(if last { "Shift ←" } else { "Shift →" })
+                ));
+            }
         }
         self.announce(text, Tone::Info);
     }
@@ -3703,6 +3745,7 @@ impl Workspace {
         }
         if target != self.selected {
             self.navigation_direction = delta.signum();
+            self.reference_focus = false;
         }
         self.selected = target;
         self.multi.clear();
@@ -3730,6 +3773,15 @@ impl Workspace {
             return;
         }
         self.film.follow();
+        let id = self.photos[self.filtered[position]].id;
+        if self.mode == ViewMode::Compare && self.reference == Some(id) {
+            // A filmstrip or ledger click on the left photo selects its pane.
+            // It must never replace the right photo with a copy of the left.
+            self.multi.clear();
+            self.reference_focus = true;
+            cx.notify();
+            return;
+        }
         if range {
             let anchor = self
                 .selection_anchor
@@ -3748,7 +3800,6 @@ impl Workspace {
                     self.multi.insert(id);
                 }
             }
-            let id = self.photos[self.filtered[position]].id;
             if !self.multi.insert(id) {
                 self.multi.remove(&id);
                 if let Some(remaining) = self
@@ -3768,6 +3819,14 @@ impl Workspace {
                 self.multi.insert(self.photos[self.filtered[position]].id);
             }
         }
+        self.multi.compare_first = if self.multi.len() != 2 {
+            None
+        } else if range {
+            self.selection_anchor
+        } else {
+            let current = self.photos[self.filtered[position]].id;
+            self.multi.iter().copied().find(|&other| other != current)
+        };
         if !range {
             self.selection_anchor = Some(self.photos[self.filtered[position]].id);
         }
@@ -3859,6 +3918,15 @@ impl Workspace {
             self.decision_membership_changed |=
                 accepted_before != self.accepts_photo(&self.photos[i]);
             if self.filtered_positions[i] != usize::MAX {
+                let was_pick = before.flag == Flag::Pick && !before.trashed;
+                let is_pick = Filter::Picks.accepts(&self.photos[i]);
+                if was_pick != is_pick {
+                    if is_pick {
+                        self.filtered_picks += 1;
+                    } else {
+                        self.filtered_picks -= 1;
+                    }
+                }
                 let mark_after = ledger::Mark::of(&self.photos[i]);
                 if mark_after != mark_before {
                     ledger_changes.push((self.filtered_positions[i], mark_before, mark_after));
@@ -3925,23 +3993,31 @@ impl Workspace {
         allow_advance: bool,
         cx: &mut gpui::Context<Self>,
     ) {
-        let count = self.decision_targets().len();
-        if self.hold_bulk(count, rating, flag, label) {
+        let targets = self.decision_targets();
+        if targets.len() >= BULK_CONFIRM_AT {
+            self.pending_bulk = Some(PendingBulk {
+                targets,
+                action: BulkAction::Edit {
+                    rating,
+                    flag,
+                    label,
+                },
+            });
             cx.notify();
             return;
         }
-        self.decide_now(rating, flag, label, allow_advance, cx);
+        self.decide_now(&targets, rating, flag, label, allow_advance, cx);
     }
     fn decide_now(
         &mut self,
+        targets: &HashSet<i64>,
         rating: Option<u8>,
         flag: Option<Flag>,
         label: Option<ColorLabel>,
         allow_advance: bool,
         cx: &mut gpui::Context<Self>,
     ) {
-        let ids = self.decision_targets();
-        let before = self.decisions_for(&ids);
+        let before = self.decisions_for(targets);
         let after: Vec<_> = before
             .iter()
             .map(|d| Decision {
@@ -4042,7 +4118,8 @@ impl Workspace {
         if self.mode == ViewMode::Grid {
             self.save_settings();
         } else {
-            self.change_photo_view(ViewMode::Grid, false, cx);
+            self.change_photo_view(ViewMode::Grid, false);
+            cx.notify();
         }
     }
 
@@ -4104,19 +4181,15 @@ impl Workspace {
 
     /// Picks in the current view (the title-bar Export scope).
     fn view_pick_ids(&self) -> Vec<i64> {
-        self.filtered
+        let ids: Vec<_> = self
+            .filtered
             .iter()
             .map(|&i| &self.photos[i])
-            .filter(|p| p.flag == Flag::Pick && !p.trashed)
+            .filter(|p| Filter::Picks.accepts(p))
             .map(|p| p.id)
-            .collect()
-    }
-
-    fn view_pick_count(&self) -> usize {
-        self.filtered
-            .iter()
-            .filter(|&&i| self.photos[i].flag == Flag::Pick && !self.photos[i].trashed)
-            .count()
+            .collect();
+        debug_assert_eq!(self.filtered_picks, ids.len());
+        ids
     }
 
     /// Export every pick in the catalog (palette): an empty scope.
@@ -4834,18 +4907,19 @@ impl Workspace {
                     }
                 }
             }
-            Cmd::View(mode) => self.change_photo_view(
-                mode,
-                matches!(mode, ViewMode::Compare | ViewMode::Survey),
-                cx,
-            ),
-            Cmd::ReviewSelection => self.activate_review(cx),
+            Cmd::View(mode) => {
+                self.change_photo_view(mode, matches!(mode, ViewMode::Compare | ViewMode::Survey))
+            }
+            Cmd::ReviewSelection => self.activate_review(),
             Cmd::ClearReviewSubset => {
                 self.review_subset = None;
                 self.rebuild(self.selected_id());
                 self.read_ahead();
             }
-            Cmd::Pin if self.mode == ViewMode::Compare && self.filtered.len() > 1 => {
+            Cmd::Pin if self.mode == ViewMode::Compare && self.filtered.len() < 2 => {
+                self.announce("Compare needs two photos in this view", Tone::Warning);
+            }
+            Cmd::Pin if self.mode == ViewMode::Compare => {
                 self.promote_candidate(cx);
             }
             Cmd::Pin => {
@@ -5183,64 +5257,7 @@ impl Workspace {
                     Tone::Warning,
                 );
             }
-            Cmd::ResolveBurst => {
-                if let Some(id) = self.review_photo().map(|p| p.id) {
-                    // Survey acts on what it shows (a selection or the
-                    // neighbours); Review on the photo's burst.
-                    let group = if self.mode == ViewMode::Survey {
-                        self.survey_members()
-                    } else {
-                        self.group_lookup
-                            .get(&id)
-                            .and_then(|g| self.groups.get(*g))
-                            .cloned()
-                    }
-                    .unwrap_or_else(|| vec![id]);
-                    if group.len() < 2 {
-                        self.announce("This photo isn't part of a burst", Tone::Warning);
-                        cx.notify();
-                        return;
-                    }
-                    let group: HashSet<_> = group
-                        .into_iter()
-                        .filter(|member| {
-                            self.photo_index.get(member).is_some_and(|&i| {
-                                *member == id || Filter::Unrated.accepts(&self.photos[i])
-                            })
-                        })
-                        .collect();
-                    let before = self.decisions_for(&group);
-                    let after: Vec<_> = before
-                        .iter()
-                        .map(|d| Decision {
-                            flag: if d.id == id { Flag::Pick } else { Flag::Reject },
-                            ..*d
-                        })
-                        .collect();
-                    let rejected = before
-                        .iter()
-                        .filter(|d| d.id != id && d.flag != Flag::Reject)
-                        .count();
-                    if self.apply_decisions(after.clone()) {
-                        self.history.push(before, after);
-                        self.rebuild_after_decisions(Some(id));
-                        let kept = self
-                            .photo_index
-                            .get(&id)
-                            .map_or_else(String::new, |&i| self.photos[i].filename.clone());
-                        self.announce_action(
-                            format!(
-                                "Kept {kept} · rejected {} · decided frames unchanged",
-                                plural(rejected, "other frame", "other frames")
-                            ),
-                            Tone::Info,
-                            "Undo",
-                            Cmd::Undo,
-                            "⌘Z",
-                        );
-                    }
-                }
-            }
+            Cmd::ResolveBurst => self.resolve_burst(),
             Cmd::ImportTheme => self.choose_preference_theme(cx),
             Cmd::Refresh => {
                 self.enqueue(IoCommand::Refresh);
@@ -5268,6 +5285,7 @@ impl Workspace {
             }
             Cmd::AllSelect => {
                 if self.mode == ViewMode::Grid {
+                    self.multi.compare_first = None;
                     self.multi.select_range(
                         0..self.filtered.len(),
                         false,
@@ -5646,7 +5664,7 @@ impl Workspace {
             ),
             item(
                 "Compare",
-                "View · reference and candidate side by side",
+                "View · compare two selected photos or keep this photo on the left",
                 "C",
                 "compare",
                 Cmd::View(ViewMode::Compare),
@@ -5818,7 +5836,7 @@ impl Workspace {
             ),
             item(
                 "Swap Panes",
-                "Compare · exchange reference and candidate",
+                "Compare · swap sides without advancing",
                 "Shift B",
                 "compare",
                 Cmd::SwapPanes,
@@ -5992,6 +6010,14 @@ impl Workspace {
     }
     fn palette_items(&self) -> Vec<PaletteItem> {
         let mut items = Self::command_items();
+        if self.mode == ViewMode::Grid {
+            // Shift+arrows extend the selection in Catalog.
+            for item in &mut items {
+                if matches!(item.command, Cmd::Unreviewed(_)) {
+                    item.shortcut.clear();
+                }
+            }
+        }
         for rating in 0..=5 {
             items.push(item(
                 &if rating == 0 {
@@ -6218,6 +6244,7 @@ impl Workspace {
             self.review_subset.is_some(),
             self.can_clean_duplicates(),
             self.eye_batch_count().is_some(),
+            self.mode == ViewMode::Grid,
         ];
         // Catalog rebuilds and trash/restore decisions can change search
         // results under the same query, even when the photo count is unchanged.
@@ -7766,7 +7793,7 @@ impl Workspace {
         if self.mode == ViewMode::Grid {
             self.read_ahead();
         } else {
-            self.change_photo_view(ViewMode::Grid, false, cx);
+            self.change_photo_view(ViewMode::Grid, false);
         }
         cx.notify();
     }
@@ -8026,7 +8053,7 @@ impl Workspace {
                     )
                     .child({
                         // Export says what it will export: the picks in this view.
-                        let picks = self.view_pick_count();
+                        let picks = self.filtered_picks;
                         let label = format!("Export {}…", plural(picks, "pick", "picks"));
                         self.button(
                             "title-export",
@@ -8886,6 +8913,19 @@ impl Workspace {
             .border_b_1()
             .border_color(self.border())
             .child(crumb)
+            .when(self.mode == ViewMode::Compare && self.reference.is_some(), |row| {
+                row.child(
+                    self.button(
+                        "compare-swap",
+                        if self.compact { "Swap" } else { "Swap Sides" },
+                        "compare",
+                        Cmd::SwapPanes,
+                        false,
+                        cx,
+                    )
+                    .tooltip(self.tip("Swap sides and keep the new left photo in place", "Shift B")),
+                )
+            })
             // Clear sits after the result count, apart from it, so the count
             // never reads as part of the action.
             .when(chips >= 2, |row| {
@@ -9796,9 +9836,9 @@ impl Workspace {
                                 .whitespace_nowrap()
                                 .overflow_hidden()
                                 .child(div().text_color(self.scrim_muted()).child(if reference {
-                                    "Reference"
+                                    "Left"
                                 } else {
-                                    "Candidate"
+                                    "Right"
                                 }))
                                 .child(photo.filename.clone()),
                         )
@@ -11022,11 +11062,15 @@ impl Workspace {
                 .child(image)
                 .child(ring)
                 .tooltip(self.tip(
-                    &match burst {
-                        Some((_, frame, count)) => {
+                    &match (self.mode, burst) {
+                        (ViewMode::Compare, _) if self.reference == Some(p.id) => {
+                            format!("{} · focus the left photo", p.filename)
+                        }
+                        (ViewMode::Compare, _) => format!("{} · show on the right", p.filename),
+                        (_, Some((_, frame, count))) => {
                             format!("{} · frame {} of {count}", p.filename, frame + 1)
                         }
-                        None => p.filename.clone(),
+                        _ => p.filename.clone(),
                     },
                     "",
                 ))
@@ -11415,19 +11459,22 @@ impl Workspace {
                     "Shift A",
                 )),
             )
-            .when(pin_survey && !grid, |bar| {
-                bar.child(
-                    self.toggle_button("pin-reference", "", "pin", Cmd::Pin, pinned, cx)
-                        .tooltip(self.tip(
-                            if compare {
-                                "Make the candidate the reference · next candidate"
-                            } else {
-                                "Pin as compare reference"
-                            },
-                            "B",
-                        )),
-                )
-            })
+            .when(
+                pin_survey && !grid && (!compare || self.filtered.len() > 2),
+                |bar| {
+                    bar.child(
+                        self.toggle_button("pin-reference", "", "pin", Cmd::Pin, pinned, cx)
+                            .tooltip(self.tip(
+                                if compare {
+                                    "Keep the right photo on the left and bring in the next one"
+                                } else {
+                                    "Pin this photo, choose another and press C to compare"
+                                },
+                                "B",
+                            )),
+                    )
+                },
+            )
             .when(pin_survey && !grid, |bar| {
                 bar.child(
                     self.toggle_button(
@@ -12204,7 +12251,7 @@ impl Workspace {
         state["focus_mode"] = json!(self.focus_mode);
         state["lights_out"] = json!(self.lights_out());
         state["grid_size"] = json!(grid_zoom::preset(self.grid_size));
-        state["pending_bulk"] = json!(self.pending_bulk.as_ref().map(|bulk| bulk.count));
+        state["pending_bulk"] = json!(self.pending_bulk.as_ref().map(|bulk| bulk.targets.len()));
         state["label_filter"] = json!(self.label_filter.map(ColorLabel::as_str));
         state["camera_filter"] = json!(self.camera_filter);
         state["camera_choices"] = json!(self.camera_rows);
@@ -12343,7 +12390,7 @@ impl Workspace {
         self.inspector = self.settings.show_inspector;
         self.sidebar = self.settings.show_sidebar;
         self.dock_drag = None;
-        self.mode = match self.settings.view_mode.as_str() {
+        let mode = match self.settings.view_mode.as_str() {
             "grid" => ViewMode::Grid,
             "compare" => ViewMode::Compare,
             "survey" => ViewMode::Survey,
@@ -12365,7 +12412,11 @@ impl Workspace {
         }
         self.regroup();
         self.rebuild(self.selected_id());
-        self.save_settings();
+        if mode != self.mode {
+            self.change_photo_view(mode, matches!(mode, ViewMode::Compare | ViewMode::Survey));
+        } else {
+            self.save_settings();
+        }
         return Ok(
             json!({"accepted":true,"settings":self.settings,"restart_required":[],"settings_save":"pending","decision_persistence":self.persistence_state()}),
         );
@@ -12679,7 +12730,9 @@ impl Workspace {
                     .ok_or("Photo is not visible")?;
                 self.select(pos, p["extend"].as_bool().unwrap_or(false), false, cx);
                 if ids.len() > 1 {
+                    let first = ids[0];
                     self.multi.extend(ids);
+                    self.multi.compare_first = (self.multi.len() == 2).then_some(first);
                 }
             }
             "undo" => self.execute(Cmd::Undo, window, cx),
@@ -12739,6 +12792,10 @@ impl Workspace {
                     return Err(format!("Unknown photo ID: {id}"));
                 }
                 self.reference = Some(id);
+                if self.mode == ViewMode::Compare {
+                    self.reconcile_comparison();
+                    self.read_ahead();
+                }
             }
             "filter" => {
                 let filter = if let Some(f) = p["filter"].as_str() {
@@ -14155,6 +14212,17 @@ impl Workspace {
                     copy::count(self.multi.len()),
                     plural(self.filtered.len(), "photo", "photos")
                 )
+            } else if self.mode == ViewMode::Compare && self.reference.is_some() {
+                if self.filtered.len() == 2 {
+                    "Tab switches sides · ratings apply to the underlined photo".into()
+                } else if self.workspace_size.1 < ui::FILMSTRIP_MIN_WINDOW_HEIGHT {
+                    "← → change the right photo · Tab switches sides".into()
+                } else {
+                    format!(
+                        "{} · choose a thumbnail or use ← → to change the right photo",
+                        plural(self.filtered.len(), "photo", "photos")
+                    )
+                }
             } else {
                 plural(self.filtered.len(), "photo", "photos")
             }
@@ -16291,6 +16359,23 @@ mod ui_tests {
         assert!((after[0] - u[0]).abs() < 1e-3 && (after[1] - u[1]).abs() < 1e-3);
         // A smaller-than-pane image stays centred.
         assert_eq!(g.pan_for([0.9, 0.9], [0., 0.], 0.1), [0.5, 0.5]);
+    }
+
+    #[test]
+    fn comparison_order_follows_the_first_click_and_requires_two_visible_photos() {
+        let pos = |id| [9, 2, 6].iter().position(|&item| item == id);
+        let mut selection: super::CatalogSelection = [2, 9].into_iter().collect();
+        assert_eq!(selection.compare_pair(pos), Some([9, 2]));
+        selection.compare_first = Some(2);
+        assert_eq!(selection.compare_pair(pos), Some([2, 9]));
+        selection.insert(6);
+        assert_eq!(selection.compare_pair(pos), None);
+        selection.remove(&2);
+        assert_eq!(selection.compare_pair(pos), Some([9, 6]));
+        selection.remove(&6);
+        assert_eq!(selection.compare_pair(pos), None);
+        selection.insert(42);
+        assert_eq!(selection.compare_pair(pos), None);
     }
 
     #[test]

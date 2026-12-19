@@ -21,6 +21,9 @@ pub(super) struct Filmstrip {
 impl Filmstrip {
     pub(super) fn follow(&mut self) {
         self.first = None;
+        // The old coordinates can now refer to different photos. Wait for
+        // the next paint before advertising clickable cells to automation.
+        self.painted.set(None);
     }
 
     pub(super) fn begin_frame(&self) {

@@ -15,8 +15,22 @@ fn menu_width() -> f32 {
     (MENU_WIDTH * ui::text_scale()).round()
 }
 
+/// Start with the next shot, or the previous one at the end of the roll.
+fn neighbour(current: usize, len: usize) -> Option<usize> {
+    if current >= len || len < 2 {
+        None
+    } else if current + 1 < len {
+        Some(current + 1)
+    } else {
+        Some(current - 1)
+    }
+}
+
 pub(super) struct ImageContextMenu {
     photo_id: i64,
+    /// Review and Survey focus the clicked photo when the menu opens.
+    /// Keep the original pair for Compare without making edits target both.
+    compare_pair: Option<[i64; 2]>,
     /// Freeze the visible batch before a right-click moves the review focus.
     export_ids: Vec<i64>,
     position: Point<Pixels>,
@@ -179,22 +193,65 @@ impl ImageAction {
 }
 
 impl Workspace {
-    pub(super) fn change_photo_view(
-        &mut self,
-        mode: ViewMode,
-        selected_subset: bool,
-        cx: &mut gpui::Context<Self>,
-    ) {
+    /// Recheck both panes after a filter, edit or refresh moves either one.
+    pub(super) fn reconcile_comparison(&mut self) {
+        let Some(other) = neighbour(self.selected, self.filtered.len()) else {
+            self.reference = None;
+            self.reference_focus = false;
+            return;
+        };
+        if self
+            .reference
+            .is_some_and(|id| self.visible_position(id).is_none())
+        {
+            // The filter hid the left photo. Keep the right photo active.
+            self.reference = Some(self.photos[self.filtered[other]].id);
+            self.reference_focus = false;
+        }
+        if self.reference.is_none() {
+            self.reference = self.selected_id();
+            self.pans[0] = self.pans[1];
+        }
+        if self.reference == self.selected_id() {
+            self.navigation_direction = if other > self.selected { 1 } else { -1 };
+            self.selected = other;
+        }
+    }
+
+    pub(super) fn change_photo_view(&mut self, mode: ViewMode, selected_subset: bool) {
+        let pair = if mode == ViewMode::Compare {
+            self.multi.compare_pair(|id| self.visible_position(id))
+        } else {
+            None
+        };
+        self.enter_photo_view(mode, selected_subset, pair);
+    }
+
+    fn enter_photo_view(&mut self, mode: ViewMode, selected_subset: bool, pair: Option<[i64; 2]>) {
         self.rating_filter_open = false;
         self.catalog_hover = None;
-        let keep = self.selected_id();
+        if self.mode == ViewMode::Compare && mode != ViewMode::Compare {
+            if self.reference_focused()
+                && let Some(pos) = self.reference.and_then(|id| self.visible_position(id))
+            {
+                self.selected = pos;
+                self.pans[1] = self.pans[0];
+                self.settings.last_photo_id = self.selected_id();
+            }
+            // A completed comparison is not a request to pin that photo for
+            // the next one. A fresh B outside Compare still sets a manual pin.
+            self.reference = None;
+            self.reference_focus = false;
+            self.withdraw_notice("comparison");
+        }
+        let keep = pair.map(|[_, right]| right).or_else(|| self.selected_id());
         let was_subset = self.mode != ViewMode::Grid
             && self.review_folder == self.scope
             && self.review_subset.is_some();
         let mut restored_selection = false;
         if self.mode == ViewMode::Grid && mode != ViewMode::Grid {
-            self.review_subset =
-                (selected_subset && self.multi.len() > 1).then(|| self.multi.clone());
+            self.review_subset = (pair.is_none() && selected_subset && self.multi.len() > 1)
+                .then(|| self.multi.clone());
             self.review_selection = Some(std::mem::take(&mut self.multi));
             self.review_folder = self.scope.clone();
         } else if mode == ViewMode::Grid {
@@ -208,17 +265,53 @@ impl Workspace {
             }
             self.review_subset = None;
         }
+        if mode == ViewMode::Compare {
+            if let Some([left, right]) = pair {
+                self.reference = Some(left);
+                self.review_subset = Some(HashSet::from([left, right]));
+                self.review_folder = self.scope.clone();
+                self.pans[0] = self.pans[1];
+            } else if self.mode != ViewMode::Compare
+                && self.reference.is_some_and(|id| {
+                    self.visible_position(id).is_none()
+                        || self
+                            .review_subset
+                            .as_ref()
+                            .is_some_and(|ids| !ids.contains(&id))
+                })
+            {
+                self.reference = None;
+            }
+            // A comparison edits one pane. The saved Catalog selection
+            // stays available for restoration when returning to the grid.
+            self.multi.clear();
+            self.reference_focus = false;
+        }
         self.mode = mode;
         // Switching presentation does not change filters or sort order.
         // Only entering/leaving a selection subset changes membership.
         let is_subset = mode != ViewMode::Grid
             && self.review_folder == self.scope
             && self.review_subset.is_some();
-        if was_subset != is_subset || self.decision_membership_changed {
+        if was_subset != is_subset || pair.is_some() || self.decision_membership_changed {
             self.rebuild(keep);
-        } else if restored_selection {
-            // Ratings, folder contents or filters may have changed in Review.
-            self.retain_visible_selection();
+        } else {
+            if restored_selection {
+                // Ratings, folder contents or filters may have changed in Review.
+                self.retain_visible_selection();
+            }
+            if mode == ViewMode::Compare {
+                self.reconcile_comparison();
+            }
+        }
+        if restored_selection && self.multi.len() < 2 {
+            // Only restore an actual batch. A previous singleton must not
+            // receive the next rating instead of the outlined Catalog photo.
+            self.multi.clear();
+            if let Some(id) = self.selected_id() {
+                self.multi.insert(id);
+                self.selection_anchor = Some(id);
+            }
         }
         if self.review_subset.is_some()
             && self
@@ -229,23 +322,11 @@ impl Workspace {
         }
         if mode == ViewMode::Compare {
             if self.filtered.len() < 2 {
-                self.reference = None;
                 self.announce("Compare needs two photos in this view", Tone::Warning);
-            } else {
-                if self.reference.is_none() {
-                    self.reference = self.selected_id();
-                }
-                if self.reference == self.selected_id() {
-                    self.navigate(
-                        if self.selected + 1 < self.filtered.len() {
-                            1
-                        } else {
-                            -1
-                        },
-                        cx,
-                    );
-                }
             }
+            self.film.follow();
+            self.selection_anchor = self.selected_id();
+            self.settings.last_photo_id = self.selected_id();
         }
         self.settings.view_mode = format!("{mode:?}").to_lowercase();
         self.save_settings();
@@ -256,8 +337,8 @@ impl Workspace {
     /// different cell, and arrow navigation recentres the grid under it, so
     /// following the hover made Enter land on a photo the user never chose.
     /// Double-click opens the photo under the pointer.
-    pub(super) fn activate_review(&mut self, cx: &mut gpui::Context<Self>) {
-        self.change_photo_view(ViewMode::Loupe, true, cx);
+    pub(super) fn activate_review(&mut self) {
+        self.change_photo_view(ViewMode::Loupe, true);
     }
 
     pub(super) fn hover_catalog_photo(
@@ -287,6 +368,10 @@ impl Workspace {
             return;
         };
         let export_ids = self.export_ids_for(id);
+        let compare_pair = self
+            .multi
+            .compare_pair(|id| self.visible_position(id))
+            .filter(|pair| pair.contains(&id));
         if self.mode == ViewMode::Compare && self.reference == Some(id) {
             self.multi.clear();
             self.reference_focus = true;
@@ -305,6 +390,7 @@ impl Workspace {
         self.rating_filter_open = false;
         self.image_context = Some(ImageContextMenu {
             photo_id: id,
+            compare_pair,
             export_ids,
             position,
             selected: 0,
@@ -368,14 +454,21 @@ impl Workspace {
                         ViewMode::Survey
                     },
                     false,
-                    cx,
                 );
             }
             ImageAction::Compare => {
-                if self.mode == ViewMode::Compare && self.reference == Some(menu.photo_id) {
-                    self.reference_focus = false;
+                if self.visible_position(menu.photo_id).is_none()
+                    || menu.compare_pair.is_some_and(|ids| {
+                        ids.iter().any(|&id| self.visible_position(id).is_none())
+                    })
+                {
+                    self.announce(
+                        "The photos to compare are no longer in this view",
+                        Tone::Warning,
+                    );
+                } else {
+                    self.enter_photo_view(ViewMode::Compare, true, menu.compare_pair);
                 }
-                self.execute(Cmd::View(ViewMode::Compare), window, cx);
             }
             ImageAction::Pick
             | ImageAction::Reject
@@ -874,5 +967,21 @@ impl Workspace {
             )
             .child(contents);
         menu.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::neighbour;
+
+    #[test]
+    fn comparison_needs_a_distinct_neighbour_even_at_the_end() {
+        assert_eq!(neighbour(0, 0), None);
+        assert_eq!(neighbour(0, 1), None);
+        assert_eq!(neighbour(2, 2), None);
+        assert_eq!(neighbour(0, 2), Some(1));
+        assert_eq!(neighbour(1, 2), Some(0));
+        assert_eq!(neighbour(4, 8), Some(5));
+        assert_eq!(neighbour(7, 8), Some(6));
     }
 }

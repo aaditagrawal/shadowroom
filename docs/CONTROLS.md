@@ -26,11 +26,12 @@ Shadowroom receives normal keyboard shortcuts from the focused application windo
 | Alt/Option + `0` / `1` / `2` / `4` | Fit / 100% / 200% / 400% in Review and Compare (Alt+digit never rates) |
 | Ctrl/Cmd + scroll | Zoom in / out around the pointer; plain scroll pans while zoomed |
 | Alt/Option + arrows | Pan a zoomed photo by a third of the view |
-| `B` | Pin the current photo as the Compare reference; in Compare, make the candidate the reference and bring in the next frame |
-| Shift+B / Shift+C | Compare: swap reference and candidate / link or unlink the panes' pan and zoom |
+| `C` | Compare the two selected photos in click order. From a single photo in Review, keep it on the left and choose a match on the right |
+| `B` | Pin the current photo for the next comparison. In Compare, move the right photo to the left and bring in the next frame |
+| Shift+B / Shift+C | Swap Sides / link or unlink panning in Compare |
 | Tab / Shift+Tab | Focus mode: hide the side panels, title bar, view toolbar and status bar, keeping the bottom bar and filmstrip; notices dock in the bottom bar (in a short form, taking room from the bar's optional items and, if they must, the stars; hover for the full text), which otherwise shows a compact culling line (capture time, then exposure). Press again for lights out in Review, Compare and Survey: the bottom bar and filmstrip fold into an 8 px cull ledger on the canvas colour along the window's bottom edge, and each decision shows a typed stamp (**PICK**, **REJECT**, **★★★★**) with its undo key at the bottom centre for a second (longer, without fading, under Reduce motion). Undo and Redo stamp what they took back or put back (**UNDO · PICK**), J and F stamp the aid (**CLIPPING ON**, **PREPARING CLIPPING…**), and a batch decision keeps its Undo notice above the ledger. A third press leaves Focus mode. In Compare, Tab changes the active pane and Shift+Tab is Focus mode |
 | F11 | Full screen on or off |
-| Shift+P | In Review or Survey: pick this frame and reject the undecided frames of its burst (Survey: of what it shows) |
+| Shift+P | Pick the active frame and reject undecided alternatives. Review limits this to burst members in the current view, Compare to the other shot in the same burst, and Survey to frames it displays. A selection narrows the set further |
 | `F` | Toggle focus peaking in Review and Compare (red by default; color and sensitivity in **Preferences → Culling**) |
 | `J` | Toggle the clipping overlay: blown highlights in magenta stripes (thin where only one or two channels clip), crushed shadows blue |
 | `F1` | Getting Started, including **Open User Guide** |
@@ -72,9 +73,17 @@ at Fit (for example **Fit 45%**), the **−** and **+** buttons change it, and *
 restores 100% or Fit; Alt/Option+1, +2 and +4 jump straight to 100%, 200% and
 400%, and Alt/Option+0 returns to Fit. While zoomed, a navigator at the photo's bottom-right shows
 where the view sits in the frame; click or drag it to move. Adjacent frames retain
-zoom and pan. In Compare, arrows skip the reference frame, so the two panes never
-show the same photo, and each pane is labelled on the picture with its role, file
-and decision; the active pane's label is underlined, the only active-pane mark. The pinned reference carries a pin badge on its thumbnail in the filmstrip, Catalog grid and Survey. Small windows give the photo
+zoom and pan.
+
+In Catalog, the Review filmstrip or Survey, click one photo, Ctrl/Cmd-click
+another and choose **Compare**. The first opens on the left and the second
+on the right. **Show Full Folder** brings back the other thumbnails. Arrows
+skip the left photo. Clicking its pinned thumbnail focuses the left pane.
+The underlined filename identifies the photo that receives ratings and flags.
+Press **Tab** to change sides or **L** to review the active photo. Leaving
+Compare clears the pin for the next comparison.
+
+Small windows give the photo
 room: below 1280 px wide, Review, Compare and Survey hide the sidebar (and below
 1100 px, Compare and Survey also hide the inspector, as Review does below 960 px)
 without changing your panel settings; Ctrl/Cmd+B brings the sidebar back and `I`

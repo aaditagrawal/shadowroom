@@ -127,6 +127,42 @@ def exercise(args, root, report):
         xd("click", 1)
         s.wait_for(lambda: run.state()["image_context"] is None, 3, "menu action")
 
+    def ctrl_click():
+        xd("keydown", "Control_L")
+        try:
+            xd("click", 1)
+        finally:
+            xd("keyup", "Control_L")
+
+    def film_cell(index):
+        strip = s.wait_for(
+            lambda: (
+                strip
+                if (strip := run.state()["filmstrip"])
+                and strip["start"] <= index < strip["end"]
+                and len(strip["cells"]) > index - strip["start"]
+                else None
+            ),
+            5,
+            f"painted filmstrip cell {index}",
+        )
+        _, y, _, height = strip["bounds"]
+        move(strip["cells"][index - strip["start"]], y + height / 2)
+
+    def expect_comparison(left, right, *, count=2, focus_left=False):
+        state = run.state()
+        s.require(
+            state["view"] == "compare"
+            and state["reference_id"] == ids[left]
+            and state["selected_id"] == ids[right]
+            and state["filtered_count"] == count
+            and state["focused_id"] == ids[left if focus_left else right]
+            and not state["selection"],
+            f"Expected {ids[left]} and {ids[right]} in order, got "
+            f"{state['reference_id']} and {state['selected_id']} with "
+            f"focus {state['focused_id']} and edit targets {state['selection']}",
+        )
+
     def grid():
         c.call("view", {"mode": "grid"})
         move(400, 20)
@@ -228,6 +264,84 @@ def exercise(args, root, report):
         key("Return")
         expect_full(ids[1], "Enter lost the keyboard-focused singleton")
         record("Keyboard navigation followed by Enter keeps the full collection")
+
+        # Choose in reverse order and right-click the first photo. Neither a
+        # pre-existing pin nor the menu's click may change these two sides.
+        grid()
+        c.call("pin", {"id": ids[1]})
+        hover(3)
+        xd("click", 1)
+        hover(1)
+        ctrl_click()
+        context(3)
+        action("Compare")
+        expect_comparison(3, 1)
+        key("shift+b")
+        expect_comparison(1, 3)
+        film_cell(0)
+        xd("click", 1)
+        expect_comparison(1, 3, focus_left=True)
+        key("l")
+        s.require(run.state()["selected_id"] == ids[1], "Lost the active side")
+        grid()
+        s.require(
+            set(run.state()["selection"]) == {ids[1], ids[3]},
+            "Compare lost the Catalog selection",
+        )
+        record(
+            "Compare respects click order, swaps sides and focuses the pinned thumbnail"
+        )
+
+        c.call("select", {"id": ids[5]})
+        key("l")
+        key("c")
+        expect_comparison(5, 6, count=12)
+        film_cell(2)
+        xd("click", 1)
+        expect_comparison(5, 2, count=12)
+        key("l")
+        c.call("select", {"id": ids[-1]})
+        key("c")
+        expect_comparison(11, 10, count=12)
+        grid()
+        s.require(
+            run.state()["selection"] == [ids[10]],
+            "Old singleton still owns Catalog decisions after Compare",
+        )
+        record(
+            "Review starts a fresh comparison at the current photo, including the last one"
+        )
+
+        key("l")
+        c.call("select", {"id": ids[2]})
+        film_cell(6)
+        ctrl_click()
+        film_cell(2)
+        xd("click", 3)
+        s.wait_for(lambda: run.state()["image_context"], 3, "filmstrip menu")
+        action("Compare")
+        expect_comparison(2, 6)
+        key("4")
+        s.require(
+            [c.call("photo_get", {"id": ids[i]})["photo"]["rating"] for i in (2, 6)]
+            == [0, 4],
+            "Compare rating leaked to the other selected photo",
+        )
+        key("ctrl+z")
+        grid()
+        c.call("select", {"id": ids[7]})
+        key("s")
+        c.call("select", {"id": ids[4], "extend": True})
+        key("c")
+        expect_comparison(7, 4)
+        grid()
+        c.call("select", {"ids": [ids[8], ids[2]]})
+        c.call("settings_set", {"settings": {"view_mode": "compare"}})
+        expect_comparison(8, 2)
+        grid()
+        record(
+            "Review filmstrip and Survey pairs open together and rate one side at a time"
+        )
 
         subset = ids[4:7]
         for shortcut in ("Return", "l"):
@@ -432,15 +546,24 @@ def exercise(args, root, report):
         move(600, 260)
         xd("click", 3)
         s.wait_for(lambda: run.state()["image_context"], 3, "Review image context menu")
-        before = c.call("photo_get", {"id": run.state()["selected_id"]})["photo"][
-            "flag"
-        ]
-        key("p")
+        current = run.state()["selected_id"]
+        before = c.call("photo_get", {"id": current})["photo"]["flag"]
+        # U is a workspace shortcut, P is the menu's own Pick accelerator.
+        key("u")
         s.require(
-            c.call("photo_get", {"id": run.state()["selected_id"]})["photo"]["flag"]
-            == before,
+            before != "None"
+            and run.state()["image_context"] is not None
+            and c.call("photo_get", {"id": current})["photo"]["flag"] == before,
             "Photo shortcut escaped the open context menu",
         )
+        key("p")
+        s.require(
+            run.state()["image_context"] is None
+            and c.call("photo_get", {"id": current})["photo"]["flag"] == "Pick",
+            "Pick accelerator did not act on the menu photo",
+        )
+        key("shift+F10")
+        s.wait_for(lambda: run.state()["image_context"], 3, "keyboard photo menu")
         key("Escape")
         s.require(
             run.state()["image_context"] is None, "Escape did not dismiss image actions"
@@ -470,6 +593,91 @@ def exercise(args, root, report):
             lambda: run.state()["image_context"] is None, 3, "outside-click dismissal"
         )
         record("Clicking outside dismisses the image menu")
+
+        def flags():
+            return {
+                photo["id"]: photo["flag"]
+                for photo in c.call("library_list", {"scope": "all"})["photos"]
+            }
+
+        before = flags()
+        for mode, chosen in (("loupe", ids[4:7]), ("compare", [ids[7], ids[10]])):
+            c.call("select", {"ids": chosen})
+            c.call("view", {"mode": mode})
+            active = run.state()["focused_id"]
+            key("shift+p")
+            expected = before.copy()
+            for photo in chosen:
+                expected[photo] = "Pick" if photo == active else "Reject"
+            s.require(flags() == expected, f"{mode} edited hidden burst members")
+            key("ctrl+z")
+            s.require(flags() == before, f"Undo did not restore {mode} flags")
+            grid()
+        record("Pick Burst Winner respects scoped Review and Compare, with one Undo")
+
+        # Hold a full batch, then substitute a different set of the same size.
+        c.call("group", {"mode": "off"})
+        batch = root / "large-batch"
+        batch.mkdir()
+        for i in range(1001):
+            path = batch / f"large-{i:04}.bmp"
+            s.bmp(path, 32, 20, i)
+            originals[path] = s.digest(path), path.stat().st_mtime_ns
+        c.call("import", {"path": str(batch)})
+        s.wait_for(
+            lambda: run.state()["total"] == 1013 and not run.state()["indexing"],
+            30,
+            "batch indexing",
+        )
+        c.call("filter", {"folder": str(batch)})
+        key("ctrl+a")
+        s.require(len(run.state()["selection"]) == 1001, "Wrong batch folder")
+        key("Home")
+        key("ctrl+a")
+        move(*cell(0))
+        ctrl_click()
+        key("x")
+        s.require(run.state()["pending_bulk"] == 1000, "Missing batch confirmation")
+        move(*cell(1))
+        ctrl_click()
+        move(*cell(0))
+        ctrl_click()
+        s.require(len(run.state()["selection"]) == 1000, "Wrong replacement size")
+        key("Return")
+        s.require(
+            run.state()["pending_bulk"] is None
+            and run.state()["notice"].startswith("Selection changed"),
+            "A changed selection passed the old confirmation",
+        )
+        key("ctrl+a")
+        key("s")
+        key("shift+p")
+        s.require(run.state()["pending_bulk"] == 1001, "Survey bypassed confirmation")
+        key("Escape")
+        s.require(run.state()["pending_bulk"] is None, "Escape did not cancel")
+        key("shift+p")
+        key("Return")
+
+        def batch_flags():
+            return [
+                photo["flag"]
+                for offset in (0, 1000)
+                for photo in c.call(
+                    "library_list",
+                    {"scope": "filtered", "limit": 1000, "offset": offset},
+                )["photos"]
+            ]
+
+        after = batch_flags()
+        s.require(
+            after.count("Pick") == 1 and after.count("Reject") == 1000,
+            "Survey did not apply exactly one confirmed batch",
+        )
+        key("ctrl+z")
+        s.require(batch_flags() == ["None"] * 1001, "A cancelled edit changed flags")
+        record(
+            "Large decisions check exact membership, allow cancellation and undo together"
+        )
         run.durable()
         c.call("quit")
         run.finish()
