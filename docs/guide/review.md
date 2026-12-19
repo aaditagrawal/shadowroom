@@ -1,4 +1,4 @@
-# Review, compare and export your picks
+# Review, compare and export photos
 
 [User guide](README.md) · [Import a shoot](import.md) · [Duplicates and Trash](duplicates.md)
 
@@ -77,11 +77,20 @@ RAW inspection may show the paired JPEG or the camera's embedded preview. If col
 
 ## Export the photos
 
-In the Alps example, two pictures have a green Pick mark. The export button reads **Export 2 picks…**. If your count looks low, check the active folder, filters and selection before continuing.
+You can copy originals at any point in a shoot. Exporting leaves your flags, ratings and labels alone.
 
-1. Choose **Export 2 picks…** or press **Ctrl+Shift+E** to copy the picks in this view. To include every picked photo across folders, use **Ctrl+K → Export All Catalog Picks…**.
-2. Choose a destination outside the source folders and library roots. An empty `Delivery` folder alongside `Pictures` makes the result easy to check. The folder chooser may look different on your desktop.
-3. Confirm the destination and let the export finish. Open the output folder. Expect the original files, their included companions and sidecars, and a `shadowroom-picks-manifest.json` file listing what happened. A RAW and its JPEG can produce two files from one Pick.
+| What you need | How to export it |
+| --- | --- |
+| One photo, even within a selection | Right-click that photo and choose **Export Photo…**. In Compare, right-click the side you want. |
+| Several photos, with any mix of flags | Ctrl-click individual photos or Shift-click a range. Right-click one of them and choose **Export Selection…** or press **Ctrl+E**. This includes any Rejects you selected. |
+| Picks in this view | Click **Export 2 picks…** in the Alps example, or press **Ctrl+Shift+E**. Check the active folder and filters if the count looks low. |
+| Every Pick across folders | Open **Ctrl+K → Export All Catalog Picks…**. |
+
+**Ctrl+E** uses the current photo when you have no batch selected. If you opened a selection in Review with **Enter**, it copies the visible photos in that selection. A new filmstrip selection takes precedence. On macOS, use **Cmd** in place of **Ctrl**.
+
+1. Check the count in the folder chooser. Choose a destination outside the source folders and library roots, such as an empty `Delivery` folder alongside `Pictures`.
+2. Confirm the destination. Shadowroom copies and verifies the originals, their companions and recognized sidecars. One RAW and its JPEG make two files. Existing files keep their names and the new copies get a numbered suffix if needed.
+3. Choose **Reveal** when the export finishes. In the destination, open `shadowroom-selection-manifest.json` for a photo or selection, or `shadowroom-picks-manifest.json` for Picks, to check each copy.
 
 ![Shadowroom's folder chooser with Delivery selected for two picks](images/export-picker.png)
 
@@ -98,6 +107,7 @@ In the Alps example, two pictures have a green Pick mark. The export button read
 | Red, yellow, green, blue labels | **6**, **7**, **8**, **9**. Repeat to remove that label. |
 | Inspect at 100%, return to Fit | **Z**, **Esc** in Review |
 | Toggle focus peaking, histogram, inspector | **F**, **H**, **I** |
+| Export the current photo or selection, export Picks in this view | **Ctrl+E**, **Ctrl+Shift+E** |
 | Commands, Preferences, help | **Ctrl+K**, **Ctrl+,**, **F1** |
 | Undo, quit | **Ctrl+Z**, **Ctrl+Q** |
 

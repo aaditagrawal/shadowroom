@@ -2,13 +2,26 @@
 
 Original media and existing source sidecars are opened read-only. Export destinations must be outside the selected photographs' source directories and every registered imported root, including paths resolved through existing symlinks. Preparing an `ExportPlan` snapshots decisions and source paths using catalog metadata; destination filesystem checks and copying run only when the background export worker executes it.
 
-## Copy picked groups
+## Choose what to copy
 
-`export_picks` without ids exports all photographs flagged Pick in the captured catalog state. With ids, it exports the photographs among those ids that are still flagged Pick when the plan is captured (the desktop's title-bar **Export N picks…** and Ctrl/Cmd+Shift+E pass the current view; **Export All Catalog Picks…** in the command palette passes none). The `ids` argument of `prepare_export` also selects generated XMP exports. A picked RAW with a JPEG companion is one export group.
+| Scope | Desktop action | Result |
+| --- | --- | --- |
+| One item | Right-click it and choose **Export Photo…** or **Export Video…** | Copies that item, even when it belongs to a batch or is the pinned image in Compare. |
+| Current selection | Press **Ctrl+E** (**Cmd+E** on macOS) or choose **Export Selection…** | Copies the selected originals regardless of their flags, including Rejects. With no batch selected it copies just the current item. |
+| Picks in this view | Click **Export N picks…** or press **Ctrl+Shift+E** (**Cmd+Shift+E** on macOS) | Copies only the Picks in the active folder and filters. |
+| Every Pick | Choose **Export All Catalog Picks…** in the command palette | Copies Picks across folders. |
 
-In the desktop, Export is disabled-looking with an explanation when the view has no picks, and nothing is written. Exports open the desktop's own folder chooser when there is one: on Linux Shadowroom calls the XDG file-chooser portal directly, titled with the scope ("Export 14 picks in this view", "Export decision XMP for 3 selected photos"), with **Export Here** or **Write XMP Here** on its accept button, and opening in the last export folder, else Pictures, else home (never the import library). Screen readers and the desktop's bookmarks reach that dialog. A chosen folder inside the photo folders reopens Shadowroom's own picker at that folder with the reason. The built-in picker is also used when the desktop has no file-chooser portal, when an automation client drives the app, or with `SHADOWROOM_FILE_CHOOSER=builtin`. It names the scope and totals ("Export 14 picks in this view", "31 files (14 RAW+JPEG pairs, 3 sidecars) · 1.2 GB"; clauses that do not apply are left out, and sidecars are counted off the UI thread with the same discovery the export uses, so the count matches the manifest), starts in the last export folder, and checks the folder rule before it closes: a folder inside the photo folders keeps the picker open with the reason. Export XMP says what it writes instead ("Export decision XMP for 3 selected photos", **Write 3 sidecars**). The completion notice ties back to the picker: "Exported 14 picks (31 files) to Client". A failed export also posts a desktop notification while the window is in the background (Preferences → Import → Notify when done).
+When you open a selection in Review with Enter, **Export Selection…** covers the visible members of that selection. A filmstrip selection takes precedence. A saved Catalog selection behind full-folder Review is inactive. Check the count in the chooser before you confirm. Export leaves flags, ratings and labels unchanged.
 
-**Videos go to.** Preferences → Import → **Exported videos** chooses where picked videos go: **With photos** (the default), **Videos subfolder** (`Videos/` inside the chosen export folder) or **Folder…**, a folder of their own (`export_video_folder`, which also accepts `~/…` paths and other subfolders; empty means with photos). Videos are recognised as on import. The video folder follows the same rules as the export folder (outside the photo folders and imported roots), uses the same reservation, read-back verification and never-overwrite suffixes, and the one manifest in the export folder lists each video's real destination. XMP export ignores it.
+The desktop snapshots the requested IDs when you start choosing a folder. `Catalog::prepare_export_kind` with `ExportKind::Selection` requires at least one ID and fails if any member is missing, in Trash or remote. Duplicate IDs count once. The existing `export_picks` API without IDs takes all Picks. With IDs it checks each flag when the plan is captured. `prepare_export` keeps its existing picks and generated XMP modes.
+
+## Destination and companion files
+
+Linux uses the XDG file chooser portal when available. The title describes the scope, such as “Export selection · 2 photos and 1 video” or “Export 14 picks in this view”. Choose **Export Here** to copy originals or **Write XMP Here** to write decision sidecars. The chooser starts in the last export folder, then tries Pictures and home. It skips the import library.
+
+The built-in chooser opens if the portal is unavailable, an automation client drives the app or you set `SHADOWROOM_FILE_CHOOSER=builtin`. It also opens with an explanation if you choose a destination inside a photo folder. It counts RAW pairs and recognized sidecars, so you can check how many files will be copied. A RAW with a JPEG companion is one group with two media files. Sidecars are counted in the background. When copying finishes, choose **Reveal** to open the output folder. Enable **Preferences → Import → Notify when done** for desktop notifications while the app is in the background.
+
+**Videos go to.** Preferences → Import → **Exported videos** controls the destination for videos. Choose **With photos** (the default), **Videos subfolder** (`Videos/` inside the chosen export folder) or **Folder…**, a folder of their own (`export_video_folder`, which also accepts `~/…` paths and other subfolders; empty means with photos). Videos are recognised as on import. The video folder follows the same rules as the export folder (outside the photo folders and imported roots), uses the same reservation, read-back verification and never-overwrite suffixes, and the one manifest in the export folder lists each video's real destination. XMP export ignores it.
 
 Each group includes its primary photograph, its registered companion, and existing adjacent sidecars matching either the photograph stem (`capture.xmp`, `capture.AAE`) or full filename (`capture.nef.xmp`, `capture.jpg.xmp`). XMP/AAE extension matching is case-insensitive. Directory sidecar listings are cached during an export rather than rescanning a large source directory for every photo. Shared stem sidecars associated with both RAW and JPEG are copied once.
 
@@ -37,13 +50,13 @@ Manifest status values are a stable format (typed enums in the code, serialized 
 
 | Field | Values |
 | --- | --- |
-| picks manifest `state` | `running`, `completed`, `partial_failure` |
+| picks or selection manifest `state` | `running`, `completed`, `partial_failure` |
 | group `status` | `verified`, `failed` |
 | file `status` | `not_attempted`, `verified`, `failed`, `rolled_back`, `cleanup_failed` |
 | file `kind` | `original`, `companion`, `sidecar`, `media` (listed only when sidecar discovery failed) |
 | XMP manifest entry `status` | `written`, `failed` |
 
-Every operation creates a uniquely named `shadowroom-picks-manifest.json` (then `-1`, `-2`, and so on). It starts with a small `running` record, then is atomically replaced with the final report. The final schema includes completed file/group counts, failed group count, and each group's original path, chosen basename, status and error. Each file records its source, destination, role, outcome, copied bytes, BLAKE3 hash, whether output remains, and any failure. The returned count includes verified media and existing sidecar files, excluding the manifest.
+Each original-copy export creates `shadowroom-selection-manifest.json` for a photo or selection, or `shadowroom-picks-manifest.json` for Picks. If the name is in use, Shadowroom adds `-1`, `-2`, and so on. It starts with a small `running` record, then is atomically replaced with the final report. The final schema includes completed file/group counts, failed group count, and each group's original path, chosen basename, status and error. Each file records its source, destination, role, outcome, copied bytes, BLAKE3 hash, whether output remains, and any failure. The returned count includes verified media and existing sidecar files, excluding the manifest.
 
 When some groups fail, the API returns an error containing the completed verified-file count and manifest path. Read that manifest to distinguish completed groups, rolled-back files, unattempted members and cleanup failures. The worker continues independent groups to provide a complete partial-success report. A process interruption can leave a `running` manifest and incomplete reserved outputs; those are not certified complete, and a retry creates new filenames. If final manifest persistence itself fails, the error identifies its path and the completed-file count.
 

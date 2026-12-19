@@ -352,4 +352,29 @@ fn export_sends_picked_videos_to_their_folder_without_overwriting() {
         .with_video_folder(&f.source.join("DCIM/out").to_string_lossy())
         .unwrap();
     assert!(plan.execute().is_err());
+
+    // A hand-selected unflagged video follows the same routing and excludes
+    // the unrelated picked still.
+    let id = f
+        .catalog
+        .photos()
+        .unwrap()
+        .iter()
+        .find(|p| p.path == video)
+        .unwrap()
+        .id;
+    f.catalog.set_flag(id, Flag::None).unwrap();
+    let selected = f.path("selected");
+    f.catalog
+        .prepare_export_kind(&selected, shadowroom::catalog::ExportKind::Selection, &[id])
+        .unwrap()
+        .with_video_folder("Videos/")
+        .unwrap()
+        .execute()
+        .unwrap();
+    assert_eq!(
+        fs::read(selected.join("Videos/C0001.MP4")).unwrap(),
+        b"movie bytes from the camera"
+    );
+    assert!(!selected.join("IMG_0001.JPG").exists());
 }

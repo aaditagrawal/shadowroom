@@ -62,7 +62,9 @@ Finish the scan and check that you are still viewing the scanned folder. Wait fo
 
 The top button counts **Picks in this view**. A star rating by itself doesn't count. Press **P** on the frames you want, then check the active folder, filters and any selection under review. Use **Ctrl+K → Export All Catalog Picks…** only if you want every Pick in the catalog.
 
-One Pick can produce several files. For example, a photo and its XMP sidecar count as one photo and two files. Open `shadowroom-picks-manifest.json` in the export folder to check which copies finished. If that name was already in use, look for the newest numbered manifest.
+To copy individual photos without changing their flags, right-click one and choose **Export Photo…**. **Ctrl+E** copies the current photo or selection, including selected Rejects. Check the selection count before confirming.
+
+One photo can produce several files. For example, a photo and its XMP sidecar count as one photo and two files. Check `shadowroom-selection-manifest.json` for a selection or `shadowroom-picks-manifest.json` for Picks. If that name was already in use, look for the newest numbered manifest.
 
 For a failed export, choose a folder outside the library and source folders. Check the manifest before retrying. [Export steps](review.md#export-the-photos)
 

@@ -25,20 +25,20 @@ versions and system codecs.
 
 ### Other Linux distributions (x86_64)
 
-Download the [AppImage](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.19/Shadowroom-0.2.19-x86_64.AppImage).
+Download the [AppImage](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.20/Shadowroom-0.2.20-x86_64.AppImage).
 Run these commands in the download folder.
 
 ```sh
-chmod +x Shadowroom-0.2.19-x86_64.AppImage
-./Shadowroom-0.2.19-x86_64.AppImage
+chmod +x Shadowroom-0.2.20-x86_64.AppImage
+./Shadowroom-0.2.20-x86_64.AppImage
 ```
 
-If AppImage mounting is unavailable, download the [Linux archive](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.19/shadowroom-0.2.19-linux-x86_64.tar.gz)
+If AppImage mounting is unavailable, download the [Linux archive](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.20/shadowroom-0.2.20-linux-x86_64.tar.gz)
 and install it under `~/.local` with Python 3 available.
 
 ```sh
-tar -xzf shadowroom-0.2.19-linux-x86_64.tar.gz
-cd shadowroom-0.2.19-linux-x86_64
+tar -xzf shadowroom-0.2.20-linux-x86_64.tar.gz
+cd shadowroom-0.2.20-linux-x86_64
 ./install.sh
 ~/.local/bin/shadowroom
 ```
@@ -48,7 +48,7 @@ They include the [RAW and HEIF codecs](docs/MEDIA.md).
 
 ### macOS (Apple silicon)
 
-Download the [macOS archive](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.19/Shadowroom-0.2.19-macos-arm64.zip),
+Download the [macOS archive](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.20/Shadowroom-0.2.20-macos-arm64.zip),
 unzip it, and drag **Shadowroom.app** into **Applications**. Open Shadowroom
 from Applications. The app requires macOS 12 or later and is signed ad hoc
 without Apple notarization.
@@ -91,8 +91,10 @@ Press **F1 → Open User Guide** to try the sample shoot, search for a command o
 - **Open Folder…** (Ctrl+O) lets you review photos in place without copying.
   Passing a folder on the command line does the same.
 
-On macOS, use Cmd in place of Ctrl. Press **P** to pick a photo, then use
-**Export** to copy your picks. **Ctrl+K** opens the command palette.
+Right-click a photo and choose **Export Photo…** to copy it without marking
+it as a Pick. For several photos, select them and press **Ctrl+E**.
+**Ctrl+Shift+E** copies the Picks in this view. **Ctrl+K** opens the command
+palette. On macOS, use Cmd in place of Ctrl.
 
 ![Shadowroom reviewing a lakeside photograph, with histogram, five-star rating, pick flag, and filmstrip](docs/images/review.png)
 
@@ -111,7 +113,7 @@ On macOS, use Cmd in place of Ctrl. Press **P** to pick a photo, then use
   per set with a single confirmation. [See how keepers are chosen](docs/DUPLICATES_TRASH.md).
   Optional in-app Trash leaves files in place.
 - **Take your decisions onward.** Decisions are saved to XMP sidecars beside your
-  photos, and your folders stay the source of truth. Copy picks with their
+  photos, and your folders stay the source of truth. Copy a selection or Picks with their
   companions or export XMP sidecars to a separate destination. Existing
   destination files are preserved.
 - **Make it yours.** Resizable sidebars, three bundled fonts, light/dark themes,
@@ -154,6 +156,7 @@ On macOS, use Cmd in place of Ctrl. Press **P** to pick a photo, then use
 | Shift+click or Shift+arrows in Import | Highlight a range, then press Space to change its checks |
 | Cmd/Ctrl+scroll in Catalog or Import | Resize thumbnails in both grids |
 | Scroll / Shift+scroll over the filmstrip | Browse the strip / change the active photo |
+| Cmd/Ctrl+E | Export the current photo or selection |
 | Cmd/Ctrl+Shift+E | Export picks in the current view |
 | `+` / `−` | Increase / decrease zoom |
 | `F` / `J` | Toggle focus peaking / clipping overlay |

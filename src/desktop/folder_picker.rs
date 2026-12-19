@@ -12,7 +12,7 @@ use std::path::Path;
 pub(super) enum Purpose {
     OpenFolder,
     ImportFolder,
-    Export { picks: bool, ids: Vec<i64> },
+    Export { kind: ExportKind, ids: Vec<i64> },
     Ingest(usize),
     ImportSetting(u64, import_preferences::Destination),
     Theme(u64),
@@ -22,8 +22,18 @@ impl Purpose {
         match self {
             Self::OpenFolder => "Open photo folder",
             Self::ImportFolder => "Import from folder",
-            Self::Export { picks: true, .. } => "Export picks",
-            Self::Export { .. } => "Export XMP sidecars",
+            Self::Export {
+                kind: ExportKind::Picks,
+                ..
+            } => "Export picks",
+            Self::Export {
+                kind: ExportKind::Selection,
+                ..
+            } => "Export selection",
+            Self::Export {
+                kind: ExportKind::Xmp,
+                ..
+            } => "Export XMP sidecars",
             Self::Ingest(0) => "Choose photo library",
             Self::ImportSetting(_, field) => field.title(),
             Self::Ingest(_) => "Choose backup destination",
@@ -54,7 +64,7 @@ pub(super) struct State {
     request: u64,
     /// The address field's own caret, independent of any field beneath.
     edit: text_input::Edit,
-    /// Sidecars a picks export would copy beside the originals, once counted
+    /// Sidecars an export would copy beside the originals, once counted
     /// (off the UI thread), so the header's file count matches the manifest.
     sidecars: Option<usize>,
 }
@@ -164,8 +174,11 @@ impl Purpose {
         match self {
             Self::OpenFolder => "Open to Cull",
             Self::ImportFolder => "Scan selected",
-            Self::Export { picks: true, .. } => "Export Here",
-            Self::Export { .. } => "Write XMP Here",
+            Self::Export {
+                kind: ExportKind::Xmp,
+                ..
+            } => "Write XMP Here",
+            Self::Export { .. } => "Export Here",
             Self::Ingest(_) | Self::ImportSetting(..) => "Choose",
             Self::Theme(_) => "Import",
         }
@@ -425,10 +438,10 @@ impl Workspace {
 
     /// Photo folders an export must stay outside of (empty for other purposes).
     fn export_photo_folders(&self, purpose: &Purpose) -> Vec<PathBuf> {
-        let Purpose::Export { picks, ids } = purpose else {
+        let Purpose::Export { kind, ids } = purpose else {
             return Vec::new();
         };
-        self.export_candidates(*picks, ids)
+        self.export_candidates(*kind, ids)
             .filter(|photo| !photo.is_remote())
             .flat_map(|photo| std::iter::once(&photo.path).chain(photo.companion_path.iter()))
             .filter_map(|path| path.parent())
@@ -449,7 +462,7 @@ impl Workspace {
             return;
         };
         match purpose {
-            Purpose::Export { picks, ids } => self.start_export(path.clone(), picks, ids),
+            Purpose::Export { kind, ids } => self.start_export(path.clone(), kind, ids),
             Purpose::OpenFolder => {
                 self.status = format!("Opening {}", path.display());
                 self.open_in_place(path.clone());
@@ -513,18 +526,20 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Counts, off the UI thread, the sidecars a picks export would copy.
+    /// Counts, off the UI thread, the sidecars an export would copy.
     fn count_export_sidecars(&mut self, cx: &mut Context<Self>) {
-        let Some(Purpose::Export { picks: true, ids }) = self
+        let Some(Purpose::Export { kind, ids }) = self
             .folder_picker
             .as_ref()
             .map(|state| state.purpose.clone())
         else {
             return;
         };
+        if !kind.copies_originals() {
+            return;
+        }
         let media: Vec<PathBuf> = self
-            .export_picks_in(&ids)
-            .into_iter()
+            .export_candidates(kind, &ids)
             .flat_map(|photo| {
                 std::iter::once(photo.path.clone()).chain(photo.companion_path.clone())
             })
@@ -537,7 +552,9 @@ impl Workspace {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if let Some(state) = this.folder_picker.as_mut() {
+                if let Some(state) = this.folder_picker.as_mut()
+                    && matches!(&state.purpose, Purpose::Export { kind: current, ids: scope } if *current == kind && *scope == ids)
+                {
                     state.sidecars = Some(count);
                     cx.notify();
                 }
@@ -785,23 +802,8 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// The photos a picks export will copy: the scope's picks, or every
-    /// pick in the catalog when the scope is empty.
-    fn export_picks_in<'a>(&'a self, ids: &'a [i64]) -> Vec<&'a Photo> {
-        if ids.is_empty() {
-            self.photos
-                .iter()
-                .filter(|p| !p.trashed && p.flag == Flag::Pick)
-                .collect()
-        } else {
-            ids.iter()
-                .filter_map(|id| self.photo_index.get(id).map(|&i| &self.photos[i]))
-                .filter(|p| !p.trashed && p.flag == Flag::Pick)
-                .collect()
-        }
-    }
     /// Title, explanation and confirm label: exports say what they will
-    /// write and for how many photos, so Picks and XMP never look alike.
+    /// write and for how many photos.
     fn picker_copy(&self, purpose: &Purpose) -> (String, Option<String>, String) {
         let state = self.folder_picker.as_ref();
         // The folder the confirm button will use: the highlighted row, else the
@@ -818,19 +820,26 @@ impl Workspace {
             .and_then(|path| path.file_name().map(|n| n.to_string_lossy().into_owned()))
             .unwrap_or_else(|| "this folder".into());
         match purpose {
-            Purpose::Export { picks: true, ids } => {
-                let picks = self.export_picks_in(ids);
-                let pairs = picks.iter().filter(|p| p.companion_path.is_some()).count();
+            Purpose::Export { kind: kind @ (ExportKind::Picks | ExportKind::Selection), ids } => {
+                let mut photos = 0;
+                let mut videos = 0;
+                let mut pairs = 0;
+                let mut bytes = 0;
+                for photo in self.export_candidates(*kind, ids) {
+                    photos += 1;
+                    if *kind == ExportKind::Selection && shadowroom::videos::is_video(&photo.path) {
+                        videos += 1;
+                    }
+                    pairs += usize::from(photo.companion_path.is_some());
+                    bytes += photo.size_bytes + photo.companion_size_bytes;
+                }
                 let sidecars = state.and_then(|state| state.sidecars).unwrap_or(0);
-                let files = picks.len() + pairs + sidecars;
-                let bytes: u64 = picks
-                    .iter()
-                    .map(|p| p.size_bytes + p.companion_size_bytes)
-                    .sum();
-                let scope = if ids.is_empty() {
-                    "from the whole catalog"
+                let files = photos + pairs + sidecars;
+                let title = if *kind == ExportKind::Selection {
+                    copy::selection_export_title(photos - videos, videos)
                 } else {
-                    "in this view"
+                    let scope = if ids.is_empty() { "from the whole catalog" } else { "in this view" };
+                    format!("Export {} {scope}", plural(photos, "pick", "picks"))
                 };
                 // Only the clauses that apply: "3 files (1 RAW+JPEG pair,
                 // 1 sidecar) · 4.1 MB"; no sidecars, no sidecar clause.
@@ -847,16 +856,16 @@ impl Workspace {
                     format!(" ({})", parts.join(", "))
                 };
                 (
-                    format!("Export {} {scope}", plural(picks.len(), "pick", "picks")),
+                    title,
                     Some(format!(
-                        "{}{detail} · {}. Originals are copied byte for byte and verified; nothing is modified.",
+                        "{}{detail} · {}. Shadowroom verifies every copy and leaves your originals unchanged.",
                         plural(files, "file", "files"),
                         copy::fmt_bytes(bytes)
                     )),
                     format!("Export to “{target}”"),
                 )
             }
-            Purpose::Export { picks: false, ids } => {
+            Purpose::Export { kind: ExportKind::Xmp, ids } => {
                 let photos = if self.multi.is_empty() {
                     format!("{} in this view", plural(ids.len(), "photo", "photos"))
                 } else {
@@ -1361,7 +1370,7 @@ fn validate_choice(
 
 #[cfg(test)]
 mod chooser_tests {
-    use super::{Chooser, ChooserRequest, Purpose, chooser_for, import_default};
+    use super::{Chooser, ChooserRequest, ExportKind, Purpose, chooser_for, import_default};
     use std::path::PathBuf;
 
     #[test]
@@ -1389,16 +1398,22 @@ mod chooser_tests {
         assert_eq!(chooser_for(Some(Chooser::Native), true), Chooser::Native);
         assert_eq!(chooser_for(Some(Chooser::Builtin), false), Chooser::Builtin);
         let picks = Purpose::Export {
-            picks: true,
+            kind: ExportKind::Picks,
             ids: vec![1, 2],
         };
         let xmp = Purpose::Export {
-            picks: false,
+            kind: ExportKind::Xmp,
             ids: vec![1],
+        };
+        let selection = Purpose::Export {
+            kind: ExportKind::Selection,
+            ids: vec![2, 3],
         };
         assert_eq!(Purpose::OpenFolder.accept_label(), "Open to Cull");
         assert_eq!(Purpose::ImportFolder.accept_label(), "Scan selected");
         assert_eq!(picks.accept_label(), "Export Here");
+        assert_eq!(selection.accept_label(), "Export Here");
+        assert_eq!(selection.title(), "Export selection");
         assert_eq!(xmp.accept_label(), "Write XMP Here");
         assert_eq!(Purpose::Theme(1).accept_label(), "Import");
     }

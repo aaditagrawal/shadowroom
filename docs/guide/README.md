@@ -44,6 +44,8 @@ In **Catalog**, double-click a photo to open **Review**. Use the arrow keys to m
 
 Click **Picks** and check the count. If the top right says **Export 2 picks…**, choose it and select an empty folder outside the source, such as `Delivery`. Open the destination when the export finishes. You'll find the two original images, any included companions or sidecars, and a manifest listing the result.
 
+To send a photo without changing its flag, right-click it and choose **Export Photo…**. For several photos, select them and press **Ctrl+E**. [Check which photos will be copied](review.md#export-the-photos).
+
 [Compare similar frames, check focus and export →](review.md)
 
 ## Find a specific task

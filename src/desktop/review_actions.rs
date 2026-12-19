@@ -17,6 +17,8 @@ fn menu_width() -> f32 {
 
 pub(super) struct ImageContextMenu {
     photo_id: i64,
+    /// Freeze the visible batch before a right-click moves the review focus.
+    export_ids: Vec<i64>,
     position: Point<Pixels>,
     /// Index into [`Workspace::image_menu_actions`].
     selected: usize,
@@ -30,6 +32,11 @@ enum ImageAction {
     Pick,
     Reject,
     Reset,
+    ExportOne {
+        video: bool,
+        batch: bool,
+    },
+    ExportSelection,
     Reveal,
     Rename,
     Trash,
@@ -68,6 +75,15 @@ pub(super) fn image_action_labels() -> Vec<&'static str> {
         A::Pick,
         A::Reject,
         A::Reset,
+        A::ExportOne {
+            video: false,
+            batch: false,
+        },
+        A::ExportOne {
+            video: true,
+            batch: false,
+        },
+        A::ExportSelection,
         A::Reveal,
         A::Rename,
         A::Trash,
@@ -90,6 +106,9 @@ impl ImageAction {
             Self::Pick => "Pick",
             Self::Reject => "Reject",
             Self::Reset => copy::RESET_DECISION,
+            Self::ExportOne { video: true, .. } => "Export Video…",
+            Self::ExportOne { .. } => copy::EXPORT_PHOTO,
+            Self::ExportSelection => copy::EXPORT_SELECTION,
             Self::Reveal => reveal_label(),
             Self::Rename => copy::RENAME_PHOTOS,
             Self::Trash => copy::MOVE_TO_TRASH,
@@ -109,6 +128,7 @@ impl ImageAction {
             Self::Pick => "pick",
             Self::Reject => "reject",
             Self::Reset => "reset",
+            Self::ExportOne { .. } | Self::ExportSelection => "export",
             Self::Trash => "trash",
             Self::PermanentDelete => "warning",
             Self::Rating(_) => "star",
@@ -125,6 +145,8 @@ impl ImageAction {
             Self::Pick => "P",
             Self::Reject => "X",
             Self::Reset => "R",
+            Self::ExportOne { batch: true, .. } => "",
+            Self::ExportOne { .. } | Self::ExportSelection => "⌘E",
             Self::Reveal => "",
             Self::Rename => "⇧F2",
             Self::Trash => "Delete",
@@ -264,6 +286,7 @@ impl Workspace {
         let Some(visible) = self.visible_position(id) else {
             return;
         };
+        let export_ids = self.export_ids_for(id);
         if self.mode == ViewMode::Compare && self.reference == Some(id) {
             self.multi.clear();
             self.reference_focus = true;
@@ -282,6 +305,7 @@ impl Workspace {
         self.rating_filter_open = false;
         self.image_context = Some(ImageContextMenu {
             photo_id: id,
+            export_ids,
             position,
             selected: 0,
         });
@@ -312,6 +336,8 @@ impl Workspace {
             return;
         };
         match action {
+            ImageAction::ExportOne { .. } => self.choose_selected_export(vec![menu.photo_id], cx),
+            ImageAction::ExportSelection => self.choose_selected_export(menu.export_ids, cx),
             ImageAction::Reveal => {
                 if let Some(photo) = self
                     .photo_index
@@ -404,12 +430,22 @@ impl Workspace {
         true
     }
 
-    /// The menu's rows: open / decide / reveal / delete, separated by rules.
+    /// The menu's rows: open / decide / export and files / delete.
     /// Survey is named for the burst only when the photo is in one, and
     /// "Open in Review" is offered only outside Review (R4-catalog-06).
     fn image_menu_rows(&self) -> Vec<MenuRow> {
         use ImageAction as A;
         let open = (self.mode != ViewMode::Loupe).then_some(MenuRow::Action(A::Review));
+        let export = self.filter != Filter::Trash;
+        let batch = self
+            .image_context
+            .as_ref()
+            .is_some_and(|menu| menu.export_ids.len() > 1);
+        let video = self
+            .image_context
+            .as_ref()
+            .and_then(|menu| self.photo_index.get(&menu.photo_id))
+            .is_some_and(|&i| shadowroom::videos::is_video(&self.photos[i].path));
         open.into_iter()
             .chain([
                 MenuRow::Action(A::Survey),
@@ -421,6 +457,10 @@ impl Workspace {
                 MenuRow::Labels,
                 MenuRow::Action(A::Reset),
                 MenuRow::Separator,
+            ])
+            .chain(export.then_some(MenuRow::Action(A::ExportOne { video, batch })))
+            .chain((export && batch).then_some(MenuRow::Action(A::ExportSelection)))
+            .chain([
                 MenuRow::Action(A::Reveal),
                 MenuRow::Action(A::Rename),
                 MenuRow::Separator,
@@ -470,6 +510,13 @@ impl Workspace {
             && !keystroke.modifiers.alt;
         let last = actions.len().saturating_sub(1);
         match keystroke.key.as_str() {
+            "e" if (keystroke.modifiers.control || keystroke.modifiers.platform)
+                && !keystroke.modifiers.alt
+                && !keystroke.modifiers.shift
+                && self.filter != Filter::Trash =>
+            {
+                self.run_image_action(ImageAction::ExportSelection, window, cx);
+            }
             // Shift+F10 / Menu again closes it, as GTK and macOS menus do.
             "escape" | "menu" => self.image_context = None,
             "f10" if keystroke.modifiers.shift => self.image_context = None,

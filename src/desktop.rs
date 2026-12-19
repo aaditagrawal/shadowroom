@@ -47,6 +47,7 @@ use serde_json::{Value, json};
 use shadowroom::network::HostState;
 use shadowroom::{
     automation::{AutomationRequest, AutomationServer},
+    catalog::ExportKind,
     duplicates::{ScanPhase, ScanStage},
     indexer::Drive,
     ingest::Phase,
@@ -241,6 +242,7 @@ enum Cmd {
     AddRemoteHost,
     SaveRemoteHost,
     RemoteAction(String, String, Option<String>),
+    ExportSelection,
     ExportPicks,
     /// Every pick in the catalog, not just the current view (palette only).
     ExportAllPicks,
@@ -1055,10 +1057,9 @@ struct ExportJob {
     state: JobState,
     completed: usize,
     error: Option<String>,
-    /// Where it writes, whether it exports picks (else XMP sidecars) and for
-    /// how many photos, for the completion notice and its Reveal button.
+    /// Destination, operation and counted subject for the completion notice.
     #[serde(skip)]
-    target: Option<(PathBuf, bool, usize)>,
+    target: Option<(PathBuf, ExportKind, String)>,
 }
 /// What raised the error toast, so a later success clears only its own notice
 /// instead of matching message text.
@@ -2575,21 +2576,32 @@ impl Workspace {
             }
         }
     }
-    fn export_candidates(&self, picks: bool, ids: &[i64]) -> impl Iterator<Item = &Photo> {
-        // Picks with no ids are every catalog pick; ids scope either kind.
-        let scope: HashSet<i64> = ids.iter().copied().collect();
-        self.photos.iter().filter(move |photo| {
-            !photo.trashed
-                && (!picks || photo.flag == Flag::Pick)
-                && ((picks && scope.is_empty()) || scope.contains(&photo.id))
-        })
+    fn export_candidates<'a>(
+        &'a self,
+        kind: ExportKind,
+        ids: &'a [i64],
+    ) -> impl Iterator<Item = &'a Photo> {
+        // Only a whole-catalog picks export needs a library scan.
+        let all: &[Photo] = if kind == ExportKind::Picks && ids.is_empty() {
+            &self.photos
+        } else {
+            &[]
+        };
+        all.iter()
+            .chain(
+                ids.iter()
+                    .filter_map(|id| self.photo_index.get(id).map(|&i| &self.photos[i])),
+            )
+            .filter(move |photo| {
+                !photo.trashed && (kind != ExportKind::Picks || photo.flag == Flag::Pick)
+            })
     }
 
     fn queue_export(
         &mut self,
         destination: PathBuf,
-        picks: bool,
-        ids: Vec<i64>,
+        kind: ExportKind,
+        mut ids: Vec<i64>,
     ) -> std::result::Result<u64, String> {
         if self.quit.closing() {
             return Err("The app is closing; new exports are not accepted.".into());
@@ -2600,20 +2612,34 @@ impl Workspace {
                     .into(),
             );
         }
-        let mut photos = 0;
-        for photo in self.export_candidates(picks, &ids) {
+        ids.sort_unstable();
+        ids.dedup();
+        let mut total = 0;
+        let mut videos = 0;
+        for photo in self.export_candidates(kind, &ids) {
             photo
                 .require_local("Export and XMP writing")
                 .map_err(|e| e.to_string())?;
-            photos += 1;
+            total += 1;
+            if kind == ExportKind::Selection && shadowroom::videos::is_video(&photo.path) {
+                videos += 1;
+            }
         }
+        if kind == ExportKind::Selection && (total == 0 || total != ids.len()) {
+            return Err("The selection changed. Select the photos again before exporting.".into());
+        }
+        let subject = match kind {
+            ExportKind::Selection => copy::media_phrase(total - videos, videos),
+            ExportKind::Picks => plural(total, "pick", "picks"),
+            ExportKind::Xmp => plural(total, "XMP sidecar", "XMP sidecars"),
+        };
         self.next_job_id += 1;
         let id = self.next_job_id;
-        let target = Some((destination.clone(), picks, photos));
+        let target = Some((destination.clone(), kind, subject));
         if !self.enqueue(IoCommand::ExportTracked {
             id,
             destination,
-            picks,
+            kind,
             ids,
         }) {
             return Err("Export was not queued".into());
@@ -4102,29 +4128,74 @@ impl Workspace {
             );
             return;
         }
-        self.choose_destination(true, Vec::new(), cx);
+        self.choose_destination(ExportKind::Picks, Vec::new(), cx);
     }
 
-    fn choose_export(&mut self, picks: bool, cx: &mut gpui::Context<Self>) {
-        let ids = if picks {
-            // Export picks the current view; the whole catalog is a palette command.
-            let picks = self.view_pick_ids();
-            if picks.is_empty() {
-                self.announce("No picks in this view · press P to pick", Tone::Warning);
+    /// A deliberate selection in this view, never the saved Catalog selection
+    /// behind a full-folder Review. An unrelated click targets only that photo.
+    fn export_ids_for(&self, id: i64) -> Vec<i64> {
+        if !self.multi.is_empty() {
+            if self.multi.contains(&id) {
+                return self.multi.iter().copied().collect();
+            }
+        } else if self.mode != ViewMode::Grid
+            && self.review_folder == self.scope
+            && self.review_subset.is_some()
+            && self.visible_position(id).is_some()
+        {
+            return self.filtered.iter().map(|&i| self.photos[i].id).collect();
+        }
+        vec![id]
+    }
+
+    fn choose_selected_export(&mut self, ids: Vec<i64>, cx: &mut gpui::Context<Self>) {
+        if ids.is_empty() || ids.iter().any(|&id| self.visible_position(id).is_none()) {
+            self.announce("Select a photo in this view to export", Tone::Warning);
+            return;
+        }
+        for &id in &ids {
+            let photo = &self.photos[self.photo_index[&id]];
+            if photo.trashed {
+                self.announce("Restore photos from Trash before exporting", Tone::Warning);
                 return;
             }
-            picks
-        } else if self.multi.is_empty() {
-            self.filtered.iter().map(|&i| self.photos[i].id).collect()
-        } else {
-            self.multi.iter().copied().collect()
+            if let Err(error) = photo.require_local("Export") {
+                self.error = Some(error.to_string().into());
+                return;
+            }
+        }
+        self.choose_destination(ExportKind::Selection, ids, cx);
+    }
+
+    fn choose_export(&mut self, kind: ExportKind, cx: &mut gpui::Context<Self>) {
+        let ids = match kind {
+            ExportKind::Selection => {
+                let ids = self
+                    .review_photo()
+                    .map(|photo| self.export_ids_for(photo.id))
+                    .unwrap_or_default();
+                return self.choose_selected_export(ids, cx);
+            }
+            ExportKind::Picks => {
+                // Export picks the current view; the whole catalog is a palette command.
+                let picks = self.view_pick_ids();
+                if picks.is_empty() {
+                    self.announce("No picks in this view · press P to pick", Tone::Warning);
+                    return;
+                }
+                picks
+            }
+            ExportKind::Xmp if self.multi.is_empty() => {
+                self.filtered.iter().map(|&i| self.photos[i].id).collect()
+            }
+            ExportKind::Xmp => self.multi.iter().copied().collect(),
         };
-        self.choose_destination(picks, ids, cx);
+        self.choose_destination(kind, ids, cx);
     }
 
     /// Queues an export chosen in a picker and remembers its folder for next time.
-    fn start_export(&mut self, path: PathBuf, picks: bool, ids: Vec<i64>) {
-        match self.queue_export(path.clone(), picks, ids) {
+    fn start_export(&mut self, path: PathBuf, kind: ExportKind, ids: Vec<i64>) {
+        match self.queue_export(path.clone(), kind, ids) {
             Ok(_) => {
                 self.announce("Exporting in background…", Tone::Info);
                 self.settings
@@ -4175,10 +4246,15 @@ impl Workspace {
             .unwrap_or_default()
     }
 
-    fn choose_destination(&mut self, picks: bool, ids: Vec<i64>, cx: &mut gpui::Context<Self>) {
+    fn choose_destination(
+        &mut self,
+        kind: ExportKind,
+        ids: Vec<i64>,
+        cx: &mut gpui::Context<Self>,
+    ) {
         if cfg!(target_os = "linux") {
             self.show_path_picker(
-                folder_picker::Purpose::Export { picks, ids },
+                folder_picker::Purpose::Export { kind, ids },
                 self.export_start(),
                 cx,
             );
@@ -4189,10 +4265,17 @@ impl Workspace {
             directories: true,
             multiple: false,
             prompt: Some(
-                match picks {
-                    true if ids.is_empty() => "Export all catalog picks".into(),
-                    true => format!("Export {}", plural(ids.len(), "pick", "picks")),
-                    false => "Choose export destination".into(),
+                match kind {
+                    ExportKind::Picks if ids.is_empty() => "Export all catalog picks".into(),
+                    ExportKind::Picks => format!("Export {}", plural(ids.len(), "pick", "picks")),
+                    ExportKind::Selection => {
+                        let videos = self
+                            .export_candidates(kind, &ids)
+                            .filter(|p| shadowroom::videos::is_video(&p.path))
+                            .count();
+                        copy::selection_export_title(ids.len() - videos, videos)
+                    }
+                    ExportKind::Xmp => "Choose export destination".into(),
                 }
                 .into(),
             ),
@@ -4201,7 +4284,7 @@ impl Workspace {
             Ok(Ok(Some(paths))) => {
                 if let Some(path) = paths.into_iter().next() {
                     let _ = this.update(cx, |this, cx| {
-                        this.start_export(path, picks, ids);
+                        this.start_export(path, kind, ids);
                         cx.notify();
                     });
                 }
@@ -4485,9 +4568,10 @@ impl Workspace {
                 self.open_folder_start(),
                 cx,
             ),
-            Cmd::ExportPicks => self.choose_export(true, cx),
+            Cmd::ExportSelection => self.choose_export(ExportKind::Selection, cx),
+            Cmd::ExportPicks => self.choose_export(ExportKind::Picks, cx),
             Cmd::ExportAllPicks => self.choose_export_all_picks(cx),
-            Cmd::ExportXmp => self.choose_export(false, cx),
+            Cmd::ExportXmp => self.choose_export(ExportKind::Xmp, cx),
             Cmd::Palette => {
                 // The palette layers over Preferences and the import form: an
                 // unapplied preferences draft and the import field's focus and
@@ -5399,6 +5483,13 @@ impl Workspace {
                 Cmd::Import,
             ),
             item(
+                copy::EXPORT_SELECTION,
+                "File · current photo or selection, regardless of flags",
+                "⌘E",
+                "export",
+                Cmd::ExportSelection,
+            ),
+            item(
                 copy::EXPORT_PICKS,
                 "File · picks in the current view",
                 "⌘⇧E",
@@ -6039,6 +6130,7 @@ impl Workspace {
                 _ => true,
             },
             Cmd::CancelImport => self.busy,
+            Cmd::ExportSelection => !import_open && !in_trash && self.review_photo().is_some(),
             Cmd::RetryPreview => preview_failed,
             Cmd::CancelDuplicates => scanning,
             Cmd::TrashDuplicates => self.can_clean_duplicates(),
@@ -6504,6 +6596,7 @@ impl Workspace {
                 }),
                 "a" => Some(Cmd::AllSelect),
                 "e" if modifiers.shift => Some(Cmd::ExportPicks),
+                "e" if !modifiers.alt && !self.import_ui.open => Some(Cmd::ExportSelection),
                 _ => None,
             }
         } else {
@@ -7950,8 +8043,8 @@ impl Workspace {
                         .when(picks == 0, |s| s.opacity(0.45))
                         .tooltip(if picks == 0 {
                             self.tip(
-                                "No picks in this view · press P to pick. Export All Catalog Picks is in the command palette.",
-                                "",
+                                "Press P to pick, or export the current photo or selection directly",
+                                "⌘E",
                             )
                         } else {
                             self.tip(&format!("{label} · picks in this view"), "⌘⇧E")
@@ -12713,7 +12806,12 @@ impl Workspace {
                         .as_str()
                         .ok_or("Export destination required")?,
                 );
-                let id = self.queue_export(destination, method == "export_picks", ids)?;
+                let kind = if method == "export_picks" {
+                    ExportKind::Picks
+                } else {
+                    ExportKind::Xmp
+                };
+                let id = self.queue_export(destination, kind, ids)?;
                 return Ok(
                     json!({"accepted":true,"job_id":id,"state":"queued","persistence":self.persistence_state()}),
                 );

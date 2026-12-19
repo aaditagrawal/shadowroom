@@ -195,51 +195,56 @@ impl Catalog {
         )?;
         Ok(())
     }
-    /// Capture decisions before dispatch; execution performs all filesystem work.
+    /// Compatibility entry point for picks and generated XMP exports.
     pub fn prepare_export(
         &self,
         destination: &Path,
         picks: bool,
         ids: &[i64],
     ) -> Result<ExportPlan> {
+        self.prepare_export_kind(destination, ExportKind::from_picks(picks), ids)
+    }
+
+    /// Capture decisions before dispatch. Only Picks can use an empty scope
+    /// to mean the whole catalog. A selection must resolve in full.
+    pub fn prepare_export_kind(
+        &self,
+        destination: &Path,
+        kind: ExportKind,
+        ids: &[i64],
+    ) -> Result<ExportPlan> {
+        if kind == ExportKind::Selection && ids.is_empty() {
+            bail!("Select at least one photo to export");
+        }
         let conn = self
             .connection
             .lock()
             .map_err(|_| anyhow::anyhow!("Catalog lock poisoned"))?;
         let mut photos = Vec::new();
-        if picks && ids.is_empty() {
+        if kind == ExportKind::Picks && ids.is_empty() {
             // The flag index limits snapshot work to the actual export set.
             let mut stmt = conn.prepare_cached("SELECT id,data,rating,flag,label,trashed FROM photos WHERE flag='pick' AND trashed=0 ORDER BY id")?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
                 photos.push(photo_from_row(row)?);
             }
-        } else if picks {
-            // Picks within a scope (the current view): the captured decision,
-            // not the caller's, decides whether a photo is still a pick.
-            let mut selected = ids.to_vec();
-            selected.sort_unstable();
-            selected.dedup();
-            let mut stmt = conn.prepare_cached(
-                "SELECT id,data,rating,flag,label,trashed FROM photos WHERE id=?1 AND flag='pick' AND trashed=0",
-            )?;
-            for id in selected {
-                let mut rows = stmt.query([id])?;
-                if let Some(row) = rows.next()? {
-                    photos.push(photo_from_row(row)?);
-                }
-            }
         } else {
             let mut selected = ids.to_vec();
             selected.sort_unstable();
             selected.dedup();
-            let mut stmt = conn.prepare_cached(
-                "SELECT id,data,rating,flag,label,trashed FROM photos WHERE id=?1 AND trashed=0",
-            )?;
+            let mut stmt = conn.prepare_cached(if kind == ExportKind::Picks {
+                "SELECT id,data,rating,flag,label,trashed FROM photos WHERE id=?1 AND flag='pick' AND trashed=0"
+            } else {
+                "SELECT id,data,rating,flag,label,trashed FROM photos WHERE id=?1 AND trashed=0"
+            })?;
             for id in selected {
                 let mut rows = stmt.query([id])?;
                 if let Some(row) = rows.next()? {
                     photos.push(photo_from_row(row)?);
+                } else if kind == ExportKind::Selection {
+                    bail!(
+                        "A selected photo is missing or in Trash. Check the selection and try again."
+                    );
                 }
             }
         }
@@ -256,7 +261,7 @@ impl Catalog {
             photos,
             destination: destination.to_path_buf(),
             video_destination: None,
-            picks,
+            kind,
             source_roots,
         })
     }
@@ -917,13 +922,31 @@ fn photo_from_row(row: &rusqlite::Row<'_>) -> Result<Photo> {
     Ok(photo)
 }
 
+/// Which originals to copy, or whether to generate decision sidecars instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportKind {
+    Picks,
+    Selection,
+    Xmp,
+}
+
+impl ExportKind {
+    pub(crate) fn from_picks(picks: bool) -> Self {
+        if picks { Self::Picks } else { Self::Xmp }
+    }
+
+    pub fn copies_originals(self) -> bool {
+        matches!(self, Self::Picks | Self::Selection)
+    }
+}
+
 /// A decision snapshot that is safe to move to a dedicated export worker.
 pub struct ExportPlan {
     photos: Vec<Photo>,
     destination: PathBuf,
-    /// Where picked videos go instead of `destination` ("Videos go to").
+    /// Where exported videos go instead of `destination` ("Videos go to").
     video_destination: Option<PathBuf>,
-    picks: bool,
+    kind: ExportKind,
     source_roots: Vec<PathBuf>,
 }
 /// Machine-readable partial completion details carried through anyhow errors.
@@ -945,7 +968,7 @@ impl std::fmt::Display for ExportFailure {
 }
 impl std::error::Error for ExportFailure {}
 impl ExportPlan {
-    /// Sends picked videos to `folder` ("Videos go to"): empty keeps them with
+    /// Sends videos to `folder` ("Videos go to"): empty keeps them with
     /// the photos, a relative folder is a subfolder of the export folder, an
     /// absolute one (`~/Videos/…`) a folder of its own. XMP exports ignore it.
     pub fn with_video_folder(mut self, folder: &str) -> Result<Self> {
@@ -955,15 +978,16 @@ impl ExportPlan {
             (route != crate::videos::VideoRoute::WithPhotos).then(|| route.root(&self.destination));
         Ok(self)
     }
-    /// The folder picked videos go to, when it is not the export folder.
+    /// The folder videos go to, when it is not the export folder.
     pub fn video_destination(&self) -> Option<&Path> {
         self.video_destination.as_deref()
     }
-    /// The picked videos' folder, only when this export copies any.
+    /// The videos' folder, only when this export copies any.
     fn videos_to(&self) -> Option<&Path> {
-        self.video_destination
-            .as_deref()
-            .filter(|_| self.picks && self.photos.iter().any(|p| crate::videos::is_video(&p.path)))
+        self.video_destination.as_deref().filter(|_| {
+            self.kind.copies_originals()
+                && self.photos.iter().any(|p| crate::videos::is_video(&p.path))
+        })
     }
     pub fn execute(self) -> Result<usize> {
         for photo in &self.photos {
@@ -980,8 +1004,8 @@ impl ExportPlan {
                 bail!("Export destination must be outside imported source roots");
             }
         }
-        if self.picks {
-            self.copy_picks()
+        if self.kind.copies_originals() {
+            self.copy_originals()
         } else {
             self.write_xmp()
         }
@@ -1051,11 +1075,19 @@ impl ExportPlan {
         }
         Ok(count)
     }
-    fn copy_picks(&self) -> Result<usize> {
+    fn copy_originals(&self) -> Result<usize> {
         let destination = &self.destination;
         fs::create_dir_all(destination)?;
-        let manifest_path =
-            reserve_manifest(destination, "shadowroom-picks-manifest.json", "picks")?;
+        let (name, mode, label) = if self.kind == ExportKind::Selection {
+            (
+                "shadowroom-selection-manifest.json",
+                "selection",
+                "Selection",
+            )
+        } else {
+            ("shadowroom-picks-manifest.json", "picks", "Picks")
+        };
+        let manifest_path = reserve_manifest(destination, name, mode)?;
         let mut report = PicksReport {
             schema_version: 1,
             state: ManifestState::Completed,
@@ -1100,7 +1132,7 @@ impl ExportPlan {
                 completed: report.completed_files,
                 manifest_path,
                 message: format!(
-                    "Picks export completed {} verified files in {} groups; {} groups failed",
+                    "{label} export completed {} verified files in {} groups; {} groups failed",
                     report.completed_files, report.completed_groups, report.failed_groups
                 ),
             }
@@ -1280,7 +1312,7 @@ impl SidecarCache {
     }
 }
 
-/// Sidecars (.xmp/.aae) a picks export copies beside these photos' originals
+/// Sidecars (.xmp/.aae) an export copies beside these photos' originals
 /// and companions: the same discovery the export uses, so the picker's file
 /// count matches the manifest. Unreadable folders count none.
 pub fn export_sidecar_count<'a>(media: impl IntoIterator<Item = &'a Path>) -> usize {
@@ -2418,12 +2450,104 @@ mod tests {
         assert_eq!(picks(&[]), vec![ids[2]]);
         assert!(picks(&[ids[0]]).is_empty());
         assert_eq!(picks(&[ids[2], ids[1], ids[0]]), vec![ids[2]]);
+        for invalid in [vec![], vec![ids[0], ids[1]], vec![ids[0], i64::MAX]] {
+            assert!(
+                catalog
+                    .prepare_export_kind(
+                        &dir.path().join("invalid"),
+                        ExportKind::Selection,
+                        &invalid
+                    )
+                    .is_err()
+            );
+        }
+        assert!(!dir.path().join("invalid").exists());
         assert!(
             catalog
                 .prepare_export(Path::new("/unused"), false, &[])
                 .unwrap()
                 .photos
                 .is_empty()
+        );
+    }
+    #[test]
+    fn selection_export_copies_only_explicit_groups_without_changing_decisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let out = dir.path().join("out");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&out).unwrap();
+        let catalog = Catalog::open(&dir.path().join("db")).unwrap();
+        catalog.set_sidecar_read_only(vec![source.clone()]);
+        let mut ids = Vec::new();
+        for name in ["a.orf", "b.jpg", "c.jpg", "d.jpg"] {
+            let path = source.join(name);
+            fs::write(&path, name).unwrap();
+            catalog
+                .upsert_photos(&[Photo {
+                    path: path.clone(),
+                    companion_path: (name == "a.orf").then(|| source.join("a.jpg")),
+                    ..Photo::default()
+                }])
+                .unwrap();
+            ids.push(
+                catalog
+                    .photos()
+                    .unwrap()
+                    .iter()
+                    .find(|p| p.path == path)
+                    .unwrap()
+                    .id,
+            );
+        }
+        fs::write(source.join("a.jpg"), b"companion").unwrap();
+        fs::write(source.join("a.XMP"), b"sidecar").unwrap();
+        fs::write(out.join("a.jpg"), b"keep").unwrap();
+        catalog.set_flag(ids[1], Flag::Reject).unwrap();
+        catalog.set_flag(ids[2], Flag::Pick).unwrap();
+        catalog.set_flag(ids[3], Flag::Pick).unwrap();
+        let decisions = || {
+            catalog
+                .photos()
+                .unwrap()
+                .iter()
+                .map(PhotoDecision::from)
+                .collect::<Vec<_>>()
+        };
+        let before = decisions();
+        let selected = [ids[2], ids[0], ids[1], ids[0]];
+        assert!(
+            catalog
+                .prepare_export_kind(&source.join("out"), ExportKind::Selection, &selected)
+                .unwrap()
+                .execute()
+                .is_err()
+        );
+        assert!(!source.join("out").exists());
+        let plan = catalog
+            .prepare_export_kind(&out, ExportKind::Selection, &selected)
+            .unwrap();
+        assert_eq!(plan.execute().unwrap(), 5);
+        assert_eq!(decisions(), before);
+        assert_eq!(fs::read(out.join("a.jpg")).unwrap(), b"keep");
+        assert_eq!(fs::read(out.join("a-1.orf")).unwrap(), b"a.orf");
+        assert_eq!(fs::read(out.join("a-1.jpg")).unwrap(), b"companion");
+        assert_eq!(fs::read(out.join("a-1.XMP")).unwrap(), b"sidecar");
+        assert_eq!(fs::read(out.join("b.jpg")).unwrap(), b"b.jpg");
+        assert_eq!(fs::read(out.join("c.jpg")).unwrap(), b"c.jpg");
+        assert!(!out.join("d.jpg").exists());
+        assert!(!out.join("shadowroom-picks-manifest.json").exists());
+        let report: PicksReport = serde_json::from_slice(
+            &fs::read(out.join("shadowroom-selection-manifest.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report.state, ManifestState::Completed);
+        assert_eq!(report.completed_groups, 3);
+        assert!(
+            report
+                .groups
+                .iter()
+                .all(|group| group.status == GroupStatus::Verified)
         );
     }
     #[test]

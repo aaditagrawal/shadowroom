@@ -1,4 +1,8 @@
-# Shadowroom 0.2.19
+# Shadowroom 0.2.20
+
+**Export without marking Picks.** Right-click a photo and choose **Export Photo…**. To copy several, select them and press **Ctrl+E** or choose **Export Selection…** from their right-click menu. **Ctrl+Shift+E** still copies the Picks in this view. [Check the export scope and files](review.md#export-the-photos).
+
+## Shadowroom 0.2.19
 
 **Find the person who blinked.** Hover over a numbered face in [Culling → Eyes](review.md#spot-blinks-without-hiding-photos) to outline that person on the photo.
 

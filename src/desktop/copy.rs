@@ -254,6 +254,10 @@ pub(super) fn media_phrase(photos: usize, videos: usize) -> String {
     joined_media_count(photos, videos, " and ")
 }
 
+pub(super) fn selection_export_title(photos: usize, videos: usize) -> String {
+    format!("Export selection · {}", media_phrase(photos, videos))
+}
+
 fn joined_media_count(photos: usize, videos: usize, separator: &str) -> String {
     match (photos, videos) {
         (0, 0) => plural(0, "photo", "photos"),
@@ -510,6 +514,8 @@ pub(super) const RENAME_PHOTOS: &str = "Rename Photos…";
 pub(super) const SHOW_FULL_FOLDER: &str = "Show Full Folder";
 /// Copy the picks in the current view to a folder.
 pub(super) const EXPORT_PICKS: &str = "Export Picks in This View…";
+pub(super) const EXPORT_PHOTO: &str = "Export Photo…";
+pub(super) const EXPORT_SELECTION: &str = "Export Selection…";
 /// Write XMP sidecars for the current view's decisions.
 pub(super) const EXPORT_XMP: &str = "Export XMP Sidecars…";
 /// The SSH host dialog: its title, and with an ellipsis the palette command.
@@ -830,6 +836,12 @@ mod tests {
 
     #[test]
     fn import_results_count_photos_and_videos_the_same_way_everywhere() {
+        assert_eq!(selection_export_title(1, 0), "Export selection · 1 photo");
+        assert_eq!(selection_export_title(0, 1), "Export selection · 1 video");
+        assert_eq!(
+            selection_export_title(2, 1),
+            "Export selection · 2 photos and 1 video"
+        );
         assert_eq!(media_phrase(243, 1), "243 photos and 1 video");
         assert_eq!(media_phrase(1, 2), "1 photo and 2 videos");
         assert_eq!(media_phrase(0, 1), "1 video");

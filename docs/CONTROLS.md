@@ -44,6 +44,7 @@ Shadowroom receives normal keyboard shortcuts from the focused application windo
 | Ctrl+I or Cmd+I | Import from Folder… opens the source picker, even with a mounted card or another scan open |
 | Ctrl+Shift+I or Cmd+Shift+I | Import from Card… scans a mounted card, or asks for a folder when no card is available |
 | P in a video preview in Import | Open the original clip in the default video player |
+| Ctrl+E or Cmd+E | Export the current photo or selection, regardless of flags |
 | Ctrl+Shift+E or Cmd+Shift+E | Export picks in the current view |
 | Ctrl+, or Cmd+, | Settings |
 | Ctrl+Q or Cmd+Q | Quit from any view, field, menu or dialog, Focus mode and lights out included; waits for pending saves, exports and imports, and says so (in Focus mode, in the bottom bar or above the lights-out ledger). Escape while it waits keeps Shadowroom open and lets the work continue. With unsaved decisions it asks first; a second press quits anyway from the recovery journal |

@@ -1,6 +1,6 @@
 //! Catalog actor and bounded background export/grouping work, independent of GPUI.
 use crate::{
-    catalog::{Catalog, ExportPlan},
+    catalog::{Catalog, ExportKind, ExportPlan},
     duplicates::{DuplicateJob, DuplicateScanState, ScanPhase},
     grouping::{GroupingCache, GroupingMode, GroupingOptions},
     indexer::{Drive, IndexEvent, IndexJob, IndexOptions, Indexer, discover_drives},
@@ -126,7 +126,7 @@ pub enum IoCommand {
     ExportTracked {
         id: u64,
         destination: PathBuf,
-        picks: bool,
+        kind: ExportKind,
         ids: Vec<i64>,
     },
     Refresh,
@@ -316,7 +316,7 @@ struct ExportRequest {
     id: Option<u64>,
     plan: ExportPlan,
     destination: PathBuf,
-    picks: bool,
+    kind: ExportKind,
 }
 
 /// The desktop's read-only import checks use the same database as the actor.
@@ -404,7 +404,7 @@ fn run_catalog(
                             );
                             IoEvent::Status(format!(
                                 "Exported {} to {}",
-                                if request.picks {
+                                if request.kind.copies_originals() {
                                     self::count(count as u64, "file", "files")
                                 } else {
                                     self::count(count as u64, "sidecar", "sidecars")
@@ -935,7 +935,7 @@ fn run_catalog(
                         &events,
                         None,
                         destination,
-                        picks,
+                        ExportKind::from_picks(picks),
                         ids,
                         &settings.export_video_folder,
                         shutdown.is_empty(),
@@ -946,7 +946,7 @@ fn run_catalog(
                 IoCommand::ExportTracked {
                     id,
                     destination,
-                    picks,
+                    kind,
                     ids,
                 } => {
                     if queue_export(
@@ -955,7 +955,7 @@ fn run_catalog(
                         &events,
                         Some(id),
                         destination,
-                        picks,
+                        kind,
                         ids,
                         &settings.export_video_folder,
                         shutdown.is_empty(),
@@ -1486,7 +1486,7 @@ fn queue_export(
     events: &Sender<IoEvent>,
     id: Option<u64>,
     destination: PathBuf,
-    picks: bool,
+    kind: ExportKind,
     ids: Vec<i64>,
     video_folder: &str,
     accepting: bool,
@@ -1497,7 +1497,7 @@ fn queue_export(
         Some("Export queue is full; wait for the running export before starting another.".into())
     } else {
         match catalog
-            .prepare_export(&destination, picks, &ids)
+            .prepare_export_kind(&destination, kind, &ids)
             .and_then(|plan| plan.with_video_folder(video_folder))
         {
             Ok(plan) => {
@@ -1508,7 +1508,7 @@ fn queue_export(
                     id,
                     plan,
                     destination,
-                    picks,
+                    kind,
                 }) {
                     Ok(()) => {
                         telemetry(
@@ -2331,7 +2331,7 @@ mod tests {
             .send(IoCommand::ExportTracked {
                 id: 1,
                 destination: dir.path().join("export"),
-                picks: false,
+                kind: ExportKind::Xmp,
                 ids: vec![id],
             })
             .unwrap();
@@ -2376,7 +2376,7 @@ mod tests {
             .send(IoCommand::ExportTracked {
                 id: 2,
                 destination: dir.path().join("queued-export"),
-                picks: false,
+                kind: ExportKind::Xmp,
                 ids: vec![id],
             })
             .unwrap();
@@ -2919,7 +2919,7 @@ mod tests {
             .send(IoCommand::ExportTracked {
                 id: 7,
                 destination: dir.path().join("out"),
-                picks: true,
+                kind: ExportKind::Picks,
                 ids: vec![],
             })
             .unwrap();
@@ -2971,7 +2971,7 @@ mod tests {
         let request = |id| IoCommand::ExportTracked {
             id,
             destination: dir.path().join(format!("out-{id}")),
-            picks: false,
+            kind: ExportKind::Xmp,
             ids: vec![],
         };
         commands.send(request(1)).unwrap();

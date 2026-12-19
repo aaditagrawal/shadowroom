@@ -330,7 +330,7 @@ impl Workspace {
     }
     /// "Exported 2 picks (3 files) to Client-Picks" with a Reveal button.
     pub(super) fn announce_export(&mut self, job: &ExportJob) {
-        let Some((destination, picks, photos)) = job.target.clone() else {
+        let Some((destination, kind, subject)) = job.target.clone() else {
             self.notify_desktop("Export finished", &plural(job.completed, "file", "files"));
             self.announce(
                 format!(
@@ -345,11 +345,9 @@ impl Workspace {
             || destination.display().to_string(),
             |name| name.to_string_lossy().into_owned(),
         );
-        let text = if picks {
-            // Ties back to the picker's "Export 2 picks": picks, then files.
+        let text = if kind.copies_originals() {
             format!(
-                "Exported {} ({}) to {folder}",
-                plural(photos, "pick", "picks"),
+                "Exported {subject} ({}) to {folder}",
                 plural(job.completed, "file", "files")
             )
         } else {
@@ -371,13 +369,8 @@ impl Workspace {
     /// background (the in-window toast covers the rest).
     pub(super) fn notify_export_failure(&mut self, job: &ExportJob) {
         let what = match &job.target {
-            Some((destination, picks, photos)) => format!(
-                "{} to {}",
-                if *picks {
-                    plural(*photos, "pick", "picks")
-                } else {
-                    plural(*photos, "XMP sidecar", "XMP sidecars")
-                },
+            Some((destination, _, subject)) => format!(
+                "{subject} to {}",
                 destination.file_name().map_or_else(
                     || destination.display().to_string(),
                     |name| name.to_string_lossy().into_owned(),

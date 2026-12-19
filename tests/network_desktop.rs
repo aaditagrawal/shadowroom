@@ -390,6 +390,18 @@ fn remote_sources_cannot_fall_through_to_local_reads_exports_or_xmp() {
         true,
     );
     let photo = catalog.photos().unwrap().remove(0);
+    assert!(
+        catalog
+            .prepare_export_kind(
+                &dir.path().join("out"),
+                shadowroom::catalog::ExportKind::Selection,
+                &[photo.id]
+            )
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("remote")
+    );
     catalog.set_flag(photo.id, Flag::Pick).unwrap();
     assert!(
         catalog

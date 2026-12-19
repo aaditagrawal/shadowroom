@@ -9,6 +9,15 @@ screenshots of personal libraries or identifying information.
 For the earlier review of the whole application, including keyboard access,
 layout, contrast, and quit behavior, see [Human interface review](HUMAN_INTERFACE.md).
 
+## Exporting individual photos · 19 December 2026
+
+- **Copy a photo without changing its flag.** The right-click menu offers
+  **Export Photo…** even inside a batch. **Export Selection…** and Ctrl+E
+  copy the current selection, including selected Rejects. Keep the title
+  bar and Ctrl+Shift+E scoped to Picks in this view. The
+  [Review test](../scripts/native-review-context.py) checks both scopes,
+  a pinned Compare reference and the exported files.
+
 ## Finding faces and rejecting a batch · 19 December 2026
 
 - **Connect a face result to the person in the photo.** Hovering a numbered

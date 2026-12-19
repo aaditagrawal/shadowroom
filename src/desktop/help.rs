@@ -64,7 +64,13 @@ fn quick_keys() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
         ),
         (
             "App",
-            vec![("⌘K", "Commands"), ("F1", "Help"), ("⌘Q", "Quit")],
+            vec![
+                ("⌘E", "Export selection"),
+                ("⌘⇧E", "Export picks"),
+                ("⌘K", "Commands"),
+                ("F1", "Help"),
+                ("⌘Q", "Quit"),
+            ],
         ),
     ]
 }
@@ -151,7 +157,9 @@ fn guide_sections() -> Vec<(&'static str, String)> {
         (
             "Your files and settings",
             format!(
-                "Shadowroom saves ratings, flags and labels in the catalog. It also writes its own XMP sidecars beside writable local photos, leaving other editors’ sidecars and removable media alone. {export} copies your picks. Use {xmp} to write decisions to a separate folder. In {settings}, Apply saves and stays open. Apply & Close saves and closes. Cancel discards unapplied changes. Esc asks before discarding.",
+                "Right-click a photo and choose {one} to copy it without marking a Pick. {selection} ({primary}+E) copies your selection, including any Rejects. {export} copies your picks. Shadowroom saves ratings, flags and labels in the catalog and its own XMP sidecars beside writable local photos. It leaves other editors’ sidecars and removable media alone. Use {xmp} to write decisions to a separate folder. In {settings}, Apply saves and stays open. Apply & Close saves and closes. Cancel discards unapplied changes. Esc asks before discarding.",
+                one = copy::EXPORT_PHOTO,
+                selection = copy::EXPORT_SELECTION,
                 export = copy::EXPORT_PICKS,
                 xmp = copy::EXPORT_XMP,
             ),
@@ -436,6 +444,8 @@ mod tests {
             "Import Picks from This Card",
             copy::SHOW_FULL_FOLDER,
             copy::RESET_DECISION,
+            copy::EXPORT_PHOTO,
+            copy::EXPORT_SELECTION,
             copy::OPEN_IN_REVIEW,
             copy::MOVE_TO_TRASH,
             copy::DELETE_PERMANENTLY,

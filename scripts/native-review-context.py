@@ -27,6 +27,7 @@ def exercise(args, root, report):
     env = os.environ.copy()
     env.pop("WAYLAND_DISPLAY", None)
     env["GPUI_X11_SCALE_FACTOR"] = "1"
+    env["SHADOWROOM_FILE_CHOOSER"] = "builtin"
     env.update(
         {
             f"XDG_{name.upper()}_HOME": str(root / name)
@@ -135,6 +136,53 @@ def exercise(args, root, report):
         report["checks"].append(name)
         print("PASS " + name, flush=True)
 
+    def export_to(name, expected, mode="selection"):
+        destination = root / name
+        destination.mkdir()
+        before = len(run.state()["export_jobs"])
+        picker = s.wait_for(
+            lambda: (
+                value
+                if (value := run.state()["folder_picker"]) and not value["loading"]
+                else None
+            ),
+            5,
+            "export destination",
+        )
+        s.require(picker["purpose"] == f"Export {mode}", "Wrong export mode")
+        focus()
+        xd("key", "--clearmodifiers", "ctrl+l", "ctrl+a")
+        xd("type", "--clearmodifiers", "--delay", "2", str(destination))
+        xd("key", "--clearmodifiers", "ctrl+Return")
+        job = s.wait_for(
+            lambda: (
+                jobs[-1]
+                if len(jobs := run.state()["export_jobs"]) > before
+                and jobs[-1]["state"] in ("completed", "failed")
+                else None
+            ),
+            10,
+            "tracked export",
+        )
+        s.require(job["state"] == "completed", f"Export failed: {job}")
+        manifest = json.loads(
+            (destination / f"shadowroom-{mode}-manifest.json").read_text()
+        )
+        groups = manifest["groups"]
+        s.require(
+            len(groups) == len(expected)
+            and {group["photo_id"] for group in groups} == set(expected),
+            f"Wrong export scope: {groups}",
+        )
+        for group in groups:
+            for item in group["files"]:
+                s.require(
+                    item["status"] == "verified"
+                    and s.digest(pathlib.Path(item["source"]))
+                    == s.digest(pathlib.Path(item["destination"])),
+                    "Export bytes changed",
+                )
+
     def expect_full(photo_id, reason):
         state = run.state()
         s.require(
@@ -223,6 +271,16 @@ def exercise(args, root, report):
             all(item["label"] != "Open in Review" for item in menu["actions"]),
             "Review offered to open itself",
         )
+        action("Export Photo…")
+        export_to("one", [current])
+        key("ctrl+e")
+        export_to("subset", subset)
+        record(
+            "Review exports just the clicked photo or the selected subset with Ctrl+E"
+        )
+        move(600, 260)
+        xd("click", 3)
+        s.wait_for(lambda: run.state()["image_context"], 3, "reopen Review menu")
         action("Survey")
         state = run.state()
         s.require(
@@ -261,12 +319,14 @@ def exercise(args, root, report):
                 "Show in Files",
                 "Open in Review",
                 "Survey",
+                "Export Photo…",
                 "Move to Trash…",
                 "Delete Permanently…",
             }
             <= labels,
             "Required image actions missing",
         )
+        s.require("Export Selection…" not in labels, "Unrelated batch still targeted")
         action("Pick")
         s.wait_for(
             lambda: c.call("photo_get", {"id": ids[1]})["photo"]["flag"] == "Pick",
@@ -283,6 +343,24 @@ def exercise(args, root, report):
         record(
             "Right-click targets the clicked image and provides the requested file/review/burst/delete actions"
         )
+
+        run.durable()
+        c.call("select", {"ids": subset})
+        context(1)
+        action("Export Photo…")
+        export_to("clicked", [ids[1]])
+        c.call("select", {"ids": ids[:2]})
+        context(0)
+        action("Export Selection…")
+        export_to("batch", ids[:2])
+        key("ctrl+shift+e")
+        export_to("picks", [ids[1]], "picks")
+        s.require(
+            [c.call("photo_get", {"id": i})["photo"]["flag"] for i in ids[:2]]
+            == ["None", "Pick"],
+            "Export changed flags",
+        )
+        record("Export Selection includes unmarked photos and keeps Picks independent")
 
         c.call("select", {"ids": ids[:2]})
         menu = context(1)
@@ -325,6 +403,11 @@ def exercise(args, root, report):
             menu["photo_id"] == reference and run.state()["selected_id"] == candidate,
             "Right-clicking a reference replaced the comparison candidate",
         )
+        action("Export Photo…")
+        export_to("reference", [reference])
+        move(450, 260)
+        xd("click", 3)
+        s.wait_for(lambda: run.state()["image_context"], 3, "reopen reference menu")
         action("Pick")
         s.require(
             c.call("photo_get", {"id": reference})["photo"]["flag"] == "Pick"
