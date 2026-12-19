@@ -2466,10 +2466,10 @@ fn a_read_error_shortly_before_the_card_vanishes_is_deferred_not_failed() {
     assert_no_parts(f.temp.path());
 }
 
-/// A read error on a card that stays present is the photo's own failure,
-/// decided after the grace period, and the next failure does not wait again.
+/// A read error on a card that stays present is the photo's own failure.
+/// Check the grace interval separately from filesystem and commit latency.
 #[test]
-fn read_errors_on_a_present_card_fail_after_one_grace_period() {
+fn read_errors_on_a_present_card_fail_only_the_affected_photos() {
     let f = Fixture::new();
     for n in 0..4 {
         f.write(&format!("IMG_{n:04}.mov"), format!("clip {n}").as_bytes());
@@ -2501,7 +2501,37 @@ fn read_errors_on_a_present_card_fail_after_one_grace_period() {
             .all(|path| path.starts_with(&f.source))
     );
     assert!(took >= Duration::from_millis(1400), "{took:?}");
-    assert!(took < Duration::from_millis(4000), "{took:?}");
+}
+
+#[test]
+fn read_errors_on_a_present_card_fail_after_one_grace_period() {
+    let f = Fixture::new();
+    f.write("IMG_0001.mov", b"clip");
+    let control = Control::default();
+    let watch = copy::SourceWatch::new(&f.plan(), &DefaultHooks, &control);
+    let start = std::time::Instant::now();
+    let elapsed = std::cell::Cell::new(Duration::ZERO);
+    let lost = || {
+        watch.lost_with_clock(
+            || start + elapsed.get(),
+            |wait| {
+                assert_eq!(wait, Duration::from_millis(250));
+                elapsed.set(elapsed.get() + wait);
+            },
+        )
+    };
+    assert!(!lost());
+    assert_eq!(elapsed.get(), Duration::from_millis(1500));
+    assert!(!lost());
+    assert_eq!(elapsed.get(), Duration::from_millis(1500));
+    // The grace period must run again once the confirmation expires.
+    elapsed.set(elapsed.get() + Duration::from_secs(3));
+    assert!(!lost());
+    assert_eq!(elapsed.get(), Duration::from_secs(6));
+    // A previous confirmation must never mask an actual disconnect.
+    fs::rename(&f.source, f.source.with_extension("pulled")).unwrap();
+    assert!(lost());
+    assert_eq!(elapsed.get(), Duration::from_secs(6));
 }
 
 /// Test card whose volume identity follows where it is mounted, as a

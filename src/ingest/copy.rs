@@ -1728,6 +1728,13 @@ impl<'a> SourceWatch<'a> {
     /// went away. The source must stay present for `LOSS_GRACE` before the
     /// failure counts as the photo's own.
     fn lost(&self) -> bool {
+        self.lost_with_clock(Instant::now, |timeout| self.control.wait(timeout))
+    }
+    pub(super) fn lost_with_clock(
+        &self,
+        now: impl Fn() -> Instant,
+        wait: impl Fn(Duration),
+    ) -> bool {
         if !self.present() {
             return true;
         }
@@ -1735,19 +1742,18 @@ impl<'a> SourceWatch<'a> {
             || self
                 .confirmed
                 .get()
-                .is_some_and(|at| at.elapsed() < LOSS_GRACE * 2)
+                .is_some_and(|at| now().saturating_duration_since(at) < LOSS_GRACE * 2)
         {
             return false;
         }
-        let deadline = Instant::now() + LOSS_GRACE;
-        while Instant::now() < deadline && !self.control.is_cancelled() {
-            self.control
-                .wait(LOSS_PROBE.min(deadline.saturating_duration_since(Instant::now())));
+        let deadline = now() + LOSS_GRACE;
+        while now() < deadline && !self.control.is_cancelled() {
+            wait(LOSS_PROBE.min(deadline.saturating_duration_since(now())));
             if !self.present() {
                 return true;
             }
         }
-        self.confirmed.set(Some(Instant::now()));
+        self.confirmed.set(Some(now()));
         false
     }
     /// Find the same volume mounted somewhere else and read from

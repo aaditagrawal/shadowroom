@@ -75,7 +75,7 @@ def seed_eye_cache(root, files):
             )
 
 
-def check_outlines(root):
+def check_outlines(root, capture, move):
     # Two horizontal lines through the fitted gradient. Only the two
     # vertical edges of the hovered box should change, never the interior.
     def pixels(name, y):
@@ -93,19 +93,43 @@ def check_outlines(root):
         s.require(len(data) == 3000, "Unexpected Review screenshot size")
         return [data[i : i + 3] for i in range(0, len(data), 3)]
 
-    for y, active, edges in [(350, "face-1", (324, 546)), (520, "face-2", (916, 1064))]:
-        before = pixels("review", y)
-        for name in ("face-1", "face-2", "face-exit"):
+    # Input and screen presentation use separate queues. A loaded software
+    # renderer may still be presenting the previous row after capture's delay.
+    rows = [(350, "face-1", (324, 546)), (520, "face-2", (916, 1064))]
+
+    def gradient():
+        capture("review")
+        lines = {y: pixels("review", y) for y, _, _ in rows}
+        if (
+            all(len(set(line)) == 1 for line in lines.values())
+            and lines[350] != lines[520]
+        ):
+            return lines
+
+    before = s.wait_for(gradient, 5, "fitted Review gradient")
+
+    def matches(name):
+        capture(name)
+        for y, active, edges in rows:
             line = pixels(name, y)
-            changed = [i + 270 for i, p in enumerate(line) if p != before[i]]
+            changed = [i + 270 for i, p in enumerate(line) if p != before[y][i]]
             if name == active:
-                s.require(
+                if not (
                     all(any(abs(x - edge) <= 5 for x in changed) for edge in edges)
-                    and all(min(abs(x - edge) for edge in edges) <= 5 for x in changed),
-                    f"Wrong outline on {name} at y={y}, {changed[:20]}",
-                )
-            else:
-                s.require(not changed, f"Stale outline on {name} at y={y}")
+                    and all(min(abs(x - edge) for edge in edges) <= 5 for x in changed)
+                ):
+                    return False
+            elif changed:
+                return False
+        return True
+
+    for name, x, y in [
+        ("face-1", 1350, 550),
+        ("face-2", 1350, 574),
+        ("face-exit", 1200, 550),
+    ]:
+        move(x, y)
+        s.wait_for(lambda name=name: matches(name), 5, f"correct outline on {name}")
 
 
 def exercise(binary, root):
@@ -480,15 +504,9 @@ def exercise(binary, root):
         )
         key("Return")
         s.wait_for(lambda: run.state()["view"] == "loupe", 5, "Review")
-        capture("review")
-        for name, x, y in [
-            ("face-1", 1350, 550),
-            ("face-2", 1350, 574),
-            ("face-exit", 1200, 550),
-        ]:
-            xd("mousemove", "--window", window, x, y)
-            capture(name)
-        check_outlines(root)
+        check_outlines(
+            root, capture, lambda x, y: xd("mousemove", "--window", window, x, y)
+        )
         s.require(flags() == initial, "Hover changed decisions")
         print(
             "PASS Face outlines skip ignored detections, switch rows and clear on exit"
