@@ -63,12 +63,7 @@ impl Workspace {
     pub(super) fn open_camera_choices(&mut self) {
         let mut counts = HashMap::new();
         for photo in &self.photos {
-            if photo.trashed == (self.filter == Filter::Trash)
-                && self
-                    .scope
-                    .as_ref()
-                    .is_none_or(|scope| photo.matches_scope(scope))
-            {
+            if photo.trashed == (self.filter == Filter::Trash) && self.in_scope(photo) {
                 *counts.entry(photo.camera.trim()).or_insert(0) += 1;
             }
         }
@@ -767,6 +762,14 @@ impl Workspace {
     /// Every constraint narrowing the view, in breadcrumb order.
     pub(super) fn constraints(&self) -> Vec<Constraint> {
         let mut out = Vec::new();
+        if self.import_scope.is_some() {
+            out.push(Constraint {
+                id: "chip-import",
+                label: "Imported photos".into(),
+                dot: None,
+                clear: Cmd::ClearScope,
+            });
+        }
         if let Some(scope) = &self.scope {
             out.push(Constraint {
                 id: "chip-scope",
@@ -898,6 +901,7 @@ impl Workspace {
     /// Clears every filter and the folder scope: the whole library.
     pub(super) fn clear_filters(&mut self) {
         self.scope = None;
+        self.import_scope = None;
         self.show_all_photos();
     }
 
@@ -970,6 +974,7 @@ impl Workspace {
         }
         let scope = match &self.scope {
             Some(scope) => self.scope_display(scope),
+            None if self.import_scope.is_some() => "this import".into(),
             None => "the whole library".into(),
         };
         let counts = self.scope_counts.as_ref().unwrap_or(&self.counts);
@@ -1147,7 +1152,7 @@ impl Workspace {
             (
                 format!(
                     "No {collection} {}",
-                    if self.scope.is_some() {
+                    if self.scope.is_some() || self.import_scope.is_some() {
                         scope.clone()
                     } else {
                         "in this view".into()
@@ -1248,7 +1253,7 @@ impl Workspace {
                     cx,
                 ));
             }
-            if self.scope.is_some() {
+            if self.scope.is_some() || self.import_scope.is_some() {
                 actions = actions.child(self.action_button(
                     "empty-duplicates-library",
                     "Whole Library",

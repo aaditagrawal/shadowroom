@@ -6,9 +6,11 @@
 use super::{DeletionFile, Identity, open_parent, regular_metadata_at};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
+    collections::{HashMap, HashSet},
     ffi::{CString, OsStr, OsString},
     fs::{self, File},
     io::{self, Write},
+    ops::Range,
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::{
@@ -69,6 +71,88 @@ impl PendingSyncs {
 /// Only the restore records are queued. Payloads always move on the plan's
 /// owning thread, in order, with an independent per-file result.
 const RESTORE_WINDOW: usize = 16;
+const MAX_ATTEMPTS: usize = 10_000;
+
+/// Keep room below NAME_MAX for the suffix and .trashinfo. Trash filenames
+/// are raw Unix bytes, and distinct long names can share this exact prefix.
+fn basename(name: &[u8]) -> &[u8] {
+    &name[..name.len().min(180)]
+}
+
+/// Names reserved by this batch in the current Trash. The info directory
+/// changes on every reservation, but publishing a payload only changes files/.
+/// Never reuse a hint after an unexpected info change or a directory switch.
+#[derive(Default)]
+struct Reservations {
+    info: Option<Identity>,
+    files: Option<(u64, u64)>,
+    names: HashMap<Vec<u8>, Vec<Range<usize>>>,
+    #[cfg(test)]
+    probes: usize,
+}
+
+// Re-probe every gap, including orphan payloads and other writers' restore
+// records. If all other slots are occupied, revisit even our own names in
+// case Trash was emptied on a coarse-timestamp volume.
+fn candidates(runs: &[Range<usize>]) -> impl Iterator<Item = usize> + '_ {
+    let mut next = 0;
+    runs.iter()
+        .cloned()
+        .chain(std::iter::once(MAX_ATTEMPTS..MAX_ATTEMPTS))
+        .flat_map(move |run| {
+            let free = next..run.start;
+            next = run.end;
+            free
+        })
+        .chain(runs.iter().cloned().flatten())
+}
+
+impl Reservations {
+    fn for_files(files: &[DeletionFile]) -> Option<Self> {
+        // Unique names need neither an extra directory stat nor a suffix map.
+        let mut seen = HashSet::new();
+        files
+            .iter()
+            .filter_map(|file| file.path.file_name())
+            .any(|name| !seen.insert(basename(name.as_bytes())))
+            .then(Self::default)
+    }
+
+    fn reserve(&mut self, file: &DeletionFile, trash: &Trash) -> Result<Reservation> {
+        let (Ok(info), Ok(files)) = (trash.info.metadata(), trash.files.metadata()) else {
+            self.info = None;
+            return Reservation::new(file, trash, 0);
+        };
+        let directory = (files.dev(), files.ino());
+        if self.files != Some(directory) || self.info.as_ref() != Some(&Identity::from(&info)) {
+            self.names = HashMap::new();
+        }
+        let name = file.path.file_name().context("Photo has no filename")?;
+        let runs = self
+            .names
+            .entry(basename(name.as_bytes()).to_vec())
+            .or_default();
+        let candidates = candidates(runs);
+        #[cfg(test)]
+        let candidates = candidates.inspect(|_| self.probes += 1);
+        let record = Reservation::from_candidates(file, trash, candidates)?;
+        let number = record.attempt;
+        let start = runs.partition_point(|r| r.end < number);
+        let mut end = start;
+        let mut used = number..number + 1;
+        while let Some(run) = runs.get(end)
+            && run.start <= used.end
+        {
+            used.start = used.start.min(run.start);
+            used.end = used.end.max(run.end);
+            end += 1;
+        }
+        runs.splice(start..end, [used]);
+        self.files = Some(directory);
+        self.info = trash.info.metadata().ok().map(|m| Identity::from(&m));
+        Ok(record)
+    }
+}
 
 struct SyncJob {
     record: Reservation,
@@ -110,6 +194,7 @@ fn execute_in(
         }
         drop(work);
         let mut ready = std::collections::VecDeque::with_capacity(RESTORE_WINDOW);
+        let mut reservations = Reservations::for_files(&plan.files);
         let mut failed = false;
         plan.execute_prepared(
             |remaining| {
@@ -119,7 +204,11 @@ fn execute_in(
                     for file in remaining.iter().take(RESTORE_WINDOW).skip(ready.len()) {
                         let (reply, result) = crossbeam_channel::bounded(1);
                         ready.push_back(result);
-                        match storage(file).and_then(|trash| Reservation::new(file, &trash, 0)) {
+                        let record = storage(file).and_then(|trash| match &mut reservations {
+                            Some(names) => names.reserve(file, &trash),
+                            None => Reservation::new(file, &trash, 0),
+                        });
+                        match record {
                             Ok(record) => {
                                 if let Err(unsent) = jobs.send(SyncJob { record, reply }) {
                                     // Single file or no worker available.
@@ -370,6 +459,14 @@ struct Reservation {
 
 impl Reservation {
     fn new(file: &DeletionFile, trash: &Trash, first: usize) -> Result<Self> {
+        Self::from_candidates(file, trash, first..MAX_ATTEMPTS)
+    }
+
+    fn from_candidates(
+        file: &DeletionFile,
+        trash: &Trash,
+        candidates: impl Iterator<Item = usize>,
+    ) -> Result<Self> {
         let original = match &trash.top {
             Some(top) => file
                 .path
@@ -389,10 +486,9 @@ impl Reservation {
                 .as_bytes(),
         )?;
         let dir = trash.info.try_clone()?;
-        let name = source.as_bytes();
-        for attempt in first..10_000 {
-            // Leave room below NAME_MAX for a collision suffix and .trashinfo.
-            let mut candidate = name[..name.len().min(180)].to_vec();
+        let name = basename(source.as_bytes());
+        for attempt in candidates {
+            let mut candidate = name.to_vec();
             if attempt > 0 {
                 candidate.extend_from_slice(format!(".{attempt}").as_bytes());
             }
@@ -724,6 +820,120 @@ mod tests {
     }
 
     #[test]
+    fn repeated_trash_reservations_use_one_probe_per_name_across_windows() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let mut names = Reservations::default();
+        for index in 0..RESTORE_WINDOW * 3 {
+            let dir = root.join(format!("shoot-{index}"));
+            fs::create_dir(&dir).unwrap();
+            let path = dir.join("photo.jpg");
+            fs::write(&path, index.to_string()).unwrap();
+            let plan = planned(&path);
+            let file = &plan.files[0];
+            let trash = fixture_trash(&root);
+            assert!(Reservations::for_files(&plan.files).is_none());
+            let record = names.reserve(file, &trash).unwrap().sync().unwrap();
+            assert_eq!(record.attempt, index);
+            assert_eq!(names.probes, index + 1);
+            assert!(
+                record
+                    .try_publish(file, &open_parent(&path).unwrap(), &trash)
+                    .unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn trash_reservations_recheck_external_gaps_including_orphan_payloads() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let path = root.join("a.jpg");
+        fs::write(&path, b"fixture").unwrap();
+        let plan = planned(&path);
+        let file = &plan.files[0];
+        let trash = fixture_trash(&root);
+        let orphan = root.join("Trash/files/a.jpg");
+        let external = root.join("Trash/info/a.jpg.2.trashinfo");
+        fs::write(&orphan, b"orphan").unwrap();
+        fs::write(&external, b"other writer").unwrap();
+        let mut names = Reservations::default();
+        let mut records = Vec::new();
+        for number in [1, 3, 4, 5] {
+            let record = names.reserve(file, &trash).unwrap();
+            assert_eq!(record.attempt, number);
+            records.push(record);
+        }
+        assert_eq!(names.probes, 2 + 3 * 3);
+        assert!(!root.join("Trash/info/a.jpg.trashinfo").exists());
+        assert_eq!(fs::read(&orphan).unwrap(), b"orphan");
+        fs::remove_file(orphan).unwrap();
+        let first = names.reserve(file, &trash).unwrap();
+        assert_eq!(first.attempt, 0);
+        assert_eq!(fs::read(&external).unwrap(), b"other writer");
+        fs::remove_file(external).unwrap();
+        let gap = names.reserve(file, &trash).unwrap();
+        assert_eq!(gap.attempt, 2);
+        assert_eq!(names.reserve(file, &trash).unwrap().attempt, 6);
+        assert_eq!(fs::read(&path).unwrap(), b"fixture");
+    }
+
+    #[test]
+    fn changing_either_trash_directory_discards_the_previous_hints() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let other = root.join("other");
+        fs::create_dir(&other).unwrap();
+        let path = root.join("a.jpg");
+        fs::write(&path, b"fixture").unwrap();
+        let plan = planned(&path);
+        let file = &plan.files[0];
+        let mut trash = fixture_trash(&root);
+        let alternate = fixture_trash(&other);
+        let mut names = Reservations::default();
+        let first = names.reserve(file, &trash).unwrap();
+        assert_eq!(first.attempt, 0);
+        trash.files = alternate.files;
+        let second = names.reserve(file, &trash).unwrap();
+        assert_eq!(second.attempt, 1);
+        assert_eq!(names.probes, 3); // 0, then a fresh check of 0 and 1.
+        trash.info = alternate.info;
+        let third = names.reserve(file, &trash).unwrap();
+        assert_eq!(third.attempt, 0);
+        assert_eq!(names.probes, 4);
+        assert!(root.join("Trash/info/a.jpg.trashinfo").is_file());
+        assert!(other.join("Trash/info/a.jpg.trashinfo").is_file());
+    }
+
+    #[test]
+    fn trash_reservations_match_exact_truncated_bytes_and_keep_the_attempt_cap() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let trash = fixture_trash(&root);
+        let mut names = Reservations::default();
+        let mut held = Vec::new();
+        for (byte, suffix, attempt) in [(0xff, "1.jpg", 0), (0xff, "2.jpg", 1), (0xfe, "3.jpg", 0)]
+        {
+            let mut bytes = vec![b'x'; 179];
+            bytes.push(byte);
+            bytes.extend_from_slice(suffix.as_bytes());
+            let path = root.join(OsStr::from_bytes(&bytes));
+            fs::write(&path, b"fixture").unwrap();
+            let plan = planned(&path);
+            let record = names.reserve(&plan.files[0], &trash).unwrap();
+            assert_eq!(record.attempt, attempt);
+            assert_eq!(&record.target.as_bytes()[..180], &bytes[..180]);
+            assert_eq!(record.source.as_bytes(), bytes);
+            held.push(record);
+        }
+        assert_eq!(names.probes, 3);
+        let mut attempts = candidates(&[0..2, 3..MAX_ATTEMPTS - 1]).collect::<Vec<_>>();
+        assert_eq!(&attempts[..2], &[2, MAX_ATTEMPTS - 1]);
+        attempts.sort_unstable();
+        assert!(attempts.into_iter().eq(0..MAX_ATTEMPTS));
+    }
+
+    #[test]
     fn identical_names_from_separate_folders_keep_their_own_restore_paths() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
@@ -741,6 +951,7 @@ mod tests {
             })
             .collect();
         let plan = DeletionPlan::prepare(&photos, DeletionMode::SystemTrash).unwrap();
+        assert!(Reservations::for_files(&plan.files).is_some());
         let report = execute_in(&plan, |_| Ok(fixture_trash(&root)));
         assert!(report.is_success(), "{report:?}");
         for (i, photo) in photos.iter().enumerate() {

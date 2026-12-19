@@ -194,8 +194,23 @@ def exercise(args, root, report):
         report["memory_empty"] = baseline
         imported = time.monotonic()
         acceptance = client.call("import", {"path": str(fixtures)})
-        done = smoke.wait_for(lambda: (lambda s: s if s["total"] == args.count and not s["indexing"] else None)(run.state()),
-                              min(60, args.timeout - 20), "complete synthetic library")
+
+        def import_state():
+            state = run.state()
+            if state["total"] and "first_catalog_batch" not in report:
+                # State publication precedes presentation. This does not
+                # measure the first painted thumbnail or physical display.
+                report["first_catalog_batch"] = {
+                    "seconds": time.monotonic() - imported,
+                    "photos": state["total"],
+                    "poll_interval_ms": args.import_poll_ms,
+                }
+            return state if state["total"] == args.count and not state["indexing"] else None
+
+        deadline = time.monotonic() + min(60, args.timeout - 20)
+        while not (done := import_state()):
+            smoke.require(time.monotonic() < deadline, "Timed out waiting for complete synthetic library")
+            time.sleep(args.import_poll_ms / 1000)
         report["import"] = {"acceptance": acceptance, "end_to_end_seconds": time.monotonic() - imported,
                             "total": done["total"], "filtered_count": done["filtered_count"],
                             "status": done["status"], "error": done["error"]}
@@ -294,11 +309,13 @@ def main():
     parser.add_argument("--binary", default=str(pathlib.Path(__file__).resolve().parents[1] / "target/debug/shadowroom"))
     parser.add_argument("--count", type=int, default=10000)
     parser.add_argument("--samples", type=int, default=20)
+    parser.add_argument("--import-poll-ms", type=int, default=50, help="Pause between catalog state probes, 2–500 ms")
     parser.add_argument("--memory-mb", type=int, default=512, help="Preview budget; default matches application preference (512 MiB)")
     parser.add_argument("--timeout", type=int, default=115, help="Whole benchmark deadline including setup; default 115s")
     parser.add_argument("--context", default="Host not CPU-isolated", help="Record concurrent-work context without changing the workload")
     parser.add_argument("--output", help="New isolated evidence directory")
     args = parser.parse_args()
+    smoke.require(2 <= args.import_poll_ms <= 500, "Unsupported import polling interval")
     smoke.require(100 <= args.count <= 20000 and 5 <= args.samples <= 50, "Unsupported benchmark size/sample count")
     root = pathlib.Path(args.output).resolve() if args.output else pathlib.Path(tempfile.mkdtemp(prefix="shadowroom-native-benchmark-"))
     if args.output:

@@ -153,4 +153,6 @@ The protocol follows the official [MCP lifecycle](https://modelcontextprotocol.i
 
 `command` with `name: "show_rating_filter"` opens or closes the rating menu. It refuses while an import, host, preferences, or command dialog is open. `workspace_state.overlays` reports the visible rating-filter, palette and preferences state. Use `filter.min_rating` to set a filter directly; repeated settings are idempotent.
 
+`workspace_state.import_scope_count` is `null` outside a current import view. Otherwise it counts the verified photo groups in that job, including ones awaiting catalog publication. `filtered_count` is the current visible count after the catalog and filters are applied. A null `folder` can still have an active import limit. To operate on just the visible photos, inspect `library_list` before passing explicit IDs.
+
 Once an automation client has sent a request, `open_folder_picker` opens the built-in photo-folder browser (not the desktop's file chooser, whose state automation cannot read) and `open_theme_picker` opens its JSON-file mode for an active preference draft. `workspace_state.folder_picker` reports the current directory, bounded entries, loading/error state and selection; it is null when closed. Filesystem reads run in background tasks. Escape or `close_overlay` cancels.

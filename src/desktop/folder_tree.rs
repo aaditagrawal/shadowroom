@@ -88,6 +88,7 @@ impl FromIterator<String> for FolderToggles {
 /// folder selection, host status, errors and keyboard cursor for each range.
 pub(super) struct SourceProjection {
     rows: Vec<Row>,
+    folders_heading: usize,
     toggled: Weak<HashSet<String>>,
     local_parent: String,
     revision: u64,
@@ -149,7 +150,7 @@ impl super::Workspace {
         )
     }
 
-    // Keyboard navigation and folder rename use the same order as the list.
+    // Folder rename locates a path in the same order as the list.
     pub(super) fn source_rows(&self) -> Vec<SourceRow<'_>> {
         let rows = self.source_projection();
         rows.range(&self.folder_tree, &self.remote_hosts, 0..rows.len())
@@ -160,6 +161,37 @@ impl super::Workspace {
 impl SourceProjection {
     pub(super) fn len(&self) -> usize {
         self.rows.len()
+    }
+
+    /// Only the Network and Folders headings are skipped by the keyboard.
+    /// All other rows, including Open Folder in an empty library, are targets.
+    pub(super) fn target_count(&self) -> usize {
+        self.rows.len() - 2
+    }
+
+    pub(super) fn target_row(&self, cursor: usize) -> Option<usize> {
+        if cursor >= self.target_count() {
+            return None;
+        }
+        let row = cursor + 1;
+        Some(row + usize::from(row >= self.folders_heading))
+    }
+
+    /// On focus entry, compare the live scopes without constructing an
+    /// element ID, browse command and disclosure for every expanded folder.
+    pub(super) fn active_target(
+        &self,
+        tree: &FolderTree,
+        hosts: &Hosts,
+        active: impl Fn(&str) -> bool,
+    ) -> Option<usize> {
+        self.range(tree, hosts, 0..self.len())
+            .filter(|row| !matches!(row, SourceRow::Network | SourceRow::Folders))
+            .position(|row| match row {
+                SourceRow::Drive { scope, .. } => active(&scope),
+                SourceRow::Folder(node, _) => active(&node.scope),
+                _ => false,
+            })
     }
 
     pub(super) fn range<'a>(
@@ -256,6 +288,7 @@ impl FolderTree {
                 }
             }
         }
+        let folders_heading = rows.len();
         rows.push(Row::Folders);
         if local.has_children() {
             self.append_children(local, toggled, 0, &mut rows);
@@ -264,6 +297,7 @@ impl FolderTree {
         }
         let projection = Rc::new(SourceProjection {
             rows,
+            folders_heading,
             toggled: version,
             local_parent: local.scope.clone(),
             revision,
@@ -487,6 +521,61 @@ mod tests {
             ],
             "state": "connected"
         })).unwrap()
+    }
+
+    fn assert_keyboard_rows(rows: &SourceProjection, tree: &FolderTree, hosts: &Hosts) {
+        let drawn: Vec<_> = rows
+            .range(tree, hosts, 0..rows.len())
+            .enumerate()
+            .filter_map(|(i, row)| {
+                (!matches!(row, SourceRow::Network | SourceRow::Folders)).then_some(i)
+            })
+            .collect();
+        assert_eq!(rows.target_count(), drawn.len());
+        for (cursor, row) in drawn.into_iter().enumerate() {
+            assert_eq!(rows.target_row(cursor), Some(row));
+        }
+        assert_eq!(rows.target_row(rows.target_count()), None);
+        assert_eq!(rows.target_row(usize::MAX), None);
+    }
+
+    #[test]
+    fn keyboard_targets_follow_the_visible_tree_and_skip_both_headings() {
+        let mut hosts = Hosts::default();
+        let mut toggled = FolderToggles::default();
+        let empty = FolderTree::default();
+        let rows = empty.projection(&hosts, &toggled, None, 0);
+        assert_keyboard_rows(&rows, &empty, &hosts);
+        assert_eq!(rows.target_row(0), Some(2)); // Open Folder
+
+        let root = remote_root_scope("device", "a");
+        let remote = format!("{root}/Trips");
+        hosts.insert("desk".into(), test_host());
+        let tree = FolderTree::from_counts(&[
+            (remote.clone(), 3),
+            ("/Photos/Trips".into(), 1),
+            ("/Photos/Trips/Day".into(), 2),
+        ]);
+        toggled.insert("/Photos/Trips".into());
+        let active = |rows: &SourceProjection, scope: &str| {
+            rows.active_target(&tree, &hosts, |path| path == scope)
+        };
+        let rows = tree.projection(&hosts, &toggled, None, 1);
+        assert_keyboard_rows(&rows, &tree, &hosts);
+        // Host, drive A, its Trips folder, drive B, local Trips and Day.
+        assert_eq!(active(&rows, &root), Some(1));
+        assert_eq!(active(&rows, &remote), Some(2));
+        assert_eq!(active(&rows, "/Photos/Trips"), Some(4));
+        assert_eq!(active(&rows, "/Photos/Trips/Day"), Some(5));
+
+        toggled.insert("network-host:desk".into());
+        toggled.remove("/Photos/Trips");
+        let closed = tree.projection(&hosts, &toggled, None, 1);
+        assert_keyboard_rows(&closed, &tree, &hosts);
+        assert_eq!(active(&rows, "/Photos/Trips"), None); // Retired projection
+        assert_eq!(active(&closed, &remote), None);
+        assert_eq!(active(&closed, "/Photos/Trips"), Some(1));
+        assert_eq!(active(&closed, "/Photos/Trips/Day"), None);
     }
 
     #[test]

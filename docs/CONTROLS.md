@@ -53,6 +53,7 @@ Shadowroom receives normal keyboard shortcuts from the focused application windo
 | Delete / Backspace | Open the confirmation for the configured Trash destination |
 | Shift+Delete | Open the permanent-deletion confirmation |
 | Shift+F2 | Rename Photos…: rename the selected photos (or the photo in Review) with the import naming templates; see [Import](INGEST.md#rename-photos-already-in-the-catalog) |
+| Page Up / Page Down in Rename | Scroll through the proposed names. Alt+Home and Alt+End jump to the first and last. |
 
 Automatic advance has no bare-letter shortcut, so a stray key can't change how decisions move: use Shift+A or the toggle in the bottom bar (underlined while on), which also shows your position (`2 / 7`). The status bar confirms each change. When the bar is narrow it drops, in order, the **Reset** label, the reviewed count, the zoom −/+ buttons, Pin and Survey, and finally the Pick/Reject words; the keyboard shortcuts continue to work. In Catalog the bottom bar has a slider with 17 thumbnail sizes. Import uses the same slider and remembers the setting. On narrow windows, the position and stars can yield space to keep the slider and Trash accessible.
 
@@ -163,6 +164,11 @@ Tab then Enter confirms, and Escape cancels.** Restore OS-trashed files with you
 manager; app Restore/Undo applies only to in-app Trash. Physical deletion cannot
 be undone in Shadowroom and clears decision Undo history after files change.
 See [Trash and duplicates](DUPLICATES_TRASH.md) for grouping and partial failures.
+
+In a long Trash confirmation, **Up/Down**, **Page Up/Page Down** and
+**Home/End** scroll the paths without changing what will be removed.
+In the built-in folder chooser, press **Tab** from the address field to
+use the same keys to move through the list. **Enter** opens a folder.
 
 Text fields show a blinking caret, support arrows, Home/End, Shift selection,
 Backspace/Delete, and Ctrl/Cmd+A/C/X/V. Tab changes import or network-host fields.

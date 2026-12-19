@@ -256,6 +256,23 @@ impl Track {
     }
 }
 
+/// Every mark in Unreviewed is known even as a decision removes a frame.
+/// Keep exact bucket sizes for subsequent in-place updates.
+fn unreviewed_buckets(frames: usize, cells: usize) -> Ledger {
+    debug_assert!(cells > 0 && cells < frames);
+    Ledger {
+        frames,
+        cells: vec![Mark::Unreviewed; cells],
+        counts: (0..cells)
+            .map(|i| {
+                let n = cell_start(i + 1, frames, cells) - cell_start(i, frames, cells);
+                [n as u32, 0, 0, 0]
+            })
+            .collect(),
+        ..Ledger::default()
+    }
+}
+
 /// Folds `frames` marks into `cells` cells. `group` is called only while frames
 /// keep their own cell, so bucketed catalogs never look up burst membership.
 pub(super) fn build(
@@ -513,15 +530,22 @@ impl Workspace {
         {
             return ledger.clone();
         }
-        let ledger = Rc::new(build(
-            self.filtered.len(),
-            cells,
-            |frame| Mark::of(&self.photos[self.filtered[frame]]),
-            |frame| {
-                self.burst_slot(self.photos[self.filtered[frame]].id)
-                    .map(|(group, ..)| group)
+        let frames = self.filtered.len();
+        let ledger = Rc::new(
+            if self.filtered_reviewed == 0 && cells > 0 && cells < frames {
+                unreviewed_buckets(frames, cells)
+            } else {
+                build(
+                    frames,
+                    cells,
+                    |frame| Mark::of(&self.photos[self.filtered[frame]]),
+                    |frame| {
+                        self.burst_slot(self.photos[self.filtered[frame]].id)
+                            .map(|(group, ..)| group)
+                    },
+                )
             },
-        ));
+        );
         *self.ledger_cache.borrow_mut() = Some((key, ledger.clone()));
         ledger
     }
@@ -1010,6 +1034,20 @@ mod tests {
         assert_eq!(quads[0].0, 0.);
         assert_eq!(quads[0].0 + quads[0].1, quads[1].0);
         assert_eq!(quads[2].0 + quads[2].1, 1_000.);
+    }
+
+    #[test]
+    fn unreviewed_buckets_match_a_full_pass_before_and_after_edits() {
+        for (frames, cells) in [(2, 1), (997, 101), (1_001, 1_000), (100_003, 701)] {
+            let mut ledger = super::unreviewed_buckets(frames, cells);
+            let mut marks = vec![Mark::Unreviewed; frames];
+            assert_eq!(ledger, build(frames, cells, |i| marks[i], |_| None));
+            for i in [0, frames / 2, frames - 1] {
+                ledger.update(i, marks[i], Mark::Reject);
+                marks[i] = Mark::Reject;
+            }
+            assert_eq!(ledger, build(frames, cells, |i| marks[i], |_| None));
+        }
     }
 
     #[test]

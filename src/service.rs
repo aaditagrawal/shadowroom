@@ -212,6 +212,34 @@ const GROUP_DEBOUNCE: Duration = Duration::from_millis(350);
 const TELEMETRY_LIMIT: usize = 128;
 const COMMAND_CAPACITY: usize = 1024;
 
+/// Keep the first requested order even when a watcher and a focus change
+/// both enqueue thousands of the same folders.
+#[derive(Default)]
+struct PendingRoots {
+    queue: VecDeque<PathBuf>,
+    pending: HashSet<PathBuf>,
+}
+
+impl PendingRoots {
+    fn push_back(&mut self, path: PathBuf) {
+        if self.pending.insert(path.clone()) {
+            self.queue.push_back(path);
+        }
+    }
+    fn pop_front(&mut self) -> Option<PathBuf> {
+        let root = self.queue.pop_front()?;
+        self.pending.remove(&root);
+        Some(root)
+    }
+    fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+    fn clear(&mut self) {
+        self.queue.clear();
+        self.pending.clear();
+    }
+}
+
 type Exporter = Arc<dyn Fn(ExportPlan) -> Result<usize> + Send + Sync>;
 type PreferenceWriter = Arc<dyn Fn(&Settings) -> Result<()> + Send + Sync>;
 
@@ -350,7 +378,7 @@ fn run_catalog(
         data.clone(),
         catalog.clone(),
         events.clone(),
-        remote_changed.clone(),
+        remote_changed,
         settings.remote_cache_bytes(),
     ) {
         Ok(service) => Some(service),
@@ -362,10 +390,14 @@ fn run_catalog(
             None
         }
     };
+    // Unlike streaming changes from remote hosts, this signal follows the
+    // import's terminal reconciliation. Never make Cull wait for the timer.
+    // Keep a sender here so a stopped worker cannot spin the receiver.
+    let (ingest_changed, ingest_changes) = bounded(1);
     let ingest = crate::ingest::worker::Worker::start_with_wake(
         catalog.clone(),
         events.clone(),
-        remote_changed,
+        ingest_changed.clone(),
         ready.clone(),
     );
     let refresh_seen = |removed| {
@@ -380,6 +412,7 @@ fn run_catalog(
     let (exports, export_work) = bounded::<ExportRequest>(1);
     let (export_finished, export_completions) = unbounded::<()>();
     let export_events = events.clone();
+    let export_ready = ready.clone();
     // Accepted exports drain gracefully. Their immutable input snapshots never
     // hold the catalog connection, including while Shutdown waits for completion.
     let export_worker = thread::Builder::new()
@@ -387,6 +420,9 @@ fn run_catalog(
         .spawn(move || {
             while let Ok(request) = export_work.recv() {
                 export_job(&export_events, request.id, JobState::Running, 0, None);
+                if request.id.is_some() {
+                    export_ready.notify();
+                }
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     exporter(request.plan)
                 }))
@@ -430,6 +466,7 @@ fn run_catalog(
                 // Terminal events precede this private completion, so Shutdown
                 // cannot acknowledge a job whose outcome has not been reported.
                 let _ = export_finished.send(());
+                export_ready.notify();
             }
         })
         .expect("Start export worker");
@@ -461,7 +498,7 @@ fn run_catalog(
     let mut hashes_at = Instant::now();
     let mut hash_retry_at = Instant::now();
     let mut job: Option<IndexJob> = None;
-    let mut roots = VecDeque::new();
+    let mut roots = PendingRoots::default();
     if let Some(path) = import {
         roots.push_back(path);
     }
@@ -480,6 +517,7 @@ fn run_catalog(
     let mut active_exports = 0usize;
     let mut duplicate_job: Option<DuplicateJob> = None;
     let no_scan = crossbeam_channel::never();
+    let no_index = crossbeam_channel::never();
     // Disk is the source of truth: reconcile the library on launch, on focus
     // and when the watcher reports changes. These background scans are quiet
     // (no status or busy indication) and give way to user-requested work.
@@ -487,7 +525,7 @@ fn run_catalog(
     let mut library_roots: Vec<PathBuf> = Vec::new();
     let mut reconcile_requested = true;
     let mut reconcile_at: Option<Instant> = None;
-    let mut reconcile_queue = VecDeque::<PathBuf>::new();
+    let mut reconcile_queue = PendingRoots::default();
     let mut job_quiet = false;
 
     'actor: loop {
@@ -509,16 +547,28 @@ fn run_catalog(
             && busy.is_none()
             && pending_drives.is_none();
         let wait = Duration::from_millis(if idle { 250 } else { 25 });
-        // Sample progress on the timer, but deliver a finished scan immediately.
+        // Wake on index events too. Waiting for the tick once per small
+        // directory used to add 25 ms per root during reconciliation.
         let completion = duplicate_job
             .as_ref()
             .map_or(&no_scan, DuplicateJob::completion);
+        let index_events = job.as_ref().map_or(&no_index, |job| &job.events);
+        let mut first_index = None;
+        let mut import_finished = false;
         let first = crossbeam_channel::select_biased! {
             recv(commands) -> command => match command {
                 Ok(command) => Some(command),
                 Err(_) => break,
             },
             recv(completion) -> _ => None,
+            recv(ingest_changes) -> _ => {
+                import_finished = true;
+                None
+            },
+            recv(index_events) -> event => {
+                first_index = event.ok();
+                None
+            },
             default(wait) => None,
         };
         // Drain a finite batch so indexing and settings debouncing still progress.
@@ -624,11 +674,7 @@ fn run_catalog(
                     }
                 }
                 IoCommand::IngestRefreshSeen => refresh_seen(None),
-                IoCommand::Import(path) => {
-                    if !roots.contains(&path) {
-                        roots.push_back(path);
-                    }
-                }
+                IoCommand::Import(path) => roots.push_back(path),
                 IoCommand::CancelImport => {
                     roots.clear();
                     if let Some(index) = &job {
@@ -715,6 +761,9 @@ fn run_catalog(
                             ),
                         }
                     }
+                    // A whole adjacent run shares one foreground wake, after
+                    // the catalog and each FIFO acknowledgement are ready.
+                    ready.notify();
                 }
                 IoCommand::DeleteFiles(plan) => {
                     let ready = (|| -> Result<()> {
@@ -736,7 +785,12 @@ fn run_catalog(
                             "Wait for duplicate scanning before deleting files"
                         );
                         flush_hashes(&catalog, &mut pending_hashes)?;
-                        flush_preferences(&preferences_writer, &mut pending_settings, &events)?;
+                        flush_preferences(
+                            &preferences_writer,
+                            &mut pending_settings,
+                            &events,
+                            &ready,
+                        )?;
                         catalog
                             .flush()
                             .context("Save catalog before deleting files")?;
@@ -786,7 +840,7 @@ fn run_catalog(
                                 );
                                 let mut roots = catalog.source_roots()?;
                                 roots.push(library_root);
-                                crate::rename::prepare(&photos, &roots)
+                                crate::rename::prepare_for_preview(&photos, &roots)
                             })();
                             reliable(
                                 &sender,
@@ -941,6 +995,8 @@ fn run_catalog(
                         shutdown.is_empty(),
                     ) {
                         active_exports += 1;
+                    } else {
+                        ready.notify();
                     }
                 }
                 IoCommand::ExportTracked {
@@ -961,6 +1017,8 @@ fn run_catalog(
                         shutdown.is_empty(),
                     ) {
                         active_exports += 1;
+                    } else {
+                        ready.notify();
                     }
                 }
                 IoCommand::Refresh => {
@@ -972,8 +1030,12 @@ fn run_catalog(
                 IoCommand::Regroup => grouping.configure(options(&settings)),
                 IoCommand::Flush(ack) => {
                     let hash_result = flush_hashes(&catalog, &mut pending_hashes);
-                    let settings_result =
-                        flush_preferences(&preferences_writer, &mut pending_settings, &events);
+                    let settings_result = flush_preferences(
+                        &preferences_writer,
+                        &mut pending_settings,
+                        &events,
+                        &ready,
+                    );
                     let catalog_result = catalog.flush();
                     match hash_result.and(settings_result).and(catalog_result) {
                         Ok(()) => {
@@ -988,8 +1050,12 @@ fn run_catalog(
                     // A failed close must leave queued preferences/hashes and a
                     // live actor available for the user's retry.
                     let hash_result = flush_hashes(&catalog, &mut pending_hashes);
-                    let settings_result =
-                        flush_preferences(&preferences_writer, &mut pending_settings, &events);
+                    let settings_result = flush_preferences(
+                        &preferences_writer,
+                        &mut pending_settings,
+                        &events,
+                        &ready,
+                    );
                     let catalog_result = catalog.flush();
                     match hash_result.and(settings_result).and(catalog_result) {
                         Ok(()) => {
@@ -1037,7 +1103,7 @@ fn run_catalog(
             // retryable barrier before any worker channels are closed.
             let hash_result = flush_hashes(&catalog, &mut pending_hashes);
             let settings_result =
-                flush_preferences(&preferences_writer, &mut pending_settings, &events);
+                flush_preferences(&preferences_writer, &mut pending_settings, &events, &ready);
             let catalog_result = catalog.flush();
             if let Err(error) = hash_result.and(settings_result).and(catalog_result) {
                 reliable(
@@ -1065,7 +1131,9 @@ fn run_catalog(
             }
         }
         if pending_settings.is_some() && settings_at.elapsed() >= SETTINGS_DEBOUNCE {
-            if flush_preferences(&preferences_writer, &mut pending_settings, &events).is_err() {
+            if flush_preferences(&preferences_writer, &mut pending_settings, &events, &ready)
+                .is_err()
+            {
                 settings_at = Instant::now();
             }
         }
@@ -1096,7 +1164,7 @@ fn run_catalog(
                                 .contains(&n.to_string_lossy().to_ascii_lowercase().as_str())
                         })
                     })
-                    && !roots.contains(&drive.path)
+                    && !roots.pending.contains(&drive.path)
                 {
                     let identity = drive.volume.clone();
                     if settings
@@ -1145,11 +1213,24 @@ fn run_catalog(
             }
         }
 
+        import_finished |= ingest_changes.try_recv().is_ok();
+        refresh_needed |= import_finished;
         let mut finished = false;
+        let mut first_page = false;
         if let Some(index) = &job {
             for _ in 0..128 {
-                let Ok(event) = index.try_recv() else {
-                    break;
+                let event = match first_index
+                    .take()
+                    .map(Ok)
+                    .unwrap_or_else(|| index.try_recv())
+                {
+                    Ok(event) => event,
+                    Err(crossbeam_channel::TryRecvError::Empty) => break,
+                    Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                        // Joining below reports a worker panic.
+                        finished = true;
+                        break;
+                    }
                 };
                 if job_quiet {
                     // Background reconciliation reports only through the
@@ -1178,6 +1259,7 @@ fn run_catalog(
                         status = Some(format!("Indexing {}", path.display()));
                     }
                     IndexEvent::Progress(progress) => {
+                        first_page |= indexed_seen == 0 && progress.indexed > 0;
                         status = Some(if progress.errors > 0 {
                             format!(
                                 "Indexing · {} found · {}",
@@ -1212,7 +1294,7 @@ fn run_catalog(
                     }
                 }
             }
-            if index.is_finished() {
+            if index.is_finished() && index.events.is_empty() {
                 finished = true;
             }
         }
@@ -1235,14 +1317,16 @@ fn run_catalog(
                     &pending_hashes,
                 );
             }
-            ready.notify();
             last_snapshot = Instant::now();
             index_dirty = false;
             refresh_needed = false;
             if !std::mem::take(&mut job_quiet) {
                 busy = Some(false);
             }
-        } else if (index_dirty || refresh_needed) && last_snapshot.elapsed() >= SNAPSHOT_INTERVAL {
+        } else if first_page
+            || import_finished
+            || ((index_dirty || refresh_needed) && last_snapshot.elapsed() >= SNAPSHOT_INTERVAL)
+        {
             publish_with_hashes(
                 &mut snapshots,
                 &catalog,
@@ -1260,13 +1344,37 @@ fn run_catalog(
             if let Some(path) = roots.pop_front() {
                 indexed_seen = 0;
                 terminal_progress = false;
-                job = Some(Indexer::start(
+                job = Some(Indexer::open_folder(
                     catalog.clone(),
                     path,
                     IndexOptions::default(),
                 ));
                 busy = Some(true);
             }
+        }
+        // Enqueue terminal state before waking the desktop. A waiter can
+        // consume a snapshot immediately, including on an unchanged rescan.
+        // Deliver delayed busy transitions even if telemetry was full.
+        let mut wake_index = finished;
+        if events.len() < TELEMETRY_LIMIT
+            && let Some(value) = busy.take()
+        {
+            reliable(&events, IoEvent::Busy(value));
+            wake_index = true;
+        }
+        if events.len() < TELEMETRY_LIMIT
+            && let Some(value) = pending_drives.take()
+        {
+            reliable(&events, IoEvent::Drives(value));
+            wake_index = true;
+        }
+        if events.len() < TELEMETRY_LIMIT
+            && let Some(value) = status.take()
+        {
+            reliable(&events, IoEvent::Status(value));
+        }
+        if wake_index {
+            ready.notify();
         }
         // Import jobs index their own output, so reconciliation waits for them.
         if job.is_none() && roots.is_empty() && shutdown.is_empty() && !ingest.is_busy() {
@@ -1290,9 +1398,7 @@ fn run_catalog(
                         for root in found {
                             let changed = match crate::library::presence(&root) {
                                 crate::library::Presence::Present => {
-                                    if !reconcile_queue.contains(&root) {
-                                        reconcile_queue.push_back(root.clone());
-                                    }
+                                    reconcile_queue.push_back(root.clone());
                                     present.push(root.clone());
                                     Ok(0)
                                 }
@@ -1329,9 +1435,7 @@ fn run_catalog(
                 refresh_seen(None);
             }
             for root in changed {
-                if !reconcile_queue.contains(&root) {
-                    reconcile_queue.push_back(root);
-                }
+                reconcile_queue.push_back(root);
             }
             if let Some(root) = reconcile_queue.pop_front() {
                 indexed_seen = 0;
@@ -1342,22 +1446,6 @@ fn run_catalog(
                     root,
                     IndexOptions::default(),
                 ));
-            }
-        }
-        // Replace pending telemetry rather than accumulating progress messages.
-        if events.len() < TELEMETRY_LIMIT {
-            if let Some(value) = busy.take() {
-                reliable(&events, IoEvent::Busy(value));
-            }
-        }
-        if events.len() < TELEMETRY_LIMIT {
-            if let Some(value) = pending_drives.take() {
-                reliable(&events, IoEvent::Drives(value));
-            }
-        }
-        if events.len() < TELEMETRY_LIMIT {
-            if let Some(value) = status.take() {
-                reliable(&events, IoEvent::Status(value));
             }
         }
     }
@@ -1390,7 +1478,8 @@ fn run_catalog(
         }
     }
     let hash_result = flush_hashes(&catalog, &mut pending_hashes);
-    let settings_result = flush_preferences(&preferences_writer, &mut pending_settings, &events);
+    let settings_result =
+        flush_preferences(&preferences_writer, &mut pending_settings, &events, &ready);
     let flush_result = catalog.flush();
     match export_result
         .and(hash_result)
@@ -1438,11 +1527,12 @@ fn flush_preferences(
     writer: &PreferenceWriter,
     pending: &mut Option<Settings>,
     events: &Sender<IoEvent>,
+    ready: &UiWake,
 ) -> Result<()> {
     let Some(preferences) = pending.as_ref() else {
         return Ok(());
     };
-    match writer(preferences) {
+    let result = match writer(preferences) {
         Ok(()) => {
             reliable(events, IoEvent::PreferencesSaved(preferences.clone()));
             *pending = None;
@@ -1455,7 +1545,9 @@ fn flush_preferences(
             );
             Err(error)
         }
-    }
+    };
+    ready.notify();
+    result
 }
 
 fn reliable(events: &Sender<IoEvent>, event: IoEvent) {
@@ -1817,6 +1909,25 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn pending_roots_are_fifo_and_allow_requeue_after_pop_or_cancel() {
+        let mut roots = PendingRoots::default();
+        for name in ["a", "b", "a", "c", "a", "b"] {
+            roots.push_back(name.into());
+        }
+        assert_eq!(roots.pop_front(), Some("a".into()));
+        roots.push_back("a".into());
+        for name in ["b", "c", "a"] {
+            assert_eq!(roots.pop_front(), Some(name.into()));
+        }
+        assert!(roots.is_empty());
+        roots.push_back("a".into());
+        roots.clear();
+        roots.push_back("a".into());
+        assert_eq!(roots.pop_front(), Some("a".into()));
+        assert!(roots.is_empty());
+    }
+
     #[test]
     fn confirmed_file_deletion_waits_for_prior_decisions_and_reconciles_catalog() {
         let directory = tempfile::tempdir().unwrap();
@@ -2511,6 +2622,123 @@ mod tests {
         shutdown(&commands);
         assert_eq!(catalog.photos().unwrap()[0].rating, 2);
     }
+    #[test]
+    fn decisions_preferences_and_exports_wake_the_desktop_with_results_ready() {
+        use std::task::{Wake, Waker};
+        struct Signal(Sender<()>);
+        impl Wake for Signal {
+            fn wake(self: Arc<Self>) {
+                let _ = self.0.try_send(());
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Catalog::open(&dir.path().join(CATALOG_FILE)).unwrap();
+        catalog
+            .upsert_photos(&[Photo {
+                path: dir.path().join("a.jpg"),
+                ..Default::default()
+            }])
+            .unwrap();
+        let id = catalog.photos().unwrap()[0].id;
+        let settings = Settings {
+            auto_discover_drives: false,
+            grouping_mode: "off".into(),
+            ..Default::default()
+        };
+        let ready = UiWake::default();
+        let (release, blocked) = bounded::<()>(1);
+        let (commands, events, photos, _) = spawn_catalog(
+            dir.path().into(),
+            settings.clone(),
+            None,
+            Arc::new(move |_| {
+                blocked.recv()?;
+                Ok(1)
+            }),
+            Arc::new(|_| Ok(())),
+            false,
+            ready.clone(),
+        );
+        flush(&commands);
+        // Consume the initial snapshot so the decision cannot trigger a
+        // later snapshot wake by withdrawing a pending delta.
+        take(&photos).unwrap();
+        ready.begin_poll();
+        let (signal, notified) = bounded(1);
+        let waker = Waker::from(Arc::new(Signal(signal)));
+        let wait_for = |expected: fn(&IoEvent) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                // No timer polls: inspect events only when the desktop wakes.
+                if !ready.ready(&waker) {
+                    notified
+                        .recv_deadline(deadline)
+                        .expect("missing desktop wake");
+                }
+                ready.begin_poll();
+                if events.try_iter().any(|event| expected(&event)) {
+                    break;
+                }
+            }
+        };
+        commands
+            .send(IoCommand::Decisions(vec![decision(id, 4)]))
+            .unwrap();
+        wait_for(|event| matches!(event, IoEvent::Saved));
+        commands.send(IoCommand::Settings(settings)).unwrap();
+        flush(&commands);
+        wait_for(|event| matches!(event, IoEvent::PreferencesSaved(_)));
+
+        let export = |id, ids| IoCommand::ExportTracked {
+            id,
+            ids,
+            destination: dir.path().join("out"),
+            kind: ExportKind::Selection,
+        };
+        commands.send(export(1, vec![id])).unwrap();
+        wait_for(|event| {
+            matches!(
+                event,
+                IoEvent::ExportJob {
+                    id: 1,
+                    state: JobState::Running,
+                    ..
+                }
+            )
+        });
+        // The worker cannot finish until after its first wake was drained.
+        release.send(()).unwrap();
+        wait_for(|event| {
+            matches!(
+                event,
+                IoEvent::ExportJob {
+                    id: 1,
+                    state: JobState::Completed,
+                    completed: 1,
+                    ..
+                }
+            )
+        });
+        commands.send(export(2, Vec::new())).unwrap();
+        wait_for(|event| {
+            matches!(
+                event,
+                IoEvent::ExportJob {
+                    id: 2,
+                    state: JobState::Failed,
+                    ..
+                }
+            )
+        });
+        let folder = dir.path().join("empty");
+        std::fs::create_dir(&folder).unwrap();
+        for _ in 0..2 {
+            commands.send(IoCommand::Import(folder.clone())).unwrap();
+            wait_for(|event| matches!(event, IoEvent::Busy(false)));
+        }
+        shutdown(&commands);
+    }
+
     #[test]
     fn selected_jobs_wake_the_desktop_and_duplicates_respect_the_requested_scope() {
         let directory = tempfile::tempdir().unwrap();

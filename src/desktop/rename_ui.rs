@@ -8,7 +8,7 @@
 //! ```
 //!
 //! The IO actor freezes the files (`IoCommand::PrepareRename`), the dialog plans
-//! in the background ([`shadowroom::rename::plan`]) and the actor executes the
+//! in the background ([`shadowroom::rename::plan_on_disk`]) and the actor executes the
 //! confirmed plan (`IoCommand::RenameFiles`), which revalidates every file. A
 //! completed rename is one Undo step, ordered among decisions like a folder
 //! rename (`folder_actions.rs`).
@@ -19,8 +19,24 @@ use shadowroom::{
 };
 use std::sync::Arc;
 
-/// Preview rows painted; the summary counts the rest.
-const PREVIEW_ROWS: usize = 200;
+/// Small selections size the dialog to their contents. Larger previews
+/// virtualize the full plan, including the final group.
+const INLINE_ROWS: usize = 10;
+fn preview_row_height() -> f32 {
+    ui::scaled(ui::COMPACT_CONTROL_HEIGHT)
+}
+
+/// Page in complete rows and keep one row of context. On short windows
+/// the outer, form-level scroll area can clip part or all of the list.
+fn preview_page(height: f32, row: f32) -> f32 {
+    let rows = (height / row).floor();
+    if rows < 1. {
+        0.
+    } else {
+        (rows - 1.).max(1.) * row
+    }
+}
+
 /// Keyboard stops, in visual order: filename, job code, the subfolder switch,
 /// then the subfolder template (only while folders move).
 const FILE: usize = 0;
@@ -42,6 +58,9 @@ pub(super) struct Dialog {
     plan: Option<std::result::Result<Arc<RenamePlan>, String>>,
     revision: u64,
     planned: u64,
+    counts: (usize, usize),
+    body_scroll: ScrollHandle,
+    preview_scroll: UniformListScrollHandle,
     /// `{import:…}` is the time the dialog opened, so the preview holds still.
     now_ms: i64,
     /// A single photo's file name, for the title.
@@ -72,6 +91,16 @@ impl Dialog {
             self.edit.focus(&self.fields[stop]);
         }
     }
+    fn reveal_field(&self) {
+        // The Preset row precedes the fields and the checkbox comes before
+        // the subfolder field, independently of their option array indices.
+        self.body_scroll.scroll_to_item(match self.active {
+            FILE => 1,
+            JOB => 2,
+            MOVE => 3,
+            _ => 4,
+        });
+    }
     /// The current plan, if it matches the fields as typed.
     fn ready_plan(&self) -> Option<&Arc<RenamePlan>> {
         match &self.plan {
@@ -79,6 +108,62 @@ impl Dialog {
             _ => None,
         }
     }
+
+    /// Only the first edit starts a worker. While it runs, retain just
+    /// the latest fields. Each edit invalidates the displayed plan at once.
+    fn request_preview(&mut self) -> bool {
+        let idle = self.planned == self.revision;
+        self.revision += 1;
+        idle
+    }
+
+    fn finish_preview(
+        &mut self,
+        revision: u64,
+        result: std::result::Result<RenamePlan, String>,
+    ) -> bool {
+        if revision != self.revision {
+            return false;
+        }
+        self.counts = result
+            .as_ref()
+            .map_or((0, 0), |p| (p.file_count(), p.suffixed()));
+        self.plan = Some(result.map(Arc::new));
+        self.planned = revision;
+        true
+    }
+    fn scroll_preview(&self, key: &str) {
+        let Some(count) = self
+            .plan
+            .as_ref()
+            .and_then(|p| p.as_ref().ok())
+            .map(|p| p.groups.len())
+        else {
+            return;
+        };
+        if count <= INLINE_ROWS {
+            if matches!(key, "pageup" | "home") {
+                self.body_scroll.set_offset(Point::default());
+            } else {
+                self.body_scroll.scroll_to_bottom();
+            }
+            return;
+        }
+        let base = self.preview_scroll.0.borrow().base_handle.clone();
+        let visible = base.bounds().intersect(&self.body_scroll.bounds());
+        let page = preview_page(f32::from(visible.size.height), preview_row_height());
+        self.body_scroll.scroll_to_bottom();
+        let limit = f32::from(base.max_offset().height);
+        let curr = -f32::from(base.offset().y);
+        let next = match key {
+            "end" => limit,
+            "home" => 0.,
+            "pagedown" => curr + page,
+            _ => curr - page,
+        };
+        base.set_offset(point(px(0.), px(-next.clamp(0., limit.max(0.)))));
+    }
+
     fn title(&self) -> String {
         match (&self.name, self.ids.len()) {
             (Some(name), 1) => format!("Rename “{name}”"),
@@ -103,6 +188,10 @@ pub(super) struct State {
 }
 
 impl State {
+    pub(super) fn executing(&self) -> bool {
+        self.executing
+    }
+
     pub fn open(&self) -> bool {
         self.dialog.is_some()
     }
@@ -115,6 +204,65 @@ impl State {
             .filter(|dialog| dialog.active != MOVE && dialog.sources.is_some())
             .map(|dialog| &mut dialog.edit)
     }
+}
+
+fn preview_row(
+    group: &shadowroom::rename::PlannedRename,
+    roots: &[PathBuf],
+    move_on: bool,
+    muted: Hsla,
+) -> Div {
+    let shown = |path: &std::path::Path| -> String {
+        if move_on {
+            roots
+                .iter()
+                .find_map(|root| path.strip_prefix(root).ok())
+                .unwrap_or(path)
+                .display()
+                .to_string()
+        } else {
+            path.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        }
+    };
+    let extra = group.moves.len().saturating_sub(1);
+    div()
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(px(space::SM))
+        .min_w(px(0.))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .text_color(muted)
+                .child(shown(&group.from)),
+        )
+        .child("→")
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .child(shown(&group.to)),
+        )
+        .when(extra > 0, |s| {
+            s.child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(ui::font(ui::text::LABEL))
+                    .text_color(muted)
+                    .child(format!("+{extra}")),
+            )
+        })
 }
 
 impl Workspace {
@@ -204,6 +352,9 @@ impl Workspace {
             plan: None,
             revision: 0,
             planned: 0,
+            counts: (0, 0),
+            body_scroll: Default::default(),
+            preview_scroll: Default::default(),
             now_ms: chrono::Utc::now().timestamp_millis(),
             name,
         };
@@ -248,32 +399,34 @@ impl Workspace {
         let Some(sources) = dialog.sources.clone() else {
             return;
         };
-        dialog.revision += 1;
-        let (revision, token) = (dialog.revision, dialog.token);
-        let options = dialog.options(day_start);
+        if !dialog.request_preview() {
+            return;
+        }
+        let token = dialog.token;
+        let mut next = Some((dialog.revision, dialog.options(day_start)));
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    shadowroom::rename::plan(
-                        &sources,
-                        &options,
-                        shadowroom::rename::occupied_on_disk,
-                    )
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if let Some(dialog) = this
-                    .renaming
-                    .dialog
-                    .as_mut()
-                    .filter(|d| d.token == token && d.revision == revision)
-                {
-                    dialog.plan = Some(result.map(Arc::new).map_err(|e| format!("{e:#}")));
-                    dialog.planned = revision;
-                    cx.notify();
-                }
-            });
+            while let Some((revision, options)) = next {
+                let snapshot = Arc::clone(&sources);
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { shadowroom::rename::plan_on_disk(&snapshot, &options) })
+                    .await;
+                next = this
+                    .update(cx, |this, cx| {
+                        let dialog = this.renaming.dialog.as_mut().filter(|d| d.token == token)?;
+                        if dialog.finish_preview(revision, result.map_err(|e| format!("{e:#}"))) {
+                            cx.notify();
+                            None
+                        } else {
+                            Some((
+                                dialog.revision,
+                                dialog.options(this.settings.ingest_day_start_hour),
+                            ))
+                        }
+                    })
+                    .ok()
+                    .flatten();
+            }
         })
         .detach();
     }
@@ -341,6 +494,36 @@ impl Workspace {
     /// The IO actor's terminal answer to a rename or its Undo.
     pub(super) fn files_renamed(&mut self, report: RenameReport) {
         self.renaming.executing = false;
+        if report.catalog_error.is_none() {
+            self.update_import_paths(|paths| {
+                use shadowroom::rename::MemberKind;
+                for group in &report.completed {
+                    for entry in &group.moves {
+                        let Some(stored) = paths.get(&group.photo_id) else {
+                            break;
+                        };
+                        let old_path = match entry.kind {
+                            MemberKind::Original => Some(&stored.primary.0),
+                            MemberKind::Companion => stored.companion.as_ref().map(|file| &file.0),
+                            MemberKind::Sidecar => None,
+                        };
+                        if old_path == Some(&entry.catalog_from)
+                            && let Some(verified) = Arc::make_mut(paths).get_mut(&group.photo_id)
+                        {
+                            match entry.kind {
+                                MemberKind::Original => verified.primary.0.clone_from(&entry.to),
+                                MemberKind::Companion => {
+                                    if let Some((path, _, _)) = &mut verified.companion {
+                                        path.clone_from(&entry.to);
+                                    }
+                                }
+                                MemberKind::Sidecar => {}
+                            }
+                        }
+                    }
+                }
+            });
+        }
         let (photos, files) = (report.photo_count(), report.file_count());
         if report.is_success() {
             if report.undo {
@@ -400,6 +583,8 @@ impl Workspace {
         match key {
             "escape" => self.execute(Cmd::CancelRename, window, cx),
             "enter" => self.execute(Cmd::ConfirmRename, window, cx),
+            "pageup" | "pagedown" => dialog.scroll_preview(key),
+            "home" | "end" if event.keystroke.modifiers.alt => dialog.scroll_preview(key),
             "tab" => {
                 let stops = dialog.stops();
                 let at = stops.iter().position(|&s| s == dialog.active).unwrap_or(0);
@@ -409,15 +594,19 @@ impl Workspace {
                     (at + 1) % stops.len()
                 };
                 dialog.focus(stops[next]);
+                dialog.reveal_field();
             }
             "space" if dialog.active == MOVE => self.toggle_rename_folders(cx),
             _ if dialog.active != MOVE && dialog.sources.is_some() => {
                 let field = dialog.active;
                 let before = dialog.fields[field].clone();
                 dialog.edit.key(&mut dialog.fields[field], event, cx);
+                dialog.reveal_field();
                 if dialog.fields[field] != before {
                     self.replan(cx);
                 }
+                self.paint_text_edit(window, cx);
+                return true;
             }
             _ => {}
         }
@@ -619,6 +808,7 @@ impl Workspace {
             }));
         let mut body = div()
             .id("rename-body")
+            .track_scroll(&dialog.body_scroll)
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll()
@@ -677,7 +867,24 @@ impl Workspace {
                     )),
             );
         // Preview: summary, then before → after rows.
-        body = body.child(div().font_weight(FontWeight::MEDIUM).child("Preview"));
+        let long_preview =
+            matches!(&dialog.plan, Some(Ok(plan)) if plan.groups.len() > INLINE_ROWS);
+        body = body.child(
+            div()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap(px(space::MD))
+                .child(div().font_weight(FontWeight::MEDIUM).child("Preview"))
+                .when(long_preview, |row| {
+                    row.child(
+                        div()
+                            .text_size(ui::font(ui::text::LABEL))
+                            .text_color(self.muted())
+                            .child("Page Up / Down · Alt+Home / End"),
+                    )
+                }),
+        );
         let error = self.c("error", "#d46a6a");
         let stale = dialog.planned != dialog.revision;
         match &dialog.plan {
@@ -696,15 +903,15 @@ impl Workspace {
             Some(Ok(plan)) => {
                 let mut summary = vec![
                     plural(plan.groups.len(), "photo renamed", "photos renamed"),
-                    plural(plan.file_count(), "file", "files"),
+                    plural(dialog.counts.0, "file", "files"),
                 ];
                 if plan.unchanged > 0 {
                     summary.push(format!("{} unchanged", plan.unchanged));
                 }
-                if plan.suffixed() > 0 {
+                if dialog.counts.1 > 0 {
                     summary.push(format!(
                         "{} with a -N suffix (the name was taken; nothing is overwritten)",
-                        plan.suffixed()
+                        dialog.counts.1
                     ));
                 }
                 if !sources.kept_sidecars.is_empty() {
@@ -720,74 +927,51 @@ impl Workspace {
                         .whitespace_normal()
                         .child(summary.join(" · ")),
                 );
-                let roots = &sources.roots;
-                let shown = |path: &std::path::Path| -> String {
-                    if move_on {
-                        roots
-                            .iter()
-                            .find_map(|root| path.strip_prefix(root).ok())
-                            .unwrap_or(path)
-                            .display()
-                            .to_string()
-                    } else {
-                        path.file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into_owned()
-                    }
-                };
-                let mut rows = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(space::XS))
-                    .when(stale, |s| s.opacity(0.6));
-                for group in plan.groups.iter().take(PREVIEW_ROWS) {
-                    let extra = group.moves.len().saturating_sub(1);
-                    rows = rows.child(
+                let count = plan.groups.len();
+                let muted = self.muted();
+                if count <= INLINE_ROWS {
+                    body =
+                        body.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(space::XS))
+                                .when(stale, |s| s.opacity(0.6))
+                                .children(plan.groups.iter().map(|group| {
+                                    preview_row(group, &sources.roots, move_on, muted)
+                                })),
+                        );
+                } else {
+                    let plan = Arc::clone(plan);
+                    let handle = dialog.preview_scroll.clone();
+                    let rows = uniform_list("rename-rows", count, move |range, _, _| {
+                        range
+                            .map(|i| {
+                                preview_row(&plan.groups[i], &sources.roots, move_on, muted)
+                                    .h(px(preview_row_height()))
+                            })
+                            .collect()
+                    })
+                    .track_scroll(handle.clone())
+                    .size_full();
+                    // The thumb uses the dialog's right inset so the before
+                    // and after columns align for small and large selections.
+                    body = body.child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(space::SM))
-                            .min_w(px(0.))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .whitespace_nowrap()
-                                    .text_color(self.muted())
-                                    .child(shown(&group.from)),
-                            )
-                            .child("→")
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .whitespace_nowrap()
-                                    .child(shown(&group.to)),
-                            )
-                            .when(extra > 0, |s| {
-                                s.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .text_size(ui::font(ui::text::LABEL))
-                                        .text_color(self.muted())
-                                        .child(format!("+{extra}")),
-                                )
-                            }),
+                            .mr(px(-scrollbar::WIDTH))
+                            .flex_1()
+                            .min_h(px(
+                                (preview_row_height() * 4.).min(self.workspace_size.1 * 0.25)
+                            ))
+                            .when(stale, |s| s.opacity(0.6))
+                            .child(self.scrollable_list(
+                                "rename-scrollbar",
+                                &handle,
+                                rows.into_any_element(),
+                                cx,
+                            )),
                     );
                 }
-                if plan.groups.len() > PREVIEW_ROWS {
-                    rows = rows.child(
-                        div()
-                            .text_color(self.muted())
-                            .child(format!("… and {} more", plan.groups.len() - PREVIEW_ROWS)),
-                    );
-                }
-                body = body.child(rows);
             }
         }
         let can_rename = dialog
@@ -823,14 +1007,22 @@ impl Workspace {
             );
         self.modal_scrim(Overlay::Rename)
             .p(px(space::XL))
-            .child(surface.child(header).child(body).child(footer))
+            .child(
+                surface
+                    .when(long_preview, |s| s.h_full())
+                    .child(header)
+                    .child(body)
+                    .child(footer),
+            )
             .into_any_element()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Arc, Dialog, FILE, FOLDER, JOB, MOVE, State, text_input};
+    use super::{
+        Arc, Dialog, FILE, FOLDER, JOB, MOVE, RenamePlan, State, preview_page, text_input,
+    };
 
     fn dialog(ids: Vec<i64>) -> Dialog {
         Dialog {
@@ -844,9 +1036,22 @@ mod tests {
             plan: None,
             revision: 0,
             planned: 0,
+            counts: (0, 0),
+            body_scroll: Default::default(),
+            preview_scroll: Default::default(),
             now_ms: 0,
             name: Some("IMG_1.CR3".into()),
         }
+    }
+
+    #[test]
+    fn preview_paging_accounts_for_the_clipped_form_and_text_scale() {
+        assert_eq!(preview_page(288., 24.), 264.);
+        assert_eq!(preview_page(222., 24.), 192.);
+        assert_eq!(preview_page(222., 30.), 180.);
+        assert_eq!(preview_page(31., 30.), 30.);
+        assert_eq!(preview_page(2., 30.), 0.);
+        assert_eq!(preview_page(-100., 30.), 0.);
     }
 
     #[test]
@@ -874,6 +1079,28 @@ mod tests {
         d.planned = d.revision;
         d.plan = Some(Err("Unknown naming token {x}".into()));
         assert!(d.ready_plan().is_none());
+    }
+
+    #[test]
+    fn typing_queues_only_the_latest_preview_and_cannot_confirm_a_stale_result() {
+        let mut d = dialog(vec![1, 2]);
+        assert!(d.request_preview());
+        let first = d.revision;
+        for c in "vacation".chars() {
+            d.fields[FILE].push(c);
+            assert!(!d.request_preview());
+        }
+        assert!(!d.finish_preview(first, Ok(RenamePlan::default())));
+        assert!(!d.finish_preview(first, Err("obsolete error".into())));
+        assert!(d.plan.is_none());
+        let latest = d.revision;
+        assert!(d.finish_preview(latest, Ok(RenamePlan::default())));
+        assert!(d.ready_plan().is_some());
+        assert!(d.request_preview());
+        assert!(d.ready_plan().is_none());
+        assert!(d.finish_preview(d.revision, Err("new error".into())));
+        assert!(d.ready_plan().is_none());
+        assert!(d.request_preview());
     }
 
     #[test]

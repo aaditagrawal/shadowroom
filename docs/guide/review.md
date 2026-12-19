@@ -41,6 +41,13 @@ Open a group photo in **Review**. Under **Culling → Eyes**, hover over **Face 
 
 If the button has no selected count, it applies to the current view. Check your folder and filters before using it. [How detection works](../CLOSED_EYES.md)
 
+## Rename a shoot
+
+1. Select the photos in **Catalog** and press **Shift+F2**. In **Review**, this opens the current photo. Plain **F2** renames the folder.
+2. Choose a preset or type a filename template. For example, enter `{job}-{seq_session:4}` and the job code `Finals` for names like `Finals-0001.JPG`. Shadowroom keeps the original extension and keeps a RAW, its JPEG and their sidecars together.
+3. Check the old and new names in **Preview**. Use **Page Down** and **Page Up** to read the list. **Alt+End** jumps to the last name and **Alt+Home** returns to the first. If a name is taken, check the extra number on the end.
+4. Press **Enter** once the preview is ready to rename the files on disk, or **Escape** to leave them untouched. To reverse the batch, press **Ctrl+Z** before making another decision.
+
 ## Choose the frames to review
 
 The label at the bottom left of a Catalog thumbnail tells you which files it represents. **JPEG** and **RAW** are single files. **RAW+JPEG** or **RAW+HEIF** means a pair that shares one rating and flag. Check **Info** for the exact camera format. The count at the bottom right is the frame's position within a burst or duplicate set.

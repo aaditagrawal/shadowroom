@@ -4,6 +4,7 @@ use super::*;
 use crate::service::{IoEvent, UiWake};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use std::{
+    collections::BTreeSet,
     process::Command as ProcessCommand,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     thread::{self, JoinHandle},
@@ -51,6 +52,13 @@ pub enum Command {
     Eject(PathBuf),
 }
 impl Command {
+    fn is_scan(&self) -> bool {
+        matches!(
+            self,
+            Self::Scan { .. } | Self::ScanCard { .. } | Self::ScanFolders(_)
+        )
+    }
+
     // A read-only background refresh must not cause a concurrent Catalog
     // deletion to be refused as "wait for import work". The deletion
     // queues its own targeted check behind any refresh already in flight.
@@ -131,6 +139,14 @@ pub struct PlanSummary {
     pub ready: bool,
     pub error: Option<String>,
 }
+
+#[derive(Default)]
+struct Admission {
+    /// The first outstanding scan owns scan_control, even while it waits
+    /// for the dispatcher. Later scans take it over one at a time.
+    scans: usize,
+}
+
 pub struct Worker {
     tx: Sender<Command>,
     control: Control,
@@ -142,7 +158,7 @@ pub struct Worker {
     cancel_epoch: Arc<AtomicUsize>,
     /// Bumped by every job start, so a Cancel names the job it stopped.
     launches: Arc<AtomicUsize>,
-    admission: Arc<Mutex<()>>,
+    admission: Arc<Mutex<Admission>>,
     /// Set by HoldQueue: queued imports wait even after the running one ends.
     held: Arc<AtomicBool>,
     stopping: Arc<AtomicBool>,
@@ -189,7 +205,7 @@ impl Worker {
         let worker_scan_control = scan_control.clone();
         let cancel_epoch = Arc::new(AtomicUsize::new(0));
         let worker_epoch = cancel_epoch.clone();
-        let admission = Arc::new(Mutex::new(()));
+        let admission = Arc::new(Mutex::new(Admission::default()));
         let worker_admission = admission.clone();
         let launches = Arc::new(AtomicUsize::new(0));
         let worker_launches = launches.clone();
@@ -239,14 +255,24 @@ impl Worker {
         // and so are pause and resume: a second card's scan may be running on
         // the dispatcher, but the copy job must answer at once (the
         // acknowledgement follows from the dispatcher).
-        let _admission = self.admission.lock().unwrap();
+        let mut admission = self.admission.lock().unwrap();
+        let scanning = command.is_scan();
+        if scanning && admission.scans == 0 {
+            // Reset before admission. A cancel after send succeeds must
+            // survive slow path checks and the before_scan hook.
+            self.scan_control.reset();
+        }
+        // The final copy report precedes indexing. The last snapshot can
+        // still say Indexing after finish, or briefly look terminal before it.
+        let copying =
+            || self.control.snapshot().phase != Phase::Idle && !self.control.is_finished();
         let command = match command {
             // Cancel stops the copying card, or the scan when nothing copies;
             // a second card being scanned (or queued) is left alone. It is
             // applied here, once, and the dispatcher only learns which job it
             // stopped: by the time it reads the command, that job may have
             // ended and a queued card started on the same control.
-            Command::Cancel if self.control.snapshot().phase.is_active() => {
+            Command::Cancel if copying() => {
                 let job = self.launches.load(Ordering::Acquire);
                 self.control.cancel();
                 Command::CancelJob(job)
@@ -264,8 +290,8 @@ impl Worker {
             // Immediate, so a job ending before the dispatcher reads the
             // command cannot start the next card.
             Command::HoldQueue(hold) => self.held.store(hold, Ordering::Release),
-            Command::Pause if self.control.snapshot().phase.is_active() => self.control.pause(),
-            Command::Resume if self.control.snapshot().phase.is_active() => self.control.resume(),
+            Command::Pause if copying() => self.control.pause(),
+            Command::Resume if copying() => self.control.resume(),
             _ => {}
         }
         let busy = command.blocks_file_changes();
@@ -277,6 +303,9 @@ impl Worker {
                 self.activity.fetch_sub(1, Ordering::AcqRel);
             }
             return Err(error).context("Import command queue is full or disconnected");
+        }
+        if scanning {
+            admission.scans += 1;
         }
         Ok(())
     }
@@ -333,7 +362,10 @@ impl From<Sender<IoEvent>> for Events {
     }
 }
 fn emit(events: &Events, event: Event) {
-    if events.tx.send(IoEvent::Ingest(event)).is_ok() {
+    emit_io(events, IoEvent::Ingest(event));
+}
+fn emit_io(events: &Events, event: IoEvent) {
+    if events.tx.send(event).is_ok() {
         events.ready.notify();
     }
 }
@@ -344,7 +376,7 @@ struct Lanes {
     scan: Control,
     cancel_epoch: Arc<AtomicUsize>,
     launches: Arc<AtomicUsize>,
-    admission: Arc<Mutex<()>>,
+    admission: Arc<Mutex<Admission>>,
     held: Arc<AtomicBool>,
     hooks: Arc<dyn CopyHooks>,
 }
@@ -415,6 +447,8 @@ fn run(
     // check. Truly new groups need no history lookup on a library refresh.
     let mut missing = HashSet::new();
     let mut planned: Option<Arc<PlanSummary>> = None;
+    // A job can update the scan while its last reviewed plan still exists.
+    let mut scan_changed = false;
     let mut jobs = Jobs {
         running: None,
         sources: Vec::new(),
@@ -518,6 +552,7 @@ fn run(
                 let mut committed: HashMap<_, _> = committed.into_iter().collect();
                 for group in &mut scan.groups {
                     if let Some(seen) = committed.remove(&group.id) {
+                        scan_changed = true;
                         group.seen = Some(seen);
                         group.selected = false;
                         missing.remove(&group.id);
@@ -534,6 +569,7 @@ fn run(
         let _command_activity = command
             .blocks_file_changes()
             .then(|| Activity(activity.clone()));
+        let scanning = command.is_scan();
         let result = (|| -> Result<()> {
             match command {
                 Command::Scan { .. } | Command::ScanCard { .. } | Command::ScanFolders(_) => {
@@ -567,7 +603,6 @@ fn run(
                         return Ok(());
                     }
                     lanes.hooks.before_scan(path);
-                    scan_control.reset();
                     scanned = None;
                     missing.clear();
                     planned = None;
@@ -590,7 +625,8 @@ fn run(
                     emit(&events, Event::Scanned(Arc::new(result.clone())));
                     scanned = Some(result);
                     if let Some(options) = auto {
-                        let summary = make_plan(scanned.as_ref().unwrap(), options, &catalog)?;
+                        let summary =
+                            make_plan(scanned.as_ref().unwrap(), options, &catalog, None)?;
                         emit(&events, Event::AutomaticPlan(summary.clone()));
                         let plan = &summary.plan;
                         ensure!(!plan.groups.is_empty(), "No new media to import");
@@ -633,20 +669,30 @@ fn run(
                     // Planning is pure plus free-space reads, so a second card
                     // can be planned (and queued) while a job copies.
                     // A failed replacement request must not leave the old plan startable.
-                    planned = None;
+                    let previous = planned.take();
                     let scan = scanned.as_mut().context("Scan a source folder first")?;
                     // Snapshot the latest cull decisions after all earlier IO commands.
                     let mut decisions = catalog.ingest_source_decisions(&scan.source)?;
                     for root in &scan.additional_sources {
                         decisions.extend(catalog.ingest_source_decisions(root)?);
                     }
+                    // Source decisions are an overlay on the scan's defaults.
+                    // A deleted row may uncover a companion, or remove the
+                    // last decision entirely. Both invalidate a previous plan.
+                    let empty = crate::model::PhotoDecision::from(&Photo::default());
                     for group in &mut scan.groups {
-                        if let Some(decision) = decisions.get(&group.primary.path).or_else(|| {
-                            group
-                                .companion
-                                .as_ref()
-                                .and_then(|f| decisions.get(&f.path))
-                        }) {
+                        let decision = decisions
+                            .get(&group.primary.path)
+                            .or_else(|| {
+                                group
+                                    .companion
+                                    .as_ref()
+                                    .and_then(|f| decisions.get(&f.path))
+                            })
+                            .copied()
+                            .unwrap_or(empty);
+                        if crate::model::PhotoDecision::from(&group.photo) != decision {
+                            scan_changed = true;
                             group.photo.id = decision.id;
                             group.photo.rating = decision.rating;
                             group.photo.flag = decision.flag;
@@ -654,9 +700,11 @@ fn run(
                             group.photo.trashed = decision.trashed;
                         }
                     }
-                    let summary = make_plan(scan, options, &catalog)?;
+                    let summary =
+                        make_plan(scan, options, &catalog, previous.filter(|_| !scan_changed))?;
                     emit(&events, Event::Plan(summary.clone()));
                     planned = Some(summary);
+                    scan_changed = false;
                 }
                 Command::Start | Command::StartReviewed(_) => {
                     let summary = planned.as_ref().context("Compute an import plan first")?;
@@ -756,6 +804,7 @@ fn run(
                         .cloned()
                         .collect();
                     let count = catalog.ingest_mark_imported(&selected)?;
+                    scan_changed = true;
                     let mut marked = Vec::new();
                     for group in &mut scan.groups {
                         if ids.contains(&group.id) {
@@ -796,6 +845,13 @@ fn run(
             }
             Ok(())
         })();
+        if scanning {
+            let mut admission = lanes.admission.lock().unwrap();
+            admission.scans -= 1;
+            if admission.scans > 0 {
+                scan_control.reset();
+            }
+        }
         if let Err(error) = result {
             emit(&events, Event::Error(format!("{error:#}")));
         }
@@ -861,8 +917,19 @@ fn refresh_seen(
     Ok(changes)
 }
 
-fn make_plan(scan: &Scan, options: IngestOptions, catalog: &Catalog) -> Result<Arc<PlanSummary>> {
-    let plan = plan(scan, options, catalog.ingest_sequences()?)?;
+fn make_plan(
+    scan: &Scan,
+    options: IngestOptions,
+    catalog: &Catalog,
+    previous: Option<Arc<PlanSummary>>,
+) -> Result<Arc<PlanSummary>> {
+    // Never change a plan retained by a queued job, the UI or StartReviewed.
+    // Every successful request returns a fresh Arc, even when names are reused.
+    let previous = previous
+        .filter(|summary| summary.ready)
+        .and_then(Arc::into_inner)
+        .map(|summary| summary.plan);
+    let plan = plan_with_previous(scan, options, catalog.ingest_sequences()?, previous)?;
     // The common case only needs one set of filesystem probes. Invalid
     // plans still show how much space each destination would need.
     let (space, error) = match super::copy::preflight(&plan, &NativeFsStats) {
@@ -881,6 +948,84 @@ fn make_plan(scan: &Scan, options: IngestOptions, catalog: &Catalog) -> Result<A
         space,
     }))
 }
+
+/// The recursive indexer skips hidden/system names and never descends through
+/// links. Keep an explicit scan for any such child, or if its parent had errors.
+fn already_indexed(folder: &Path, finished: &HashSet<&Path>) -> bool {
+    let Some(parent) = folder.ancestors().skip(1).find(|p| finished.contains(p)) else {
+        return false;
+    };
+    folder
+        .strip_prefix(parent)
+        .is_ok_and(|relative| relative.iter().all(indexer::allowed_name))
+        && folder.canonicalize().is_ok_and(|path| path == folder)
+}
+
+fn index_imported_photos(
+    catalog: &Catalog,
+    photos: &HashMap<i64, SourceIdentity>,
+    control: &Control,
+    events: &Events,
+) {
+    if control.is_cancelled() {
+        return;
+    }
+    // Only stills need metadata and XMP. A dedicated video root can contain
+    // unrelated shoots and should not become a catalog source.
+    let folders: BTreeSet<_> = photos
+        .values()
+        .filter_map(|p| p.primary.0.parent())
+        .collect();
+    let mut finished = HashSet::new();
+    for folder in folders {
+        if control.is_cancelled() {
+            break;
+        }
+        if already_indexed(folder, &finished) {
+            continue;
+        }
+        let index = indexer::Indexer::start(
+            catalog.clone(),
+            folder.to_owned(),
+            indexer::IndexOptions::default(),
+        );
+        let complete = loop {
+            if control.is_cancelled() {
+                index.cancel();
+            }
+            match index.recv_timeout(Duration::from_millis(50)) {
+                Ok(indexer::IndexEvent::Finished(progress)) => break progress.errors == 0,
+                Ok(indexer::IndexEvent::Failed { message, .. }) => {
+                    // Ingest errors fail the current source scan, which may
+                    // already belong to another card. This is a catalog error.
+                    emit_io(
+                        events,
+                        IoEvent::Error(format!(
+                            "Index imported files in {}: {message}",
+                            folder.display()
+                        )),
+                    );
+                    break false;
+                }
+                Ok(indexer::IndexEvent::Cancelled(_))
+                | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break false,
+                _ => {}
+            }
+        };
+        if let Err(error) = index.join() {
+            emit_io(
+                events,
+                IoEvent::Error(format!(
+                    "Index imported files in {}: {error:#}",
+                    folder.display()
+                )),
+            );
+        } else if complete {
+            finished.insert(folder);
+        }
+    }
+}
+
 #[cfg(test)]
 pub(super) fn start_job_with_hooks(
     plan: IngestPlan,
@@ -935,8 +1080,10 @@ fn start_job_with_hooks_and_activity(
                 ..Default::default()
             };
             control.report(&latest);
+            let mut committed = Vec::new();
+            let mut missing = HashSet::new();
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                execute_with(
+                super::copy::execute_with_commits(
                     plan,
                     &catalog,
                     &control,
@@ -949,28 +1096,26 @@ fn start_job_with_hooks_and_activity(
                             emit(&events, Event::Progress(progress.clone()));
                         }
                     },
+                    |group, id, record| {
+                        // Another process could remove an early group while a
+                        // long job is still copying. Only then look for an older
+                        // intact primary or an explicit mark in the ledger.
+                        if let Some(path) = record.destinations.first()
+                            && crate::library::verifiably_missing(path)
+                        {
+                            missing.insert(path.clone());
+                            if let Ok(Some(seen)) = catalog.ingest_seen(group) {
+                                committed.push((group.id, seen));
+                            }
+                        } else {
+                            committed.push((group.id, SeenRecord::committed(group, id, record)));
+                        }
+                    },
                 )
             }))
             .unwrap_or_else(|_| Err(anyhow::anyhow!("Import worker panicked")));
             match result {
-                Ok(mut report) => {
-                    let imported: HashSet<_> = report
-                        .records
-                        .iter()
-                        .map(|record| (&record.source_volume, &record.source_relative))
-                        .collect();
-                    let committed: Vec<_> = plan
-                        .groups
-                        .iter()
-                        .filter(|g| imported.contains(&(&g.group.volume, &g.group.relative_path)))
-                        .filter_map(|g| {
-                            catalog
-                                .ingest_seen(&g.group)
-                                .ok()
-                                .flatten()
-                                .map(|seen| (g.group.id, seen))
-                        })
-                        .collect();
+                Ok((mut report, verified)) => {
                     emit(
                         &events,
                         Event::Committed {
@@ -980,48 +1125,38 @@ fn start_job_with_hooks_and_activity(
                     );
                     let mut indexing = report.progress.clone();
                     indexing.phase = Phase::Indexing;
+                    indexing.imported_photos = Arc::default();
                     control.report(&indexing);
                     emit(&events, Event::Progress(indexing));
-                    // Reuse the normal indexer for dimensions/format metadata. Decisions
-                    // are already attached to destination rows at each group commit.
-                    let mut folders: Vec<_> = report
+                    // Keep the historical common parent of all primary destinations
+                    // for Reveal and automation, independently of the stills to cull.
+                    let folders = report
                         .records
                         .iter()
-                        .flat_map(|r| r.destinations.first())
-                        .filter_map(|p| p.parent().map(Path::to_path_buf))
-                        .collect();
-                    folders.sort();
-                    folders.dedup();
+                        .filter_map(|r| r.destinations.first()?.parent());
                     report.progress.imported_folder = folders
-                        .first()
-                        .zip(folders.last())
+                        .clone()
+                        .min()
+                        .zip(folders.max())
                         .and_then(|(first, last)| {
                             first.ancestors().find(|parent| last.starts_with(parent))
                         })
                         .map(Path::to_path_buf);
-                    for folder in folders {
-                        let index = indexer::Indexer::start(
-                            catalog.clone(),
-                            folder,
-                            indexer::IndexOptions::default(),
-                        );
-                        while !index.is_finished() {
-                            if control.is_cancelled() {
-                                index.cancel();
-                            }
-                            let _ = index.recv_timeout(Duration::from_millis(50));
-                        }
-                        if let Err(error) = index.join() {
-                            emit(
-                                &events,
-                                Event::Error(format!("Index imported files: {error:#}")),
-                            );
-                        }
+                    index_imported_photos(
+                        &catalog,
+                        &report.progress.imported_photos,
+                        &control,
+                        &events,
+                    );
+                    if !missing.is_empty() {
+                        Arc::make_mut(&mut report.progress.imported_photos)
+                            .retain(|_, identity| !missing.contains(&identity.primary.0));
                     }
                     let _ = changed.try_send(());
                     if let Ok(history) = catalog.ingest_history(100) {
                         emit(&events, Event::History(history));
                     }
+                    verified.retain_valid(&mut report);
                     control.finish();
                     report.progress.job_code.clone_from(&plan.options.job_code);
                     emit(&events, Event::Progress(report.progress));
@@ -1088,6 +1223,220 @@ pub fn eject(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod busy_tests {
     use super::*;
+
+    fn wait_for(rx: &Receiver<IoEvent>, wanted: impl Fn(&Event) -> bool) -> Event {
+        loop {
+            match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                IoEvent::Ingest(event) if wanted(&event) => return event,
+                IoEvent::Ingest(Event::Error(error)) | IoEvent::Error(error) => panic!("{error}"),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn cancel_after_copy_stops_the_slow_scan_but_not_the_next_one() -> Result<()> {
+        struct SlowScan {
+            slow: PathBuf,
+            started: Sender<()>,
+            release: Receiver<()>,
+        }
+        impl CopyHooks for SlowScan {
+            fn before_scan(&self, path: &Path) {
+                if path == self.slow {
+                    self.started.send(()).unwrap();
+                    self.release.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+            }
+        }
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let catalog = Catalog::open(&root.join("catalog.db"))?;
+        let [a, b, c] = ["a", "b", "c"].map(|name| root.join(name));
+        for folder in [&a, &b, &c] {
+            fs::create_dir(folder)?;
+            fs::write(folder.join("clip.mov"), b"video")?;
+        }
+        let (events, rx) = crossbeam_channel::unbounded();
+        let (changed, _) = bounded(1);
+        let (started, entered) = bounded(1);
+        let (release, go) = bounded(1);
+        let worker = Worker::start_with_hooks(
+            catalog,
+            events,
+            changed,
+            Arc::new(SlowScan {
+                slow: b.clone(),
+                started,
+                release: go,
+            }),
+        );
+        worker.send(Command::Scan {
+            path: a,
+            auto: Some(IngestOptions {
+                library_root: root.join("library"),
+                include_videos: true,
+                ..Default::default()
+            }),
+        })?;
+        let terminal = wait_for(
+            &rx,
+            |e| matches!(e, Event::Progress(p) if p.phase.is_terminal()),
+        );
+        assert!(matches!(terminal, Event::Progress(p) if p.phase == Phase::Completed));
+        worker.send(Command::Scan {
+            path: b,
+            auto: None,
+        })?;
+        entered.recv_timeout(Duration::from_secs(5))?;
+        worker.send(Command::Scan {
+            path: c.clone(),
+            auto: None,
+        })?;
+        worker.send(Command::Cancel)?;
+        release.send(())?;
+        let result = wait_for(&rx, |e| matches!(e, Event::Scanned(_) | Event::Error(_)));
+        assert!(matches!(result, Event::Error(message) if message == "Import cancelled"));
+        let next = wait_for(&rx, |e| matches!(e, Event::Scanned(_)));
+        assert!(matches!(next, Event::Scanned(scan) if scan.source == c && scan.groups.len() == 1));
+        worker.stop()
+    }
+
+    #[test]
+    fn post_copy_index_errors_do_not_fail_the_current_scan_and_cancel_skips_roots() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let catalog = Catalog::open(&root.join("catalog.db"))?;
+        let photos = [("gone/a.jpg", 1), ("missing/b.jpg", 2)]
+            .into_iter()
+            .map(|(name, id)| {
+                (
+                    id,
+                    SourceIdentity {
+                        primary: (root.join(name), 0, 1),
+                        companion: None,
+                    },
+                )
+            })
+            .collect();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let events = Events::from(tx);
+        let control = Control::default();
+        index_imported_photos(&catalog, &photos, &control, &events);
+        for _ in 0..2 {
+            assert!(
+                matches!(rx.try_recv()?, IoEvent::Error(message) if message.contains("Index imported files"))
+            );
+        }
+        control.cancel();
+        index_imported_photos(&catalog, &photos, &control, &events);
+        assert!(rx.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn disappearing_source_decisions_fall_back_to_the_companion_then_defaults() -> Result<()> {
+        use crate::model::{ColorLabel, PhotoDecision};
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let source = root.join("card");
+        fs::create_dir(&source)?;
+        let catalog = Catalog::open(&root.join("catalog.db"))?;
+        for name in ["A.ORF", "A.JPG"] {
+            let path = source.join(name);
+            fs::write(&path, b"photo")?;
+            catalog.upsert_photos(&[Photo {
+                path,
+                filename: name.into(),
+                ..Default::default()
+            }])?;
+        }
+        let photos = catalog.photos()?;
+        let id = |name: &str| {
+            photos
+                .iter()
+                .find(|p| p.path == source.join(name))
+                .unwrap()
+                .id
+        };
+        let primary = PhotoDecision {
+            id: id("A.ORF"),
+            rating: 5,
+            flag: Flag::Pick,
+            label: ColorLabel::Green,
+            trashed: false,
+        };
+        let companion = PhotoDecision {
+            id: id("A.JPG"),
+            rating: 1,
+            flag: Flag::Reject,
+            label: ColorLabel::Red,
+            trashed: false,
+        };
+        catalog.set_decisions(&[primary, companion])?;
+        let (events, rx) = crossbeam_channel::unbounded();
+        let (changed, _) = bounded(1);
+        let worker = Worker::start(catalog.clone(), events, changed);
+        worker.send(Command::Scan {
+            path: source,
+            auto: None,
+        })?;
+        wait_for(&rx, |e| matches!(e, Event::Scanned(_)));
+        let review = || -> Result<Option<PhotoDecision>> {
+            worker.send(Command::Plan(IngestOptions {
+                library_root: root.join("library"),
+                ..Default::default()
+            }))?;
+            let Event::Plan(summary) = wait_for(&rx, |e| matches!(e, Event::Plan(_))) else {
+                unreachable!()
+            };
+            Ok(summary
+                .plan
+                .groups
+                .first()
+                .map(|g| PhotoDecision::from(&g.group.photo)))
+        };
+        let remove = |id| {
+            catalog
+                .connection
+                .lock()
+                .unwrap()
+                .execute("DELETE FROM photos WHERE id=?1", [id])
+        };
+        assert_eq!(review()?, Some(primary));
+        remove(primary.id)?;
+        assert_eq!(review()?, Some(companion));
+        catalog.set_decisions(&[PhotoDecision {
+            trashed: true,
+            ..companion
+        }])?;
+        assert_eq!(review()?, None);
+        remove(companion.id)?;
+        assert_eq!(review()?, Some(PhotoDecision::from(&Photo::default())));
+        worker.stop()
+    }
+
+    #[test]
+    fn recursive_index_coverage_respects_skipped_names_and_symlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let finished = HashSet::from([root.as_path()]);
+        for (name, covered) in [
+            ("day1/morning", true),
+            ("day1/.private/afternoon", false),
+            ("target/evening", false),
+        ] {
+            let folder = root.join(name);
+            fs::create_dir_all(&folder).unwrap();
+            assert_eq!(already_indexed(&folder, &finished), covered);
+            assert!(!already_indexed(&folder, &HashSet::new()));
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("day1"), root.join("linked")).unwrap();
+            assert!(!already_indexed(&root.join("linked/morning"), &finished));
+        }
+    }
 
     struct Mounted(Vec<PathBuf>);
     impl CopyHooks for Mounted {

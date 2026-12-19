@@ -64,6 +64,10 @@ pub(super) struct State {
     selected: Option<usize>,
     /// Checked folders survive navigation and are independent of keyboard focus.
     marked: Vec<PathBuf>,
+    /// Fast membership for visible rows. The vector preserves selection order.
+    checked: HashSet<PathBuf>,
+    marked_labels: std::cell::OnceCell<(String, String)>,
+    scroll: UniformListScrollHandle,
     address_focused: bool,
     loading: bool,
     truncated: bool,
@@ -106,18 +110,51 @@ impl State {
             if !entry.directory {
                 continue;
             }
-            if let Some(pos) = self.marked.iter().position(|p| p == &entry.path) {
-                if !range {
-                    self.marked.remove(pos);
-                }
-            } else {
+            if self.checked.insert(entry.path.clone()) {
                 self.marked.push(entry.path.clone());
+            } else if !range {
+                self.checked.remove(&entry.path);
+                self.marked.retain(|p| p != &entry.path);
             }
         }
+        self.marked_labels.take();
         self.selected = Some(index);
         self.address_focused = false;
         self.error = None;
     }
+    fn focus_row(&mut self, index: usize) {
+        let placement = if self.selected.is_some_and(|current| current < index) {
+            ScrollStrategy::Bottom
+        } else {
+            ScrollStrategy::Top
+        };
+        self.selected = Some(index);
+        self.scroll.scroll_to_item(index, placement);
+    }
+
+    fn move_row(&mut self, key: &str) {
+        let Some(last) = self.entries.len().checked_sub(1) else {
+            return;
+        };
+        let page = || {
+            let viewport = self.scroll.0.borrow().base_handle.bounds().size.height;
+            ((f32::from(viewport) / ui::scaled(ui::ROW_HEIGHT)) as usize)
+                .saturating_sub(1)
+                .max(1)
+        };
+        let current = self.selected.unwrap_or(0);
+        let index = match key {
+            "home" => 0,
+            "end" => last,
+            "up" if self.selected.is_some() => current.saturating_sub(1),
+            "down" => self.selected.map_or(0, |n| n + 1),
+            "pageup" => current.saturating_sub(page()),
+            "pagedown" => current + page(),
+            _ => return,
+        };
+        self.focus_row(index.min(last));
+    }
+
     pub(super) fn focused_edit(&mut self) -> Option<&mut text_input::Edit> {
         self.address_focused.then_some(&mut self.edit)
     }
@@ -534,6 +571,9 @@ impl Workspace {
             entries: Vec::new(),
             selected: None,
             marked: Vec::new(),
+            checked: Default::default(),
+            marked_labels: Default::default(),
+            scroll: Default::default(),
             // The list takes focus: Down highlights the first folder at once,
             // and Ctrl+L (or a click) edits the path.
             address_focused: false,
@@ -616,6 +656,7 @@ impl Workspace {
                         state.directory = listing.directory;
                         state.address = state.directory.to_string_lossy().into_owned();
                         state.entries = listing.entries;
+                        state.scroll = UniformListScrollHandle::default();
                         state.selected = None;
                         state.truncated = listing.truncated;
                         state.unreadable = listing.unreadable;
@@ -641,6 +682,8 @@ impl Workspace {
         if matches!(action, Action::Clear) {
             if let Some(state) = &mut self.folder_picker {
                 state.marked.clear();
+                state.checked.clear();
+                state.marked_labels.take();
                 state.selected = None;
             }
             cx.notify();
@@ -747,7 +790,12 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(super) fn picker_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+    pub(super) fn picker_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(state) = self.folder_picker.as_mut() else {
             return false;
         };
@@ -770,26 +818,23 @@ impl Workspace {
             if state.address_focused {
                 state.edit.focus(&state.address);
             } else if !state.entries.is_empty() {
-                state.selected = Some(0);
+                state.focus_row(0);
             }
         } else if event.keystroke.modifiers.alt && key == "up" {
             self.picker_action(Action::Up, cx);
         } else if state.address_focused {
             if key == "enter" {
                 self.picker_action(Action::Go, cx);
-            } else if state.edit.key(&mut state.address, event, cx) {
-                state.error = None;
+            } else {
+                if state.edit.key(&mut state.address, event, cx) {
+                    state.error = None;
+                }
+                self.paint_text_edit(window, cx);
+                return true;
             }
         } else {
             match key {
-                "up" => state.selected = state.selected.map(|index| index.saturating_sub(1)),
-                "down" if !state.entries.is_empty() => {
-                    state.selected = Some(
-                        state
-                            .selected
-                            .map_or(0, |index| (index + 1).min(state.entries.len() - 1)),
-                    )
-                }
+                "up" | "down" | "home" | "end" | "pageup" | "pagedown" => state.move_row(key),
                 "enter" => {
                     let action = state.selected.map_or(Action::Choose, Action::Enter);
                     self.picker_action(action, cx);
@@ -1003,82 +1048,97 @@ impl Workspace {
         }
         column
     }
+    fn picker_row(&self, index: usize, cx: &Context<Self>) -> AnyElement {
+        let Some(state) = self.folder_picker.as_ref() else {
+            return div().into_any_element();
+        };
+        let Some(entry) = state.entries.get(index) else {
+            return div().into_any_element();
+        };
+        let label = entry.path.file_name().unwrap_or_default().to_string_lossy();
+        let hover = self.hover_bg();
+        div()
+            .id(ElementId::Name(format!("path-picker-entry-{index}").into()))
+            .w_full()
+            .px(px(space::MD))
+            .h(px(ui::scaled(ui::ROW_HEIGHT)))
+            .flex_shrink_0()
+            .cursor_pointer()
+            .bg(if state.selected == Some(index) {
+                self.accent().opacity(0.18)
+            } else {
+                transparent_black()
+            })
+            .hover(move |style| style.bg(hover))
+            .flex()
+            .items_center()
+            .gap(px(space::SM))
+            .when(state.purpose.multiple() && entry.directory, |row| {
+                let marked = state.checked.contains(&entry.path);
+                row.child(
+                    div()
+                        .id(("picker-mark", index))
+                        .child(icon(
+                            if marked { "selected" } else { "select" },
+                            self.icon_muted(),
+                        ))
+                        .tooltip(self.tip("Include this folder in the scan", "Space"))
+                        .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            if let Some(state) = this.folder_picker.as_mut().filter(|s| !s.loading)
+                            {
+                                state.mark(index, event.modifiers().shift);
+                            }
+                            cx.notify();
+                        })),
+                )
+            })
+            .child(if entry.directory {
+                icon("folder", self.icon_muted()).into_any_element()
+            } else {
+                icon("files", self.icon_muted()).into_any_element()
+            })
+            .child(div().min_w(px(0.)).truncate().child(label.into_owned()))
+            .tooltip(self.tip(&entry.path.display().to_string(), ""))
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                window.focus(&this.focus);
+                if let Some(state) = this.folder_picker.as_mut().filter(|state| !state.loading) {
+                    let m = event.modifiers();
+                    if state.purpose.multiple() && (m.control || m.platform || m.shift) {
+                        state.mark(index, m.shift);
+                    } else {
+                        state.selected = Some(index);
+                        state.address_focused = false;
+                        if event.click_count() == 2 {
+                            this.picker_action(Action::Enter(index), cx);
+                        }
+                    }
+                }
+                cx.notify();
+            }))
+            .into_any_element()
+    }
     pub(super) fn picker_view(&self, cx: &Context<Self>) -> AnyElement {
         let state = self.folder_picker.as_ref().unwrap();
         let (title, subtitle, confirm) = self.picker_copy(&state.purpose, Some(state));
-        let mut rows = div()
-            .id("path-picker-entries")
-            .flex_1()
-            .min_h(px(0.))
-            .overflow_y_scroll()
-            .flex()
-            .flex_col();
-        for (index, entry) in state.entries.iter().enumerate() {
-            let label = entry.path.file_name().unwrap_or_default().to_string_lossy();
-            let hover = self.hover_bg();
-            rows = rows.child(
-                div()
-                    .id(ElementId::Name(format!("path-picker-entry-{index}").into()))
-                    .px(px(space::MD))
-                    .py(px(space::SM))
-                    .flex_shrink_0()
-                    .cursor_pointer()
-                    .bg(if state.selected == Some(index) {
-                        self.accent().opacity(0.18)
-                    } else {
-                        transparent_black()
-                    })
-                    .hover(move |style| style.bg(hover))
-                    .flex()
-                    .items_center()
-                    .gap(px(space::SM))
-                    .when(state.purpose.multiple() && entry.directory, |row| {
-                        let marked = state.marked.contains(&entry.path);
-                        row.child(
-                            div()
-                                .id(("picker-mark", index))
-                                .child(icon(
-                                    if marked { "selected" } else { "select" },
-                                    self.icon_muted(),
-                                ))
-                                .tooltip(self.tip("Include this folder in the scan", "Space"))
-                                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    if let Some(state) =
-                                        this.folder_picker.as_mut().filter(|s| !s.loading)
-                                    {
-                                        state.mark(index, event.modifiers().shift);
-                                    }
-                                    cx.notify();
-                                })),
-                        )
-                    })
-                    .child(if entry.directory {
-                        icon("folder", self.icon_muted()).into_any_element()
-                    } else {
-                        icon("files", self.icon_muted()).into_any_element()
-                    })
-                    .child(label.into_owned())
-                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                        cx.stop_propagation();
-                        window.focus(&this.focus);
-                        if let Some(state) =
-                            this.folder_picker.as_mut().filter(|state| !state.loading)
-                        {
-                            let m = event.modifiers();
-                            if state.purpose.multiple() && (m.control || m.platform || m.shift) {
-                                state.mark(index, m.shift);
-                            } else {
-                                state.selected = Some(index);
-                                state.address_focused = false;
-                                if event.click_count() == 2 {
-                                    this.picker_action(Action::Enter(index), cx);
-                                }
-                            }
-                        }
-                        cx.notify();
-                    })),
-            );
+        let mut rows = div().flex_1().min_w(px(0.)).min_h(px(0.)).h_full();
+        if !state.entries.is_empty() {
+            let entries = uniform_list(
+                "path-picker-entries",
+                state.entries.len(),
+                cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                    range.map(|i| this.picker_row(i, cx)).collect()
+                }),
+            )
+            .track_scroll(state.scroll.clone())
+            .size_full();
+            rows = rows.child(self.scrollable_list(
+                "path-picker-scrollbar",
+                &state.scroll,
+                entries.into_any_element(),
+                cx,
+            ));
         }
         if state.entries.is_empty() && !state.loading {
             rows = rows.child(
@@ -1250,20 +1310,23 @@ impl Workspace {
             );
         }
         if !state.marked.is_empty() {
-            let paths = state
-                .marked
-                .iter()
-                .map(|path| path.display().to_string())
-                .collect::<Vec<_>>();
-            let names = state
-                .marked
-                .iter()
-                .map(|path| {
-                    path.file_name()
-                        .unwrap_or(path.as_os_str())
-                        .to_string_lossy()
-                })
-                .collect::<Vec<_>>();
+            let (names, paths) = state.marked_labels.get_or_init(|| {
+                let paths = state
+                    .marked
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>();
+                let names = state
+                    .marked
+                    .iter()
+                    .map(|path| {
+                        path.file_name()
+                            .unwrap_or(path.as_os_str())
+                            .to_string_lossy()
+                    })
+                    .collect::<Vec<_>>();
+                (names.join(", "), paths.join("\n"))
+            });
             body = body.child(
                 div()
                     .flex()
@@ -1276,8 +1339,8 @@ impl Workspace {
                             .flex_1()
                             .min_w(px(0.))
                             .truncate()
-                            .child(names.join(", "))
-                            .tooltip(self.tip(&paths.join("\n"), "")),
+                            .child(names.clone())
+                            .tooltip(self.tip(paths, "")),
                     )
                     .child(self.picker_button(
                         "picker-clear",
@@ -1423,6 +1486,9 @@ mod chooser_tests {
             }],
             selected: Some(0),
             marked: vec![],
+            checked: Default::default(),
+            marked_labels: Default::default(),
+            scroll: Default::default(),
             address_focused: false,
             loading: false,
             truncated: false,

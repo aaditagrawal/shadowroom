@@ -294,6 +294,11 @@ def main():
             20,
             "imported folder in Catalog",
         )
+        opened = run.state()
+        s.require(
+            opened["import_scope_count"] == opened["filtered_count"] == pairs,
+            "Catalog must initially show exactly the imported photo groups",
+        )
         click(80, 124, 3)  # Context menu of the only imported folder.
         menu = s.wait_for(
             lambda: run.state()["folder_actions"]["menu"], 5, "folder menu"
@@ -308,6 +313,11 @@ def main():
             (dialog["mode"], dialog["photo_count"], dialog["file_count"])
             == ("system", pairs, 2 * pairs),
             repr(dialog),
+        )
+        key("End", "Page_Up", "Home", "Page_Down")
+        s.require(
+            run.state()["deletion"]["confirmation"] == dialog,
+            "Paging through the path list changed the confirmed files",
         )
         capture("trash")
         key("Tab", "Return")

@@ -151,6 +151,7 @@ impl DeletionPlan {
         };
         let mut media_members = Vec::new();
         let mut included_media = BTreeSet::new();
+        let mut folder = CanonicalFolder::default();
         for photo in photos {
             photo.require_local("Deleting files")?;
             ensure!(photo.id > 0, "A deletion plan requires catalog photo IDs");
@@ -163,7 +164,7 @@ impl DeletionPlan {
                 .chain(photo.companion_path.iter())
                 .enumerate()
             {
-                let canonical = canonical_file_path(path)?;
+                let canonical = folder.file(path)?;
                 let parent = canonical
                     .parent()
                     .context("Photo has no parent directory")?;
@@ -177,14 +178,16 @@ impl DeletionPlan {
                 ));
             }
         }
+        folder.check_path()?;
+        let mut directory = PlanDirectory::default();
         for (id, catalog_path, path, kind) in media_members {
-            add_file(&mut files, &path, kind, id)?;
+            add_file(&mut files, &mut directory, &path, kind, id)?;
             let file = files.get_mut(&path).expect("Just inserted photo file");
             if !file.catalog_paths.contains(&catalog_path) {
                 file.catalog_paths.push(catalog_path);
             }
             for related in sidecars.related(&path, &included_media)? {
-                add_file(&mut files, &related, "sidecar", id)?;
+                add_file(&mut files, &mut directory, &related, "sidecar", id)?;
             }
             if let Some(ids) = &mut unknown_edits
                 && sidecars.has_unknown_edits(&path)
@@ -192,6 +195,7 @@ impl DeletionPlan {
                 ids.insert(id);
             }
         }
+        directory.check_path()?;
         // Protect the viewable original if an earlier member fails. Every file
         // is revalidated before the first move, then again at its own operation.
         let mut files: Vec<_> = files.into_values().collect();
@@ -454,28 +458,98 @@ impl DeletionReport {
     }
 }
 
-pub(crate) fn canonical_file_path(path: &Path) -> Result<PathBuf> {
-    ensure!(!path.as_os_str().is_empty(), "Photo path is empty");
-    let filename = path.file_name().context("Photo path has no filename")?;
-    // Resolve legitimate ancestor aliases once, before showing confirmation.
-    // The final component must remain a regular file, never a followed symlink.
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let parent = parent
-        .canonicalize()
-        .with_context(|| format!("Find photo folder {}", parent.display()))?;
-    let path = parent.join(filename);
-    ensure!(
-        fs::symlink_metadata(&path)?.is_file(),
-        "Not a regular photo file: {}",
-        path.display()
-    );
-    Ok(path)
+/// Reuse only a parent already expressed as its own canonical path. Resolve
+/// relative paths and legacy aliases afresh. Each leaf still gets an lstat.
+#[derive(Default)]
+pub(crate) struct CanonicalFolder(Option<(PathBuf, Identity)>);
+
+impl CanonicalFolder {
+    /// A cached parent must still be the same real directory at its
+    /// original path. In particular an ancestor may have become a symlink
+    /// without changing the device and inode of the directory it leads to.
+    pub(crate) fn check_path(&self) -> Result<()> {
+        if let Some((parent, saved)) = &self.0 {
+            ensure!(
+                parent.canonicalize()? == *parent
+                    && saved.same_directory(&Identity::from(&fs::symlink_metadata(parent)?)),
+                "Photo folder changed during preparation: {}",
+                parent.display()
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn file(&mut self, path: &Path) -> Result<PathBuf> {
+        ensure!(!path.as_os_str().is_empty(), "Photo path is empty");
+        let filename = path.file_name().context("Photo path has no filename")?;
+        // Resolve legitimate ancestor aliases once, before showing confirmation.
+        // The final component must remain a regular file, never a followed symlink.
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        if self
+            .0
+            .as_ref()
+            .is_none_or(|(last, _)| last.as_os_str() != parent.as_os_str())
+        {
+            self.check_path()?;
+            let real = parent
+                .canonicalize()
+                .with_context(|| format!("Find photo folder {}", parent.display()))?;
+            let metadata = fs::symlink_metadata(&real)?;
+            ensure!(
+                metadata.is_dir(),
+                "Photo folder changed: {}",
+                real.display()
+            );
+            self.0 = Some((real, Identity::from(&metadata)));
+        }
+        let (parent, _) = self.0.as_ref().expect("folder resolved");
+        let path = parent.join(filename);
+        ensure!(
+            fs::symlink_metadata(&path)?.is_file(),
+            "Not a regular photo file: {}",
+            path.display()
+        );
+        Ok(path)
+    }
+}
+
+/// At most one descriptor, scoped to *preparing* a confirmation. Verify its
+/// path again when leaving the directory. Execution always walks from / anew.
+#[derive(Default)]
+struct PlanDirectory(Option<(PathBuf, File)>);
+
+impl PlanDirectory {
+    fn check_path(&self) -> Result<()> {
+        if let Some((path, directory)) = &self.0 {
+            let current = open_parent(path)?;
+            ensure!(
+                Identity::from(&directory.metadata()?)
+                    .same_directory(&Identity::from(&current.metadata()?)),
+                "Photo folder changed during confirmation: {}",
+                path.display()
+            );
+        }
+        Ok(())
+    }
+
+    fn open(&mut self, path: &Path) -> Result<&File> {
+        if self
+            .0
+            .as_ref()
+            .is_none_or(|(last, _)| last.parent() != path.parent())
+        {
+            self.check_path()?;
+            self.0 = Some((path.into(), open_parent(path)?));
+        }
+        Ok(&self.0.as_ref().expect("directory opened").1)
+    }
 }
 fn add_file(
     files: &mut BTreeMap<PathBuf, DeletionFile>,
+    directory: &mut PlanDirectory,
     path: &Path,
     kind: &str,
     id: i64,
@@ -490,8 +564,8 @@ fn add_file(
         }
         return Ok(());
     }
-    let parent = open_parent(path)?;
-    let metadata = regular_metadata_at(&parent, path)?;
+    let parent = directory.open(path)?;
+    let metadata = regular_metadata_at(parent, path)?;
     let parent_identity = Identity::from(&parent.metadata()?);
     files.insert(
         path.into(),
@@ -774,6 +848,42 @@ mod tests {
     }
     fn write(path: &Path) {
         fs::write(path, b"disposable fixture").unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn prepared_directory_rechecks_its_path_and_never_follows_new_symlinks() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let a = root.join("photos");
+        let b = root.join("original");
+        fs::create_dir(&a).unwrap();
+        let file = a.join("image.jpg");
+        write(&file);
+        let mut folder = CanonicalFolder::default();
+        let mut pinned = PlanDirectory::default();
+        assert_eq!(folder.file(&file).unwrap(), file);
+        let link = a.join("linked.jpg");
+        symlink(&file, &link).unwrap();
+        assert!(folder.file(&link).is_err());
+        assert!(regular_metadata_at(pinned.open(&file).unwrap(), &file).is_ok());
+        assert!(regular_metadata_at(pinned.open(&link).unwrap(), &link).is_err());
+        pinned.check_path().unwrap();
+        fs::rename(&a, &b).unwrap();
+        symlink(&b, &a).unwrap();
+        // Even a second valid leaf under the new alias cannot be approved.
+        write(&b.join("next.jpg"));
+        folder.file(&a.join("next.jpg")).unwrap();
+        assert!(folder.check_path().is_err());
+        assert!(folder.file(&b.join("next.jpg")).is_err());
+        assert!(pinned.check_path().is_err());
+        fs::remove_file(&a).unwrap();
+        fs::create_dir(&a).unwrap();
+        write(&file);
+        assert!(folder.check_path().is_err());
+        assert!(pinned.check_path().is_err());
+        assert!(pinned.open(&b.join("image.jpg")).is_err());
     }
 
     #[test]

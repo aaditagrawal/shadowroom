@@ -79,9 +79,20 @@ impl Workspace {
         self.pane_ring = true;
         self.focus_visible = true;
         if self.pane == Pane::Library {
-            let targets = self.library_targets();
-            let active = targets.iter().position(|(_, _, active)| *active);
-            self.library_cursor = active.unwrap_or(0).min(targets.len().saturating_sub(1));
+            let rows = self.source_projection();
+            let source = self.scope.as_ref().and_then(|_| {
+                rows.active_target(&self.folder_tree, &self.remote_hosts, |scope| {
+                    self.folder_is_active(scope)
+                })
+            });
+            self.library_cursor = source
+                .or_else(|| {
+                    self.collection_targets()
+                        .iter()
+                        .position(|(_, _, active)| *active)
+                        .map(|index| rows.target_count() + index)
+                })
+                .unwrap_or(0);
             self.reveal_source_cursor();
         }
         self.announce(
@@ -119,13 +130,22 @@ impl Workspace {
         match self.focused_pane() {
             Pane::Canvas => false,
             Pane::Library => {
-                let targets = self.library_targets();
-                let last = targets.len().saturating_sub(1);
                 match key {
                     "up" => self.library_cursor = self.library_cursor.saturating_sub(1),
-                    "down" => self.library_cursor = (self.library_cursor + 1).min(last),
                     "home" | "pageup" => self.library_cursor = 0,
-                    "end" | "pagedown" => self.library_cursor = last,
+                    "down" | "end" | "pagedown" => {
+                        let next = if key == "down" {
+                            self.library_cursor.saturating_add(1)
+                        } else {
+                            usize::MAX
+                        };
+                        let sources = self.source_projection().target_count();
+                        self.library_cursor = if next < sources {
+                            next
+                        } else {
+                            next.min((sources + self.collection_targets().len()).saturating_sub(1))
+                        };
+                    }
                     "left" | "right" => {
                         if let Some((
                             _,
@@ -134,14 +154,14 @@ impl Workspace {
                                 ..
                             },
                             _,
-                        )) = targets.get(self.library_cursor)
-                            && (*open != (key == "right"))
+                        )) = self.library_target(self.library_cursor)
+                            && (open != (key == "right"))
                         {
-                            self.toggle_folder(scope);
+                            self.toggle_folder(&scope);
                         }
                     }
                     "enter" | "space" => {
-                        if let Some((_, target, _)) = targets.into_iter().nth(self.library_cursor) {
+                        if let Some((_, target, _)) = self.library_target(self.library_cursor) {
                             match target {
                                 LibraryTarget::Command(cmd) => self.execute(cmd, window, cx),
                                 LibraryTarget::Source { action, .. } => match action {
@@ -181,11 +201,25 @@ impl Workspace {
         }
     }
 
-    /// The library rows the keyboard cursor visits, in the order drawn:
-    /// (row element id, what Return does, whether the row is current).
-    pub(super) fn library_targets(&self) -> Vec<(ElementId, LibraryTarget, bool)> {
+    /// Resolve just the cursor's row from the same projection that draws the
+    /// sidebar. Collection rows follow all the visible source targets.
+    pub(super) fn library_target(&self, cursor: usize) -> Option<(ElementId, LibraryTarget, bool)> {
+        let rows = self.source_projection();
+        if let Some(row) = rows.target_row(cursor) {
+            let source = rows
+                .range(&self.folder_tree, &self.remote_hosts, row..row + 1)
+                .next()?;
+            self.folder_target(&source)
+        } else {
+            self.collection_targets()
+                .into_iter()
+                .nth(cursor - rows.target_count())
+        }
+    }
+
+    fn collection_targets(&self) -> Vec<(ElementId, LibraryTarget, bool)> {
         let counts = self.scope_counts.as_ref().unwrap_or(&self.counts);
-        let mut targets = self.folder_targets();
+        let mut targets = Vec::new();
         for (n, filter) in [
             Filter::All,
             Filter::Picks,
@@ -263,13 +297,6 @@ impl Workspace {
         targets
     }
 
-    fn folder_targets(&self) -> Vec<(ElementId, LibraryTarget, bool)> {
-        self.source_rows()
-            .iter()
-            .filter_map(|row| self.folder_target(row))
-            .collect()
-    }
-
     fn folder_target(
         &self,
         row: &folder_tree::SourceRow<'_>,
@@ -324,18 +351,11 @@ impl Workspace {
     }
 
     fn reveal_source_cursor(&self) {
-        let rows = self.source_rows();
-        let mut sources = rows.iter().enumerate().filter(|(_, row)| {
-            !matches!(
-                row,
-                folder_tree::SourceRow::Network | folder_tree::SourceRow::Folders
-            )
-        });
-        let count = sources.clone().count();
-        if let Some((row, _)) = sources.nth(self.library_cursor) {
+        let rows = self.source_projection();
+        if let Some(row) = rows.target_row(self.library_cursor) {
             self.source_scroll.scroll_to_item(row, ScrollStrategy::Top);
         } else {
-            self.reveal_collection_row(self.library_cursor.saturating_sub(count));
+            self.reveal_collection_row(self.library_cursor - rows.target_count());
         }
     }
 
@@ -357,10 +377,7 @@ impl Workspace {
         if !self.pane_ring || self.focused_pane() != Pane::Library {
             return None;
         }
-        self.library_targets()
-            .into_iter()
-            .nth(self.library_cursor)
-            .map(|(id, ..)| id)
+        self.library_target(self.library_cursor).map(|(id, ..)| id)
     }
 
     /// A 2 px ring inside a library row under the keyboard cursor.

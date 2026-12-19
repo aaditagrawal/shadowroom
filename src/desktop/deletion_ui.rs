@@ -3,6 +3,13 @@ use super::*;
 use shadowroom::deletion::{DeletionMode, DeletionPlan, DeletionReport};
 mod duplicates;
 
+const THUMBNAILS: usize = 6;
+const INLINE_PATHS: usize = 6;
+
+fn path_list_height() -> Pixels {
+    px(156. * ui::text_scale())
+}
+
 /// Deletion dialog lifecycle.
 ///
 /// ```text
@@ -23,7 +30,7 @@ enum Stage {
     Preparing {
         token: u64,
     },
-    Confirming(Box<Confirmation>),
+    Confirming(Box<Confirmation>, Option<ListState>),
     Executing,
 }
 
@@ -43,7 +50,7 @@ struct Confirmation {
     destination: String,
     permanent: bool,
     preserved: Vec<PathBuf>,
-    /// What is being deleted, frozen with the plan: photo ids in path order
+    /// What is being deleted, frozen with the plan: the first few ids in path order
     /// (for thumbnails), the file name of a single photo, and how many keepers
     /// (picks, or photos rated 3 stars and up) the batch contains.
     subject: Subject,
@@ -58,10 +65,10 @@ struct Subject {
     cleanup: Option<duplicates::Cleanup>,
 }
 impl Subject {
-    fn of(photos: &[Photo]) -> Self {
+    fn of(photos: &[&Photo]) -> Self {
         Self {
             cleanup: None,
-            ids: photos.iter().map(|p| p.id).collect(),
+            ids: photos.iter().take(THUMBNAILS).map(|p| p.id).collect(),
             name: match photos {
                 [photo] => photo
                     .path
@@ -79,6 +86,22 @@ impl Subject {
 }
 
 impl Confirmation {
+    fn path_count(&self) -> usize {
+        self.sources.len() + self.preserved.len()
+    }
+
+    fn path_row(&self, index: usize, muted: Hsla) -> Div {
+        let row = div().w_full().whitespace_normal().pb(px(space::XS));
+        if let Some(source) = self.sources.get(index) {
+            row.child(source.clone())
+        } else if let Some(path) = self.preserved.get(index - self.sources.len()) {
+            row.text_color(muted)
+                .child(format!("Kept · {}", path.display()))
+        } else {
+            row
+        }
+    }
+
     /// "Move “03-forest.jpg” to Trash?" / "Permanently delete 3 photos?"
     fn title(&self) -> String {
         if self.subject.cleanup.is_some() {
@@ -155,7 +178,14 @@ impl State {
 
     fn confirmation(&self) -> Option<&Confirmation> {
         match &self.stage {
-            Stage::Confirming(confirmation) => Some(confirmation.as_ref()),
+            Stage::Confirming(confirmation, _) => Some(confirmation.as_ref()),
+            _ => None,
+        }
+    }
+
+    fn path_list(&self) -> Option<&ListState> {
+        match &self.stage {
+            Stage::Confirming(_, list) => list.as_ref(),
             _ => None,
         }
     }
@@ -176,7 +206,14 @@ impl State {
     /// Installs a prepared confirmation only if `token` is still the live request.
     fn prepared(&mut self, token: u64, confirmation: Confirmation) -> bool {
         if matches!(self.stage, Stage::Preparing { token: live } if live == token) {
-            self.stage = Stage::Confirming(Box::new(confirmation));
+            // Keep the complete frozen plan. Only lay out paths in the viewport,
+            // with independent heights for wrapped names and a fresh scroll on reopen.
+            let count = confirmation.path_count();
+            // GPUI seeks by measured height. Keep a page above and below so
+            // Page Up after End cannot jump across all the unmeasured rows.
+            let list = (count > INLINE_PATHS)
+                .then(|| ListState::new(count, ListAlignment::Top, path_list_height()));
+            self.stage = Stage::Confirming(Box::new(confirmation), list);
             true
         } else {
             false
@@ -197,7 +234,7 @@ impl State {
     /// atomically so a second confirm (double Enter/click) finds nothing.
     fn take_confirmation(&mut self) -> Option<Confirmation> {
         match std::mem::take(&mut self.stage) {
-            Stage::Confirming(confirmation) => {
+            Stage::Confirming(confirmation, _) => {
                 self.confirm_focused = false;
                 if matches!(confirmation.action, Action::Files(_)) {
                     self.stage = Stage::Executing;
@@ -278,8 +315,12 @@ impl Workspace {
         }
         let mut photos: Vec<_> = ids
             .iter()
-            .filter_map(|id| self.photo_index.get(id).map(|&i| self.photos[i].clone()))
+            .filter_map(|id| self.photo_index.get(id).map(|&i| &self.photos[i]))
             .collect();
+        if photos.len() != ids.len() {
+            self.error = Some("The selection changed. Select the photos again.".into());
+            return;
+        }
         photos.sort_by(|a, b| a.path.cmp(&b.path));
         let Some(token) = self.deletion.begin() else {
             return;
@@ -311,6 +352,8 @@ impl Workspace {
             );
             return;
         }
+        // Only the filesystem plan needs owned records on a background thread.
+        let photos: Vec<_> = photos.into_iter().cloned().collect();
         let mode = if permanent {
             DeletionMode::Permanent
         } else {
@@ -452,6 +495,29 @@ impl Workspace {
         self.deletion.finished();
         // File deletion cannot be undone by restoring a decision snapshot.
         if completed > 0 {
+            // A new file can later occupy the same path and SQLite row.
+            // Retire removed originals and companions from this job now.
+            self.update_import_paths(|paths| {
+                for file in &report.files {
+                    if file.status != shadowroom::deletion::DeletionStatus::Completed {
+                        continue;
+                    }
+                    for id in &file.photo_ids {
+                        if paths.get(id).is_some_and(|source| {
+                            source.primary.0 == file.path
+                                || source
+                                    .companion
+                                    .as_ref()
+                                    .is_some_and(|member| member.0 == file.path)
+                        }) {
+                            Arc::make_mut(paths).remove(id);
+                        }
+                    }
+                }
+            });
+            if self.import_scope.is_some() {
+                self.rebuild(self.selected_id());
+            }
             self.history = History::default();
         }
         self.deletion.report = Some(report);
@@ -468,6 +534,23 @@ impl Workspace {
         }
         match event.keystroke.key.as_str() {
             "escape" => self.execute(Cmd::CancelDelete, window, cx),
+            key @ ("pageup" | "pagedown" | "home" | "end" | "up" | "down")
+                if let Some(list) = self.deletion.path_list() =>
+            {
+                let line = px(24. * ui::text_scale());
+                let page = (list.viewport_bounds().size.height - line).max(line);
+                match key {
+                    "home" | "end" => list.scroll_to(ListOffset {
+                        item_ix: if key == "home" { 0 } else { list.item_count() },
+                        offset_in_item: px(0.),
+                    }),
+                    "pageup" => list.scroll_by(-page),
+                    "pagedown" => list.scroll_by(page),
+                    "up" => list.scroll_by(-line),
+                    _ => list.scroll_by(line),
+                }
+                cx.notify();
+            }
             "tab" if self.deletion.confirmation().is_some() => {
                 self.deletion.confirm_focused = !self.deletion.confirm_focused;
                 cx.notify();
@@ -489,10 +572,9 @@ impl Workspace {
     }
 
     /// Up to six thumbnails of the photos being deleted, with "+N" for the rest.
-    fn deletion_thumbnails(&mut self, ids: &[i64], cx: &mut Context<Self>) -> Div {
-        const SHOWN: usize = 6;
+    fn deletion_thumbnails(&mut self, ids: &[i64], count: usize, cx: &mut Context<Self>) -> Div {
         let mut row = div().flex().items_center().gap(px(space::XS));
-        for id in ids.iter().take(SHOWN) {
+        for id in ids {
             let Some(&index) = self.photo_index.get(id) else {
                 continue;
             };
@@ -515,24 +597,24 @@ impl Workspace {
             };
             row = row.child(cell);
         }
-        if ids.len() > SHOWN {
+        if count > ids.len() {
             row = row.child(
                 div()
                     .px(px(space::SM))
                     .text_color(self.muted())
-                    .child(format!("+{}", ids.len() - SHOWN)),
+                    .child(format!("+{}", count - ids.len())),
             );
         }
         row
     }
 
     pub(super) fn deletion_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let ids = self
+        let (ids, count) = self
             .deletion
             .confirmation()
-            .map(|c| c.subject.ids.clone())
+            .map(|c| (c.subject.ids.clone(), c.photos))
             .unwrap_or_default();
-        let thumbnails = (!ids.is_empty()).then(|| self.deletion_thumbnails(&ids, cx));
+        let thumbnails = (!ids.is_empty()).then(|| self.deletion_thumbnails(&ids, count, cx));
         let error = self.c("error", "#d46a6a");
         let warning = self.warning();
         let surface = self.modal_surface("deletion-confirmation", dialog::DIALOG_MEDIUM);
@@ -567,27 +649,45 @@ impl Workspace {
                             .child(icon("warning", warning).size(px(12.)))
                             .child(text),
                     )
-                })
-                .child(div().font_weight(FontWeight::MEDIUM).child("From"));
-            let mut sources = div().flex().flex_col().gap(px(space::XS));
-            for source in &c.sources {
-                sources = sources.child(div().whitespace_normal().child(source.clone()));
-            }
+                });
+            let muted = self.muted();
             if !c.preserved.is_empty() {
-                sources = sources.child(div().text_color(self.muted()).child(format!(
-                    "{} shared sidecars kept for unselected photos:",
-                    c.preserved.len()
+                body = body.child(div().text_color(muted).child(format!(
+                    "{} kept for unselected photos",
+                    plural(c.preserved.len(), "shared sidecar", "shared sidecars")
                 )));
-                for path in &c.preserved {
-                    sources = sources.child(
-                        div()
-                            .text_color(self.muted())
-                            .whitespace_normal()
-                            .child(path.display().to_string()),
-                    );
-                }
             }
-            body = body.child(sources);
+            let heading = div().font_weight(FontWeight::MEDIUM).child("From");
+            if let Some(paths) = self.deletion.path_list() {
+                body = body
+                    .child(
+                        heading
+                            .child(div().text_color(muted).child("PgUp / PgDn to review paths"))
+                            .flex()
+                            .justify_between(),
+                    )
+                    .child(
+                        gpui::list(
+                            paths.clone(),
+                            cx.processor(move |this, index, _, _| {
+                                this.deletion
+                                    .confirmation()
+                                    .map_or_else(div, |c| c.path_row(index, muted))
+                                    .into_any_element()
+                            }),
+                        )
+                        .h(path_list_height())
+                        .w_full()
+                        .flex_shrink_0(),
+                    );
+            } else {
+                body = body.child(heading).child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .children((0..c.path_count()).map(|i| c.path_row(i, muted))),
+                );
+            }
             body = if c.permanent {
                 // Irreversible: an error-tinted callout instead of a destination.
                 body.child(
@@ -758,7 +858,7 @@ mod tests {
             ..Default::default()
         };
         let single = Confirmation {
-            subject: Subject::of(&[photo(1, "03-forest.jpg", Flag::None, 0)]),
+            subject: Subject::of(&[&photo(1, "03-forest.jpg", Flag::None, 0)]),
             ..in_app(vec![1])
         };
         assert_eq!(single.title(), "Move “03-forest.jpg” to Trash?");
@@ -770,7 +870,7 @@ mod tests {
             photo(3, "c.jpg", Flag::None, 5),
         ];
         let mut many = Confirmation {
-            subject: Subject::of(&batch),
+            subject: Subject::of(&batch.each_ref()),
             files: 5,
             ..in_app(vec![1, 2, 3])
         };
@@ -791,6 +891,42 @@ mod tests {
             ..in_app(vec![1])
         };
         assert_eq!(one.confirm_label(), "Delete 1 photo permanently");
+    }
+
+    #[test]
+    fn long_confirmations_freeze_every_target_but_only_preview_six_photos() {
+        let mut state = State::default();
+        let paths: Vec<_> = (1..=1000).map(|id| format!("/shoot/{id}.bmp")).collect();
+        let photos: Vec<_> = paths
+            .iter()
+            .enumerate()
+            .map(|(n, path)| Photo {
+                id: n as i64 + 1,
+                path: path.into(),
+                flag: if n == 999 { Flag::Pick } else { Flag::None },
+                rating: if n == 998 { 5 } else { 0 },
+                ..Default::default()
+            })
+            .collect();
+        let token = state.begin().unwrap();
+        let mut batch = in_app((1..=1000).collect());
+        batch.subject = Subject::of(&photos.iter().collect::<Vec<_>>());
+        batch.sources = paths.clone();
+        batch.preserved = vec!["/shoot/shared.xmp".into()];
+        assert!(state.prepared(token, batch));
+        assert!(!state.confirm_focused);
+        assert_eq!(state.path_list().unwrap().item_count(), 1001);
+        let pending = state.take_confirmation().unwrap();
+        assert_eq!(pending.subject.ids, [1, 2, 3, 4, 5, 6]);
+        assert_eq!((pending.subject.picks, pending.subject.rated), (1, 1));
+        assert_eq!(pending.sources, paths);
+        assert!(
+            matches!(pending.action, Action::InApp(ids) if ids == (1..=1000).collect::<Vec<_>>())
+        );
+        assert!(state.path_list().is_none());
+        let token = state.begin().unwrap();
+        assert!(state.prepared(token, in_app(vec![1])));
+        assert!(state.path_list().is_none());
     }
 
     #[test]

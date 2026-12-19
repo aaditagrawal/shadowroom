@@ -14,7 +14,7 @@
 //! ([`crate::catalog::Catalog::relocate_files`]) and for a one-step Undo.
 use crate::{
     catalog::Catalog,
-    deletion::{SidecarCache, canonical_file_path},
+    deletion::{CanonicalFolder, SidecarCache},
     ingest::{IngestGroup, IngestOptions, SequenceState, SourceFile, naming},
     model::Photo,
 };
@@ -25,6 +25,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 /// What a rename applies. Templates use the import tokens (`naming::TOKENS`).
@@ -39,6 +40,15 @@ pub struct RenameOptions {
     pub day_start_hour: u8,
     /// `{import:…}` expands to this time (the rename's own date).
     pub now_ms: i64,
+}
+
+impl RenameOptions {
+    fn uses_camera_identity(&self) -> bool {
+        // Naming expands tokens once. Camera model and lens use the catalog.
+        let needs_exif =
+            |template: &str| template.contains("{make}") || template.contains("{serial}");
+        needs_exif(&self.file_template) || (self.move_folders && needs_exif(&self.folder_template))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -94,6 +104,20 @@ struct Member {
     identity: Identity,
 }
 
+impl Member {
+    fn check_identity(&self, found: Identity) -> Result<()> {
+        ensure!(
+            found == self.identity,
+            "File changed since rename preparation: {}",
+            self.path.display()
+        );
+        Ok(())
+    }
+}
+
+// Overlapping preview revisions share one bounded read of each original.
+type CameraPreview = OnceLock<Result<Box<IngestGroup>, String>>;
+
 /// One photo's files, frozen by [`prepare`].
 #[derive(Clone, Debug)]
 pub struct RenameSource {
@@ -101,6 +125,7 @@ pub struct RenameSource {
     /// Library or source folder the subfolder template starts from.
     pub root: PathBuf,
     group: IngestGroup,
+    preview_camera: Option<CameraPreview>,
     /// Original first, then the companion, then sidecars.
     members: Vec<Member>,
 }
@@ -110,6 +135,41 @@ impl RenameSource {
     }
     pub fn file_count(&self) -> usize {
         self.members.len()
+    }
+
+    fn naming_group(&self, needs_camera: bool, on_disk: bool) -> Result<&IngestGroup> {
+        let Some(camera) = self.preview_camera.as_ref().filter(|_| needs_camera) else {
+            return Ok(&self.group);
+        };
+        let loaded = if on_disk {
+            self.members[0].check_identity(Identity::of(self.path())?)?;
+            camera.get_or_init(|| {
+                self.read_camera_group()
+                    .map_err(|error| format!("{error:#}"))
+            })
+        } else {
+            camera
+                .get()
+                .context("Use plan_on_disk to load camera metadata for this preview")?
+        };
+        loaded
+            .as_deref()
+            .map_err(|message| anyhow::anyhow!("{message}"))
+    }
+
+    fn read_camera_group(&self) -> Result<Box<IngestGroup>> {
+        let original = &self.members[0];
+        let mut group = Box::new(self.group.clone());
+        // As with eager preparation, missing or unreadable EXIF gives empty
+        // tokens. Never take metadata from a replacement file.
+        if let Ok(mut file) = crate::fsutil::open_regular(self.path()) {
+            original.check_identity(Identity::from(&file.metadata()?))?;
+            (group.make, group.serial) =
+                camera_identity(crate::indexer::read_exif_from(self.path(), &mut file));
+            original.check_identity(Identity::from(&file.metadata()?))?;
+        }
+        original.check_identity(Identity::of(self.path())?)?;
+        Ok(group)
     }
 }
 
@@ -133,24 +193,40 @@ impl RenameSources {
 /// library and indexed source folders; the deepest one holding a photo is its
 /// subfolder root (its own folder when none does).
 pub fn prepare(photos: &[Photo], roots: &[PathBuf]) -> Result<RenameSources> {
+    prepare_sources(photos, roots, false)
+}
+
+/// Desktop previews defer make/serial until the background disk planner
+/// encounters a template that needs them. Public preparation stays eager.
+pub(crate) fn prepare_for_preview(photos: &[Photo], roots: &[PathBuf]) -> Result<RenameSources> {
+    prepare_sources(photos, roots, true)
+}
+
+fn prepare_sources(
+    photos: &[Photo],
+    roots: &[PathBuf],
+    defer_camera: bool,
+) -> Result<RenameSources> {
     ensure!(!photos.is_empty(), "Select photos before renaming");
     let mut ids = HashSet::new();
     let mut included = BTreeSet::new();
     let mut media = Vec::new();
+    let mut folder = CanonicalFolder::default();
     for photo in photos {
         photo.require_local("Renaming files")?;
         ensure!(photo.id > 0, "Renaming requires catalog photo IDs");
         ensure!(ids.insert(photo.id), "Duplicate photo ID {}", photo.id);
-        let original = canonical_file_path(&photo.path)?;
+        let original = folder.file(&photo.path)?;
         let companion = photo
             .companion_path
             .as_deref()
-            .map(canonical_file_path)
+            .map(|path| folder.file(path))
             .transpose()?;
         included.insert(original.clone());
         included.extend(companion.iter().cloned());
         media.push((photo, original, companion));
     }
+    folder.check_path()?;
     let mut roots: Vec<PathBuf> = roots
         .iter()
         .filter_map(|root| root.canonicalize().ok())
@@ -200,7 +276,11 @@ pub fn prepare(photos: &[Photo], roots: &[PathBuf]) -> Result<RenameSources> {
             .or_else(|| original.parent().map(Path::to_path_buf))
             .context("Photo has no folder")?;
         used_roots.insert(root.clone());
-        let (make, serial) = camera_identity(&original);
+        let (make, serial) = if defer_camera {
+            Default::default()
+        } else {
+            camera_identity(crate::indexer::read_exif_bounded(&original))
+        };
         let file = |member: &Member| SourceFile {
             path: member.path.clone(),
             size: member.identity.len,
@@ -244,6 +324,7 @@ pub fn prepare(photos: &[Photo], roots: &[PathBuf]) -> Result<RenameSources> {
             photo_id: photo.id,
             root,
             group,
+            preview_camera: defer_camera.then(OnceLock::new),
             members,
         });
     }
@@ -261,8 +342,8 @@ pub fn prepare(photos: &[Photo], roots: &[PathBuf]) -> Result<RenameSources> {
 }
 
 /// Make and body serial from the bounded EXIF header; empty when unreadable.
-fn camera_identity(path: &Path) -> (String, String) {
-    let Ok(Some(exif)) = crate::indexer::read_exif_bounded(path) else {
+fn camera_identity(exif: Result<Option<exif::Exif>>) -> (String, String) {
+    let Ok(Some(exif)) = exif else {
         return Default::default();
     };
     let text = |tag| {
@@ -371,6 +452,15 @@ impl ClaimedNumbers {
 struct ReservedNames {
     claimed: HashSet<String>,
     numbered: HashMap<(String, String), ClaimedNumbers>,
+    // Unlike the batch's own reservations, disk entries are case-sensitive.
+    blocked: HashMap<(PathBuf, String), ClaimedNumbers>,
+}
+
+enum Collision {
+    // The target may be available to another member.
+    Taken,
+    // No selected file owns this disk entry, even through an alias.
+    Unowned,
 }
 
 impl ReservedNames {
@@ -381,7 +471,7 @@ impl ReservedNames {
         source: &RenameSource,
         folder: &Path,
         stem: &str,
-        occupied: &impl Fn(&Path, &Path) -> bool,
+        collision: &impl Fn(&Path, &Path) -> Option<Collision>,
     ) -> Result<(Vec<PathBuf>, bool)> {
         // Members share the stem; a second member with the same extension
         // (rare) gets `.alternate-N`, as on import.
@@ -414,36 +504,44 @@ impl ReservedNames {
                 })
                 .collect()
         };
-        let free = |paths: &[PathBuf]| {
-            paths.iter().zip(&source.members).all(|(target, member)| {
-                !self
-                    .claimed
-                    .contains(&target.to_string_lossy().to_lowercase())
-                    && (target == &member.path || !occupied(target, &member.path))
-            })
-        };
+        let conflict =
+            |paths: &[PathBuf]| {
+                paths.iter().zip(&source.members).enumerate().find_map(
+                    |(index, (target, member))| {
+                        if self
+                            .claimed
+                            .contains(&target.to_string_lossy().to_lowercase())
+                        {
+                            Some((index, Collision::Taken))
+                        } else if target == &member.path {
+                            None
+                        } else {
+                            collision(target, &member.path).map(|kind| (index, kind))
+                        }
+                    },
+                )
+            };
         let mut chosen = targets(0);
-        let suffixed = !free(&chosen);
+        let suffixed = conflict(&chosen).is_some();
         if suffixed {
             // Keep the split at the number: shot-1.ARW.xmp and shot.ARW-1.xmp
-            // have different blockers. Only this plan's reservations are safe
-            // to skip. Always recheck disk and literal names like "shot-2".
+            // have different blockers. Literal names like "shot-2" still
+            // need to be checked against the full set of reservations.
             let keys: Vec<_> = bases
                 .iter()
                 .map(|(base, suffix)| {
-                    (
-                        folder.join(base).to_string_lossy().to_lowercase(),
-                        suffix.to_lowercase(),
-                    )
+                    let path = folder.join(base);
+                    let folded = (path.to_string_lossy().to_lowercase(), suffix.to_lowercase());
+                    (folded, (path, suffix.clone()))
                 })
                 .collect();
             let mut number = 1;
             loop {
                 // A jump past one member’s range can land in another’s.
-                let next = keys
-                    .iter()
-                    .filter_map(|key| self.numbered.get(key))
-                    .fold(number, |n, taken| taken.next(n));
+                let next = keys.iter().fold(number, |n, (folded, exact)| {
+                    let n = self.numbered.get(folded).map_or(n, |taken| taken.next(n));
+                    self.blocked.get(exact).map_or(n, |taken| taken.next(n))
+                });
                 if next != number {
                     number = next;
                     continue;
@@ -454,12 +552,19 @@ impl ReservedNames {
                     source.path().display()
                 );
                 chosen = targets(number);
-                if free(&chosen) {
-                    break;
+                match conflict(&chosen) {
+                    None => break,
+                    Some((_, Collision::Taken)) => {}
+                    Some((index, Collision::Unowned)) => {
+                        self.blocked
+                            .entry(keys[index].1.clone())
+                            .or_default()
+                            .claim(number);
+                    }
                 }
                 number += 1;
             }
-            for key in keys {
+            for (key, _) in keys {
                 self.numbered.entry(key).or_default().claim(number);
             }
         }
@@ -471,12 +576,60 @@ impl ReservedNames {
 }
 
 /// Expands the templates for every photo, in capture order. Pure apart from
-/// `occupied(target, source)` ([`occupied_on_disk`] in the app): no file is
-/// read or changed, so the dialog can replan on every keystroke.
+/// `occupied(target, source)`, which can give different answers for each source.
+/// Use [`prepare`] to freeze all token values for this API. Desktop sources
+/// from [`crate::service::IoEvent::RenamePrepared`] use [`plan_on_disk`] to
+/// load make and serial on first use.
 pub fn plan(
     sources: &RenameSources,
     options: &RenameOptions,
     occupied: impl Fn(&Path, &Path) -> bool,
+) -> Result<RenamePlan> {
+    plan_with(sources, options, false, |target, source| {
+        occupied(target, source).then_some(Collision::Taken)
+    })
+}
+
+/// Plan against the filesystem, skipping known runs of occupied suffixes
+/// for this preview only. Execution still revalidates all moves.
+pub fn plan_on_disk(sources: &RenameSources, options: &RenameOptions) -> Result<RenamePlan> {
+    #[cfg(unix)]
+    return plan_with_metadata(sources, options, |path| fs::symlink_metadata(path));
+    #[cfg(not(unix))]
+    plan_with(sources, options, true, |target, source| {
+        occupied_on_disk(target, source).then_some(Collision::Taken)
+    })
+}
+
+#[cfg(unix)]
+fn plan_with_metadata(
+    sources: &RenameSources,
+    options: &RenameOptions,
+    metadata: impl Fn(&Path) -> std::io::Result<fs::Metadata>,
+) -> Result<RenamePlan> {
+    use std::os::unix::fs::MetadataExt;
+    let owners: HashSet<_> = sources
+        .sources
+        .iter()
+        .flat_map(|source| &source.members)
+        .map(|member| (member.identity.device, member.identity.inode))
+        .collect();
+    plan_with(sources, options, true, |target, source| {
+        match metadata(target) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => Some(Collision::Taken),
+            Ok(found) if !owners.contains(&(found.dev(), found.ino())) => Some(Collision::Unowned),
+            Ok(found) => (!metadata(source).is_ok_and(|own| same_file(&found, &own)))
+                .then_some(Collision::Taken),
+        }
+    })
+}
+
+fn plan_with(
+    sources: &RenameSources,
+    options: &RenameOptions,
+    on_disk: bool,
+    collision: impl Fn(&Path, &Path) -> Option<Collision>,
 ) -> Result<RenamePlan> {
     ensure!(options.day_start_hour <= 23, "Invalid day start");
     ensure!(options.job_code.len() <= 256, "Job code is too long");
@@ -496,12 +649,13 @@ pub fn plan(
     let mut seconds = HashMap::<i64, u64>::new();
     let mut names = ReservedNames::default();
     let mut result = RenamePlan::default();
+    let needs_camera = options.uses_camera_identity();
     for (index, source) in sources.sources.iter().enumerate() {
         let letter = seconds
             .entry(source.group.capture_ms.div_euclid(1000))
             .or_default();
         let context = naming::Context {
-            group: &source.group,
+            group: source.naming_group(needs_camera, on_disk)?,
             options: &naming_options,
             sequences: &sequences,
             session: index as u64,
@@ -520,7 +674,7 @@ pub fn plan(
         };
         let stem = context.expand(&options.file_template, false)?;
         let stem = stem.to_string_lossy();
-        let (chosen, suffixed) = names.reserve(source, &folder, &stem, &occupied)?;
+        let (chosen, suffixed) = names.reserve(source, &folder, &stem, &collision)?;
         sequences.stored += 1;
         *sequences
             .days
@@ -1027,6 +1181,155 @@ mod tests {
         names
     }
 
+    fn assert_same_preview(actual: &RenamePlan, expected: &RenamePlan) {
+        fn moves(plan: &RenamePlan) -> Vec<(i64, bool, &Path, &Path)> {
+            plan.groups
+                .iter()
+                .flat_map(|group| {
+                    group.moves.iter().map(move |m| {
+                        (
+                            group.photo_id,
+                            group.suffixed,
+                            m.from.as_path(),
+                            m.to.as_path(),
+                        )
+                    })
+                })
+                .collect()
+        }
+        assert_eq!(actual.unchanged, expected.unchanged);
+        assert_eq!(moves(actual), moves(expected));
+    }
+
+    fn camera_tiff() -> Vec<u8> {
+        // Classic little-endian TIFF, Make and an EXIF IFD at offset 38.
+        let mut tiff = b"II*\0\x08\0\0\0\x02\0".to_vec();
+        tiff.extend(b"\x0f\x01\x02\0\x04\0\0\0ABC\0");
+        tiff.extend(b"\x69\x87\x04\0\x01\0\0\0\x26\0\0\0");
+        tiff.extend(0u32.to_le_bytes());
+        // BodySerialNumber, inline ASCII.
+        tiff.extend(b"\x01\0\x31\xa4\x02\0\x04\0\0\0");
+        tiff.extend(b"123\0");
+        tiff.extend(0u32.to_le_bytes());
+        tiff
+    }
+
+    #[test]
+    fn desktop_rename_defers_exif_until_a_template_uses_make_or_serial() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("a.nef");
+        write(&path, &camera_tiff());
+        let photos = [photo(1, &path, None, NOON)];
+        let eager = prepare(&photos, &[]).unwrap();
+        let preview = prepare_for_preview(&photos, &[]).unwrap();
+        let camera = preview.sources[0].preview_camera.as_ref().unwrap();
+        let mut opts = options("{camera}_{original}{_job}");
+        opts.job_code = "{make}".into();
+        opts.folder_template = "{serial}".into();
+        assert_same_preview(
+            &plan_on_disk(&preview, &opts).unwrap(),
+            &plan(&eager, &opts, occupied_on_disk).unwrap(),
+        );
+        assert!(camera.get().is_none());
+
+        // Enabling subfolders while the dialog is open activates {serial}.
+        opts.move_folders = true;
+        opts.file_template = "{original}".into();
+        let moved = plan_on_disk(&preview, &opts).unwrap();
+        assert_eq!(moved.groups[0].to, root.join("123/a.nef"));
+        assert_same_preview(&moved, &plan(&eager, &opts, occupied_on_disk).unwrap());
+        assert!(camera.get().is_some());
+        let opts = options("{make}_{serial}");
+        let renamed = plan_on_disk(&preview, &opts).unwrap();
+        assert_eq!(names(&renamed), ["ABC_123.nef"]);
+        assert_same_preview(&renamed, &plan(&eager, &opts, occupied_on_disk).unwrap());
+
+        // Pure planning still works from the public preparation snapshot.
+        fs::remove_file(&path).unwrap();
+        assert_same_preview(&renamed, &plan(&eager, &opts, |_, _| false).unwrap());
+    }
+
+    #[test]
+    fn desktop_rename_rejects_changed_original_before_and_after_loading_exif() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.nef");
+        let opts = options("{make}_shot");
+        for warm in [false, true] {
+            write(&path, b"no EXIF");
+            let preview = prepare_for_preview(&[photo(1, &path, None, NOON)], &[]).unwrap();
+            if warm {
+                assert_eq!(names(&plan_on_disk(&preview, &opts).unwrap()), ["shot.nef"]);
+            }
+            write(&path, &camera_tiff());
+            let error = plan_on_disk(&preview, &opts).unwrap_err();
+            assert!(error.to_string().contains("File changed"));
+            assert_eq!(fs::read(&path).unwrap(), camera_tiff());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn desktop_rename_preserves_catalog_aliases_and_checks_each_companion() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let folder = root.join("originals");
+        let alias = root.join("album");
+        let raw = folder.join("a.nef");
+        let jpeg = folder.join("a.jpg");
+        let catalog_raw = alias.join("a.nef");
+        write(&raw, &camera_tiff());
+        write(&jpeg, b"jpeg");
+        symlink(&folder, &alias).unwrap();
+        let photos = [photo(1, &catalog_raw, Some(&jpeg), NOON)];
+        let preview = prepare_for_preview(&photos, &[]).unwrap();
+        let plan = plan_on_disk(&preview, &options("{make}_shot")).unwrap();
+        let group = &plan.groups[0];
+        assert_eq!(group.from, raw);
+        assert_eq!(group.to, folder.join("ABC_shot.nef"));
+        assert!(
+            group
+                .moves
+                .iter()
+                .any(|m| m.from == raw && m.catalog_from == catalog_raw)
+        );
+        assert!(
+            group
+                .moves
+                .iter()
+                .any(|m| m.from == jpeg && m.catalog_from == jpeg)
+        );
+
+        // A reused parent must never bypass the final-component check.
+        fs::remove_file(&jpeg).unwrap();
+        symlink(&raw, &jpeg).unwrap();
+        assert!(prepare_for_preview(&photos, &[]).is_err());
+        assert!(plan.execute().error.is_some());
+        assert_eq!(fs::read(&raw).unwrap(), camera_tiff());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn desktop_rename_never_reads_exif_from_a_replaced_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.nef");
+        let other = dir.path().join("other.nef");
+        write(&path, &camera_tiff());
+        let preview = prepare_for_preview(&[photo(1, &path, None, NOON)], &[]).unwrap();
+        fs::rename(&path, &other).unwrap();
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+        assert!(plan_on_disk(&preview, &options("{serial}")).is_err());
+        assert!(
+            preview.sources[0]
+                .preview_camera
+                .as_ref()
+                .unwrap()
+                .get()
+                .is_none()
+        );
+    }
+
     #[test]
     fn templates_expand_with_import_tokens_and_keep_extensions() {
         let dir = tempfile::tempdir().unwrap();
@@ -1124,6 +1427,7 @@ mod tests {
         }
         let sources = prepare(&photos, &[]).unwrap();
         let preview = plan(&sources, &options("trip"), occupied_on_disk).unwrap();
+        assert_same_preview(&plan_on_disk(&sources, &options("trip")).unwrap(), &preview);
         // b must skip the existing -1.JPG, but its owner can keep it. The
         // pair at -3 doesn't prevent later RAWs from filling -1 and -2.
         assert_eq!(preview.unchanged, 1);
@@ -1151,6 +1455,81 @@ mod tests {
                 .iter()
                 .any(|m| m.to == root.join("trip-4.JPG"))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disk_preview_checks_each_unowned_numbered_blocker_only_once_per_plan() {
+        use std::cell::Cell;
+        const PHOTOS: usize = 32;
+        const BLOCKERS: usize = 64;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let photos: Vec<_> = (1..=PHOTOS)
+            .map(|id| {
+                let path = root.join(format!("IMG_{id}.jpg"));
+                write(&path, b"photo");
+                photo(id as i64, &path, None, NOON + id as i64)
+            })
+            .collect();
+        write(&root.join("trip.jpg"), b"taken");
+        for n in 1..=BLOCKERS {
+            write(&root.join(format!("trip-{n}.jpg")), b"taken");
+        }
+        let sources = prepare(&photos, &[]).unwrap();
+        let opts = options("trip");
+        let calls = Cell::new(0);
+        let reference = plan(&sources, &opts, |target, source| {
+            calls.set(calls.get() + 1);
+            occupied_on_disk(target, source)
+        })
+        .unwrap();
+        // An arbitrary callback can have source-specific answers.
+        assert_eq!(calls.get(), PHOTOS * (BLOCKERS + 2));
+        calls.set(0);
+        let preview = plan_with_metadata(&sources, &opts, |path| {
+            calls.set(calls.get() + 1);
+            fs::symlink_metadata(path)
+        })
+        .unwrap();
+        assert_same_preview(&preview, &reference);
+        // Base name and free target per photo, plus one probe per blocker.
+        assert_eq!(calls.get(), PHOTOS * 2 + BLOCKERS);
+        fs::remove_file(root.join("trip-2.jpg")).unwrap();
+        let next = plan_on_disk(&sources, &opts).unwrap();
+        assert_eq!(next.groups[0].to, root.join("trip-2.jpg"));
+        assert_same_preview(&next, &plan(&sources, &opts, occupied_on_disk).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disk_preview_preserves_later_hard_link_owners_and_exact_case() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let a = root.join("a.jpg");
+        let b = root.join("b.jpg");
+        write(&a, b"a");
+        write(&b, b"b");
+        write(&root.join("trip.jpg"), b"taken");
+        write(&root.join("trip-1.jpg"), b"taken");
+        fs::hard_link(&b, root.join("trip-2.jpg")).unwrap();
+        let mut photos = [photo(1, &a, None, NOON), photo(2, &b, None, NOON + 1)];
+        let sources = prepare(&photos, &[]).unwrap();
+        let opts = options("trip");
+        let preview = plan_on_disk(&sources, &opts).unwrap();
+        assert_same_preview(&preview, &plan(&sources, &opts, occupied_on_disk).unwrap());
+        assert_eq!(preview.groups[1].to, root.join("trip-2.jpg"));
+        // A lowercase blocker need not exist for the uppercase stem.
+        photos[0].camera = "trip".into();
+        photos[1].camera = "TRIP".into();
+        write(&root.join("TRIP.jpg"), b"taken");
+        let sources = prepare(&photos, &[]).unwrap();
+        let opts = options("{camera}");
+        let preview = plan_on_disk(&sources, &opts).unwrap();
+        assert_same_preview(&preview, &plan(&sources, &opts, occupied_on_disk).unwrap());
+        if !root.join("TRIP-1.jpg").exists() {
+            assert_eq!(preview.groups[1].to, root.join("TRIP-1.jpg"));
+        }
     }
 
     #[test]
@@ -1189,7 +1568,7 @@ mod tests {
         let a = root.join("a.jpg");
         write(&a, b"a");
         let sources = prepare(&[photo(1, &a, None, NOON)], &[]).unwrap();
-        let plan = plan(&sources, &options("new"), occupied_on_disk).unwrap();
+        let plan = plan_on_disk(&sources, &options("new")).unwrap();
         write(&root.join("new.jpg"), b"someone else");
         let report = plan.execute();
         assert!(report.error.is_some());

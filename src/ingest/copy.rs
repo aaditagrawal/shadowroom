@@ -1,5 +1,5 @@
 use super::{
-    store::{FileRecord, ImportRecord},
+    store::{CommittedIds, FileRecord, ImportRecord},
     *,
 };
 use crate::catalog::verify_file;
@@ -166,6 +166,10 @@ fn validate_roots(plan: &IngestPlan) -> Result<Vec<PathBuf>> {
         );
         roots.push(resolved);
     }
+    // Keep the single-folder check cheap. For multi-folder imports, bound
+    // each membership check by path depth instead of the number of roots.
+    let selected =
+        (sources.len() > 1).then(|| sources.iter().map(PathBuf::as_path).collect::<HashSet<_>>());
     for group in &plan.groups {
         for file in &group.files {
             ensure!(
@@ -175,12 +179,11 @@ fn validate_roots(plan: &IngestPlan) -> Result<Vec<PathBuf>> {
                     && !file.relative.as_os_str().is_empty(),
                 "Invalid planned relative filename"
             );
-            ensure!(
-                sources
-                    .iter()
-                    .any(|source| file.source.path.starts_with(source)),
-                "Source outside scan root"
-            );
+            let inside = match &selected {
+                Some(roots) => file.source.path.ancestors().any(|p| roots.contains(p)),
+                None => file.source.path.starts_with(&sources[0]),
+            };
+            ensure!(inside, "Source outside scan root");
         }
     }
     Ok(roots)
@@ -280,10 +283,6 @@ struct OwnedPath {
     ino: u64,
 }
 impl OwnedPath {
-    fn new(path: PathBuf) -> Result<Self> {
-        let metadata = fs::symlink_metadata(&path)?;
-        Ok(Self::from_metadata(path, &metadata))
-    }
     fn from_metadata(path: PathBuf, metadata: &fs::Metadata) -> Self {
         #[cfg(unix)]
         {
@@ -371,6 +370,7 @@ impl Drop for Rollback {
 }
 struct Staged {
     temps: Vec<PathBuf>,
+    verified: Vec<FileStamp>,
     /// Open staging outputs, written and verified but not yet synced: the
     /// commit batch syncs them together before its catalog transaction.
     outputs: Vec<File>,
@@ -392,25 +392,40 @@ fn checked_source(source: &SourceFile) -> Result<fs::Metadata> {
     Ok(metadata)
 }
 
-fn same_source(before: &fs::Metadata, after: &fs::Metadata) -> bool {
-    if !after.is_file()
-        || before.len() != after.len()
-        || before.modified().ok() != after.modified().ok()
-    {
-        return false;
-    }
+/// A catalog timestamp is rounded to milliseconds. Keep the verified file's
+/// stronger, transient identity until the copy worker hands off the stills.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    size: u64,
+    modified: Option<SystemTime>,
     #[cfg(unix)]
-    {
+    identity: (u64, u64, i64, i64),
+}
+impl FileStamp {
+    fn new(metadata: &fs::Metadata) -> Self {
+        #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
-        before.dev() == after.dev()
-            && before.ino() == after.ino()
-            && before.ctime() == after.ctime()
-            && before.ctime_nsec() == after.ctime_nsec()
+        Self {
+            size: metadata.len(),
+            modified: metadata.modified().ok(),
+            #[cfg(unix)]
+            identity: (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            ),
+        }
     }
-    #[cfg(not(unix))]
-    {
-        true
+    fn matches(&self, metadata: &fs::Metadata) -> bool {
+        metadata.is_file() && *self == Self::new(metadata)
     }
+    fn matches_path(&self, path: &Path) -> bool {
+        fs::symlink_metadata(path).is_ok_and(|metadata| self.matches(&metadata))
+    }
+}
+fn same_source(before: &fs::Metadata, after: &fs::Metadata) -> bool {
+    FileStamp::new(before).matches(after)
 }
 
 const COPY_CHUNK_BYTES: u64 = 1024 * 1024;
@@ -521,7 +536,9 @@ fn stage(
             .create_new(true)
             .open(&temp)
             .with_context(|| format!("Create ingest staging file {}", temp.display()))?;
-        rollback.paths.push(OwnedPath::new(temp.clone())?);
+        rollback
+            .paths
+            .push(OwnedPath::from_metadata(temp.clone(), &output.metadata()?));
         outputs.push(output);
         temps.push(temp);
     }
@@ -612,26 +629,34 @@ fn stage(
         file.source.path.display()
     );
     update(0, Phase::Verifying);
+    // A later member or a collision check can take time. Keep the identity of
+    // the original output across verification and up to publication.
+    let verified = outputs
+        .iter()
+        .map(|output| output.metadata().map(|m| FileStamp::new(&m)))
+        .collect::<std::io::Result<Vec<_>>>()?;
     on_destinations(
         temps.iter(),
-        |temp| verify_interruptible(temp, size, &hash, control),
+        |temp| verify_interruptible(temp, size, &hash, control).map(drop),
         "Ingest verifier panicked",
     )?;
     Ok(Staged {
         outputs,
         temps,
+        verified,
         size,
         hash,
         source_metadata: before,
     })
 }
 
+/// Retain the verified handle for callers that need its exact metadata.
 pub(super) fn verify_interruptible(
     path: &Path,
     size: u64,
     expected: &blake3::Hash,
     control: &Control,
-) -> Result<()> {
+) -> Result<File> {
     let mut file = crate::fsutil::open_regular(path)?.take(size.saturating_add(1));
     let mut hash = blake3::Hasher::new();
     let mut total = 0u64;
@@ -650,7 +675,7 @@ pub(super) fn verify_interruptible(
         "Ingest verification failed: {}",
         path.display()
     );
-    Ok(())
+    Ok(file.into_inner())
 }
 
 #[cfg(test)]
@@ -782,7 +807,8 @@ mod staging_tests {
 
 /// Atomic publication with a kernel-enforced no-replace operation. Unlike plain
 /// rename, this works on library/backup filesystems without hard-link support.
-fn publish_noreplace(source: &Path, target: &Path) -> std::io::Result<()> {
+/// Returns true if the portable fallback left a staging link to remove.
+fn publish_noreplace(source: &Path, target: &Path) -> std::io::Result<bool> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -804,7 +830,7 @@ fn publish_noreplace(source: &Path, target: &Path) -> std::io::Result<()> {
                 )
             } == 0
             {
-                return Ok(());
+                return Ok(false);
             }
             let error = std::io::Error::last_os_error();
             if !matches!(
@@ -820,7 +846,7 @@ fn publish_noreplace(source: &Path, target: &Path) -> std::io::Result<()> {
             if unsafe { libc::renamex_np(source_c.as_ptr(), target_c.as_ptr(), libc::RENAME_EXCL) }
                 == 0
             {
-                return Ok(());
+                return Ok(false);
             }
             let error = std::io::Error::last_os_error();
             if !matches!(error.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL)) {
@@ -833,7 +859,7 @@ fn publish_noreplace(source: &Path, target: &Path) -> std::io::Result<()> {
         }
     }
     // Portable no-replace fallback. The caller owns and removes the staging link.
-    fs::hard_link(source, target)
+    fs::hard_link(source, target).map(|()| true)
 }
 
 #[cfg(test)]
@@ -872,6 +898,8 @@ mod publication_tests {
 
 struct CommittedGroup {
     record: ImportRecord,
+    ids: CommittedIds,
+    verified: Vec<FileStamp>,
     group: PlannedGroup,
     creates_files: bool,
     cleanup_errors: Vec<String>,
@@ -889,6 +917,8 @@ struct PendingGroup {
     temps: Vec<PathBuf>,
     directories: Vec<PathBuf>,
     source_metadata: Vec<fs::Metadata>,
+    /// File order, library first followed by each backup for that member.
+    verified: Vec<FileStamp>,
 }
 
 /// Commit batches amortize durability barriers over many small groups without
@@ -899,10 +929,16 @@ const BATCH_AGE: Duration = Duration::from_millis(500);
 
 /// Same identity, regular file and expected size: a published name that is the
 /// staged inode verified above. Rename and link change no file contents.
-fn published_identity(target: &Path, staged: &OwnedPath, size: u64) -> Result<()> {
+fn published_identity(
+    target: &Path,
+    staged: &OwnedPath,
+    verified: FileStamp,
+) -> Result<fs::Metadata> {
     let metadata = fs::symlink_metadata(target)?;
     ensure!(
-        metadata.is_file() && !metadata.file_type().is_symlink() && metadata.len() == size,
+        metadata.is_file()
+            && metadata.len() == verified.size
+            && metadata.modified().ok() == verified.modified,
         "Published import is not the verified file: {}",
         target.display()
     );
@@ -917,7 +953,7 @@ fn published_identity(target: &Path, staged: &OwnedPath, size: u64) -> Result<()
     }
     #[cfg(not(unix))]
     let _ = staged;
-    Ok(())
+    Ok(metadata)
 }
 
 fn group_copy(
@@ -930,6 +966,7 @@ fn group_copy(
     mut update: impl FnMut(u64, Phase),
 ) -> Result<Option<PendingGroup>> {
     let mut rollback = Rollback::default();
+    let mut pending = group.clone();
     let outcome = (|| -> Result<Option<(ImportRecord, Vec<Staged>, Vec<PathBuf>)>> {
         let mut staged = Vec::with_capacity(group.files.len());
         for (n, file) in group.files.iter().enumerate() {
@@ -984,27 +1021,45 @@ fn group_copy(
         }
         let mut records = Vec::with_capacity(files.len());
         let mut directories = Vec::new();
-        for (file, staged) in files.iter().zip(&staged) {
+        for (file, staged) in files.iter().zip(&mut staged) {
             let mut destinations = Vec::with_capacity(roots.len());
             let mut existed = Vec::with_capacity(roots.len());
-            for (root, temp) in roots.iter().zip(&staged.temps) {
+            for ((root, temp), verified) in
+                roots.iter().zip(&staged.temps).zip(&mut staged.verified)
+            {
                 control.checkpoint()?;
                 let target = root.join(&file.relative);
-                let existing = match publish_noreplace(temp, &target) {
-                    Ok(()) => {
+                ensure!(
+                    verified.matches_path(temp),
+                    "Staged file changed before publication: {}",
+                    temp.display()
+                );
+                let (existing, metadata) = match publish_noreplace(temp, &target) {
+                    Ok(linked) => {
                         // The verified staging inode now carries the final name.
-                        let mut owned = rollback
+                        let owner = rollback
                             .paths
                             .iter()
-                            .find(|owned| owned.path == *temp)
-                            .context("Missing staging ownership record")?
-                            .clone();
+                            .position(|owned| owned.path == *temp)
+                            .context("Missing staging ownership record")?;
                         // Keep the original identity for cleanup, including if the
                         // final name is replaced before the identity check.
-                        owned.path = target.clone();
-                        rollback.paths.push(owned.clone());
-                        published_identity(&target, &owned, staged.size)?;
-                        false
+                        rollback.paths.push(OwnedPath {
+                            path: target.clone(),
+                            #[cfg(unix)]
+                            dev: rollback.paths[owner].dev,
+                            #[cfg(unix)]
+                            ino: rollback.paths[owner].ino,
+                        });
+                        if linked {
+                            // Unlinking our extra name changes ctime. Finish it
+                            // before recording the final identity for commit.
+                            rollback.paths[owner].remove()?;
+                        }
+                        (
+                            false,
+                            published_identity(&target, &rollback.paths[owner], *verified)?,
+                        )
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                         // An existing file may have appeared or changed since
@@ -1016,14 +1071,43 @@ fn group_copy(
                                 && metadata.len() == staged.size,
                             "Collision appeared while publishing import"
                         );
-                        verify_interruptible(&target, staged.size, &staged.hash, control)
-                            .context("Destination changed while publishing group")?;
-                        true
+                        let verified =
+                            verify_interruptible(&target, staged.size, &staged.hash, control)
+                                .context("Destination changed while publishing group")?;
+                        ensure!(
+                            same_source(&metadata, &verified.metadata()?),
+                            "Destination changed while publishing group"
+                        );
+                        (true, metadata)
                     }
                     Err(error) => {
                         return Err(error).context("Publish ingest file without replacement");
                     }
                 };
+                *verified = FileStamp::new(&metadata);
+                // Only the catalog photo describes the verified library files.
+                // A reused file can have a different timestamp, and a new
+                // destination can round it. Keep the source receipt unchanged.
+                if destinations.is_empty() && group.group.kind == "photo" {
+                    let modified = metadata
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map_or(0, |d| d.as_millis() as i64);
+                    let photo = &mut pending.group.photo;
+                    if file.source.path == group.group.primary.path {
+                        photo.modified_at = modified;
+                        photo.size_bytes = staged.size;
+                    } else if group
+                        .group
+                        .companion
+                        .as_ref()
+                        .is_some_and(|c| c.path == file.source.path)
+                    {
+                        photo.companion_modified_at = modified;
+                        photo.companion_size_bytes = staged.size;
+                    }
+                }
                 let directory = target.parent().context("Destination parent")?.to_path_buf();
                 if !directories.contains(&directory) {
                     directories.push(directory);
@@ -1078,20 +1162,23 @@ fn group_copy(
             let mut outputs = Vec::new();
             let mut temps = Vec::new();
             let mut source_metadata = Vec::new();
+            let mut verified = Vec::new();
             for staged in staged {
                 outputs.extend(staged.outputs);
                 temps.extend(staged.temps);
+                verified.extend(staged.verified);
                 source_metadata.push(staged.source_metadata);
             }
             Ok(Some(PendingGroup {
                 record,
-                group: group.clone(),
+                group: pending,
                 creates_files,
                 rollback,
                 outputs,
                 temps,
                 directories,
                 source_metadata,
+                verified,
             }))
         }
         outcome => {
@@ -1153,11 +1240,11 @@ fn sync_all_concurrently<T: Sync>(
 /// batch counts as imported before that transaction commits; any failure
 /// removes the entries the batch created, as for a failed single group.
 fn commit_batch(
-    batch: Vec<PendingGroup>,
+    mut batch: Vec<PendingGroup>,
     catalog: &Catalog,
     hooks: &dyn CopyHooks,
 ) -> std::result::Result<Vec<CommittedGroup>, (Vec<PendingGroup>, anyhow::Error)> {
-    let durable = (|| -> Result<()> {
+    let durable = (|| -> Result<Vec<CommittedIds>> {
         let outputs: Vec<&File> = batch.iter().flat_map(|g| &g.outputs).collect();
         sync_all_concurrently(&outputs, |file| Ok(file.sync_all()?))
             .context("Sync imported files")?;
@@ -1186,19 +1273,22 @@ fn commit_batch(
                     file.source.path.display()
                 );
             }
-            for file in &pending.record.files {
-                for (path, existed) in file.destinations.iter().zip(&file.existed) {
-                    if !existed {
-                        let owned = pending
-                            .rollback
-                            .paths
-                            .iter()
-                            .find(|owned| &owned.path == path)
-                            .context("Missing published ownership record")?;
-                        published_identity(path, owned, file.size)?;
-                    }
-                }
+            let mut verified = pending.verified.iter();
+            for path in pending
+                .record
+                .files
+                .iter()
+                .flat_map(|file| &file.destinations)
+            {
+                ensure!(
+                    verified
+                        .next()
+                        .is_some_and(|stamp| stamp.matches_path(path)),
+                    "Published import is not the verified file: {}",
+                    path.display()
+                );
             }
+            ensure!(verified.next().is_none(), "Unexpected verified import file");
         }
         let items: Vec<_> = batch
             .iter()
@@ -1212,14 +1302,18 @@ fn commit_batch(
             .collect();
         catalog.ingest_commit_batch(&items)
     })();
-    if let Err(error) = durable {
-        return Err((batch, error));
-    }
+    let ids = match durable {
+        Ok(ids) => ids,
+        Err(error) => return Err((batch, error)),
+    };
     // Committed: cancellation or cleanup trouble from here on keeps the groups.
+    for pending in &mut batch {
+        pending.rollback.committed = true;
+    }
     Ok(batch
         .into_iter()
-        .map(|mut pending| {
-            pending.rollback.committed = true;
+        .zip(ids)
+        .map(|(pending, ids)| {
             drop(pending.outputs);
             let mut cleanup_errors = Vec::new();
             for temp in &pending.temps {
@@ -1242,6 +1336,8 @@ fn commit_batch(
             }
             CommittedGroup {
                 record: pending.record,
+                ids,
+                verified: pending.verified,
                 group: pending.group,
                 creates_files: pending.creates_files,
                 cleanup_errors,
@@ -1496,6 +1592,56 @@ mod batch_tests {
 
     #[cfg(unix)]
     #[test]
+    fn same_size_and_mtime_replacements_fail_commit_including_reused_backups() {
+        for reused in [false, true] {
+            for target_index in [0, 1] {
+                let (directory, catalog, mut plan) = group_plan();
+                plan.options
+                    .backup_roots
+                    .push(directory.path().join("backup"));
+                let roots = validate_roots(&plan).unwrap();
+                for root in &roots {
+                    fs::create_dir(root).unwrap();
+                }
+                let target = roots[target_index].join("A.mov");
+                if reused {
+                    fs::write(&target, b"verified video").unwrap();
+                }
+                catalog.ingest_begin("batch-test", &plan).unwrap();
+                let pending = copy_group(&plan, &roots).unwrap();
+                assert_eq!(pending.record.files[0].existed[target_index], reused);
+                let original = fs::metadata(&target).unwrap();
+                let foreign = directory.path().join("replacement.mov");
+                fs::write(&foreign, b"modified video").unwrap();
+                File::options()
+                    .write(true)
+                    .open(&foreign)
+                    .unwrap()
+                    .set_modified(original.modified().unwrap())
+                    .unwrap();
+                fs::rename(&foreign, &target).unwrap();
+                let current = fs::metadata(&target).unwrap();
+                assert_eq!(current.len(), original.len());
+                assert_eq!(current.modified().unwrap(), original.modified().unwrap());
+                let Err((failed, error)) = commit_batch(vec![pending], &catalog, &DefaultHooks)
+                else {
+                    panic!("replacement committed");
+                };
+                assert!(format!("{error:#}").contains("Published import is not the verified file"));
+                drop(failed);
+                assert_eq!(fs::read(&target).unwrap(), b"modified video");
+                assert!(!roots[1 - target_index].join("A.mov").exists());
+                assert_eq!(catalog.ingest_sequences().unwrap().stored, 0);
+                assert_eq!(
+                    catalog.ingest_history(1).unwrap()["total_imported_groups"],
+                    0
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn replaced_publication_is_never_committed_or_removed_by_rollback() {
         let (directory, catalog, pending) = pending_group();
         let target = pending.record.files[0].destinations[0].clone();
@@ -1519,7 +1665,6 @@ mod batch_tests {
     }
 }
 
-/// Folds settled groups into the report; returns whether any failed.
 /// Folds settled groups into the report. Returns whether a commit batch
 /// failed (the copier must resynchronize counters). A group that failed
 /// because the source vanished (`lost`) is not counted: its scan ID goes to
@@ -1527,6 +1672,7 @@ mod batch_tests {
 fn fold(
     settled: Vec<Settled>,
     report: &mut Report,
+    commits: &mut HashMap<usize, (usize, CommittedIds, Vec<FileStamp>)>,
     watch: &SourceWatch<'_>,
     deferred: &mut Vec<usize>,
 ) -> bool {
@@ -1535,6 +1681,8 @@ fn fold(
         match item {
             Settled::Committed(CommittedGroup {
                 record,
+                ids,
+                verified,
                 group,
                 creates_files,
                 cleanup_errors,
@@ -1555,6 +1703,7 @@ fn fold(
                 } else {
                     report.progress.photos += 1;
                 }
+                commits.insert(group.group.id, (report.records.len(), ids, verified));
                 report.records.push(record);
             }
             Settled::Failed { id, path, error } => {
@@ -1878,6 +2027,56 @@ pub fn execute_with(
     hooks: &dyn CopyHooks,
     mut update: impl FnMut(&Progress),
 ) -> Result<Report> {
+    let (mut report, verified) = execute_with_commits(
+        plan,
+        catalog,
+        control,
+        stats,
+        hooks,
+        &mut update,
+        |_, _, _| {},
+    )?;
+    verified.retain_valid(&mut report);
+    update(&report.progress);
+    Ok(report)
+}
+
+/// Kept on the copy worker only. Indexing still needs the original paths to
+/// reconcile removed files. Check the actual files just before handing off
+/// the final culling scope, even if a replacement preserved size and mtime.
+pub(super) struct VerifiedImports(Vec<(i64, FileStamp, Option<FileStamp>)>);
+
+impl VerifiedImports {
+    pub(super) fn retain_valid(self, report: &mut Report) {
+        let photos = Arc::make_mut(&mut report.progress.imported_photos);
+        for (id, primary, companion) in self.0 {
+            let Some(identity) = photos.get(&id) else {
+                continue;
+            };
+            if !primary.matches_path(&identity.primary.0)
+                || match (&identity.companion, companion) {
+                    (None, None) => false,
+                    (Some((path, _, _)), Some(stamp)) => !stamp.matches_path(path),
+                    _ => true,
+                }
+            {
+                photos.remove(&id);
+            }
+        }
+    }
+}
+
+/// Report this job's own receipts in plan order, including after a source
+/// reconnect. Keep the transient scan IDs out of the persisted manifest.
+pub(super) fn execute_with_commits(
+    plan: &IngestPlan,
+    catalog: &Catalog,
+    control: &Control,
+    stats: &dyn FsStats,
+    hooks: &dyn CopyHooks,
+    mut update: impl FnMut(&Progress),
+    mut committed: impl FnMut(&IngestGroup, i64, &ImportRecord),
+) -> Result<(Report, VerifiedImports)> {
     // Serialize jobs sharing a catalog without holding the SQLite connection lock.
     let _lease = catalog
         .ingest_lock
@@ -1921,6 +2120,7 @@ pub fn execute_with(
     };
     update(&report.progress);
     catalog.ingest_begin(&job, plan)?;
+    let mut commits = HashMap::new();
     // Verified, published groups go to the committer; settled outcomes return.
     // The bound keeps the copier at most a few groups (and open files) ahead.
     let (to_committer, committer_incoming) = crossbeam_channel::bounded(8);
@@ -1995,7 +2195,7 @@ pub fn execute_with(
                 }
                 for message in settled.try_iter() {
                     if let FromCommitter::Settled(list) = message {
-                        resync |= fold(list, &mut report, &watch, &mut deferred);
+                        resync |= fold(list, &mut report, &mut commits, &watch, &mut deferred);
                     }
                 }
                 if resync || !deferred.is_empty() {
@@ -2009,7 +2209,7 @@ pub fn execute_with(
                     for message in settled.iter() {
                         match message {
                             FromCommitter::Settled(list) => {
-                                fold(list, &mut report, &watch, &mut deferred);
+                                fold(list, &mut report, &mut commits, &watch, &mut deferred);
                             }
                             FromCommitter::Resynced => break,
                         }
@@ -2033,7 +2233,8 @@ pub fn execute_with(
                     while !control.is_cancelled() {
                         for message in settled.try_iter() {
                             if let FromCommitter::Settled(list) = message {
-                                resync |= fold(list, &mut report, &watch, &mut deferred);
+                                resync |=
+                                    fold(list, &mut report, &mut commits, &watch, &mut deferred);
                                 update(&report.progress);
                             }
                         }
@@ -2098,7 +2299,8 @@ pub fn execute_with(
                     for message in settled.iter() {
                         match message {
                             FromCommitter::Settled(list) => {
-                                failed |= fold(list, &mut report, &watch, &mut deferred);
+                                failed |=
+                                    fold(list, &mut report, &mut commits, &watch, &mut deferred);
                             }
                             FromCommitter::Resynced => break,
                         }
@@ -2267,7 +2469,7 @@ pub fn execute_with(
         let mut abandoned = Vec::new();
         for message in settled.iter() {
             if let FromCommitter::Settled(list) = message {
-                fold(list, &mut report, &watch, &mut abandoned);
+                fold(list, &mut report, &mut commits, &watch, &mut abandoned);
             }
         }
         if let Err(panic) = committer.join() {
@@ -2307,8 +2509,38 @@ pub fn execute_with(
         .map(|(p, groups)| format!("{}: {groups} verified groups", p.display()))
         .collect();
     finalize_report(&mut report, &roots[0], catalog, hooks);
-    update(&report.progress);
-    Ok(report)
+    let mut photos = HashMap::with_capacity(report.progress.photos);
+    let mut verified = VerifiedImports(Vec::with_capacity(report.progress.photos));
+    for planned in &plan.groups {
+        let group = &planned.group;
+        let Some((index, ids, stamps)) = commits.remove(&group.id) else {
+            continue;
+        };
+        let record = &report.records[index];
+        committed(group, ids.record_id, record);
+        if let Some((id, identity)) = ids.photo {
+            // Use library stamps only. Match by the actual published names,
+            // including suffixes and independently cataloged companions.
+            let stamp_for = |path: &Path| {
+                let mut offset = 0;
+                for file in &record.files {
+                    if file.destinations.first().is_some_and(|p| p == path) {
+                        return stamps.get(offset).copied();
+                    }
+                    offset += file.destinations.len();
+                }
+                None
+            };
+            let Some(primary) = stamp_for(&identity.primary.0) else {
+                continue;
+            };
+            let companion = identity.companion.as_ref().and_then(|c| stamp_for(&c.0));
+            verified.0.push((id, primary, companion));
+            photos.insert(id, identity);
+        }
+    }
+    report.progress.imported_photos = Arc::new(photos);
+    Ok((report, verified))
 }
 
 /// Copy throughput over active (unpaused) time: an exponentially weighted

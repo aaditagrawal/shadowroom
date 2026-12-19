@@ -120,7 +120,12 @@ impl Cancel<'_> {
 pub struct Indexer;
 impl Indexer {
     pub fn start(catalog: Catalog, root: PathBuf, options: IndexOptions) -> IndexJob {
-        Self::spawn(catalog, root, options, None)
+        Self::spawn(catalog, root, options, None, false)
+    }
+    /// Show the first page of a user-opened folder as soon as it is durable.
+    /// Import verification and unattended rechecks keep their original batching.
+    pub(crate) fn open_folder(catalog: Catalog, root: PathBuf, options: IndexOptions) -> IndexJob {
+        Self::spawn(catalog, root, options, None, true)
     }
     /// Like [`Indexer::start`], but also stops (emitting `Cancelled`) once
     /// `external` is set, so the owner can block on `events` instead of
@@ -131,13 +136,14 @@ impl Indexer {
         options: IndexOptions,
         external: Arc<AtomicBool>,
     ) -> IndexJob {
-        Self::spawn(catalog, root, options, Some(external))
+        Self::spawn(catalog, root, options, Some(external), false)
     }
     fn spawn(
         catalog: Catalog,
         root: PathBuf,
         options: IndexOptions,
         external: Option<Arc<AtomicBool>>,
+        interactive: bool,
     ) -> IndexJob {
         let (sender, events) = crossbeam_channel::unbounded();
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -152,7 +158,7 @@ impl Indexer {
                     own: &stop,
                     external: external.as_deref(),
                 };
-                if let Err(error) = scan(&catalog, &root, &options, cancel, &sender) {
+                if let Err(error) = scan(&catalog, &root, &options, cancel, &sender, interactive) {
                     let _ = sender.send(IndexEvent::Failed {
                         message: format!("{error:#}"),
                         os_error: error
@@ -177,6 +183,7 @@ fn scan(
     options: &IndexOptions,
     stop: Cancel<'_>,
     sender: &Sender<IndexEvent>,
+    interactive: bool,
 ) -> Result<()> {
     let root = root
         .canonicalize()
@@ -195,6 +202,7 @@ fn scan(
     let mut batch = IndexBatch {
         photos: Vec::with_capacity(options.batch_size.clamp(1, 1024)),
         last_flush: start,
+        first_page: interactive,
     };
     let mut directories = vec![root.clone()];
     // What this scan saw on disk, so records of vanished files can be retired.
@@ -224,21 +232,35 @@ fn scan(
                             }
                             match file.file_type() {
                                 Ok(kind) if kind.is_dir() => children.push(file.path()),
-                                Ok(kind) if kind.is_file() && is_photo(&file.path()) => {
-                                    seen.insert(file.path());
-                                    paths.push(file)
-                                }
-                                Ok(kind)
-                                    if kind.is_file()
-                                        && matches!(extension(&file.path()).as_str(), "avif") =>
-                                {
-                                    report_error(
-                                        sender,
-                                        &mut progress,
-                                        &file.path(),
-                                        "Unsupported preview format; original left untouched"
-                                            .into(),
-                                    )
+                                Ok(kind) if kind.is_file() => {
+                                    let path = file.path();
+                                    if let Some(format) = still_format(&path) {
+                                        seen.insert(path.clone());
+                                        let raw = format == "RAW";
+                                        let jpeg = format == "JPEG";
+                                        let processed = jpeg || format == "HEIF";
+                                        let stem = if options.pair_raw_jpeg && (raw || processed) {
+                                            stem(&path)
+                                        } else {
+                                            String::new()
+                                        };
+                                        paths.push(FolderEntry {
+                                            path,
+                                            file,
+                                            raw,
+                                            jpeg,
+                                            processed,
+                                            stem,
+                                        });
+                                    } else if extension(&path) == "avif" {
+                                        report_error(
+                                            sender,
+                                            &mut progress,
+                                            &path,
+                                            "Unsupported preview format; original left untouched"
+                                                .into(),
+                                        )
+                                    }
                                 }
                                 Ok(_) => {}
                                 Err(error) => report_error(
@@ -340,7 +362,7 @@ fn vanished(path: &Path, root: &Path, listed: &HashSet<PathBuf>) -> bool {
         .take_while(|folder| folder.starts_with(root))
         .any(|folder| listed.contains(folder))
 }
-fn allowed_name(name: &std::ffi::OsStr) -> bool {
+pub(crate) fn allowed_name(name: &std::ffi::OsStr) -> bool {
     let name = name.to_string_lossy();
     !name.starts_with('.')
         && ![
@@ -358,10 +380,13 @@ fn allowed_name(name: &std::ffi::OsStr) -> bool {
 struct IndexBatch {
     photos: Vec<Photo>,
     last_flush: Instant,
+    first_page: bool,
 }
 struct FolderEntry {
     path: PathBuf,
-    metadata: std::io::Result<fs::Metadata>,
+    // Pair by name first. A large flat folder can show its first page
+    // without stat'ing every remaining file or opening them on cancellation.
+    file: fs::DirEntry,
     raw: bool,
     jpeg: bool,
     processed: bool,
@@ -369,7 +394,7 @@ struct FolderEntry {
 }
 fn process_folder(
     catalog: &Catalog,
-    entries: Vec<fs::DirEntry>,
+    mut paths: Vec<FolderEntry>,
     options: &IndexOptions,
     existing: &HashMap<PathBuf, IndexedFile>,
     stop: Cancel<'_>,
@@ -379,32 +404,11 @@ fn process_folder(
     start: Instant,
     last: &mut Instant,
 ) -> Result<()> {
-    let mut paths: Vec<_> = entries
-        .into_iter()
-        .take_while(|_| !stop.is_set())
-        .map(|entry| {
-            let path = entry.path();
-            let format = extension(&path);
-            let raw = is_raw_extension(&format);
-            let jpeg = matches!(format.as_str(), "jpg" | "jpeg");
-            let processed = jpeg || matches!(format.as_str(), "heic" | "heif" | "hif");
-            let stem = if options.pair_raw_jpeg && (raw || processed) {
-                stem(&path)
-            } else {
-                String::new()
-            };
-            FolderEntry {
-                path,
-                metadata: entry.metadata(),
-                raw,
-                jpeg,
-                processed,
-                stem,
-            }
-        })
-        .collect();
+    if stop.is_set() {
+        return Ok(());
+    }
     paths.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-    // Folder-local indices also give O(1) access to cached companion metadata.
+    // Each claimed companion is processed only with its owner.
     let mut jpegs: HashMap<&str, usize> = HashMap::new();
     if options.pair_raw_jpeg {
         // Insert JPEGs first, then HEIFs, in native path order. Stems and
@@ -466,7 +470,7 @@ fn process_folder(
         }
         let companion_index = pairs.get(&index).copied();
         let companion = companion_index.map(|index| paths[index].path.clone());
-        let metadata = match &entry.metadata {
+        let metadata = match entry.file.metadata() {
             Ok(metadata) => metadata,
             Err(error) => {
                 report_error(sender, progress, path, error.to_string());
@@ -480,7 +484,7 @@ fn process_folder(
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
         let companion_metadata =
-            companion_index.and_then(|index| paths[index].metadata.as_ref().ok());
+            companion_index.and_then(|index| paths[index].file.metadata().ok());
         let companion_size_bytes = companion_metadata.as_ref().map(|m| m.len()).unwrap_or(0);
         let companion_modified_at = companion_metadata
             .as_ref()
@@ -533,14 +537,21 @@ fn process_folder(
         batch.photos.push(photo);
         // Amortize FULL-synchronized commits on fast media. Slow sources keep
         // the earlier 64-photo latency rather than waiting for a larger batch.
-        if batch.photos.len() >= options.batch_size.clamp(1, 1024)
+        if (batch.first_page && batch.photos.len() >= 32)
+            || batch.photos.len() >= options.batch_size.clamp(1, 1024)
             || (batch.photos.len() >= 64
                 && batch.last_flush.elapsed() >= Duration::from_millis(150))
         {
             progress.indexed += catalog.upsert_photos(&batch.photos)? as u64;
             batch.photos.clear();
             batch.last_flush = Instant::now();
-            send_progress(sender, progress, start, last);
+            if std::mem::take(&mut batch.first_page) {
+                progress.elapsed_ms = start.elapsed().as_millis() as u64;
+                let _ = sender.send(IndexEvent::Progress(progress.clone()));
+                *last = Instant::now();
+            } else {
+                send_progress(sender, progress, start, last);
+            }
         }
     }
     Ok(())
@@ -1106,7 +1117,10 @@ fn jpeg_exif_before_scan(input: &mut impl BufRead) -> Result<Option<exif::Exif>,
     }
 }
 
-fn read_exif_from(path: &Path, file: &mut (impl Read + Seek)) -> Result<Option<exif::Exif>> {
+pub(crate) fn read_exif_from(
+    path: &Path,
+    file: &mut (impl Read + Seek),
+) -> Result<Option<exif::Exif>> {
     let ext = extension(path);
     if ext == "bmp" || crate::jxl::is_jxl(path) {
         return Ok(None);
@@ -2535,6 +2549,38 @@ mod tests {
         assert_eq!(base, Some(1704067200000));
     }
     #[test]
+    fn opening_a_folder_announces_committed_first_page_before_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("pictures");
+        fs::create_dir(&root).unwrap();
+        for n in 0..80 {
+            fs::write(root.join(format!("{n:02}.jpg")), b"fixture").unwrap();
+        }
+        let catalog = Catalog::open(&dir.path().join("db")).unwrap();
+        let job = Indexer::open_folder(
+            catalog.clone(),
+            root,
+            IndexOptions {
+                read_exif: false,
+                ..Default::default()
+            },
+        );
+        let mut first = None;
+        let mut last = None;
+        for event in job.events.iter() {
+            match event {
+                IndexEvent::Progress(p) if p.indexed > 0 && first.is_none() => {
+                    assert!(catalog.photos().unwrap().len() >= p.indexed as usize);
+                    first = Some(p.indexed);
+                }
+                IndexEvent::Finished(p) => last = Some(p.indexed),
+                _ => {}
+            }
+        }
+        job.join().unwrap();
+        assert_eq!((first, last), (Some(32), Some(80)));
+    }
+    #[test]
     fn cancellation_emits_terminal_event() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("card");
@@ -2551,6 +2597,7 @@ mod tests {
                 external: None,
             },
             &sender,
+            false,
         )
         .unwrap();
         assert!(matches!(

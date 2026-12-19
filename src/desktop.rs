@@ -51,8 +51,10 @@ use shadowroom::{
     duplicates::{ScanPhase, ScanStage},
     indexer::Drive,
     ingest::Phase,
-    media::{ColorStatus, DisplayAdmissionError, MediaPipeline, PreviewKind, PreviewLookup},
-    model::{ColorLabel, FOLDER_TREE_SCOPE, Flag, Photo, PhotoDecision},
+    media::{
+        ColorStatus, DisplayAdmissionError, MediaPipeline, MediaStats, PreviewKind, PreviewLookup,
+    },
+    model::{ColorLabel, FOLDER_TREE_SCOPE, Flag, Photo, PhotoDecision, SourceIdentity},
     service::{GroupSlot, IoCommand, IoEvent, JobState, PhotoSlot, start_desktop_io},
     settings::{INTERFACE_FONTS, Settings},
     theme::Theme,
@@ -230,6 +232,7 @@ enum PreferencesSection {
 #[derive(Clone)]
 enum Cmd {
     Ingest(String),
+    CullImported(ImportedPhotos),
     ImportPreference(import_preferences::Action),
     EjectDrive(PathBuf),
     /// "Import from Card…": copy and verify into the library (Import view).
@@ -581,6 +584,19 @@ fn palette_category_rank(detail: &str) -> usize {
         .unwrap_or(ORDER.len())
 }
 
+/// Verified primary destinations from exactly one import. A job may finish
+/// before its catalog snapshot arrives. Never substitute a parent directory.
+type ImportedPhotos = Arc<HashMap<i64, SourceIdentity>>;
+
+fn in_photo_scope(photo: &Photo, folder: Option<&str>, import: Option<&ImportedPhotos>) -> bool {
+    folder.is_none_or(|s| photo.matches_scope(s))
+        && import.is_none_or(|paths| {
+            paths
+                .get(&photo.id)
+                .is_some_and(|verified| verified.matches(photo))
+        })
+}
+
 /// The scan belongs to its admission scope even if the user browses away
 /// while checks are running. An explicit automation selection has no folder.
 #[derive(Default)]
@@ -588,20 +604,23 @@ enum DuplicateScope {
     #[default]
     Library,
     Folder(String),
+    Import(ImportedPhotos),
     Selection,
 }
 
 impl DuplicateScope {
-    fn matches(&self, scope: Option<&str>) -> bool {
+    fn matches(&self, scope: Option<&str>, import: Option<&ImportedPhotos>) -> bool {
         match self {
-            Self::Folder(folder) => scope == Some(folder.as_str()),
-            Self::Library | Self::Selection => scope.is_none(),
+            Self::Import(photos) => import.is_some_and(|active| Arc::ptr_eq(active, photos)),
+            Self::Folder(folder) => import.is_none() && scope == Some(folder.as_str()),
+            Self::Library | Self::Selection => scope.is_none() && import.is_none(),
         }
     }
 
     fn label(&self, workspace: &Workspace) -> String {
         match self {
             Self::Folder(scope) => workspace.scope_display(scope),
+            Self::Import(_) => "Imported photos".into(),
             Self::Library => "Whole library".into(),
             Self::Selection => "Selected photos".into(),
         }
@@ -610,50 +629,37 @@ impl DuplicateScope {
 
 /// The worker reserves an empty ID list for the explicit all-library API.
 /// A UI scan must never submit that sentinel, even for an empty folder.
-fn duplicate_ids_in_view(photos: &[Photo], scope: Option<&str>) -> Option<Vec<i64>> {
+fn duplicate_ids_in_view(
+    photos: &[Photo],
+    scope: Option<&str>,
+    import: Option<&ImportedPhotos>,
+) -> Option<Vec<i64>> {
     let ids: Vec<_> = photos
         .iter()
-        .filter(|photo| !photo.trashed && scope.is_none_or(|s| photo.matches_scope(s)))
+        .filter(|photo| !photo.trashed && in_photo_scope(photo, scope, import))
         .map(|photo| photo.id)
         .collect();
     (!ids.is_empty()).then_some(ids)
 }
 
-/// Duplicate scanning admits local photos only. Retain just their file
-/// identities so a remote replacement can never validate an old result.
-struct SourceIdentity {
-    primary: (PathBuf, i64, u64),
-    companion: Option<(PathBuf, i64, u64)>,
-}
-impl SourceIdentity {
-    fn local(p: &Photo) -> Self {
-        Self {
-            primary: (p.path.clone(), p.modified_at, p.size_bytes),
-            companion: p.companion_path.as_ref().map(|path| {
-                (
-                    path.clone(),
-                    p.companion_modified_at,
-                    p.companion_size_bytes,
-                )
-            }),
+/// Membership, navigation and frame badges share the same full scan index.
+/// Keep the frame position from the proof even when some photos are hidden.
+fn duplicate_slots(
+    scan: &shadowroom::duplicates::DuplicateScanState,
+) -> HashMap<i64, (usize, usize, usize)> {
+    let mut slots = HashMap::with_capacity(scan.total_photos());
+    for (group, ids) in scan.display_groups().iter().enumerate() {
+        for (frame, &id) in ids.iter().enumerate() {
+            slots.insert(id, (group, frame, ids.len()));
         }
     }
+    slots
+}
 
-    fn matches(&self, p: &Photo) -> bool {
-        !p.is_remote()
-            && self.primary.0 == p.path
-            && self.primary.1 == p.modified_at
-            && self.primary.2 == p.size_bytes
-            && match (&self.companion, &p.companion_path) {
-                (None, None) => true,
-                (Some((path, mtime, size)), Some(current)) => {
-                    path == current
-                        && *mtime == p.companion_modified_at
-                        && *size == p.companion_size_bytes
-                }
-                _ => false,
-            }
-    }
+fn order_duplicate_rows(rows: &mut [usize], mut group: impl FnMut(usize) -> Option<usize>) {
+    // Rebuild emits rows in catalog order. Stable sorting preserves that
+    // order within a group and looks up each visible photo at most once.
+    rows.sort_by_cached_key(|&row| group(row).unwrap_or(usize::MAX));
 }
 
 fn duplicate_sources_for(
@@ -848,6 +854,20 @@ fn index_filtered_positions(positions: &mut Vec<usize>, photo_count: usize, filt
     }
 }
 
+/// Removing one visible photo leaves the prefix and every hidden row intact.
+fn remove_filtered_position(
+    filtered: &mut Vec<usize>,
+    positions: &mut [usize],
+    position: usize,
+) -> usize {
+    let removed = filtered.remove(position);
+    positions[removed] = usize::MAX;
+    for (offset, &index) in filtered[position..].iter().enumerate() {
+        positions[index] = position + offset;
+    }
+    removed
+}
+
 /// Sorted (folder key, visible photo count) pairs for the sidebar.
 fn folder_counts(photos: &[Photo]) -> Vec<(String, usize)> {
     let mut folders = HashMap::new();
@@ -986,6 +1006,33 @@ impl SurveySummary {
 
 type TextureKey = (i64, u8, i64, u64);
 const MAX_DISPLAY_CONVERSIONS: usize = 12;
+
+fn cache_warning(stats: &MediaStats) -> bool {
+    stats.memory_bytes * 4 >= stats.memory_budget_bytes.max(1) * 3
+}
+
+/// Every completion since the previous poll must be a successful offscreen
+/// thumbnail. A gap could be a failure, a visible decode or a sharper tier.
+fn hidden_analysis_thumbnails(
+    stats: &MediaStats,
+    previous: u64,
+    selected: Option<i64>,
+    visible: &HashSet<TextureKey>,
+) -> bool {
+    let completed = stats.completed();
+    let count = completed.saturating_sub(previous);
+    if count == 0 || count > stats.analysis_thumbnails.len() as u64 || cache_warning(stats) {
+        return false;
+    }
+    stats.analysis_thumbnails[..count as usize]
+        .iter()
+        .enumerate()
+        .all(|(offset, &(stamp, id))| {
+            stamp == completed - offset as u64
+                && selected != Some(id)
+                && !visible.iter().any(|key| key.0 == id)
+        })
+}
 
 /// Tiny EXIF thumbnails are already decoded. A bounded swizzle can put an
 /// entire first screen on the current frame instead of waiting for multiple
@@ -1441,7 +1488,7 @@ pub struct Workspace {
     selection_anchor: Option<i64>,
     review_subset: Option<HashSet<i64>>,
     review_folder: Option<String>,
-    review_selection: Option<CatalogSelection>,
+    review_selection: Option<review_actions::SavedCatalog>,
     catalog_hover: Option<i64>,
     image_context: Option<review_actions::ImageContextMenu>,
     /// Folder rename field, folder menu and rename undo (`folder_actions.rs`).
@@ -1452,6 +1499,7 @@ pub struct Workspace {
     filter: Filter,
     min_rating: u8,
     scope: Option<String>,
+    import_scope: Option<ImportedPhotos>,
     folders: Vec<(String, usize)>,
     folder_tree: folder_tree::FolderTree,
     folder_toggles: folder_tree::FolderToggles,
@@ -1515,6 +1563,7 @@ pub struct Workspace {
     palette_index: usize,
     palette_cache: RefCell<Option<PaletteCache>>,
     palette_revision: u64,
+    text_paint_pending: bool,
     preferences: bool,
     preferences_draft: Option<preferences::Draft>,
     preferences_section: PreferencesSection,
@@ -1546,7 +1595,7 @@ pub struct Workspace {
     pane: panes::Pane,
     /// F6 was used and the pointer has not taken over since: ring the pane.
     pane_ring: bool,
-    /// Keyboard cursor over `library_targets()` while the library has focus.
+    /// Keyboard cursor over source and collection rows while the library has focus.
     library_cursor: usize,
     deletion: deletion_ui::State,
     renaming: rename_ui::State,
@@ -1569,6 +1618,8 @@ pub struct Workspace {
     texture_pressure: usize,
     retired: Vec<Texture>,
     visible_textures: HashSet<TextureKey>,
+    /// The last frame still needs pixels or shows the live memory figure.
+    redraw_on_thumbnail: Cell<bool>,
     settings_writable: bool,
     prefs_sync: PrefsSync,
     /// Navigation state changed in `settings` but not yet queued; see `DeferredSave`.
@@ -1593,8 +1644,6 @@ pub struct Workspace {
     next_job_id: u64,
     duplicate_scan: Option<shadowroom::duplicates::DuplicateScanState>,
     duplicate_scope: DuplicateScope,
-    duplicate_ids: HashSet<i64>,
-    duplicate_lookup: HashMap<i64, usize>,
     duplicate_sources: HashMap<i64, SourceIdentity>,
     duplicates_only: bool,
     theme_updates: Receiver<ThemeUpdate>,
@@ -2196,6 +2245,7 @@ impl Workspace {
             filter,
             min_rating,
             scope: None,
+            import_scope: None,
             folders: Vec::new(),
             folder_tree: folder_tree::FolderTree::default(),
             folder_toggles: folder_tree::FolderToggles::default(),
@@ -2246,6 +2296,7 @@ impl Workspace {
             palette_index: 0,
             palette_cache: RefCell::default(),
             palette_revision: 0,
+            text_paint_pending: false,
             preferences: false,
             preferences_draft: None,
             preferences_section: PreferencesSection::default(),
@@ -2283,6 +2334,7 @@ impl Workspace {
             texture_pressure: 0,
             retired: Vec::new(),
             visible_textures: HashSet::new(),
+            redraw_on_thumbnail: Cell::new(true),
             settings_writable,
             prefs_sync: if release == guide::Launch::Unchanged {
                 PrefsSync::Durable
@@ -2313,8 +2365,6 @@ impl Workspace {
             next_job_id: 0,
             duplicate_scan: None,
             duplicate_scope: DuplicateScope::default(),
-            duplicate_ids: HashSet::new(),
-            duplicate_lookup: HashMap::new(),
             duplicate_sources: HashMap::new(),
             duplicates_only: false,
             theme_updates,
@@ -3022,33 +3072,16 @@ impl Workspace {
                             scan.phase = ScanPhase::Stale;
                             scan.groups.clear();
                             scan.proof = Default::default();
-                            self.duplicate_ids.clear();
-                            self.duplicate_lookup.clear();
                             self.duplicate_slots.clear();
                         }
                         if scan.phase == ScanPhase::Completed {
                             let groups = scan.display_groups();
-                            self.duplicate_ids = groups.iter().flatten().copied().collect();
-                            self.duplicate_slots = groups
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, ids)| ids.len() > 1)
-                                .flat_map(|(g, ids)| {
-                                    ids.iter()
-                                        .enumerate()
-                                        .map(move |(frame, &id)| (id, (g, frame, ids.len())))
-                                })
-                                .collect();
-                            self.duplicate_lookup = groups
-                                .iter()
-                                .enumerate()
-                                .flat_map(|(i, group)| group.iter().map(move |id| (*id, i)))
-                                .collect();
+                            self.duplicate_slots = duplicate_slots(&scan);
                             let mut summary = copy::duplicate_summary(
                                 &self.duplicate_scope.label(self),
                                 scan.total,
                                 groups.len(),
-                                self.duplicate_ids.len(),
+                                self.duplicate_slots.len(),
                             );
                             let errors = scan.errors.len() + scan.errors_omitted;
                             if errors > 0 {
@@ -3081,10 +3114,12 @@ impl Workspace {
                         // Admission already removed the old rows. Progress
                         // updates only change the status, never membership.
                         let show_results = self.duplicates_only
-                            && self.duplicate_scope.matches(self.scope.as_deref())
+                            && self
+                                .duplicate_scope
+                                .matches(self.scope.as_deref(), self.import_scope.as_ref())
                             && scan.phase == ScanPhase::Completed
-                            && !self.duplicate_ids.is_empty();
-                        if !scan.phase.is_active() && self.duplicate_ids.is_empty() {
+                            && !self.duplicate_slots.is_empty();
+                        if !scan.phase.is_active() && self.duplicate_slots.is_empty() {
                             self.duplicate_sources = HashMap::new();
                         }
                         self.duplicate_scan = Some(scan);
@@ -3168,7 +3203,13 @@ impl Workspace {
         dirty |= self.release_quit_holds();
         dirty |= self.reconcile_quit_prompt();
         dirty |= self.feedback.expire(Instant::now());
-        if self.unsaved.is_empty() {
+        // The actor can finish a rename between draining events and taking
+        // the snapshot. Update the verified import paths from its report
+        // first, so the new paths cannot briefly drop the user's selection.
+        if self.unsaved.is_empty()
+            && !self.renaming.executing()
+            && !self.folder_actions.rename_pending()
+        {
             let photos = self
                 .photo_slot
                 .try_lock()
@@ -3278,35 +3319,47 @@ impl Workspace {
                     self.analysis_errors += 1;
                     return false;
                 }
-                self.media.request_photo(photo, PreviewKind::Thumbnail);
+                self.media.request_analysis_thumbnail(photo);
             }
             true
         });
-        if analyze {
-            let active = self.media.stats();
-            if active.queued + active.active < 3 && self.analysis_pending.len() < 2 {
-                for _ in 0..256 {
-                    if self.analysis_cursor >= self.photos.len() {
-                        break;
-                    }
-                    let p = &self.photos[self.analysis_cursor];
-                    self.analysis_cursor += 1;
-                    if !p.trashed && !p.is_remote() && p.dhash.is_none() {
-                        self.analysis_pending.insert(p.id);
-                        self.media.request_photo(p, PreviewKind::Thumbnail);
-                        // Only Performance preferences display the queue count.
-                        dirty |= self.preferences
-                            && self.preferences_section == PreferencesSection::Performance;
-                        break;
-                    }
+        // Use the same snapshot for queue capacity and completions. Taking
+        // the lock again just after waking a worker can yield empty stats.
+        let stats = self.media.stats();
+        if analyze && stats.queued + stats.active < 3 && self.analysis_pending.len() < 2 {
+            for _ in 0..256 {
+                if self.analysis_cursor >= self.photos.len() {
+                    break;
+                }
+                let p = &self.photos[self.analysis_cursor];
+                self.analysis_cursor += 1;
+                if !p.trashed && !p.is_remote() && p.dhash.is_none() {
+                    self.analysis_pending.insert(p.id);
+                    self.media.request_analysis_thumbnail(p);
+                    // Only Performance preferences display the queue count.
+                    dirty |= self.preferences
+                        && self.preferences_section == PreferencesSection::Performance;
+                    break;
                 }
             }
         }
-        let stats = self.media.stats();
-        let completed = stats.decoded + stats.camera_thumbnails + stats.disk_hits + stats.errors;
+        let completed = stats.completed();
         if completed != self.last_media {
+            // Keep the wake for hash collection and the next request. A
+            // settled Review frame has nothing to repaint for an unrelated
+            // thumbnail. Group changes and texture retries still set dirty.
+            let hidden = analyze
+                && self.mode == ViewMode::Loupe
+                && self.top_overlay().is_none()
+                && !self.redraw_on_thumbnail.get()
+                && hidden_analysis_thumbnails(
+                    &stats,
+                    self.last_media,
+                    self.selected_id(),
+                    &self.visible_textures,
+                );
             self.last_media = completed;
-            dirty = true;
+            dirty |= !hidden;
         }
         if dirty {
             self.poll_render = true;
@@ -3380,13 +3433,14 @@ impl Workspace {
             }
         }
     }
+    fn in_scope(&self, photo: &Photo) -> bool {
+        in_photo_scope(photo, self.scope.as_deref(), self.import_scope.as_ref())
+    }
     fn accepts_photo(&self, p: &Photo) -> bool {
         p.rating >= self.min_rating && self.accepts_ignoring_rating(p)
     }
     fn accepts_ignoring_rating(&self, p: &Photo) -> bool {
-        self.scope.as_ref().is_none_or(|s| p.matches_scope(s))
-            && self.matches_camera(p)
-            && self.matches_collection(p)
+        self.in_scope(p) && self.matches_camera(p) && self.matches_collection(p)
     }
     fn matches_collection(&self, p: &Photo) -> bool {
         self.filter.accepts(p)
@@ -3397,7 +3451,7 @@ impl Workspace {
                     .as_ref()
                     .is_none_or(|ids| ids.contains(&p.id)))
             && (!self.duplicates_only
-                || (self.duplicate_ids.contains(&p.id) && self.duplicate_results_current()))
+                || (self.duplicate_slots.contains_key(&p.id) && self.duplicate_results_current()))
             && self.label_filter.is_none_or(|l| p.label == l)
             && (!self.bursts_only || self.bursts.unresolved.contains(&p.id))
     }
@@ -3429,12 +3483,13 @@ impl Workspace {
         let mut picks = 0;
         // Sidebar counts follow the folder scope; the same pass collects them.
         let (mut checked, mut closed) = (0, 0);
-        let mut scoped = self.scope.as_ref().map(|_| CollectionCounts::default());
+        let mut scoped =
+            (self.scope.is_some() || self.import_scope.is_some()).then(CollectionCounts::default);
         let mut rated =
             (self.min_rating > 0 || self.camera_filter.is_some()).then(CollectionCounts::default);
         let mut cameras = self.camera_rows.is_some().then(HashMap::new);
         filtered.extend(self.photos.iter().enumerate().filter_map(|(i, p)| {
-            if self.scope.as_ref().is_some_and(|s| !p.matches_scope(s)) {
+            if !self.in_scope(p) {
                 return None;
             }
             if let Some(counts) = &mut scoped {
@@ -3463,14 +3518,8 @@ impl Workspace {
             Some(i)
         }));
         if self.duplicates_only {
-            filtered.sort_by_key(|&i| {
-                (
-                    self.duplicate_lookup
-                        .get(&self.photos[i].id)
-                        .copied()
-                        .unwrap_or(usize::MAX),
-                    i,
-                )
+            order_duplicate_rows(&mut filtered, |i| {
+                self.duplicate_slots.get(&self.photos[i].id).map(|s| s.0)
             });
         }
         index_filtered_positions(&mut self.filtered_positions, self.photos.len(), &filtered);
@@ -3501,6 +3550,26 @@ impl Workspace {
         } else {
             self.retain_selection(keep);
         }
+    }
+
+    /// A single rating, label or flag can only shrink Unreviewed. The
+    /// decision already adjusted the folder, rating and sidebar counts.
+    fn remove_unreviewed(&mut self, position: usize, keep: Option<i64>) {
+        let index =
+            remove_filtered_position(&mut self.filtered, &mut self.filtered_positions, position);
+        let id = self.photos[index].id;
+        if self.eyes.reports.contains_key(&id) {
+            self.eyes.visible_checked -= 1;
+            self.eyes.visible_closed -= usize::from(self.eyes.closed.contains(&id));
+        }
+        self.filtered_reviewed = 0;
+        self.filtered_picks = 0;
+        self.film.follow();
+        self.survey_cache = None;
+        self.grid_contents_changed = true;
+        self.multi.remove(&id);
+        self.retain_selection(keep);
+        self.decision_membership_changed = false;
     }
     // Preserve catalog order for history and API responses, without scanning the catalog.
     /// The decision `id` carries now.
@@ -3541,18 +3610,18 @@ impl Workspace {
 
     fn review_group(&self, id: i64) -> Option<&Vec<i64>> {
         if self.duplicates_only {
-            self.duplicate_lookup
-                .get(&id)
-                .and_then(|&i| self.duplicate_scan_in_view()?.display_groups().get(i))
+            let &(group, _, _) = self.duplicate_slots.get(&id)?;
+            self.duplicate_scan_in_view()?.display_groups().get(group)
         } else {
             self.group_lookup.get(&id).and_then(|&i| self.groups.get(i))
         }
     }
 
     fn duplicate_scan_in_view(&self) -> Option<&shadowroom::duplicates::DuplicateScanState> {
-        self.duplicate_scan
-            .as_ref()
-            .filter(|_| self.duplicate_scope.matches(self.scope.as_deref()))
+        self.duplicate_scan.as_ref().filter(|_| {
+            self.duplicate_scope
+                .matches(self.scope.as_deref(), self.import_scope.as_ref())
+        })
     }
     /// Keep the serialized group list bounded, but report how many matches
     /// are actually available for review even when that list is truncated.
@@ -3599,8 +3668,6 @@ impl Workspace {
                 scan.groups.clear();
                 scan.proof = Default::default();
             }
-            self.duplicate_ids.clear();
-            self.duplicate_lookup.clear();
             self.duplicate_slots.clear();
             self.duplicate_sources = HashMap::new();
             self.announce_action(
@@ -3876,10 +3943,7 @@ impl Workspace {
             let reviewed_before = !Filter::Unrated.accepts(&self.photos[i]);
             let mark_before = ledger::Mark::of(&self.photos[i]);
             self.counts.adjust(before, false);
-            let in_scope = self
-                .scope
-                .as_ref()
-                .is_none_or(|s| self.photos[i].matches_scope(s));
+            let in_scope = self.in_scope(&self.photos[i]);
             let p = &mut self.photos[i];
             p.rating = d.rating;
             p.flag = d.flag;
@@ -4030,6 +4094,18 @@ impl Workspace {
         if before.is_empty() || (!allow_advance && before == after) {
             return;
         }
+        // In a burst-only view one pick can remove the entire group. Leave
+        // batches, duplicate sets and any pending membership change to rebuild.
+        let single_unreviewed = if before.len() == 1
+            && self.filter == Filter::Unrated
+            && !self.bursts_only
+            && !self.duplicates_only
+            && !self.decision_membership_changed
+        {
+            self.visible_position(before[0].id)
+        } else {
+            None
+        };
         if !self.apply_decisions(after.clone()) {
             cx.notify();
             return;
@@ -4043,7 +4119,13 @@ impl Workspace {
         // batch members left the view and shifted it), else holds the position
         // so the next photo slides in. Never re-pin the old index: that would
         // move the selection onto a different photo.
-        self.rebuild_after_decisions(old);
+        if let Some(position) = single_unreviewed
+            && self.decision_membership_changed
+        {
+            self.remove_unreviewed(position, old);
+        } else {
+            self.rebuild_after_decisions(old);
+        }
         if allow_advance
             && self.settings.auto_advance
             && !self.reference_focused()
@@ -4125,16 +4207,19 @@ impl Workspace {
 
     fn scan_duplicates_in_view(&mut self, folder: Option<String>, cx: &mut gpui::Context<Self>) {
         let scope = folder.as_deref().or(self.scope.as_deref());
-        let Some(ids) = duplicate_ids_in_view(&self.photos, scope) else {
+        let import = self.import_scope.as_ref().filter(|_| folder.is_none());
+        let Some(ids) = duplicate_ids_in_view(&self.photos, scope, import) else {
             if folder.is_some() {
                 self.show_duplicates(folder, cx);
             }
             self.announce("No photos to scan in this view", Tone::Warning);
             return;
         };
-        let target = scope.map_or(DuplicateScope::Library, |s| {
-            DuplicateScope::Folder(s.to_owned())
-        });
+        let target = match (scope, import) {
+            (Some(folder), _) => DuplicateScope::Folder(folder.to_owned()),
+            (_, Some(import)) => DuplicateScope::Import(import.clone()),
+            _ => DuplicateScope::Library,
+        };
         match self.start_duplicate_scan(ids, target) {
             Ok(_) => self.show_duplicates(folder, cx),
             Err(error) => self.error = Some(error.into()),
@@ -4167,8 +4252,6 @@ impl Workspace {
         self.next_job_id = id;
         self.duplicate_scope = scope;
         self.duplicate_sources = sources;
-        self.duplicate_ids.clear();
-        self.duplicate_lookup.clear();
         self.duplicate_slots.clear();
         self.duplicate_scan = Some(shadowroom::duplicates::DuplicateScanState {
             id,
@@ -4499,6 +4582,7 @@ impl Workspace {
             Cmd::ClearScope => {
                 let id = self.selected_id();
                 self.scope = None;
+                self.import_scope = None;
                 self.reference_focus = false;
                 self.rebuild(id);
             }
@@ -4629,6 +4713,11 @@ impl Workspace {
                 self.enqueue(IoCommand::Remote(command));
             }
             Cmd::Ingest(action) => self.ingest_action(&action, cx),
+            Cmd::CullImported(photos) => {
+                self.import_ui.open = false;
+                self.import_ui.show_history = false;
+                self.show_imported_photos(photos);
+            }
             Cmd::ImportPreference(action) => self.edit_import_preference(action, window, cx),
             Cmd::EjectDrive(path) => {
                 self.enqueue(IoCommand::Eject(path));
@@ -5050,7 +5139,7 @@ impl Workspace {
                 };
                 if let Some(g) = self.selected_id().and_then(|id| {
                     if self.duplicates_only {
-                        self.duplicate_lookup.get(&id).copied()
+                        self.duplicate_slots.get(&id).map(|s| s.0)
                     } else {
                         self.group_lookup.get(&id).copied()
                     }
@@ -5241,6 +5330,7 @@ impl Workspace {
                     Tone::Info,
                 );
             }
+            Cmd::Unreviewed(_) if self.filtered_reviewed == self.filtered.len() => {}
             Cmd::Unreviewed(direction) => {
                 let mut position = self.selected as isize + direction;
                 while position >= 0 && (position as usize) < self.filtered.len() {
@@ -6218,34 +6308,50 @@ impl Workspace {
         self.palette_recent.insert(0, title);
         self.palette_recent.truncate(5);
     }
+    /// GPUI can lay out a dirty window before each subsequent key event,
+    /// even when the previous frame has not been presented. Keep text and
+    /// selection synchronous so Enter observes every edit, but paint once.
+    fn paint_text_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !std::mem::replace(&mut self.text_paint_pending, true) {
+            cx.on_next_frame(window, |this, _, cx| {
+                this.text_paint_pending = false;
+                cx.notify();
+            });
+        }
+    }
+
     fn matches(&self) -> std::cell::Ref<'_, PaletteCache> {
         // Context changes can hide commands while the palette is open. Keep this
         // cheap key separate from item construction and query scoring.
-        let preview_failed = self.selected_photo().is_some_and(|p| {
-            [PreviewKind::Thumbnail, PreviewKind::Fit, PreviewKind::Full]
-                .into_iter()
-                .any(|kind| self.media.photo_error(p, kind).is_some())
-        });
-        let availability = [
-            self.busy,
-            preview_failed,
-            self.duplicate_scan
-                .as_ref()
-                .is_some_and(|s| s.phase.is_active()),
-            self.recovery_broken
-                || self.settings_failure.is_some()
-                || self.save_state() == SaveState::Failed,
-            self.filter == Filter::Trash,
-            self.duplicates_only || !self.groups.is_empty(),
-            self.recovery_pending,
-            self.import_ui.open,
-            self.import_ui.active(),
-            self.import_ui.job_here(),
-            self.review_subset.is_some(),
-            self.can_clean_duplicates(),
-            self.eye_batch_count().is_some(),
-            self.mode == ViewMode::Grid,
-        ];
+        let availability = if self.palette_photos {
+            [false; 14]
+        } else {
+            let preview_failed = self.selected_photo().is_some_and(|p| {
+                [PreviewKind::Thumbnail, PreviewKind::Fit, PreviewKind::Full]
+                    .into_iter()
+                    .any(|kind| self.media.photo_error(p, kind).is_some())
+            });
+            [
+                self.busy,
+                preview_failed,
+                self.duplicate_scan
+                    .as_ref()
+                    .is_some_and(|s| s.phase.is_active()),
+                self.recovery_broken
+                    || self.settings_failure.is_some()
+                    || self.save_state() == SaveState::Failed,
+                self.filter == Filter::Trash,
+                self.duplicates_only || !self.groups.is_empty(),
+                self.recovery_pending,
+                self.import_ui.open,
+                self.import_ui.active(),
+                self.import_ui.job_here(),
+                self.review_subset.is_some(),
+                self.can_clean_duplicates(),
+                self.eye_batch_count().is_some(),
+                self.mode == ViewMode::Grid,
+            ]
+        };
         // Catalog rebuilds and trash/restore decisions can change search
         // results under the same query, even when the photo count is unchanged.
         let availability = (availability, self.decision_epoch);
@@ -6255,7 +6361,11 @@ impl Workspace {
                 || cache.grouping != self.settings.grouping_mode
                 || cache.revision != self.palette_revision
         }) {
-            let items = self.palette_items();
+            let items = if self.palette_photos {
+                Vec::new()
+            } else {
+                self.palette_items()
+            };
             *cell = Some(PaletteCache {
                 command_count: items.len(),
                 items,
@@ -6269,7 +6379,11 @@ impl Workspace {
         if cache.query.as_deref() != Some(self.palette_query.as_str()) {
             // Photo and folder rows belong to one query; commands persist.
             cache.items.truncate(cache.command_count);
-            cache.match_query(&self.palette_query, &self.palette_recent);
+            if self.palette_photos {
+                cache.query = Some(self.palette_query.clone());
+            } else {
+                cache.match_query(&self.palette_query, &self.palette_recent);
+            }
             let found = self.search_items(&self.palette_query);
             cache.merge_found(found, &self.palette_query, self.palette_photos);
         }
@@ -6289,7 +6403,7 @@ impl Workspace {
         if self.quit_prompt_key(event, window, cx) {
             return;
         }
-        if self.picker_key(event, cx) {
+        if self.picker_key(event, window, cx) {
             return;
         }
         if self.deletion_key(event, window, cx) {
@@ -6452,15 +6566,18 @@ impl Workspace {
             return;
         }
         if self.palette {
-            let total = self.matches().matches.len();
             // Home/End move the caret while there is a query to edit.
             let list_ends = primary || self.palette_query.is_empty();
             match key {
                 "up" | "down" | "pageup" | "pagedown" => {
+                    let total = self.matches().matches.len();
                     self.palette_index = palette_step(self.palette_index, total, key);
                 }
                 "home" if list_ends => self.palette_index = 0,
-                "end" if list_ends => self.palette_index = total.saturating_sub(1),
+                "end" if list_ends => {
+                    let total = self.matches().matches.len();
+                    self.palette_index = total.saturating_sub(1);
+                }
                 "enter" => {
                     let selected = {
                         let cache = self.matches();
@@ -6476,6 +6593,8 @@ impl Workspace {
                 _ => {
                     self.palette_edit.key(&mut self.palette_query, event, cx);
                     self.palette_index = 0;
+                    self.paint_text_edit(window, cx);
+                    return;
                 }
             }
             cx.notify();
@@ -8572,7 +8691,7 @@ impl Workspace {
                 "Duplicates".into(),
                 // A count only means something once a scan has completed.
                 self.duplicate_results_current()
-                    .then_some(self.duplicate_ids.len()),
+                    .then_some(self.duplicate_slots.len()),
                 self.duplicates_only,
             )
             .tooltip(self.tip(
@@ -9261,6 +9380,9 @@ impl Workspace {
                 break;
             }
         }
+        // This includes missing filmstrip cells and prefetched neighbours:
+        // neither has a visible texture key until the preview is ready.
+        self.redraw_on_thumbnail.set(true);
         // While the overlay copy is painted, keep what was on screen: the
         // photo's last overlay (toggling the other aid or changing the
         // peaking style never drops the current one, R4-review-04), else the
@@ -10251,7 +10373,7 @@ impl Workspace {
             && self.review_folder == self.scope
             && self.filtered.len() >= 2;
         let group = if self.duplicates_only {
-            self.duplicate_lookup.get(&id).copied()
+            self.duplicate_slots.get(&id).map(|s| s.0)
         } else {
             self.group_lookup.get(&id).copied()
         }
@@ -10856,7 +10978,7 @@ impl Workspace {
     /// duplicate set of two or more.
     fn burst_slot(&self, id: i64) -> Option<(usize, usize, usize)> {
         if self.duplicates_only {
-            self.duplicate_slots.get(&id).copied()
+            self.duplicate_slots.get(&id).copied().filter(|s| s.2 > 1)
         } else {
             self.bursts.slots.get(&id).copied()
         }
@@ -12270,6 +12392,7 @@ impl Workspace {
             "reduce_motion":self.reduce_motion(),
             "native_chooser_failed":self.native_chooser_failed,
             "automation_driven":self.automation_driven});
+        state["import_scope_count"] = json!(self.import_scope.as_ref().map(|photos| photos.len()));
         state["review_subset"] = if self.review_folder == self.scope {
             json!(self.review_subset)
         } else {
@@ -12664,7 +12787,7 @@ impl Workspace {
                     } else {
                         (Vec::new(), DuplicateScope::Library)
                     };
-                    let clear_results = self.duplicates_only && !self.duplicate_ids.is_empty();
+                    let clear_results = self.duplicates_only && !self.duplicate_slots.is_empty();
                     let id = self.start_duplicate_scan(ids, scope)?;
                     if clear_results {
                         self.rebuild(self.selected_id());
@@ -12818,7 +12941,9 @@ impl Workspace {
                 }
                 if p["clear_folder"] == true {
                     self.scope = None;
+                    self.import_scope = None;
                 } else if let Some(folder) = p["folder"].as_str() {
+                    self.import_scope = None;
                     self.reveal_folder_ancestors(folder);
                     self.scope = Some(folder.into());
                 }
@@ -14404,8 +14529,10 @@ impl Workspace {
             // a click opens Preferences on the Preview memory setting (the
             // palette's "Preview Memory Budget…" is the keyboard route).
             .when(
-                stats.memory_bytes * 4 >= stats.memory_budget_bytes.max(1) * 3,
+                // Repaint even when usage drops back below the threshold.
+                cache_warning(&stats),
                 |s| {
+                    self.redraw_on_thumbnail.set(true);
                     s.child(
                         div()
                             .id("cache-usage")
@@ -14564,6 +14691,7 @@ impl Workspace {
             let _ = window.drop_image(texture.image);
         }
         self.visible_textures.clear();
+        self.redraw_on_thumbnail.set(false);
         self.camera_display = CameraDisplayBudget::default();
         let viewport = window.viewport_size();
         let (mut width, mut height) = (f32::from(viewport.width), f32::from(viewport.height));
@@ -15235,6 +15363,40 @@ mod ui_tests {
     }
 
     #[test]
+    fn only_offscreen_analysis_thumbnails_can_skip_review_paint() {
+        use super::{MediaStats, hidden_analysis_thumbnails};
+        let mut stats = MediaStats {
+            decoded: 3,
+            disk_hits: 1,
+            analysis_thumbnails: [(4, 17), (2, 18)],
+            memory_bytes: 74,
+            memory_budget_bytes: 100,
+            ..Default::default()
+        };
+        let visible = [(6, 0, 2, 5), (7, 1, 2, 5)].into_iter().collect();
+        let hidden = |stats: &MediaStats, previous, selected| {
+            hidden_analysis_thumbnails(stats, previous, Some(selected), &visible)
+        };
+        assert!(hidden(&stats, 3, 1));
+        assert!(!hidden(&stats, 3, 17)); // Inspector or selected photo
+        assert!(!hidden(&stats, 2, 1)); // a gap in the publication sequence
+        stats.analysis_thumbnails[1] = (3, 18);
+        assert!(hidden(&stats, 2, 1)); // two analysis workers finished
+        assert!(!hidden(&stats, 2, 18)); // one of the pair is visible
+        assert!(!hidden(&stats, 1, 1)); // more results than tracked
+        for id in [6, 7] {
+            stats.analysis_thumbnails[0] = (4, id);
+            assert!(!hidden(&stats, 3, 1)); // filmstrip and prefetched neighbour
+        }
+        stats.analysis_thumbnails[0] = (4, 17);
+        stats.memory_bytes = 75;
+        assert!(!hidden(&stats, 3, 1));
+        stats.memory_bytes = 74;
+        stats.errors += 1;
+        assert!(!hidden(&stats, 4, 1)); // the stamp belongs to an earlier poll
+    }
+
+    #[test]
     fn only_review_and_compare_prefetch_large_neighbours() {
         use super::PreviewKind;
         for zoom in [false, true] {
@@ -15533,6 +15695,22 @@ mod ui_tests {
         assert_eq!(summary.decided, decided);
         summary.update_reviewed(0, true, true);
         assert_eq!(summary.decided, decided);
+    }
+
+    #[test]
+    fn removing_unreviewed_photos_keeps_hidden_rows_and_cursor_positions_correct() {
+        let mut filtered = vec![2, 7, 15, 22, 31];
+        let mut positions = Vec::new();
+        index_filtered_positions(&mut positions, 40, &filtered);
+        for (position, expected) in [(2, 15), (0, 2), (2, 31), (1, 22), (0, 7)] {
+            assert_eq!(
+                super::remove_filtered_position(&mut filtered, &mut positions, position),
+                expected
+            );
+            let mut rebuilt = Vec::new();
+            index_filtered_positions(&mut rebuilt, 40, &filtered);
+            assert_eq!(positions, rebuilt);
+        }
     }
 
     #[test]
@@ -16166,7 +16344,9 @@ mod ui_tests {
         let prompt = body
             .find("self.quit_prompt_key(event, window, cx)")
             .expect("quit prompt routing");
-        let picker = body.find("self.picker_key(event, cx)").expect("picker");
+        let picker = body
+            .find("self.picker_key(event, window, cx)")
+            .expect("picker");
         assert!(chord < prompt && prompt < picker);
         let quit_app = root
             .find("_: &QuitApp")
@@ -16435,6 +16615,91 @@ mod ui_tests {
     }
 
     #[test]
+    fn duplicate_slots_keep_proof_positions_and_visible_catalog_order() {
+        let scan = shadowroom::duplicates::DuplicateScanState {
+            phase: super::ScanPhase::Completed,
+            groups: vec![vec![10, 40, 70], vec![20, 50], vec![30, 60]],
+            ..Default::default()
+        };
+        let slots = super::duplicate_slots(&scan);
+        assert_eq!(slots.len(), 7);
+        for (group, ids) in scan.display_groups().iter().enumerate() {
+            for (frame, id) in ids.iter().enumerate() {
+                assert_eq!(slots[id], (group, frame, ids.len()));
+            }
+        }
+
+        // The catalog reverses some frames, hides 40 and includes a nonmatch.
+        let catalog = [70, 20, 10, 50, 30, 99, 40, 60];
+        let mut rows: Vec<_> = (0..catalog.len())
+            .filter(|&i| catalog[i] != 40 && slots.contains_key(&catalog[i]))
+            .collect();
+        let mut visits = [0; 8];
+        super::order_duplicate_rows(&mut rows, |i| {
+            visits[i] += 1;
+            slots.get(&catalog[i]).map(|s| s.0)
+        });
+        assert_eq!(rows, [0, 2, 1, 3, 4, 7]);
+        assert_eq!(visits, [1, 1, 1, 1, 1, 0, 0, 1]);
+        assert_eq!(slots[&70], (0, 2, 3));
+        assert!(super::duplicate_slots(&Default::default()).is_empty());
+    }
+
+    #[test]
+    #[ignore = "compare duplicate result indexing and ordering in release with --nocapture"]
+    fn benchmark_duplicate_result_rows() {
+        for n in [3_000, 100_000] {
+            let scan = shadowroom::duplicates::DuplicateScanState {
+                phase: super::ScanPhase::Completed,
+                groups: (0..n / 2).map(|i| vec![i, i + n / 2]).collect(),
+                ..Default::default()
+            };
+            // Capture order interleaves pairs from two folders.
+            let photos: Vec<_> = (0..n)
+                .map(|i| Photo {
+                    id: (i * 7919) % n,
+                    ..Default::default()
+                })
+                .collect();
+            let groups = scan.display_groups();
+            let start = Instant::now();
+            let ids: HashSet<_> = groups.iter().flatten().copied().collect();
+            let old_slots: HashMap<_, _> = groups
+                .iter()
+                .enumerate()
+                .filter(|(_, ids)| ids.len() > 1)
+                .flat_map(|(g, ids)| {
+                    ids.iter()
+                        .enumerate()
+                        .map(move |(frame, &id)| (id, (g, frame, ids.len())))
+                })
+                .collect();
+            let lookup: HashMap<_, _> = groups
+                .iter()
+                .enumerate()
+                .flat_map(|(g, ids)| ids.iter().map(move |&id| (id, g)))
+                .collect();
+            let mut expected: Vec<_> = (0..photos.len())
+                .filter(|&i| ids.contains(&photos[i].id))
+                .collect();
+            expected
+                .sort_by_key(|&i| (lookup.get(&photos[i].id).copied().unwrap_or(usize::MAX), i));
+            let previous = start.elapsed();
+
+            let start = Instant::now();
+            let slots = super::duplicate_slots(&scan);
+            let mut actual: Vec<_> = (0..photos.len())
+                .filter(|&i| slots.contains_key(&photos[i].id))
+                .collect();
+            super::order_duplicate_rows(&mut actual, |i| slots.get(&photos[i].id).map(|s| s.0));
+            let current = start.elapsed();
+            assert_eq!(slots, old_slots);
+            assert_eq!(actual, expected);
+            eprintln!("{n} duplicate rows, previous {previous:?}, current {current:?}");
+        }
+    }
+
+    #[test]
     fn duplicate_scan_folder_membership_is_recursive_only_for_tree_scopes() {
         use super::duplicate_ids_in_view;
         let mut photos = sample_photos();
@@ -16445,14 +16710,55 @@ mod ui_tests {
         photos[3].folder = "/Shoot/Roll/Day 1".into();
         photos[4].folder = "/Shoot 2".into();
 
-        let ids = |scope| duplicate_ids_in_view(&photos, scope);
+        let ids = |scope| duplicate_ids_in_view(&photos, scope, None);
         assert_eq!(ids(None), Some(vec![1, 2, 3, 4]));
         assert_eq!(ids(Some("/Shoot")), Some(vec![1]));
         assert_eq!(ids(Some("folder-tree:/Shoot")), Some(vec![1, 2, 3]));
         assert_eq!(ids(Some("folder-tree:/Shoot/Roll")), Some(vec![2, 3]));
         assert_eq!(ids(Some("folder-tree:/Shoot/Trash")), None);
         assert_eq!(ids(Some("folder-tree:/Missing")), None);
-        assert_eq!(duplicate_ids_in_view(&[], None), None);
+        assert_eq!(duplicate_ids_in_view(&[], None, None), None);
+    }
+
+    #[test]
+    fn imported_scope_is_bound_to_verified_ids_originals_and_companions() {
+        use super::{DuplicateScope, ImportedPhotos, duplicate_ids_in_view};
+        let mut photos = sample_photos();
+        photos.truncate(5);
+        for p in &mut photos {
+            p.folder = "/shoot".into();
+            p.path = format!("/shoot/{}.jpg", p.id).into();
+        }
+        photos[2].companion_path = Some("/shoot/2.jpeg".into());
+        let batch: ImportedPhotos = std::sync::Arc::new(
+            photos
+                .iter()
+                .take(3)
+                .map(|p| (p.id, super::SourceIdentity::local(p)))
+                .collect(),
+        );
+        let ids = |items: &[super::Photo]| duplicate_ids_in_view(items, None, Some(&batch));
+        assert_eq!(ids(&[]), None); // Awaiting the catalog snapshot
+        assert_eq!(ids(&photos), Some(vec![1, 2])); // Trashed 0, previous shoot 3 and 4 excluded
+        photos[1].size_bytes += 1;
+        assert_eq!(ids(&photos), Some(vec![2]));
+        photos[1].size_bytes -= 1;
+        photos[1].modified_at += 1;
+        assert_eq!(ids(&photos), Some(vec![2]));
+        photos[1].modified_at -= 1;
+        photos[1].companion_path = Some("/shoot/unrelated.jpg".into());
+        assert_eq!(ids(&photos), Some(vec![2]));
+        photos[2].companion_modified_at += 1;
+        assert_eq!(ids(&photos), None);
+        photos[2].companion_modified_at -= 1;
+        photos[1].companion_path = None;
+        photos[1].path = "/shoot/reused-id.jpg".into();
+        assert_eq!(ids(&photos), Some(vec![2]));
+        let scan = DuplicateScope::Import(batch.clone());
+        assert!(scan.matches(None, Some(&batch)));
+        assert!(!scan.matches(None, None));
+        assert!(!scan.matches(None, Some(&std::sync::Arc::new((*batch).clone()))));
+        assert!(!DuplicateScope::Library.matches(None, Some(&batch)));
     }
 
     #[test]
@@ -16495,13 +16801,13 @@ mod ui_tests {
     fn duplicate_results_cannot_cross_folder_or_library_boundaries() {
         use super::DuplicateScope;
         let tree = DuplicateScope::Folder("folder-tree:/Shoot".into());
-        assert!(tree.matches(Some("folder-tree:/Shoot")));
+        assert!(tree.matches(Some("folder-tree:/Shoot"), None));
         for other in [None, Some("/Shoot"), Some("folder-tree:/Shoot/Roll")] {
-            assert!(!tree.matches(other));
+            assert!(!tree.matches(other, None));
         }
         for unscoped in [DuplicateScope::Library, DuplicateScope::Selection] {
-            assert!(unscoped.matches(None));
-            assert!(!unscoped.matches(Some("folder-tree:/Shoot")));
+            assert!(unscoped.matches(None, None));
+            assert!(!unscoped.matches(Some("folder-tree:/Shoot"), None));
         }
     }
 

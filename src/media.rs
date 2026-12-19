@@ -214,6 +214,15 @@ pub struct MediaStats {
     pub disk_writes: u64,
     pub persistence_dropped: u64,
     pub display_bytes: usize,
+    /// Completion counter and catalog ID for locally published similarity
+    /// thumbnails, newest first. A counter of zero means no publication.
+    pub analysis_thumbnails: [(u64, i64); 2],
+}
+
+impl MediaStats {
+    pub fn completed(&self) -> u64 {
+        self.decoded + self.camera_thumbnails + self.disk_hits + self.errors
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
@@ -370,6 +379,9 @@ struct PersistTask {
 struct State {
     queue: Vec<Task>,
     pending: HashMap<Key, u64>,
+    /// The two most recent analysis requests (task sequence, catalog ID).
+    /// An older or cancelled task can only lose the redraw optimization.
+    analysis_requests: [Option<(u64, i64)>; 2],
     previews: HashMap<Key, Entry<Arc<Preview>>>,
     sources: HashMap<SourceKey, Entry<Arc<Vec<u8>>>>,
     /// Exactly one record per cached preview/source, keyed by its `stamp`.
@@ -407,6 +419,23 @@ impl State {
     fn tick(&mut self) -> u64 {
         self.clock = self.clock.wrapping_add(1);
         self.clock
+    }
+
+    fn note_analysis_thumbnail(&mut self, task: &Task) {
+        // A pending Fit may have promoted an analysis task. Only count
+        // successful thumbnail publications, never its derived tiers.
+        if task.key.kind == PreviewKind::Thumbnail
+            && let Some(&(_, id)) = self
+                .analysis_requests
+                .iter()
+                .flatten()
+                .find(|&&(sequence, _)| sequence == task.sequence)
+        {
+            self.stats.analysis_thumbnails = [
+                (self.stats.completed(), id),
+                self.stats.analysis_thumbnails[0],
+            ];
+        }
     }
 
     fn enqueue(&mut self, key: Key, generation: u64, grid: GridPass) -> bool {
@@ -1026,6 +1055,7 @@ impl MediaPipeline {
             state: Mutex::new(State {
                 queue: Vec::with_capacity(QUEUE_CAPACITY),
                 pending: HashMap::new(),
+                analysis_requests: [None; 2],
                 previews: HashMap::new(),
                 sources: HashMap::new(),
                 lru: std::collections::BTreeMap::new(),
@@ -1096,12 +1126,28 @@ impl MediaPipeline {
         self.request_key(make_key(path, modified_at, size_bytes, kind));
     }
     fn request_key(&self, key: Key) {
+        self.request_key_for(key, None);
+    }
+
+    /// A visible request already in flight keeps its original identity.
+    pub fn request_analysis_thumbnail(&self, photo: &crate::model::Photo) {
+        self.request_key_for(
+            self.photo_key(photo, PreviewKind::Thumbnail),
+            Some(photo.id),
+        );
+    }
+
+    fn request_key_for(&self, key: Key, analysis: Option<i64>) {
         let Ok(mut state) = self.shared.state.try_lock() else {
             return;
         };
         apply_cancellation(&self.shared, &mut state);
         let generation = self.shared.generation.load(Ordering::Relaxed);
         if state.enqueue(key, generation, GridPass::Other) {
+            if let Some(id) = analysis {
+                let sequence = state.queue.last().expect("just enqueued").sequence;
+                state.analysis_requests = [Some((sequence, id)), state.analysis_requests[0]];
+            }
             drop(state);
             self.shared.wake.notify_all();
         }
@@ -1873,6 +1919,7 @@ fn process_source_task(shared: &Arc<Shared>, task: &Task) -> Result<()> {
                     bail!("Cached preview exceeds available memory");
                 }
                 state.mark_fresh(&task.key);
+                state.note_analysis_thumbnail(task);
             }
             return Ok(());
         }
@@ -1988,6 +2035,7 @@ fn publish_preview(
                 enqueue_persist(&mut state, task, key, preview);
             }
         }
+        state.note_analysis_thumbnail(task);
     }
     shared.wake.notify_all();
     Ok(())
@@ -4476,6 +4524,43 @@ mod tests {
     }
 
     #[test]
+    fn analysis_publication_identifies_the_thumbnail_on_decode_and_disk_hit() {
+        use std::time::{Duration, Instant};
+        for cached in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("analysis.png");
+            numbered().save(&path).unwrap();
+            let photo = crate::model::Photo {
+                id: 42,
+                modified_at: 1,
+                size_bytes: fs::metadata(&path).unwrap().len(),
+                path,
+                ..Default::default()
+            };
+            // Even a tiny PNG needs the non-JPEG metadata allowance.
+            let pipeline = MediaPipeline::new(temp.path().join("cache"), 64 * 1024 * 1024);
+            if cached {
+                let key = photo_key(&photo, PreviewKind::Thumbnail);
+                let preview = decode_preview(&photo.path, PreviewKind::Thumbnail).unwrap();
+                write_disk(&pipeline.shared, &key, &preview).unwrap();
+            }
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while pipeline.get_photo(&photo, PreviewKind::Thumbnail).is_none() {
+                if let Some(error) = pipeline.photo_error(&photo, PreviewKind::Thumbnail) {
+                    panic!("analysis thumbnail failed: {}", error.message);
+                }
+                assert!(Instant::now() < deadline, "analysis thumbnail timeout");
+                pipeline.request_analysis_thumbnail(&photo);
+                pipeline.wait_for_change(Duration::from_millis(5));
+            }
+            let stats = pipeline.shared.state.lock().unwrap().stats;
+            assert_eq!(stats.disk_hits, u64::from(cached));
+            assert_eq!(stats.completed(), 1);
+            assert_eq!(stats.analysis_thumbnails, [(1, photo.id), (0, 0)]);
+        }
+    }
+
+    #[test]
     fn selected_thumbnail_promotes_to_pending_fit_and_survives_fit_admission_failure() {
         for budget in [128 * 1024 * 1024, 8 * 1024 * 1024] {
             let directory = tempfile::tempdir().unwrap();
@@ -4489,13 +4574,11 @@ mod tests {
             let generation = pipeline.shared.generation.load(Ordering::Relaxed);
             // Simulate the precise race: Thumbnail has already been selected,
             // and a Fit request arrives before its source lock is acquired.
-            pipeline
-                .shared
-                .state
-                .lock()
-                .unwrap()
-                .pending
-                .insert(fit_key.clone(), generation);
+            {
+                let mut state = pipeline.shared.state.lock().unwrap();
+                state.pending.insert(fit_key.clone(), generation);
+                state.analysis_requests[0] = Some((1, 42));
+            }
             process_task(
                 &pipeline.shared,
                 &Task {
@@ -4512,6 +4595,15 @@ mod tests {
             assert_eq!(
                 state.previews.contains_key(&fit_key),
                 budget > 8 * 1024 * 1024
+            );
+            // Only the thumbnail fallback is an analysis publication.
+            assert_eq!(
+                state.stats.analysis_thumbnails[0],
+                if budget == 8 * 1024 * 1024 {
+                    (1, 42)
+                } else {
+                    (0, 0)
+                }
             );
             assert_eq!(state.stats.source_reads, 1);
             assert_eq!(state.stats.decoded, 1);

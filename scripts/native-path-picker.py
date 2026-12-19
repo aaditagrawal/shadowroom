@@ -50,6 +50,10 @@ def main():
     child = folders / "photo folder"
     nested = child / "nested"
     nested.mkdir(parents=True)
+    rolls = root / "rolls"
+    rolls.mkdir()
+    for index in range(512):
+        (rolls / f"Roll-{index:03}").mkdir()
     library = root / "library"
     library.mkdir()
     (root / "config/user-dirs.dirs").write_text(f'XDG_PICTURES_DIR="{folders}"\n')
@@ -87,6 +91,8 @@ def main():
                 "last_open_dir": str(folders),
                 "ingest_library_root": str(library),
                 "ingest_folder_template": "",
+                "ingest_file_template": "{original}",
+                "ingest_video_folder": "Clips/",
                 "eject_after_ingest": True,
                 "memory_budget_mb": 128,
             }
@@ -150,6 +156,20 @@ def main():
             any(entry["path"] == str(child) for entry in value["entries"]),
             "Folder listing omitted fixture",
         )
+        enter_path(rolls)
+        listing = s.wait_for(lambda: opened(rolls), 10, "large folder listing")
+        s.require(len(listing["entries"]) == 512, "Incomplete large folder listing")
+        xd("key", "--clearmodifiers", "Tab", "End")
+        s.wait_for(lambda: picker()["selected"] == 511, 5, "last row")
+        xd("key", "--clearmodifiers", "Page_Up")
+        s.wait_for(lambda: 0 < picker()["selected"] < 511, 5, "previous page")
+        xd("key", "--clearmodifiers", "Home")
+        s.wait_for(lambda: picker()["selected"] == 0, 5, "first row")
+        xd("key", "--clearmodifiers", "Page_Down")
+        s.wait_for(lambda: 0 < picker()["selected"] < 511, 5, "next page")
+        xd("key", "--clearmodifiers", "End", "Return")
+        s.wait_for(lambda: opened(rolls / "Roll-511"), 10, "open last folder")
+        checks.append("keyboard paging and entry at both ends of a 512-folder list")
         enter_path(child)
         s.wait_for(lambda: opened(child), 10, "path with spaces")
         # Modal input must consume photo rating shortcuts instead of touching a catalog.
@@ -365,6 +385,47 @@ def main():
             10,
             "return from multi-folder import",
         )
+
+        def imported_pair():
+            state = run.state()
+            return (
+                state["import_scope_count"] == state["filtered_count"] == 2
+                and state["total"] >= 6
+                and not state["indexing"]
+            )
+
+        s.wait_for(imported_pair, 10, "only this job's verified stills in Catalog")
+        visible = run.client.call("library_list", {"limit": 10})["photos"]
+        by_name = {photo["filename"]: photo["id"] for photo in visible}
+        s.require(
+            set(by_name) == {"take-0.bmp", "take-2.bmp"} and (library / "Clips" / clip.name).is_file(),
+            "The separately routed clip exposed other shoots in the same library",
+        )
+        xd("key", "--clearmodifiers", "ctrl+a")
+        s.wait_for(
+            lambda: set(run.state()["selection"]) == set(by_name.values()),
+            5,
+            "Select All stays within the imported pair",
+        )
+        checks.append("mixed import excludes the earlier shoot from Select All")
+
+        # Send Enter immediately after the final letter. Search rendering may
+        # coalesce edits but the action must use the current query.
+        for target in ("take-2.bmp", "take-0.bmp"):
+            xd("key", "--clearmodifiers", "ctrl+f")
+            s.wait_for(lambda: run.state()["overlays"]["palette"], 5, "photo search")
+            xd("type", "--clearmodifiers", "--delay", "0", target)
+            xd("key", "--clearmodifiers", "--delay", "0", "Return")
+            s.wait_for(
+                lambda: (
+                    not (state := run.state())["overlays"]["palette"]
+                    and state["selected_id"] == by_name[target]
+                ),
+                5,
+                f"search for {target}",
+            )
+        s.require(imported_pair(), "Finding a visible photo widened the import")
+        checks.append("rapid photo search and Enter use the latest query")
 
         run.client.call("command", {"name": "toggle_preferences"})
         run.client.call("command", {"name": "open_theme_picker"})

@@ -116,6 +116,12 @@ pub(super) struct FolderActions {
     redo: Vec<Step>,
 }
 
+impl FolderActions {
+    pub(super) fn rename_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+}
+
 /// The local folder a library scope names, if it is one.
 pub(super) fn local_folder(scope: &str) -> Option<PathBuf> {
     let path = scope.strip_prefix(FOLDER_TREE_SCOPE).unwrap_or(scope);
@@ -321,7 +327,7 @@ impl Workspace {
     /// while the library has focus, else the folder the view is scoped to.
     fn keyboard_folder(&self) -> Option<(PathBuf, Origin)> {
         if self.focused_pane() == panes::Pane::Library {
-            return match self.library_targets().into_iter().nth(self.library_cursor) {
+            return match self.library_target(self.library_cursor) {
                 Some((
                     _,
                     panes::LibraryTarget::Source {
@@ -589,6 +595,26 @@ impl Workspace {
         }
         if renamed.from == renamed.to {
             return;
+        }
+        if pending.is_some() && renamed.photos > 0 {
+            self.update_import_paths(|paths| {
+                if paths
+                    .values()
+                    .any(|source| source.primary.0.starts_with(&renamed.from))
+                {
+                    for source in Arc::make_mut(paths).values_mut() {
+                        for (path, _, _) in
+                            std::iter::once(&mut source.primary).chain(&mut source.companion)
+                        {
+                            if let Some(moved) =
+                                shadowroom::folders::rebase(path, &renamed.from, &renamed.to)
+                            {
+                                *path = moved;
+                            }
+                        }
+                    }
+                }
+            });
         }
         // Import destinations inside the folder follow it.
         let mut settings_moved = false;

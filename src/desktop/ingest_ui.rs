@@ -385,8 +385,6 @@ pub(super) struct ImportUi {
     start_when_planned: bool,
     /// History rows unfolded to show their errors and destinations, by job ID.
     history_open: HashSet<String>,
-    /// Library folder of the last completed job ("Show" in its notice).
-    pub last_root: Option<PathBuf>,
 }
 
 /// Where the user asked to look, independently of where the source is mounted.
@@ -424,8 +422,9 @@ pub(super) struct Outcome {
     text: String,
     /// Offer to import the photos that are still selected.
     remaining: bool,
-    /// A completed job's library folder: offer to cull or reveal it.
+    /// Reveal the library separately from culling the job's verified photos.
     library: Option<PathBuf>,
+    imported_photos: ImportedPhotos,
     /// Every error of a failed job, listed under Details instead of joined
     /// into one long line.
     errors: Vec<String>,
@@ -556,7 +555,6 @@ impl ImportUi {
             details_open: false,
             start_when_planned: false,
             history_open: HashSet::new(),
-            last_root: None,
         }
     }
     /// Whether `confirm` is armed and waiting for its answer. It stays until
@@ -1178,7 +1176,7 @@ impl ImportUi {
             self.deep.history_changed();
             if lost_last_copy {
                 self.done_source = None;
-                self.last_root = None;
+                self.progress.imported_photos = Default::default();
                 if self.outcome.as_ref().is_some_and(|o| !o.needs_attention()) {
                     self.outcome = None;
                 }
@@ -1722,6 +1720,7 @@ fn history_outcome(job: &Value) -> Option<Outcome> {
         text: String::new(),
         remaining: false,
         library: None,
+        imported_photos: Default::default(),
         errors: Vec::new(),
         failed_ids: Vec::new(),
         failed_sources,
@@ -2140,6 +2139,7 @@ impl Workspace {
                             text: copy::import_result(p),
                             remaining: false,
                             library: p.library_root.clone(),
+                            imported_photos: p.imported_photos.clone(),
                             errors: Vec::new(),
                             failed_ids: Vec::new(),
                             failed_sources: Vec::new(),
@@ -2157,6 +2157,7 @@ impl Workspace {
                             text: copy::import_skipped(p),
                             remaining: false,
                             library: None,
+                            imported_photos: Default::default(),
                             errors: Vec::new(),
                             failed_ids: Vec::new(),
                             failed_sources: Vec::new(),
@@ -2182,6 +2183,7 @@ impl Workspace {
                             },
                             remaining: remaining > 0,
                             library: None,
+                            imported_photos: Default::default(),
                             errors: Vec::new(),
                             failed_ids: Vec::new(),
                             failed_sources: Vec::new(),
@@ -2199,6 +2201,7 @@ impl Workspace {
                             text: copy::import_result(p),
                             remaining: remaining > 0 && p.failed_ids.is_empty(),
                             library: None,
+                            imported_photos: Default::default(),
                             errors: if p.errors.is_empty() {
                                 vec![
                                     "Import failed; inspect Import History for the photos it committed"
@@ -2286,6 +2289,7 @@ impl Workspace {
                     let source = p.current_source.clone().or_else(|| p.source.clone());
                     self.import_ui.done_source = source.clone();
                     let root = p.imported_folder.clone();
+                    let imported = p.imported_photos.clone();
                     // The verified-offload sentence is the one that earns trust:
                     // show it once, with a way to the new photos.
                     let text = if here {
@@ -2298,11 +2302,11 @@ impl Workspace {
                     // the view stays where the user is; the notice offers them.
                     let behind_panel = self.import_ui.open && here;
                     match root.clone() {
-                        Some(_) if !behind_panel => self.announce_action(
+                        _ if !behind_panel && !imported.is_empty() => self.announce_action(
                             text,
                             Tone::Success,
                             "Show",
-                            Cmd::Ingest("show_imported".into()),
+                            Cmd::CullImported(imported.clone()),
                             "",
                         ),
                         Some(root) => self.announce_action(
@@ -2314,7 +2318,6 @@ impl Workspace {
                         ),
                         None => self.announce(text, Tone::Success),
                     }
-                    self.import_ui.last_root = root.clone();
                     if self.settings.eject_after_ingest
                         && self.import_ui.progress.additional_sources.is_empty()
                         && let Some(source) = source
@@ -2322,8 +2325,8 @@ impl Workspace {
                     {
                         self.enqueue(IoCommand::Eject(source));
                     }
-                    if behind_panel && let Some(root) = root {
-                        self.show_ingest_folder(&root);
+                    if behind_panel && !imported.is_empty() {
+                        self.show_imported_photos(imported);
                     }
                 }
             }
@@ -2414,9 +2417,7 @@ impl Workspace {
         }
         check_changed
     }
-    pub(super) fn show_ingest_folder(&mut self, folder: &Path) {
-        let canonical = folder.canonicalize().ok();
-        let folder = canonical.as_deref().unwrap_or(folder);
+    fn reset_ingest_view(&mut self) {
         self.mode = ViewMode::Grid;
         self.reference = None;
         self.filter = Filter::All;
@@ -2426,6 +2427,53 @@ impl Workspace {
         self.bursts_only = false;
         self.camera_filter = None;
         self.reference_focus = false;
+    }
+
+    /// Only confirmed moves or removals can change a job. A later snapshot
+    /// could contain a different photo that reused a deleted row's ID.
+    pub(super) fn update_import_paths(&mut self, mut update: impl FnMut(&mut ImportedPhotos)) {
+        if let Some(active) = &mut self.import_scope {
+            update(active);
+            // A pending save can defer the matching snapshot. An intervening
+            // view switch must not restore a cached, pre-operation selection.
+            self.decision_membership_changed = true;
+        }
+        if let Some(result) = &mut self.import_ui.outcome
+            && !result.imported_photos.is_empty()
+        {
+            update(&mut result.imported_photos);
+        }
+        if let Some(Cmd::CullImported(paths)) = self
+            .feedback
+            .flash
+            .as_mut()
+            .and_then(|notice| notice.action.as_mut())
+            .map(|button| &mut button.cmd)
+        {
+            update(paths);
+        }
+    }
+
+    pub(super) fn show_imported_photos(&mut self, imported: ImportedPhotos) {
+        // The first photo snapshot can arrive after the completion notice.
+        // Preserve this exact set even while none of its rows are visible.
+        self.reset_ingest_view();
+        self.scope = None;
+        self.import_scope = Some(imported);
+        self.multi.clear();
+        self.selection_anchor = None;
+        self.review_subset = None;
+        self.review_selection = None;
+        self.selected = 0;
+        self.grid_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.rebuild(None);
+        self.read_ahead();
+    }
+
+    pub(super) fn show_ingest_folder(&mut self, folder: &Path) {
+        let canonical = folder.canonicalize().ok();
+        let folder = canonical.as_deref().unwrap_or(folder);
+        self.reset_ingest_view();
         let folder = folder.to_string_lossy();
         self.folder_toggles.insert(folder.to_string());
         self.scope_folder(format!("{FOLDER_TREE_SCOPE}{folder}"));
@@ -2645,14 +2693,6 @@ impl Workspace {
                 self.import_ui.open = true;
                 if !self.import_ui.job_here() {
                     self.import_ui.changed();
-                }
-            }
-            // From a completion notice: the imported photos, in the catalog.
-            "show_imported" => {
-                if let Some(root) = self.import_ui.last_root.clone() {
-                    self.import_ui.open = false;
-                    self.import_ui.show_history = false;
-                    self.show_ingest_folder(&root);
                 }
             }
             "details" => self.import_ui.details_open = !self.import_ui.details_open,
@@ -5562,14 +5602,14 @@ impl Workspace {
                     )
                     .tooltip(self.tip("Show the library folder in the file manager", "")),
                 )
-                .child(self.action_button(
+                .when(!outcome.imported_photos.is_empty(), |s| s.child(self.action_button(
                     "ingest-outcome-cull",
                     "Cull Imported Photos",
-                    Cmd::Ingest("show_imported".into()),
+                    Cmd::CullImported(outcome.imported_photos.clone()),
                     ButtonKind::Secondary,
                     false,
                     cx,
-                ))
+                )))
             })
             .when(outcome.remaining && !elsewhere, |s| {
                 s.child(self.action_button(
@@ -6922,6 +6962,7 @@ mod responsive_tests {
             text: "Import stopped · 11 photos of 12 imported and verified · 1 failed".into(),
             remaining: false,
             library: None,
+            imported_photos: Default::default(),
             errors: vec![line.clone(), "Manifest: disk full".into()],
             // Scan IDs from an older scan of this card: re-derived from paths.
             failed_ids: vec![99],
@@ -7506,7 +7547,16 @@ mod responsive_tests {
         page.progress.phase = super::Phase::Completed;
         page.progress.job_id = seen.job_id.clone();
         page.done_source = Some(page.source.clone());
-        page.last_root = Some("/library/wrong".into());
+        page.progress.imported_photos = [(
+            1,
+            shadowroom::model::SourceIdentity {
+                primary: ("/library/wrong.bmp".into(), 1, 8),
+                companion: None,
+            },
+        )]
+        .into_iter()
+        .collect::<std::collections::HashMap<_, _>>()
+        .into();
         page.set_new_only(true);
         assert_eq!((page.shown_len(), page.import_len()), (1, 0));
         page.plan_due = None;
@@ -7517,7 +7567,7 @@ mod responsive_tests {
         assert_eq!(page.timeline_row_counts(Day(0)), (2, 3));
         assert_eq!((page.photos, page.videos), (1, 1));
         assert!(page.recent.is_empty());
-        assert!(page.done_source.is_none() && page.last_root.is_none());
+        assert!(page.done_source.is_none() && page.progress.imported_photos.is_empty());
         assert!(!page.cells[page.lookup[&pair]].seen);
         assert_eq!(page.import_ids().len(), 2);
         assert!(page.included(pair) && page.included(clip));

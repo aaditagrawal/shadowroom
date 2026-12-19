@@ -62,6 +62,21 @@ impl Fixture {
         )
         .unwrap()
     }
+    fn run_indexed(&self, plan: IngestPlan, hooks: impl CopyHooks + 'static) -> Progress {
+        let (events, rx) = crossbeam_channel::unbounded();
+        let (changed, _) = crossbeam_channel::bounded(1);
+        let job = worker::start_job_with_hooks(
+            plan,
+            self.catalog.clone(),
+            Control::default(),
+            events,
+            changed,
+            Arc::new(hooks),
+        );
+        let progress = job_progress(&rx, &self.source, |p| p.phase.is_terminal());
+        job.join().unwrap();
+        progress
+    }
     fn assert_rolled_back(&self, report: &Report) {
         assert_eq!(
             report.progress.phase,
@@ -71,6 +86,7 @@ impl Fixture {
         );
         assert_eq!(report.progress.completed, 0);
         assert_eq!(report.progress.failed, 1);
+        assert!(report.progress.imported_photos.is_empty());
         assert_eq!(self.catalog.ingest_sequences().unwrap().stored, 0);
         assert_eq!(
             self.catalog.ingest_history(10).unwrap()["total_imported_groups"],
@@ -882,6 +898,322 @@ fn next_event(
 }
 
 #[test]
+fn terminal_photos_are_only_committed_primary_stills_including_existing_targets() {
+    use worker::Event;
+    let f = Fixture::new();
+    f.write("A.ORF", b"camera original");
+    f.write("A.xmp", b"<x/>");
+    f.write("clip.mov", b"movie");
+    for name in ["A.JPG", "B.JPG"] {
+        image::RgbImage::new(2, 2)
+            .save(f.source.join(name))
+            .unwrap();
+    }
+    let mut options = f.plan().options;
+    let library = options.library_root.clone();
+    let backup = f.temp.path().join("backup");
+    let videos = f.temp.path().join("clips");
+    options.backup_roots = vec![backup.clone()];
+    options.video_folder = videos.to_string_lossy().into_owned();
+    for root in [&library, &backup, &videos] {
+        fs::create_dir(root).unwrap();
+    }
+    let existing = library.join("B.JPG");
+    fs::copy(f.source.join("B.JPG"), &existing).unwrap();
+    fs::copy(&existing, backup.join("B.JPG")).unwrap();
+    fs::copy(&existing, videos.join("unrelated.JPG")).unwrap();
+    // The library already has one standalone still and one companion. They
+    // match the card bytes, but neither the card nor the backup timestamps.
+    let companion = library.join("A.JPG");
+    fs::copy(f.source.join("A.JPG"), &companion).unwrap();
+    for (path, seconds) in [(&existing, 1_600_000_000), (&companion, 1_650_000_000)] {
+        File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(seconds))
+            .unwrap();
+    }
+    let mut photo = f
+        .scan()
+        .groups
+        .into_iter()
+        .find(|g| g.photo.filename == "B.JPG")
+        .unwrap()
+        .photo;
+    photo.path = existing.clone();
+    photo.folder = library.to_string_lossy().into_owned();
+    f.catalog.upsert_photos(&[photo]).unwrap();
+    let existing_id = f.catalog.photos().unwrap()[0].id;
+    let plan = plan(&f.scan(), options, SequenceState::default()).unwrap();
+    let (events, rx) = crossbeam_channel::unbounded();
+    let (changed, _) = crossbeam_channel::bounded(1);
+    let job = worker::start_job_with_hooks(
+        plan.clone(),
+        f.catalog.clone(),
+        Control::default(),
+        events,
+        changed,
+        Arc::new(DefaultHooks),
+    );
+    let terminal = loop {
+        let Event::Progress(progress) = next_event(&rx, |e| matches!(e, Event::Progress(_))) else {
+            unreachable!()
+        };
+        if progress.phase.is_terminal() {
+            break progress;
+        }
+        assert!(progress.imported_photos.is_empty());
+    };
+    let committed = job.join().unwrap();
+    assert_eq!(terminal.phase, Phase::Completed);
+    assert_eq!(terminal.skipped, 1); // B already verified in both places.
+    assert_eq!(committed.len(), 3);
+    for ((id, seen), planned) in committed.iter().zip(&plan.groups) {
+        assert_eq!(*id, planned.group.id);
+        assert_eq!(
+            Some(seen),
+            f.catalog.ingest_seen(&planned.group).unwrap().as_ref()
+        );
+    }
+    assert!(videos.join("clip.mov").is_file());
+    assert_eq!(f.catalog.sources().unwrap(), [library.clone()]);
+    assert_eq!(terminal.imported_folder.as_deref(), Some(f.temp.path()));
+    let photos = f.catalog.photos().unwrap();
+    assert_eq!(photos.len(), 2);
+    assert_eq!(terminal.imported_photos.len(), 2);
+    let jpeg = photos.iter().find(|p| p.id == existing_id).unwrap();
+    assert_eq!(jpeg.path, existing);
+    assert_eq!(jpeg.modified_at, 1_600_000_000_000);
+    assert!(terminal.imported_photos[&existing_id].matches(jpeg));
+    let raw = photos
+        .iter()
+        .find(|p| p.path == library.join("A.ORF"))
+        .unwrap();
+    assert_eq!(raw.companion_path, Some(companion));
+    assert_eq!(raw.companion_modified_at, 1_650_000_000_000);
+    assert!(terminal.imported_photos[&raw.id].matches(raw));
+    let mut changed = raw.clone();
+    changed.companion_modified_at += 1;
+    assert!(!terminal.imported_photos[&raw.id].matches(&changed));
+    assert!(Arc::ptr_eq(
+        &terminal.imported_photos,
+        &terminal.clone().imported_photos
+    ));
+    assert!(
+        serde_json::to_value(&terminal)
+            .unwrap()
+            .get("imported_photos")
+            .is_none()
+    );
+    let retry = f.run(&plan, &DefaultHooks);
+    assert_eq!(retry.progress.skipped, 3);
+    assert!(retry.records.is_empty() && retry.progress.imported_photos.is_empty());
+}
+
+#[test]
+fn an_after_commit_replacement_cannot_supply_the_verified_identity() {
+    struct ReplacePrimary(PathBuf);
+    impl CopyHooks for ReplacePrimary {
+        fn before_manifest_verify(&self, _: &Path) -> Result<()> {
+            fs::remove_file(&self.0)?;
+            fs::write(&self.0, b"other")?;
+            File::options()
+                .write(true)
+                .open(&self.0)?
+                .set_modified(UNIX_EPOCH + Duration::from_secs(1_600_000_000))?;
+            Ok(())
+        }
+    }
+    let f = Fixture::new();
+    f.write("A.JPG", b"photo");
+    let plan = f.plan();
+    let primary = plan.options.library_root.join("A.JPG");
+    let progress = f.run_indexed(plan, ReplacePrimary(primary.clone()));
+    let photo = f.catalog.photos().unwrap().remove(0);
+    assert_eq!(photo.path, primary);
+    assert_eq!(photo.modified_at, 1_600_000_000_000);
+    assert!(progress.imported_photos.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn same_length_same_mtime_replacements_cannot_enter_the_terminal_scope() {
+    struct Replace(PathBuf);
+    impl CopyHooks for Replace {
+        fn before_manifest_verify(&self, _: &Path) -> Result<()> {
+            let original = fs::metadata(&self.0)?;
+            let replacement = self.0.with_extension("replacement");
+            fs::write(&replacement, b"other")?;
+            File::options()
+                .write(true)
+                .open(&replacement)?
+                .set_modified(original.modified()?)?;
+            fs::rename(replacement, &self.0)?;
+            let current = fs::metadata(&self.0)?;
+            assert_eq!(current.modified()?, original.modified()?);
+            assert_eq!(current.len(), original.len());
+            Ok(())
+        }
+    }
+    for name in ["A.ORF", "A.JPG"] {
+        for reused in [false, true] {
+            let f = Fixture::new();
+            f.write("A.ORF", b"photo");
+            f.write("A.JPG", b"photo");
+            let plan = f.plan();
+            assert!(plan.groups[0].group.companion.is_some());
+            let target = plan.options.library_root.join(name);
+            if reused {
+                fs::create_dir(&plan.options.library_root).unwrap();
+                fs::copy(f.source.join(name), &target).unwrap();
+            }
+            let progress = f.run_indexed(plan, Replace(target.clone()));
+            assert_eq!(progress.phase, Phase::Completed);
+            assert_eq!(progress.completed, 1);
+            assert_eq!(fs::read(target).unwrap(), b"other");
+            assert!(progress.imported_photos.is_empty());
+            assert_eq!(
+                f.catalog.ingest_history(1).unwrap()["total_imported_groups"],
+                1
+            );
+        }
+    }
+}
+
+#[test]
+fn verified_raw_keeps_an_independent_jpeg_or_established_owner_out_of_scope() {
+    for existing_owner in [false, true] {
+        let f = Fixture::new();
+        f.write("A.ORF", b"raw");
+        let source = f.write("A.JPG", b"photo");
+        let plan = f.plan();
+        let library = plan.options.library_root.clone();
+        fs::create_dir(&library).unwrap();
+        let jpeg = library.join("A.JPG");
+        fs::hard_link(source, &jpeg).unwrap();
+        let path = if existing_owner {
+            let owner = library.join("A.RAF");
+            fs::write(&owner, b"earlier raw").unwrap();
+            owner
+        } else {
+            jpeg.clone()
+        };
+        f.catalog
+            .upsert_photos(&[Photo {
+                filename: path.file_name().unwrap().to_string_lossy().into_owned(),
+                folder: library.to_string_lossy().into_owned(),
+                path: path.clone(),
+                companion_path: existing_owner.then(|| jpeg.clone()),
+                ..Default::default()
+            }])
+            .unwrap();
+        f.catalog.set_sidecar_read_only(vec![library.clone()]);
+        let previous = f.catalog.photos().unwrap().remove(0);
+        let mut decision = crate::model::PhotoDecision::from(&previous);
+        decision.rating = 4;
+        decision.flag = Flag::Pick;
+        f.catalog.set_decisions(&[decision]).unwrap();
+        let progress = f.run_indexed(plan, DefaultHooks);
+        assert_eq!(progress.phase, Phase::Completed);
+        let photos = f.catalog.photos().unwrap();
+        assert_eq!(photos.len(), 2);
+        let old = photos.iter().find(|photo| photo.id == previous.id).unwrap();
+        assert_eq!(old.path, path);
+        assert_eq!(old.companion_path, previous.companion_path);
+        assert_eq!(old.rating, 4);
+        assert_eq!(old.flag, Flag::Pick);
+        let raw = photos
+            .iter()
+            .find(|photo| photo.path == library.join("A.ORF"))
+            .unwrap();
+        assert!(raw.companion_path.is_none());
+        assert_eq!(progress.imported_photos.len(), 1);
+        assert!(progress.imported_photos[&raw.id].matches(raw));
+    }
+}
+
+#[test]
+fn a_primary_removed_while_the_job_finishes_is_neither_seen_nor_offered_for_culling() {
+    struct RemovePrimary(PathBuf);
+    impl CopyHooks for RemovePrimary {
+        fn before_manifest_verify(&self, _: &Path) -> Result<()> {
+            fs::remove_file(&self.0)?;
+            Ok(())
+        }
+    }
+    let f = Fixture::new();
+    f.write("A.JPG", b"photo");
+    let plan = f.plan();
+    let primary = plan.options.library_root.join("A.JPG");
+    let (events, rx) = crossbeam_channel::unbounded();
+    let (changed, _) = crossbeam_channel::bounded(1);
+    let job = worker::start_job_with_hooks(
+        plan,
+        f.catalog.clone(),
+        Control::default(),
+        events,
+        changed,
+        Arc::new(RemovePrimary(primary)),
+    );
+    let progress = job_progress(&rx, &f.source, |p| p.phase.is_terminal());
+    assert!(job.join().unwrap().is_empty());
+    assert!(progress.imported_photos.is_empty());
+    assert_eq!(progress.completed, 1);
+    assert_eq!(
+        f.catalog.ingest_history(1).unwrap()["total_imported_groups"],
+        1
+    );
+    assert!(f.catalog.photos().unwrap().is_empty());
+}
+
+#[test]
+fn committed_tiles_keep_their_own_receipt_when_name_size_and_time_match() {
+    let f = Fixture::new();
+    for (day, bytes) in [("day1", b"one"), ("day2", b"two")] {
+        fs::create_dir(f.source.join(day)).unwrap();
+        let file = f.write(&format!("{day}/A.JPG"), bytes);
+        File::options()
+            .write(true)
+            .open(file)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+            .unwrap();
+    }
+    let plan = f.plan();
+    let (events, _rx) = crossbeam_channel::unbounded();
+    let (changed, _) = crossbeam_channel::bounded(1);
+    let committed = worker::start_job_with_hooks(
+        plan.clone(),
+        f.catalog.clone(),
+        Control::default(),
+        events,
+        changed,
+        Arc::new(DefaultHooks),
+    )
+    .join()
+    .unwrap();
+    assert_eq!(committed.len(), 2);
+    assert_ne!(committed[0].1.record_id, committed[1].1.record_id);
+    let db = rusqlite::Connection::open(f.catalog.path()).unwrap();
+    for ((id, seen), planned) in committed.iter().zip(&plan.groups) {
+        assert_eq!(*id, planned.group.id);
+        assert_eq!(
+            seen.destination,
+            Some(plan.options.library_root.join(&planned.files[0].relative))
+        );
+        let relative: String = db
+            .query_row(
+                "SELECT source_relative FROM ingest_log WHERE id=?1",
+                [seen.record_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(Path::new(&relative), planned.group.relative_path);
+    }
+}
+
+#[test]
 fn external_deletion_and_restore_refresh_the_current_scan_and_retire_stale_plans() {
     use worker::{Command, Event, Worker};
     let f = Fixture::new();
@@ -1011,6 +1343,167 @@ fn daily_numbers_can_restart_after_deleting_a_job_without_losing_history() {
             .unwrap()
             .ends_with("20260611_072922_0005_07.ORF")
     );
+}
+
+#[test]
+fn repeated_plans_keep_stock_names_and_match_fresh_expansion() {
+    let f = Fixture::new();
+    fs::create_dir(f.source.join("other")).unwrap();
+    f.write("A.ORF", b"raw");
+    f.write("A.JPG", b"paired");
+    f.write("A.XMP", b"sidecar");
+    f.write("other/A.JPG", b"duplicate name");
+    f.write("B.MOV", b"clip");
+    let scan = f.scan();
+    for &(preset, folder, file) in naming::PRESETS {
+        let mut options = queue_options(&f);
+        options.folder_template = folder.into();
+        options.file_template = file.into();
+        options.video_folder = "Videos/".into();
+        options.job_code = "Shoot".into();
+        options.selected_ids = Some(scan.groups.iter().map(|g| g.id).collect());
+        let old = plan(&scan, options.clone(), SequenceState::default()).unwrap();
+        let groups = old.groups.as_ptr();
+        let timeline = old.timeline.as_ptr();
+        options.library_root = f.temp.path().join("new-library");
+        options.backup_roots.push(f.temp.path().join("backup"));
+        options.imported_at_ms += 86_400_000;
+        if folder.is_empty() {
+            options.job_code = "Unused".into();
+        }
+        let fresh = plan(&scan, options.clone(), SequenceState::default()).unwrap();
+        let reused =
+            plan_with_previous(&scan, options, SequenceState::default(), Some(old)).unwrap();
+        assert_eq!(reused.groups.as_ptr(), groups, "{preset}");
+        assert_eq!(reused.timeline.as_ptr(), timeline, "{preset}");
+        assert_eq!(
+            serde_json::to_value(reused).unwrap(),
+            serde_json::to_value(fresh).unwrap()
+        );
+    }
+}
+
+#[test]
+fn repeated_plans_rebuild_changed_names_selection_routes_and_counters() {
+    let f = Fixture::new();
+    f.write("A.JPG", b"photo");
+    f.write("B.MOV", b"clip");
+    let scan = f.scan();
+    let check = |before: IngestOptions, next: IngestOptions, sequences: SequenceState| {
+        let old = plan(&scan, before, SequenceState::default()).unwrap();
+        let fresh = plan(&scan, next.clone(), sequences.clone()).unwrap();
+        let groups = |plan: &IngestPlan| serde_json::to_value(&plan.groups).unwrap();
+        assert_ne!(groups(&old), groups(&fresh));
+        let updated = plan_with_previous(&scan, next, sequences, Some(old)).unwrap();
+        assert_eq!(
+            serde_json::to_value(updated).unwrap(),
+            serde_json::to_value(fresh).unwrap()
+        );
+    };
+    let base = queue_options(&f);
+    for (folder, file) in [
+        ("{date}{_job}", "{original}"),
+        ("", "{job}-{original}"),
+        ("{import:YYYY}", "{original}"),
+    ] {
+        let mut old = base.clone();
+        old.folder_template = folder.into();
+        old.file_template = file.into();
+        old.imported_at_ms = 0;
+        let mut next = old.clone();
+        next.job_code = "New".into();
+        next.imported_at_ms = 1_700_000_000_000;
+        check(old, next, SequenceState::default());
+    }
+    let mut next = base.clone();
+    next.selected_ids = Some(vec![scan.groups[0].id]);
+    check(base.clone(), next, SequenceState::default());
+    let mut next = base.clone();
+    next.include_videos = false;
+    check(base.clone(), next, SequenceState::default());
+    let mut old = base.clone();
+    old.video_folder = old
+        .library_root
+        .join("Clips")
+        .to_string_lossy()
+        .into_owned();
+    let mut next = old.clone();
+    next.library_root = f.temp.path().join("other-library");
+    check(old, next, SequenceState::default());
+    let mut old = base;
+    old.file_template = "{seq_stored}-{seq_day}".into();
+    let mut state = SequenceState::default();
+    state
+        .days
+        .insert(naming::day_key(&scan.groups[0], old.day_start_hour), 4);
+    check(old.clone(), old.clone(), state);
+    check(
+        old.clone(),
+        old,
+        SequenceState {
+            stored: 9,
+            ..Default::default()
+        },
+    );
+}
+
+#[test]
+fn worker_replans_after_preflight_failure_decisions_marks_and_a_fresh_scan() {
+    use worker::{Command, Event, Worker};
+    let f = Fixture::new();
+    f.write("A.jpg", b"first");
+    let (events, rx) = crossbeam_channel::unbounded();
+    let (changed, _) = crossbeam_channel::bounded(1);
+    let worker = Worker::start(f.catalog.clone(), events, changed);
+    let scan = || {
+        worker
+            .send(Command::Scan {
+                path: f.source.clone(),
+                auto: None,
+            })
+            .unwrap();
+        next_event(&rx, |e| matches!(e, Event::Scanned(_)));
+    };
+    let review = |options: IngestOptions| {
+        worker.send(Command::Plan(options)).unwrap();
+        let Event::Plan(plan) = next_event(&rx, |e| matches!(e, Event::Plan(_))) else {
+            unreachable!()
+        };
+        plan
+    };
+    scan();
+    let mut options = queue_options(&f);
+    let first = review(options.clone());
+    let source = first.plan.groups[0].group.photo.clone();
+    let allocation = first.plan.groups.as_ptr();
+    drop(first);
+    options.job_code = "Updated".into();
+    let revised = review(options.clone());
+    assert_eq!(revised.plan.groups.as_ptr(), allocation);
+    assert_eq!(revised.plan.options.job_code, "Updated");
+    drop(revised);
+
+    let mut unsafe_options = options.clone();
+    unsafe_options.backup_roots.push(f.source.join("unsafe"));
+    assert!(!review(unsafe_options).ready);
+    assert!(review(options.clone()).ready);
+    f.catalog.upsert_photos(&[source]).unwrap();
+    let id = f.catalog.photos().unwrap()[0].id;
+    f.catalog.set_rating(id, 5).unwrap();
+    let rated = review(options.clone());
+    assert_eq!(rated.plan.groups[0].group.photo.rating, 5);
+    let marked_id = rated.plan.groups[0].group.id;
+    drop(rated);
+    worker.send(Command::MarkImported(vec![marked_id])).unwrap();
+    next_event(&rx, |e| matches!(e, Event::Marked(1)));
+    assert!(review(options.clone()).plan.groups.is_empty());
+
+    f.write("B.jpg", b"second");
+    scan();
+    let replaced = review(options);
+    assert_eq!(replaced.plan.groups.len(), 1);
+    assert_eq!(replaced.plan.groups[0].group.photo.filename, "B.jpg");
+    worker.stop().unwrap();
 }
 
 #[test]
@@ -1229,6 +1722,8 @@ fn worker_final_history_update_failure_is_terminal_and_publishes_committed_photo
     let reopened = Catalog::open(f.catalog.path()).unwrap();
     let photos = reopened.photos().unwrap();
     let imported = photos.iter().find(|p| p.path == destination).unwrap();
+    assert!(progress.imported_photos[&imported.id].matches(imported));
+    assert!(manifest.progress.imported_photos.is_empty());
     assert_eq!(imported.rating, 5);
     assert_eq!(imported.flag, Flag::Pick);
     assert_eq!(imported.label, ColorLabel::Green);
@@ -2282,6 +2777,15 @@ fn worker_scans_and_queues_a_second_card_while_the_first_waits_for_reinsertion()
     assert!(matches!(refused, Event::Error(e) if e.contains("already queued")));
     assert!(!f.temp.path().join("library/B_0001.mov").exists());
 
+    // Editing a destination must leave B's accepted queue entry untouched.
+    let mut changed = queue_options(&f);
+    changed.library_root = f.temp.path().join("unapproved");
+    worker.send(Command::Plan(changed)).unwrap();
+    let revised = next_event(&rx, |e| matches!(e, Event::Plan(_)));
+    assert!(
+        matches!(revised, Event::Plan(p) if p.ready && p.plan.options.library_root.ends_with("unapproved"))
+    );
+
     // A is reinserted: it finishes, then B starts by itself.
     fs::rename(card_a.with_extension("pulled"), &card_a).unwrap();
     let a = job_progress(&rx, &card_a, |p| p.phase.is_terminal());
@@ -2294,6 +2798,7 @@ fn worker_scans_and_queues_a_second_card_while_the_first_waits_for_reinsertion()
     for name in ["A_0001.mov", "A_0002.mov", "B_0001.mov"] {
         assert!(f.temp.path().join("library").join(name).is_file(), "{name}");
     }
+    assert!(!f.temp.path().join("unapproved").exists());
     assert_eq!(f.catalog.ingest_sequences().unwrap().stored, 3);
 }
 
@@ -2990,6 +3495,41 @@ fn timeline_days_merge_a_day_split_across_groups_and_follow_the_gap() {
         keys.dedup();
         assert_eq!(keys.len(), days.len());
     }
+}
+
+#[test]
+fn preflight_checks_each_member_against_only_the_selected_folder_trees() {
+    let f = Fixture::new();
+    f.write("A.mov", b"video");
+    let second = f.temp.path().join("card2");
+    let nested = second.join("DCIM/100MEDIA");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(nested.join("B.jpg"), b"photo").unwrap();
+    let sidecar = nested.join("B.xmp");
+    fs::write(&sidecar, b"sidecar").unwrap();
+    let scan = scan_folders(
+        &[f.source.clone(), second],
+        &f.catalog,
+        |_| {},
+        &Control::default(),
+    )
+    .unwrap();
+    let mut plan = plan(&scan, queue_options(&f), SequenceState::default()).unwrap();
+    preflight(&plan, &Capacity).unwrap();
+
+    // This sibling shares a string prefix with both selected roots.
+    let outside = f.temp.path().join("card20/B.xmp");
+    fs::create_dir(outside.parent().unwrap()).unwrap();
+    fs::write(&outside, b"sidecar").unwrap();
+    plan.groups
+        .iter_mut()
+        .flat_map(|g| &mut g.files)
+        .find(|file| file.source.path == sidecar)
+        .unwrap()
+        .source
+        .path = outside;
+    let error = preflight(&plan, &Capacity).unwrap_err();
+    assert_eq!(error.to_string(), "Source outside scan root");
 }
 
 #[test]

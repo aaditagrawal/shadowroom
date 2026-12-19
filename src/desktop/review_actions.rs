@@ -38,6 +38,64 @@ pub(super) struct ImageContextMenu {
     selected: usize,
 }
 
+/// The Catalog selection survives Review. Its visible order is reusable
+/// only until a decision, filter or catalog update changes the epoch.
+pub(super) struct SavedCatalog {
+    selection: CatalogSelection,
+    epoch: u64,
+    previous: Option<CatalogView>,
+}
+
+impl SavedCatalog {
+    fn reusable(&self, epoch: u64, membership_changed: bool) -> bool {
+        self.epoch == epoch && !membership_changed
+    }
+}
+
+struct CatalogView {
+    rows: Vec<usize>,
+    reviewed: usize,
+    picks: usize,
+}
+
+impl CatalogView {
+    /// Preserve the displayed order, including duplicate sets. A small
+    /// selection can use the inverse index instead of visiting every row.
+    fn subset(
+        ids: &HashSet<i64>,
+        filtered: &[usize],
+        positions: &[usize],
+        photos: &[Photo],
+        index: &HashMap<i64, usize>,
+    ) -> Self {
+        let rows = if ids.len() < filtered.len() / 4 {
+            let mut rows: Vec<_> = ids
+                .iter()
+                .filter_map(|id| index.get(id).copied())
+                .filter(|&i| positions[i] != usize::MAX)
+                .collect();
+            rows.sort_unstable_by_key(|&i| positions[i]);
+            rows
+        } else {
+            filtered
+                .iter()
+                .copied()
+                .filter(|&i| ids.contains(&photos[i].id))
+                .collect()
+        };
+        let (mut reviewed, mut picks) = (0, 0);
+        for &i in &rows {
+            reviewed += usize::from(!Filter::Unrated.accepts(&photos[i]));
+            picks += usize::from(Filter::Picks.accepts(&photos[i]));
+        }
+        Self {
+            rows,
+            reviewed,
+            picks,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ImageAction {
     Review,
@@ -192,7 +250,67 @@ impl ImageAction {
     }
 }
 
+impl CatalogSelection {
+    /// Reuse the Inspector's summary as the menu cursor moves. A decision
+    /// outside a selected Catalog batch applies only to the clicked photo.
+    fn image_menu_checks(
+        &self,
+        mode: ViewMode,
+        id: i64,
+        epoch: u64,
+        photos: &[Photo],
+        index: &HashMap<i64, usize>,
+    ) -> (Option<Flag>, Option<u8>, Option<ColorLabel>) {
+        if mode == ViewMode::Grid
+            && self.contains(&id)
+            && let Some(summary) = self.summary(epoch, photos, index)
+        {
+            if summary.count == 0 {
+                return (None, None, None);
+            }
+            return (
+                summary.common_flag(),
+                summary.common_rating(),
+                summary.common_label(),
+            );
+        }
+        let Some(&i) = index.get(&id) else {
+            return (None, None, None);
+        };
+        let p = &photos[i];
+        (Some(p.flag), Some(p.rating), Some(p.label))
+    }
+}
+
 impl Workspace {
+    /// Switching between the Catalog and a subset keeps the same folder,
+    /// rating and camera counts. Eye results may have arrived in Review.
+    fn replace_catalog_view(&mut self, view: CatalogView) -> CatalogView {
+        let previous = CatalogView {
+            rows: std::mem::replace(&mut self.filtered, view.rows),
+            reviewed: std::mem::replace(&mut self.filtered_reviewed, view.reviewed),
+            picks: std::mem::replace(&mut self.filtered_picks, view.picks),
+        };
+        for &i in &previous.rows {
+            self.filtered_positions[i] = usize::MAX;
+        }
+        self.eyes.visible_checked = 0;
+        self.eyes.visible_closed = 0;
+        for (position, &i) in self.filtered.iter().enumerate() {
+            self.filtered_positions[i] = position;
+            if !self.eyes.reports.is_empty() {
+                let id = self.photos[i].id;
+                if self.eyes.reports.contains_key(&id) {
+                    self.eyes.visible_checked += 1;
+                    self.eyes.visible_closed += usize::from(self.eyes.closed.contains(&id));
+                }
+            }
+        }
+        self.grid_contents_changed = true;
+        self.decision_epoch = self.decision_epoch.wrapping_add(1);
+        previous
+    }
+
     /// Recheck both panes after a filter, edit or refresh moves either one.
     pub(super) fn reconcile_comparison(&mut self) {
         let Some(other) = neighbour(self.selected, self.filtered.len()) else {
@@ -248,16 +366,27 @@ impl Workspace {
         let was_subset = self.mode != ViewMode::Grid
             && self.review_folder == self.scope
             && self.review_subset.is_some();
+        let leaving_grid = self.mode == ViewMode::Grid && mode != ViewMode::Grid;
         let mut restored_selection = false;
-        if self.mode == ViewMode::Grid && mode != ViewMode::Grid {
+        let mut restored_unchanged = false;
+        if leaving_grid {
             self.review_subset = (pair.is_none() && selected_subset && self.multi.len() > 1)
                 .then(|| self.multi.clone());
-            self.review_selection = Some(std::mem::take(&mut self.multi));
+            self.review_selection = Some(SavedCatalog {
+                selection: std::mem::take(&mut self.multi),
+                epoch: self.decision_epoch,
+                previous: None,
+            });
             self.review_folder = self.scope.clone();
         } else if mode == ViewMode::Grid {
             if self.review_folder == self.scope {
-                if let Some(ids) = self.review_selection.take() {
-                    self.multi = ids;
+                if let Some(saved) = self.review_selection.take() {
+                    restored_unchanged =
+                        saved.reusable(self.decision_epoch, self.decision_membership_changed);
+                    if restored_unchanged && let Some(previous) = saved.previous {
+                        self.replace_catalog_view(previous);
+                    }
+                    self.multi = saved.selection;
                     restored_selection = true;
                 }
             } else {
@@ -293,7 +422,34 @@ impl Workspace {
         let is_subset = mode != ViewMode::Grid
             && self.review_folder == self.scope
             && self.review_subset.is_some();
-        if was_subset != is_subset || pair.is_some() || self.decision_membership_changed {
+        let entering_subset = !self.decision_membership_changed && leaving_grid && is_subset;
+        if entering_subset {
+            let ids = self.review_subset.as_ref().expect("active review subset");
+            // The span proves Select All covers the current order. A pair
+            // from a context menu can override that selection.
+            let all = pair.is_none()
+                && self.review_selection.as_ref().is_some_and(|saved| {
+                    saved.selection.span.as_ref() == Some(&(0..self.filtered.len()))
+                });
+            if !all {
+                let view = CatalogView::subset(
+                    ids,
+                    &self.filtered,
+                    &self.filtered_positions,
+                    &self.photos,
+                    &self.photo_index,
+                );
+                let previous = self.replace_catalog_view(view);
+                let saved = self.review_selection.as_mut().expect("saved Catalog");
+                saved.previous = Some(previous);
+                saved.epoch = self.decision_epoch;
+            }
+        }
+        if entering_subset || restored_unchanged {
+            self.film.follow();
+            self.survey_cache = None;
+            self.retain_selection(keep);
+        } else if was_subset != is_subset || pair.is_some() || self.decision_membership_changed {
             self.rebuild(keep);
         } else {
             if restored_selection {
@@ -574,19 +730,6 @@ impl Workspace {
             .collect()
     }
 
-    /// The photos a decision from the menu applies to: the batch when the
-    /// clicked photo belongs to it, else the clicked photo.
-    fn image_menu_targets(&self, id: i64) -> Vec<&Photo> {
-        let ids: Vec<i64> = if self.mode == ViewMode::Grid && self.multi.contains(&id) {
-            self.multi.iter().copied().collect()
-        } else {
-            vec![id]
-        };
-        ids.iter()
-            .filter_map(|id| self.photo_index.get(id).map(|&i| &self.photos[i]))
-            .collect()
-    }
-
     pub(super) fn image_context_key(
         &mut self,
         event: &KeyDownEvent,
@@ -750,19 +893,9 @@ impl Workspace {
     fn image_menu_chips(
         &self,
         ratings: bool,
-        targets: &[&Photo],
+        current: Option<u8>,
         cx: &mut gpui::Context<Self>,
     ) -> Div {
-        let single = |f: &dyn Fn(&Photo) -> u8| {
-            let mut values = targets.iter().map(|photo| f(photo));
-            let first = values.next();
-            first.filter(|&v| values.all(|other| other == v))
-        };
-        let current = if ratings {
-            single(&|photo| photo.rating)
-        } else {
-            single(&|photo| photo.label as u8)
-        };
         let action = if ratings {
             ImageAction::Rating(0)
         } else {
@@ -888,9 +1021,13 @@ impl Workspace {
                 .map(|&i| self.photos[i].filename.clone())
                 .unwrap_or_else(|| "Image actions".into())
         };
-        let targets = self.image_menu_targets(menu.photo_id);
-        let all = |flag: Flag| !targets.is_empty() && targets.iter().all(|p| p.flag == flag);
-        let (picked, rejected) = (all(Flag::Pick), all(Flag::Reject));
+        let (flag, rating, label) = self.multi.image_menu_checks(
+            self.mode,
+            menu.photo_id,
+            self.decision_epoch,
+            &self.photos,
+            &self.photo_index,
+        );
         let in_burst = self.burst_slot(menu.photo_id).is_some();
         let mut contents = self
             .menu_surface()
@@ -919,8 +1056,8 @@ impl Workspace {
             contents = match row {
                 MenuRow::Action(action) => {
                     let checked = match action {
-                        ImageAction::Pick => picked,
-                        ImageAction::Reject => rejected,
+                        ImageAction::Pick => flag == Some(Flag::Pick),
+                        ImageAction::Reject => flag == Some(Flag::Reject),
                         _ => false,
                     };
                     let row = self.image_menu_row(
@@ -934,8 +1071,10 @@ impl Workspace {
                     index += 1;
                     contents.child(row)
                 }
-                MenuRow::Ratings => contents.child(self.image_menu_chips(true, &targets, cx)),
-                MenuRow::Labels => contents.child(self.image_menu_chips(false, &targets, cx)),
+                MenuRow::Ratings => contents.child(self.image_menu_chips(true, rating, cx)),
+                MenuRow::Labels => {
+                    contents.child(self.image_menu_chips(false, label.map(|l| l as u8), cx))
+                }
                 MenuRow::Separator => contents.child(
                     div()
                         .flex_shrink_0()
@@ -972,7 +1111,119 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::neighbour;
+    use super::{
+        CatalogSelection, CatalogView, ColorLabel, Flag, Photo, SavedCatalog, ViewMode, neighbour,
+    };
+
+    #[test]
+    fn review_subsets_preserve_visible_order_and_exclude_hidden_catalog_rows() {
+        let photos: Vec<_> = (0..32)
+            .map(|id| Photo {
+                id,
+                flag: if id == 7 { Flag::Pick } else { Flag::None },
+                rating: u8::from(id == 2),
+                ..Default::default()
+            })
+            .collect();
+        let index = shadowroom::snapshot::positions(&photos);
+        // A scoped duplicate view need not be in catalog order.
+        let filtered = [7, 4, 11, 1, 2, 8, 3, 9, 6, 5, 10, 12, 15, 17, 20, 14];
+        let mut positions = Vec::new();
+        super::index_filtered_positions(&mut positions, photos.len(), &filtered);
+        let subset = |ids: &[i64]| {
+            CatalogView::subset(
+                &ids.iter().copied().collect(),
+                &filtered,
+                &positions,
+                &photos,
+                &index,
+            )
+        };
+        let pair = subset(&[2, 7]);
+        assert_eq!(pair.rows, [7, 2]);
+        assert_eq!((pair.reviewed, pair.picks), (2, 1));
+        assert_eq!(subset(&[2, 25]).rows, [2]);
+        let batch = subset(&[2, 4, 7, 12, 14, 25, 99]);
+        assert_eq!(batch.rows, [7, 4, 2, 12, 14]);
+        assert_eq!((batch.reviewed, batch.picks), (2, 1));
+    }
+
+    #[test]
+    fn catalog_restoration_requires_unchanged_membership_and_epoch() {
+        let saved = SavedCatalog {
+            selection: [1, 2].into_iter().collect(),
+            epoch: 5,
+            previous: None,
+        };
+        assert!(saved.reusable(5, false));
+        assert!(!saved.reusable(6, false));
+        assert!(!saved.reusable(5, true));
+    }
+
+    #[test]
+    fn image_menu_checks_follow_the_batch_and_its_decision_epoch() {
+        let mut photos: Vec<_> = (1..=3)
+            .map(|id| Photo {
+                id,
+                flag: Flag::Pick,
+                rating: 4,
+                label: ColorLabel::Red,
+                ..Default::default()
+            })
+            .collect();
+        photos[2].flag = Flag::Reject;
+        photos[2].label = ColorLabel::None;
+        let index = shadowroom::snapshot::positions(&photos);
+        let mut selected: CatalogSelection = [1, 2].into_iter().collect();
+        let checks = |batch: &CatalogSelection, mode, id, epoch, photos: &[Photo]| {
+            batch.image_menu_checks(mode, id, epoch, photos, &index)
+        };
+        let picked = (Some(Flag::Pick), Some(4), Some(ColorLabel::Red));
+        assert_eq!(checks(&selected, ViewMode::Grid, 1, 0, &photos), picked);
+        assert!(selected.summary.borrow().is_some());
+        assert_eq!(
+            checks(&selected, ViewMode::Grid, 3, 0, &photos),
+            (Some(Flag::Reject), Some(4), Some(ColorLabel::None))
+        );
+
+        // Same selection size, clicked ID and epoch, different members.
+        selected.remove(&2);
+        selected.insert(3);
+        assert_eq!(
+            checks(&selected, ViewMode::Grid, 1, 0, &photos),
+            (None, Some(4), None)
+        );
+        for mode in [ViewMode::Loupe, ViewMode::Compare, ViewMode::Survey] {
+            assert_eq!(checks(&selected, mode, 1, 0, &photos), picked);
+        }
+        photos[2].rating = 0;
+        assert_eq!(
+            checks(&selected, ViewMode::Grid, 1, 1, &photos),
+            (None, None, None)
+        );
+    }
+
+    #[test]
+    fn image_menu_checks_distinguish_an_unmarked_photo_from_missing_targets() {
+        let photos = [Photo {
+            id: 1,
+            ..Default::default()
+        }];
+        let index = shadowroom::snapshot::positions(&photos);
+        for ids in [vec![1], vec![2], vec![2, 3]] {
+            let id = ids[0];
+            let selected: CatalogSelection = ids.into_iter().collect();
+            let expected = if id == 1 {
+                (Some(Flag::None), Some(0), Some(ColorLabel::None))
+            } else {
+                (None, None, None)
+            };
+            assert_eq!(
+                selected.image_menu_checks(ViewMode::Grid, id, 0, &photos, &index),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn comparison_needs_a_distinct_neighbour_even_at_the_end() {

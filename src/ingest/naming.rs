@@ -160,6 +160,48 @@ pub struct Context<'a> {
     pub letter: u64,
 }
 
+impl IngestOptions {
+    /// The dispatcher rereads decisions and counters before checking this.
+    /// Account for every option here so new settings require an explicit choice.
+    pub(super) fn same_group_inputs(&self, next: &Self, route: &crate::videos::VideoRoute) -> bool {
+        let Self {
+            // Roots, free space and existing-file collisions are checked
+            // separately. A new library root can change the video route.
+            library_root: _,
+            backup_roots: _,
+            collision: _,
+            folder_template,
+            file_template,
+            job_code,
+            day_start_hour,
+            restart_day_sequence,
+            include_videos,
+            video_folder,
+            selection,
+            min_rating,
+            selected_ids,
+            imported_at_ms,
+        } = self;
+        // The parser below passes the exact text between braces to token().
+        // Only these tokens read the job code or the time of import.
+        let contains = |text: &str| folder_template.contains(text) || file_template.contains(text);
+        folder_template == &next.folder_template
+            && file_template == &next.file_template
+            && (job_code == &next.job_code || (!contains("{job}") && !contains("{_job}")))
+            && (*imported_at_ms == next.imported_at_ms || !contains("{import:"))
+            && *day_start_hour == next.day_start_hour
+            && *restart_day_sequence == next.restart_day_sequence
+            && *include_videos == next.include_videos
+            && selection == &next.selection
+            && *min_rating == next.min_rating
+            && selected_ids == &next.selected_ids
+            && video_folder == &next.video_folder
+            // Home expansion can change outside the settings snapshot.
+            && !video_folder.trim().starts_with('~')
+            && self.video_route().as_ref().ok() == Some(route)
+    }
+}
+
 // A plan expands two templates for the same capture. The counter day can differ
 // from the calendar date shown in the name when the day starts after midnight.
 #[derive(Default)]

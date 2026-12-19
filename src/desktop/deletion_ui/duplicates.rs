@@ -8,6 +8,7 @@ pub(super) struct Cleanup {
     scan: u64,
     revision: u64,
     scope: Option<String>,
+    imported: bool,
     pub(super) sets: usize,
     pub(super) skipped: usize,
     in_app: Option<CleanupPlan>,
@@ -15,9 +16,13 @@ pub(super) struct Cleanup {
 
 impl Cleanup {
     pub(super) fn description(&self) -> String {
-        let scope = self.scope.as_deref().map_or("the library", |s| {
-            s.strip_prefix(FOLDER_TREE_SCOPE).unwrap_or(s)
-        });
+        let scope = if self.imported {
+            "imported photos"
+        } else {
+            self.scope.as_deref().map_or("the library", |s| {
+                s.strip_prefix(FOLDER_TREE_SCOPE).unwrap_or(s)
+            })
+        };
         let mut text = format!(
             "Keep one photo per set across the whole scan ({}, {scope}). Prefer picks, then unflagged photos, then rejects. Break ties by higher rating, then a color label, then file path.",
             plural(self.sets, "set", "sets")
@@ -98,7 +103,9 @@ fn prepare(
     }
     directories.sort();
     directories.dedup();
-    subject.ids = ids.clone();
+    subject
+        .ids
+        .extend(ids.iter().take(super::THUMBNAILS).copied());
     let mut confirmation = Confirmation {
         photos: ids.len(),
         files,
@@ -126,12 +133,13 @@ fn prepare(
 
 impl Workspace {
     pub(in crate::desktop) fn can_clean_duplicates(&self) -> bool {
-        self.duplicates_only && self.duplicate_results_current() && !self.duplicate_ids.is_empty()
+        self.duplicates_only && self.duplicate_results_current() && !self.duplicate_slots.is_empty()
     }
 
     pub(super) fn cleanup_current(&self, cleanup: &Cleanup) -> bool {
         self.can_clean_duplicates()
             && self.scope == cleanup.scope
+            && self.import_scope.is_some() == cleanup.imported
             && self.decision_epoch == cleanup.revision
             && self.duplicate_scan.as_ref().is_some_and(|scan| {
                 scan.id == cleanup.scan && self.duplicate_results_valid(scan.display_groups())
@@ -161,7 +169,7 @@ impl Workspace {
             let mut members = Vec::with_capacity(group.len());
             for id in group {
                 let photo = &self.photos[self.photo_index[id]];
-                if photo.trashed || self.scope.as_ref().is_some_and(|s| !photo.matches_scope(s)) {
+                if photo.trashed || !self.in_scope(photo) {
                     self.error = Some("The contents of this scan changed. Scan again.".into());
                     return;
                 }
@@ -179,6 +187,7 @@ impl Workspace {
             scan: scan.id,
             revision: self.decision_epoch,
             scope: self.scope.clone(),
+            imported: self.import_scope.is_some(),
             sets: groups.len(),
             skipped: 0,
             in_app: None,
@@ -261,8 +270,6 @@ impl Workspace {
 
     pub(super) fn leave_cleaned_duplicates(&mut self) {
         self.duplicates_only = false;
-        self.duplicate_ids.clear();
-        self.duplicate_lookup.clear();
         self.duplicate_slots.clear();
         self.duplicate_sources.clear();
         self.duplicate_scan = None;

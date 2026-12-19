@@ -1,4 +1,12 @@
-# Shadowroom 0.2.21
+# Shadowroom 0.2.22
+
+**Review just this import.** Choose **Cull Imported Photos** to see the photos from the job you just finished, even when a video went to another folder. The **Imported photos** chip shows when the view is limited. Clear it to see the rest of the library. [Copy and verify](import.md#copy-and-verify).
+
+**Check a long list.** In the built-in folder chooser, press **Tab** to leave the path field. Use **Home**, **End**, **Page Up** and **Page Down** to move through folders. The same keys scroll long lists of paths in a Trash confirmation. **Escape** still cancels.
+
+**Spend less time waiting for previews.** [Batch Rename](review.md#rename-a-shoot) finds the next free name sooner. Press **Alt+End** in the preview to check the final name, even in a batch of thousands. Import History opens faster on large catalogs, and background grouping uses less CPU while you're in Review.
+
+## Shadowroom 0.2.21
 
 **Compare the two photos you choose.** Click one photo, **Ctrl+click** the other and press **C**. The first stays on the left. From one photo in Review, press **C** and choose a match in the filmstrip. **Swap Sides** exchanges them. [Compare photos and rate one at a time](review.md#check-focus-and-compare-near-misses).
 

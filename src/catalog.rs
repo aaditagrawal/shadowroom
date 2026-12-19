@@ -11,6 +11,13 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+// Explicit exports use the primary key in ID order, including scoped Picks.
+// Only a whole-library Picks export needs to walk the flag index.
+const EXPORT_SCOPE_QUERY: &str = "SELECT id,data,rating,flag,label,trashed FROM photos
+    WHERE id IN (SELECT value FROM json_each(?1))
+      AND trashed=0 AND (?2=0 OR flag='pick') ORDER BY id";
+const EXPORT_BATCH_THRESHOLD: usize = 64;
+
 fn validate_remote_path(path: &Path) -> Result<()> {
     anyhow::ensure!(
         !path.as_os_str().is_empty()
@@ -232,20 +239,42 @@ impl Catalog {
             let mut selected = ids.to_vec();
             selected.sort_unstable();
             selected.dedup();
-            let mut stmt = conn.prepare_cached(if kind == ExportKind::Picks {
-                "SELECT id,data,rating,flag,label,trashed FROM photos WHERE id=?1 AND flag='pick' AND trashed=0"
-            } else {
-                "SELECT id,data,rating,flag,label,trashed FROM photos WHERE id=?1 AND trashed=0"
-            })?;
-            for id in selected {
-                let mut rows = stmt.query([id])?;
-                if let Some(row) = rows.next()? {
+            if selected.len() >= EXPORT_BATCH_THRESHOLD {
+                // One read snapshot for the batch. Preserve the first missing
+                // selection error even if a later photo has damaged metadata.
+                let mut stmt = conn.prepare_cached(EXPORT_SCOPE_QUERY)?;
+                let mut rows = stmt.query(params![
+                    serde_json::to_string(&selected)?,
+                    kind == ExportKind::Picks
+                ])?;
+                while let Some(row) = rows.next()? {
+                    if kind == ExportKind::Selection
+                        && selected.get(photos.len()) != Some(&row.get::<_, i64>(0)?)
+                    {
+                        break;
+                    }
                     photos.push(photo_from_row(row)?);
-                } else if kind == ExportKind::Selection {
-                    bail!(
-                        "A selected photo is missing or in Trash. Check the selection and try again."
-                    );
                 }
+            } else {
+                // A handful of IDs avoids JSON and temporary IN-list setup.
+                let mut stmt = conn.prepare_cached(if kind == ExportKind::Picks {
+                    "SELECT id,data,rating,flag,label,trashed FROM photos WHERE id=?1 AND flag='pick' AND trashed=0"
+                } else {
+                    "SELECT id,data,rating,flag,label,trashed FROM photos WHERE id=?1 AND trashed=0"
+                })?;
+                for &id in &selected {
+                    let mut rows = stmt.query([id])?;
+                    if let Some(row) = rows.next()? {
+                        photos.push(photo_from_row(row)?);
+                    } else if kind == ExportKind::Selection {
+                        break;
+                    }
+                }
+            }
+            if kind == ExportKind::Selection && photos.len() != selected.len() {
+                bail!(
+                    "A selected photo is missing or in Trash. Check the selection and try again."
+                );
             }
         }
         let mut stmt = conn.prepare("SELECT path FROM sources")?;
@@ -1017,9 +1046,10 @@ impl ExportPlan {
         let mut count = 0;
         let mut manifest = Vec::new();
         let mut failures = 0;
+        let mut names = HashMap::new();
         for p in &self.photos {
-            let stem = p.path.file_stem().unwrap_or_default().to_string_lossy();
-            let path = destination.join(format!("{stem}.xmp"));
+            let stem = p.path.file_stem().unwrap_or_default();
+            let path = destination.join(format!("{}.xmp", stem.to_string_lossy()));
             let rating = if p.flag == Flag::Reject {
                 -1
             } else {
@@ -1031,7 +1061,7 @@ impl ExportPlan {
                 p.flag.as_str(),
                 p.rating,
             );
-            match write_unique(&path, xml.as_bytes()) {
+            match write_unique(&path, xml.as_bytes(), names.entry(stem).or_default()) {
                 Ok(written) => {
                     manifest.push(XmpEntry {
                         photo_id: p.id,
@@ -1097,6 +1127,7 @@ impl ExportPlan {
             groups: Vec::new(),
         };
         let mut sidecars = SidecarCache::default();
+        let mut names = HashMap::new();
         let videos = self.videos_to();
         if let Some(videos) = videos {
             fs::create_dir_all(videos)?;
@@ -1107,7 +1138,10 @@ impl ExportPlan {
             let target = videos
                 .filter(|_| crate::videos::is_video(&p.path))
                 .unwrap_or(destination);
-            let group = copy_group(p, target, &mut sidecars);
+            // A retained original alone blocks that number for every future
+            // group with the very same filename, regardless of its sidecars.
+            let key = (target, p.path.file_name().unwrap_or_default());
+            let group = copy_group(p, target, &mut sidecars, names.entry(key).or_default());
             if group.status == GroupStatus::Verified {
                 report.completed_groups += 1;
                 report.completed_files += group.files.len();
@@ -1247,6 +1281,64 @@ struct ReservedOutput {
     file: Option<fs::File>,
 }
 
+/// Numbers verified in this export for one exact destination and primary
+/// filename. Zero is the unsuffixed name. Recheck gaps with create_new:
+/// an earlier pair may have skipped a name that a single photo can use.
+#[derive(Default)]
+struct ExportNumbers {
+    // A unique filename or an uninterrupted sequence needs no allocation.
+    first_free: usize,
+    runs: Vec<std::ops::Range<usize>>,
+    #[cfg(test)]
+    attempts: std::cell::Cell<usize>,
+}
+
+impl ExportNumbers {
+    fn candidates(&self) -> impl Iterator<Item = usize> + '_ {
+        const LIMIT: usize = 100_000;
+        let mut next = self.first_free;
+        let candidates = self
+            .runs
+            .iter()
+            .cloned()
+            .chain(std::iter::once(LIMIT..LIMIT))
+            .flat_map(move |taken| {
+                let available = next..taken.start;
+                next = taken.end;
+                available
+            });
+        #[cfg(test)]
+        let candidates = candidates.inspect(|_| self.attempts.set(self.attempts.get() + 1));
+        candidates
+    }
+
+    fn verified(&mut self, number: usize) {
+        if number == self.first_free {
+            self.first_free += 1;
+            if self
+                .runs
+                .first()
+                .is_some_and(|run| run.start == self.first_free)
+            {
+                self.first_free = self.runs.remove(0).end;
+            }
+            return;
+        }
+        let mut run = number..number + 1;
+        let first = self.runs.partition_point(|used| used.end < number);
+        let mut end = first;
+        // Merge either neighbour, or both if we just filled a gap.
+        while let Some(used) = self.runs.get(end)
+            && used.start <= run.end
+        {
+            run.start = run.start.min(used.start);
+            run.end = run.end.max(used.end);
+            end += 1;
+        }
+        self.runs.splice(first..end, [run]);
+    }
+}
+
 #[derive(Default)]
 struct SidecarCache {
     directories: HashMap<PathBuf, HashMap<Vec<u8>, Vec<PathBuf>>>,
@@ -1379,7 +1471,12 @@ fn group_members(photo: &Photo, cache: &mut SidecarCache) -> Result<Vec<GroupMem
     Ok(members)
 }
 
-fn copy_group(photo: &Photo, destination: &Path, cache: &mut SidecarCache) -> GroupReport {
+fn copy_group(
+    photo: &Photo,
+    destination: &Path,
+    cache: &mut SidecarCache,
+    numbers: &mut ExportNumbers,
+) -> GroupReport {
     let mut report = GroupReport {
         photo_id: photo.id,
         original: photo.path.clone(),
@@ -1425,7 +1522,8 @@ fn copy_group(photo: &Photo, destination: &Path, cache: &mut SidecarCache) -> Gr
         .path
         .file_stem()
         .unwrap_or_else(|| OsStr::new("photo"));
-    let (basename, mut outputs) = match reserve_group(destination, stem, &members) {
+    let (number, basename, mut outputs) = match reserve_group(destination, stem, &members, numbers)
+    {
         Ok(reserved) => reserved,
         Err(error) => {
             report.error = Some(format!("{error:#}"));
@@ -1483,6 +1581,7 @@ fn copy_group(photo: &Photo, destination: &Path, cache: &mut SidecarCache) -> Gr
             )
         });
     } else {
+        numbers.verified(number);
         report.status = GroupStatus::Verified;
     }
     report
@@ -1492,8 +1591,9 @@ fn reserve_group(
     destination: &Path,
     stem: &OsStr,
     members: &[GroupMember],
-) -> Result<(OsString, Vec<ReservedOutput>)> {
-    for number in 0..100_000 {
+    numbers: &ExportNumbers,
+) -> Result<(usize, OsString, Vec<ReservedOutput>)> {
+    for number in numbers.candidates() {
         let mut basename = stem.to_os_string();
         if number > 0 {
             basename.push(format!("-{number}"));
@@ -1531,7 +1631,7 @@ fn reserve_group(
             }
         }
         if !collision {
-            return Ok((basename, outputs));
+            return Ok((number, basename, outputs));
         }
     }
     bail!("Too many filename collisions for export group")
@@ -1668,7 +1768,7 @@ pub(crate) fn verify_file(
 }
 
 fn reserve_manifest(destination: &Path, name: &str, mode: &str) -> Result<PathBuf> {
-    let (path, mut file) = unique_file(&destination.join(name))?;
+    let (_, path, mut file) = unique_file(&destination.join(name), &ExportNumbers::default())?;
     let initial = serde_json::to_vec_pretty(&RunningManifest {
         schema_version: 1,
         state: ManifestState::Running,
@@ -1721,6 +1821,16 @@ fn resolved_path(path: &Path) -> Result<PathBuf> {
     } else {
         std::env::current_dir()?.join(path)
     };
+    // Existing folders (including source folders) need only one realpath.
+    // Keep explicit parent traversal on the component-wise path: platforms
+    // can otherwise collapse `..` before resolving an ancestor symlink.
+    if !absolute
+        .components()
+        .any(|part| part == std::path::Component::ParentDir)
+        && let Ok(resolved) = absolute.canonicalize()
+    {
+        return Ok(resolved);
+    }
     let mut result = PathBuf::new();
     // Resolve in component order: lexical normalization alone is incorrect for
     // `symlink/..`, but retaining missing `new/../source` permits guard bypasses.
@@ -1747,8 +1857,8 @@ fn resolved_path(path: &Path) -> Result<PathBuf> {
     }
     Ok(result)
 }
-fn unique_file(path: &Path) -> Result<(PathBuf, fs::File)> {
-    for n in 0..100_000 {
+fn unique_file(path: &Path, numbers: &ExportNumbers) -> Result<(usize, PathBuf, fs::File)> {
+    for n in numbers.candidates() {
         let candidate = if n == 0 {
             path.to_path_buf()
         } else {
@@ -1764,15 +1874,15 @@ fn unique_file(path: &Path) -> Result<(PathBuf, fs::File)> {
             .create_new(true)
             .open(&candidate)
         {
-            Ok(file) => return Ok((candidate, file)),
+            Ok(file) => return Ok((n, candidate, file)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e.into()),
         }
     }
     bail!("Too many filename collisions")
 }
-fn write_unique(path: &Path, bytes: &[u8]) -> Result<PathBuf> {
-    let (path, mut file) = unique_file(path)?;
+fn write_unique(path: &Path, bytes: &[u8], numbers: &mut ExportNumbers) -> Result<PathBuf> {
+    let (number, path, mut file) = unique_file(path, numbers)?;
     if let Err(err) = file.write_all(bytes).and_then(|_| file.sync_all()) {
         drop(file);
         let _ = fs::remove_file(path);
@@ -1783,6 +1893,7 @@ fn write_unique(path: &Path, bytes: &[u8]) -> Result<PathBuf> {
         let _ = fs::remove_file(&path);
         return Err(error);
     }
+    numbers.verified(number);
     Ok(path)
 }
 
@@ -2000,6 +2111,44 @@ mod tests {
     }
     use super::*;
     #[test]
+    fn existing_export_folders_still_respect_source_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let inside = source.join("nested");
+        let sibling = dir.path().join("source-copy");
+        fs::create_dir_all(&inside).unwrap();
+        fs::create_dir(&sibling).unwrap();
+        assert_eq!(
+            resolved_path(&source.join("./nested")).unwrap(),
+            inside.canonicalize().unwrap()
+        );
+        assert!(check_export_destination([source.as_path()], &inside).is_err());
+        assert!(check_export_destination([source.as_path()], &source).is_err());
+        check_export_destination([source.as_path()], &sibling).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_checks_existing_aliases_missing_descendants_and_broken_links() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let nested = source.join("nested");
+        let alias = dir.path().join("alias");
+        let broken = dir.path().join("broken");
+        fs::create_dir_all(&nested).unwrap();
+        symlink(&nested, &alias).unwrap();
+        symlink(dir.path().join("missing"), &broken).unwrap();
+        for destination in [&alias, &alias.join("future"), &alias.join("..")] {
+            assert!(check_export_destination([source.as_path()], destination).is_err());
+        }
+        assert!(check_export_destination([alias.as_path()], &nested).is_err());
+        assert!(resolved_path(&broken).is_err());
+        assert!(resolved_path(&broken.join("future")).is_err());
+        assert!(!nested.join("future").exists());
+    }
+
+    #[test]
     fn nonexistent_parent_traversal_cannot_bypass_source_destination_guard() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source");
@@ -2033,6 +2182,179 @@ mod tests {
             dir.path().canonicalize().unwrap().join("source/new")
         );
     }
+    #[test]
+    fn flattened_export_rechecks_sidecar_gaps_and_rolled_back_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        fs::create_dir(&out).unwrap();
+        for name in ["same.xmp", "same-2.xmp"] {
+            fs::write(out.join(name), b"external").unwrap();
+        }
+        let mut photos = Vec::new();
+        for (id, name, paired, xmp) in [
+            (1, "same.nef", true, true),
+            (2, "same.nef", true, false), // Missing JPEG after reserving number zero.
+            (3, "same.nef", false, false),
+            (4, "same.nef", true, true),
+            (5, "same.nef", false, false),
+            (6, "same-4.nef", false, false),
+            (7, "same.nef", false, false),
+            (8, "same.jpg", false, false),
+        ] {
+            let source = dir.path().join(id.to_string());
+            fs::create_dir(&source).unwrap();
+            let path = source.join(name);
+            fs::write(&path, id.to_string()).unwrap();
+            let companion_path = paired.then(|| source.join("same.jpg"));
+            if let Some(jpeg) = &companion_path
+                && id != 2
+            {
+                fs::write(jpeg, b"companion").unwrap();
+            }
+            if xmp {
+                fs::write(source.join("same.xmp"), b"edit").unwrap();
+            }
+            photos.push(Photo {
+                id,
+                path,
+                companion_path,
+                ..Default::default()
+            });
+        }
+        let plan = ExportPlan {
+            photos,
+            destination: out.clone(),
+            video_destination: None,
+            kind: ExportKind::Selection,
+            source_roots: Vec::new(),
+        };
+        let error = plan.execute().unwrap_err();
+        let failure = error.downcast_ref::<ExportFailure>().unwrap();
+        let report: PicksReport =
+            serde_json::from_slice(&fs::read(&failure.manifest_path).unwrap()).unwrap();
+        assert_eq!(report.failed_groups, 1);
+        assert_eq!(report.groups[1].files[0].status, FileStatus::RolledBack);
+        let names: Vec<_> = report
+            .groups
+            .iter()
+            .map(|g| g.basename.as_deref().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "same-1", "same", "same", "same-3", "same-2", "same-4", "same-5", "same"
+            ]
+        );
+        assert_eq!(fs::read(out.join("same.nef")).unwrap(), b"3");
+        assert_eq!(fs::read(out.join("same.jpg")).unwrap(), b"8");
+        assert_eq!(fs::read(out.join("same-2.xmp")).unwrap(), b"external");
+        assert_eq!(fs::read(out.join("same-3.xmp")).unwrap(), b"edit");
+    }
+
+    #[test]
+    fn verified_export_numbers_merge_gaps_and_keep_the_collision_limit() {
+        let mut numbers = ExportNumbers::default();
+        for number in [1, 3, 5, 4, 2, 7] {
+            numbers.verified(number);
+        }
+        assert_eq!(
+            numbers.candidates().take(4).collect::<Vec<_>>(),
+            [0, 6, 8, 9]
+        );
+        numbers.verified(0);
+        numbers.verified(6);
+        assert_eq!(numbers.candidates().next(), Some(8));
+        for number in 8..99_999 {
+            numbers.verified(number);
+        }
+        assert_eq!(numbers.candidates().collect::<Vec<_>>(), [99_999]);
+        numbers.verified(99_999);
+        assert_eq!(numbers.candidates().next(), None);
+    }
+
+    #[test]
+    fn generated_sidecars_skip_verified_numbers_and_retry_external_collisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("same.xmp");
+        fs::write(&path, b"external").unwrap();
+        let mut numbers = ExportNumbers::default();
+        let one = write_unique(&path, b"first", &mut numbers).unwrap();
+        assert_eq!(one, dir.path().join("same-1.xmp"));
+        assert_eq!(fs::read(&path).unwrap(), b"external");
+        fs::remove_file(&path).unwrap();
+        assert_eq!(write_unique(&path, b"second", &mut numbers).unwrap(), path);
+        let two = write_unique(&path, b"third", &mut numbers).unwrap();
+        assert_eq!(two, dir.path().join("same-2.xmp"));
+        assert_eq!(numbers.attempts.get(), 4);
+        assert_eq!(fs::read(one).unwrap(), b"first");
+    }
+
+    #[test]
+    #[ignore = "filesystem comparison of repeated flattened names, including copy, sync and verification"]
+    fn benchmark_flattened_export() {
+        const COUNT: usize = 512;
+        let dir = tempfile::tempdir().unwrap();
+        let photos: Vec<_> = (0..COUNT)
+            .map(|i| {
+                let folder = dir.path().join(i.to_string());
+                fs::create_dir(&folder).unwrap();
+                let path = folder.join("frame.jpg");
+                fs::write(&path, i.to_le_bytes()).unwrap();
+                Photo {
+                    path,
+                    ..Default::default()
+                }
+            })
+            .collect();
+        for xmp in [false, true] {
+            for reuse in [false, true] {
+                let out = dir.path().join(format!("xmp-{xmp}-reuse-{reuse}"));
+                fs::create_dir(&out).unwrap();
+                let mut sidecars = SidecarCache::default();
+                let mut numbers = ExportNumbers::default();
+                let mut attempts = 0;
+                let start = std::time::Instant::now();
+                for (i, photo) in photos.iter().enumerate() {
+                    if !reuse {
+                        numbers = ExportNumbers::default();
+                    }
+                    if xmp {
+                        write_unique(&out.join("frame.xmp"), &i.to_le_bytes(), &mut numbers)
+                            .unwrap();
+                    } else {
+                        let group = copy_group(photo, &out, &mut sidecars, &mut numbers);
+                        assert_eq!(group.status, GroupStatus::Verified);
+                    }
+                    attempts += numbers.attempts.take();
+                }
+                eprintln!(
+                    "xmp={xmp} reuse={reuse} attempts={attempts} elapsed={:?}",
+                    start.elapsed()
+                );
+                assert_eq!(
+                    attempts,
+                    if reuse {
+                        COUNT
+                    } else {
+                        COUNT * (COUNT + 1) / 2
+                    }
+                );
+                for i in 0..COUNT {
+                    let suffix = if i == 0 {
+                        String::new()
+                    } else {
+                        format!("-{i}")
+                    };
+                    let ext = if xmp { "xmp" } else { "jpg" };
+                    assert_eq!(
+                        fs::read(out.join(format!("frame{suffix}.{ext}"))).unwrap(),
+                        i.to_le_bytes()
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn paired_export_reserves_one_collision_suffix_and_verifies_existing_sidecars() {
         let dir = tempfile::tempdir().unwrap();
@@ -2470,6 +2792,104 @@ mod tests {
                 .is_empty()
         );
     }
+    #[test]
+    fn batched_export_scopes_preserve_order_flags_and_selection_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Catalog::open(&dir.path().join("db")).unwrap();
+        let out = dir.path().join("out");
+        let photos: Vec<_> = (0..EXPORT_BATCH_THRESHOLD + 6)
+            .map(|i| Photo {
+                path: dir.path().join(format!("shot{i}.jpg")),
+                ..Default::default()
+            })
+            .collect();
+        catalog.upsert_photos(&photos).unwrap();
+        catalog.connection.lock().unwrap().execute_batch(
+            "UPDATE photos SET rating=id%6, flag=CASE WHEN id%2=0 OR id=1 THEN 'pick' ELSE 'none' END,
+                trashed=(id=1);"
+        ).unwrap();
+        let mut expected = catalog.photos().unwrap();
+        let outside = expected.pop().unwrap();
+        assert_eq!(outside.flag, Flag::Pick);
+        let removed = expected.remove(0);
+        assert!(removed.trashed);
+        let read = |kind, ids: &[i64]| {
+            catalog
+                .prepare_export_kind(&out, kind, ids)
+                .map(|plan| plan.photos)
+        };
+        let mut ids: Vec<_> = expected.iter().rev().map(|p| p.id).collect();
+        ids.extend([ids[0], ids[3]]);
+        assert_eq!(read(ExportKind::Selection, &ids).unwrap(), expected);
+        for missing in [removed.id, i64::MIN, i64::MAX] {
+            ids.push(missing);
+            assert!(
+                read(ExportKind::Selection, &ids)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("missing or in Trash")
+            );
+            ids.pop();
+        }
+        ids.extend([removed.id, i64::MIN, i64::MAX]);
+        assert_eq!(read(ExportKind::Xmp, &ids).unwrap(), expected);
+        expected.retain(|p| p.flag == Flag::Pick);
+        assert_eq!(read(ExportKind::Picks, &ids).unwrap(), expected);
+        assert!(read(ExportKind::Picks, &[]).unwrap().contains(&outside));
+
+        sync(&catalog, &[remote_record("remote.jpg", 100, None)], 1, true);
+        let remote = catalog
+            .photos()
+            .unwrap()
+            .into_iter()
+            .find(Photo::is_remote)
+            .unwrap();
+        catalog
+            .connection
+            .lock()
+            .unwrap()
+            .execute("UPDATE photos SET flag='pick' WHERE id=?1", [remote.id])
+            .unwrap();
+        ids.retain(|id| *id != removed.id && *id > 0 && *id != i64::MAX);
+        ids.push(remote.id);
+        for kind in [ExportKind::Picks, ExportKind::Selection, ExportKind::Xmp] {
+            assert!(
+                read(kind, &ids)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("remote photos")
+            );
+        }
+        assert!(!out.exists());
+    }
+
+    #[test]
+    fn batched_export_uses_primary_keys_without_sorting_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Catalog::open(&dir.path().join("db")).unwrap();
+        let conn = catalog.connection.lock().unwrap();
+        let mut query = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {EXPORT_SCOPE_QUERY}"))
+            .unwrap();
+        let ids = serde_json::to_string(&(1..=3000).collect::<Vec<_>>()).unwrap();
+        for picks in [false, true] {
+            let plan = query
+                .query_map(params![ids, picks], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+                .join("\n");
+            assert!(
+                plan.contains("SEARCH photos USING INTEGER PRIMARY KEY"),
+                "{plan}"
+            );
+            assert!(
+                !plan.contains("SCAN photos") && !plan.contains("TEMP B-TREE FOR ORDER BY"),
+                "{plan}"
+            );
+        }
+    }
+
     #[test]
     fn selection_export_copies_only_explicit_groups_without_changing_decisions() {
         let dir = tempfile::tempdir().unwrap();

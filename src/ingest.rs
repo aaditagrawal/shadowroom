@@ -10,7 +10,7 @@ pub mod worker;
 use crate::{
     catalog::Catalog,
     indexer,
-    model::{Flag, Photo},
+    model::{Flag, Photo, SourceIdentity},
     settings::Settings,
 };
 use anyhow::{Context, Result, ensure};
@@ -81,7 +81,7 @@ pub struct Scan {
     pub warnings: Vec<String>,
     pub clock: DeviceClock,
 }
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SequenceState {
     pub stored: u64,
     pub days: BTreeMap<String, u64>,
@@ -315,15 +315,30 @@ pub fn timeline_days(
     days
 }
 /// Pure: does not inspect destinations, read media, or mutate sequence state.
-pub fn plan(
+pub fn plan(scan: &Scan, options: IngestOptions, sequences: SequenceState) -> Result<IngestPlan> {
+    plan_with_previous(scan, options, sequences, None)
+}
+
+/// Only the dispatcher can provide an exclusively owned plan for this same
+/// scan, with all source decisions and duplicate classifications unchanged.
+fn plan_with_previous(
     scan: &Scan,
     options: IngestOptions,
     mut sequences: SequenceState,
+    previous: Option<IngestPlan>,
 ) -> Result<IngestPlan> {
     options.validate()?;
     let route = options.video_route()?;
     if options.restart_day_sequence {
         sequences.days.clear();
+    }
+    if let Some(mut previous) = previous
+        && previous.sequences == sequences
+        && previous.options.same_group_inputs(&options, &route)
+    {
+        previous.options = options;
+        previous.update_examples(&route);
+        return Ok(previous);
     }
     let initial = sequences.clone();
     let selected: Option<HashSet<_>> = options
@@ -387,19 +402,7 @@ pub fn plan(
         files += planned.files.len();
         groups.push(planned);
     }
-    // Each example is a full destination path, under the root it is written to.
-    let first = |video: bool| {
-        groups
-            .iter()
-            .find(|g| (g.group.kind == "video") == video)
-            .and_then(|g| g.files.first())
-            .map(|f| video_root(&route, &options.library_root, video).join(&f.relative))
-    };
-    let video_example = (route != crate::videos::VideoRoute::WithPhotos)
-        .then(|| first(true))
-        .flatten();
-    let example = first(false).or_else(|| first(true));
-    Ok(IngestPlan {
+    let mut plan = IngestPlan {
         source: scan.source.clone(),
         additional_sources: scan.additional_sources.clone(),
         options,
@@ -409,10 +412,12 @@ pub fn plan(
         videos,
         bytes,
         files,
-        example,
-        video_example,
+        example: None,
+        video_example: None,
         timeline: timeline(scan, 60),
-    })
+    };
+    plan.update_examples(&route);
+    Ok(plan)
 }
 /// The library-side root a group is written under: a folder of their own for
 /// videos when one is set, else the library (whose subfolder, if any, is
@@ -424,6 +429,21 @@ fn video_root(route: &crate::videos::VideoRoute, library: &Path, video: bool) ->
     }
 }
 impl IngestPlan {
+    // Each example is a full destination path, under the root it is written to.
+    fn update_examples(&mut self, route: &crate::videos::VideoRoute) {
+        let first = |video: bool| {
+            self.groups
+                .iter()
+                .find(|g| (g.group.kind == "video") == video)
+                .and_then(|g| g.files.first())
+                .map(|f| video_root(route, &self.options.library_root, video).join(&f.relative))
+        };
+        self.video_example = (*route != crate::videos::VideoRoute::WithPhotos)
+            .then(|| first(true))
+            .flatten();
+        self.example = first(false).or_else(|| first(true));
+    }
+
     pub fn sources(&self) -> impl Iterator<Item = &PathBuf> {
         std::iter::once(&self.source).chain(&self.additional_sources)
     }
@@ -989,7 +1009,10 @@ fn scan_internal<'a>(
                     catalog.ingest_match(&group, Some(&mut moves), || missing(group.id))?;
                 group.selected = group.seen.is_none();
                 result.groups.push(group);
-                if result.groups.len() - published >= 128 {
+                // Start thumbnail work as soon as the first tiles have their
+                // pair, sidecars and history. Amortize later UI notifications.
+                let batch_size = if published == 0 { 16 } else { 128 };
+                if result.groups.len() - published >= batch_size {
                     batch(&result.groups[published..]);
                     published = result.groups.len();
                 }
@@ -1217,6 +1240,56 @@ mod scan_tests {
         .unwrap();
         assert_eq!(result.groups.len(), 1);
         assert_eq!(result.groups[0].photo.filename, "first.mov");
+    }
+
+    #[test]
+    fn scan_streams_complete_first_tiles_then_larger_batches_and_honors_cancellation() {
+        let (_temp, root, catalog) = fixture();
+        for name in ["first.orf", "first.jpg", "first.xmp"] {
+            fs::write(root.join(name), b"photo without EXIF").unwrap();
+        }
+        let marked = scan(&root, &catalog, |_| {}, &Control::default()).unwrap();
+        catalog.ingest_mark_imported(&marked.groups).unwrap();
+        for n in 0..144 {
+            fs::write(root.join(format!("video{n:03}.mov")), b"video").unwrap();
+        }
+        let mut batches = Vec::new();
+        let mut next_id = 0;
+        let result = scan(
+            &root,
+            &catalog,
+            |batch| {
+                if batches.is_empty() {
+                    let first = &batch[0];
+                    assert_eq!(first.files().count(), 3);
+                    assert_eq!(first.seen.as_ref().unwrap().matched_by, "mtime_timezone");
+                    assert!(!first.selected);
+                }
+                for group in batch {
+                    assert_eq!(group.id, next_id);
+                    assert_eq!(group.selected, group.id != 0);
+                    next_id += 1;
+                }
+                batches.push(batch.len());
+            },
+            &Control::default(),
+        )
+        .unwrap();
+        assert_eq!(batches, [16, 128, 1]);
+        assert_eq!(result.groups.len(), next_id);
+
+        let control = Control::default();
+        let error = scan(
+            &root,
+            &catalog,
+            |batch| {
+                assert_eq!(batch.len(), 16);
+                control.cancel();
+            },
+            &control,
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "Import cancelled");
     }
 
     #[test]
@@ -1598,6 +1671,10 @@ pub struct Progress {
     /// Common parent of the destinations committed by this job.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imported_folder: Option<PathBuf>,
+    /// Committed primary stills for this job's terminal UI event. Require
+    /// both the catalog ID and the verified library files to still match.
+    #[serde(skip)]
+    pub imported_photos: Arc<HashMap<i64, SourceIdentity>>,
     /// The scanned source this job reads (a card's mount root or a folder), so
     /// a view showing another card never mistakes this job's events for its own.
     #[serde(default)]

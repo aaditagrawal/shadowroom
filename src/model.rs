@@ -113,6 +113,44 @@ pub fn remote_root_scope(device: &str, root: &str) -> String {
 
 pub const FOLDER_TREE_SCOPE: &str = "folder-tree:";
 
+/// Local file identities used by duplicate scans and verified import scopes.
+/// A remote replacement can never validate an old result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceIdentity {
+    pub primary: (PathBuf, i64, u64),
+    pub companion: Option<(PathBuf, i64, u64)>,
+}
+impl SourceIdentity {
+    pub fn local(p: &Photo) -> Self {
+        Self {
+            primary: (p.path.clone(), p.modified_at, p.size_bytes),
+            companion: p.companion_path.as_ref().map(|path| {
+                (
+                    path.clone(),
+                    p.companion_modified_at,
+                    p.companion_size_bytes,
+                )
+            }),
+        }
+    }
+
+    pub fn matches(&self, p: &Photo) -> bool {
+        !p.is_remote()
+            && self.primary.0 == p.path
+            && self.primary.1 == p.modified_at
+            && self.primary.2 == p.size_bytes
+            && match (&self.companion, &p.companion_path) {
+                (None, None) => true,
+                (Some((path, mtime, size)), Some(current)) => {
+                    path == current
+                        && *mtime == p.companion_modified_at
+                        && *size == p.companion_size_bytes
+                }
+                _ => false,
+            }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Photo {
@@ -196,9 +234,16 @@ impl Photo {
                 }
             };
         }
-        self.remote_source()
-            .is_some_and(|s| s.root_scope() == scope)
-            || self.folder_key() == scope
+        match self.remote_source() {
+            None => self.folder == scope,
+            Some(source) => {
+                let root = source.root_scope();
+                scope == root
+                    || scope
+                        .split_once('/')
+                        .is_some_and(|(key, folder)| key == root && folder == self.folder)
+            }
+        }
     }
     pub fn grouping_key(&self) -> (&str, &str, &str, &str) {
         match self.remote_source() {

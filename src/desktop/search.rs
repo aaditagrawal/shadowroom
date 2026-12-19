@@ -203,6 +203,7 @@ impl Workspace {
 
     /// Scopes the view to a folder, as its sidebar row does.
     pub(super) fn scope_folder(&mut self, scope: String) {
+        self.import_scope = None;
         if self.scope.as_ref() != Some(&scope) {
             self.selected = 0;
             self.multi.clear();

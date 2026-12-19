@@ -95,11 +95,11 @@ pub fn roots(catalog: &Catalog, library: &Path) -> Result<Vec<PathBuf>> {
 
 fn collapse(mut roots: Vec<PathBuf>) -> Vec<PathBuf> {
     roots.sort();
-    roots.dedup();
     let mut result: Vec<PathBuf> = Vec::new();
     for root in roots {
-        // Sorted order puts a parent before everything beneath it.
-        if !result.iter().any(|outer| root.starts_with(outer)) {
+        // Path ordering compares components. A parent and its descendants
+        // are contiguous, so only the last retained root can cover this one.
+        if result.last().is_none_or(|outer| !root.starts_with(outer)) {
             result.push(root);
         }
     }
@@ -545,6 +545,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn collapsed_roots_keep_siblings_with_similar_prefixes_and_component_order() {
+        let mut roots: Vec<PathBuf> = (0..150)
+            .rev()
+            .flat_map(|i| {
+                let root = PathBuf::from(format!("/library/roll{i}"));
+                [
+                    root.join("session/shots"),
+                    root.join("session"),
+                    root.clone(),
+                    root,
+                ]
+            })
+            .collect();
+        roots.extend([
+            "/library/roll10-other".into(),
+            "/library/roll10.other/raw".into(),
+        ]);
+        let mut expected = roots.clone();
+        expected.sort();
+        expected.dedup();
+        expected.retain(|r| !roots.iter().any(|other| other != r && r.starts_with(other)));
+        assert_eq!(collapse(roots), expected);
+    }
     #[test]
     fn deleted_folders_differ_from_unplugged_drives() {
         let dir = tempfile::tempdir().unwrap();

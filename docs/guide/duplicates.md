@@ -30,7 +30,7 @@ Choose **Trash Duplicate Copies** or **Trash Copies** in a narrow window. This c
 
 ![Confirmation showing four extra photos, their location in Second import and the system Trash destination](images/keep-one.png)
 
-Read the photo count, file count, source folders and Trash destination. A paired JPEG or a sidecar can make the file count higher. Confirm once if everything looks right. **Cancel** is the default, so **Enter** alone cancels. **Esc** cancels too.
+Read the photo count, file count, source folders and Trash destination. A paired JPEG or a sidecar can make the file count higher. Confirm once if everything looks right. **Cancel** is the default, so **Enter** alone cancels. **Esc** cancels too. For a long list, use **Home** and **End** to check the first and last paths. **Page Up** and **Page Down** move through the list without changing which photos go to Trash.
 
 If files have moved or changed, run the scan again. Extra copies with distinct edits that Shadowroom can't safely preserve may be left for manual review. Inspect them before deciding what to do. Bulk cleanup never permanently deletes files.
 

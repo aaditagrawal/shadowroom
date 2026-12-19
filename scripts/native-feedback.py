@@ -537,11 +537,11 @@ def main():
         )
         s.require(
             sum(
-                pixels[i] < 110 and pixels[i + 1] > 200 and pixels[i + 2] > 200
+                pixels[i] > 200 and pixels[i + 1] < 110 and pixels[i + 2] < 110
                 for i in range(0, len(pixels), 3)
             )
             > 100,
-            "Focus peaking did not paint visible cyan detail",
+            "Focus peaking did not paint visible red detail",
         )
         key("f")
         s.require(not run.state()["focus_peaking"], "Focus peaking did not deactivate")
