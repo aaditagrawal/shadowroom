@@ -28,6 +28,7 @@ class GuideLinks(unittest.TestCase):
                 "CONTRIBUTING.md",
                 "THIRD_PARTY_NOTICES.md",
                 "scripts/build-guide.ts",
+                "scripts/guide.ts",
                 "scripts/guide-template.html",
                 "scripts/guide-exercises.html",
                 "packaging/shadowroom.svg",
