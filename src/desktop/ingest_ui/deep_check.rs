@@ -104,6 +104,15 @@ impl Drop for DeepCheck {
 }
 
 impl DeepCheck {
+    /// Navigate away without cancelling a running check or losing its results.
+    pub(super) fn hide_report(&mut self) -> bool {
+        self.skipped_view = None;
+        if self.viewing && self.results.is_some() {
+            self.error = None;
+        }
+        std::mem::take(&mut self.viewing)
+    }
+
     pub(super) fn reset(&mut self) {
         self.cancel();
         self.results = None;
@@ -310,10 +319,7 @@ impl ImportUi {
         if self.deep.skipped_view.take().is_some() {
             return true;
         }
-        if self.deep.viewing && self.deep.results.is_some() {
-            self.deep.error = None;
-        }
-        std::mem::take(&mut self.deep.viewing)
+        self.deep.hide_report()
     }
 
     pub(super) fn poll_deep_check(&mut self) -> bool {
@@ -367,30 +373,32 @@ impl ImportUi {
         let Some(report) = self.deep.current_results() else {
             return;
         };
-        let removed = if undo {
-            if self.deep.undo.is_empty() {
-                return;
-            }
-            self.selected.extend(std::mem::take(&mut self.deep.undo));
-            Vec::new()
+        let ids = if undo {
+            std::mem::take(&mut self.deep.undo)
         } else {
-            let removed: Vec<_> = report
+            report
                 .rows
                 .iter()
-                .filter(|row| row.exact && self.selected.remove(&row.id))
+                .filter(|row| row.exact && self.selected.contains(&row.id))
                 .map(|row| row.id)
-                .collect();
-            if removed.is_empty() {
-                return;
-            }
-            removed
+                .collect()
         };
+        if ids.is_empty() {
+            return;
+        }
+        // Checks change, but the filtered grid and session boundaries stay
+        // the same. Hidden matches have no visible counters to adjust.
+        for &id in &ids {
+            if let Some(&index) = self.lookup.get(&id) {
+                self.set_checked(index, undo);
+            }
+        }
         self.clear_highlight_range();
         self.dismiss_confirmation();
-        self.recount();
-        self.timeline_counts();
         self.changed();
-        self.deep.undo = removed;
+        if !undo {
+            self.deep.undo = ids;
+        }
         self.deep.recount(&self.selected);
     }
 }
@@ -431,9 +439,9 @@ impl Workspace {
                 page.deep.viewing = false;
                 page.panel = ImportPanel::Photos;
                 page.set_filters(false, ImportMedia::All);
-                if let Some(&pos) = page.lookup.get(&id) {
+                if let Some(pos) = page.visible_position(id) {
                     page.select_position(pos, GridPick::Focus);
-                    self.ingest_scroll_to_group(Some(id));
+                    self.ingest_scroll_to_position(pos);
                 }
             }
             _ => {}
@@ -1196,6 +1204,27 @@ mod tests {
             before.len()
         );
         assert_eq!((page.photos, page.videos), (10, 1));
+        // With matches visible, update every displayed counter in both
+        // directions without rebuilding the session list.
+        let bytes = page.bytes;
+        let counts = page.timeline_selected.clone();
+        page.uncheck_matches(false);
+        assert_eq!((page.photos, page.videos), (8, 1));
+        assert_eq!(
+            page.bytes,
+            bytes - page.items[0].bytes() - page.items[2].bytes()
+        );
+        assert_eq!(
+            page.timeline_selected
+                .iter()
+                .map(|row| row.0)
+                .sum::<usize>(),
+            9
+        );
+        page.uncheck_matches(true);
+        assert_eq!(page.bytes, bytes);
+        assert_eq!(page.timeline_selected, counts);
+        assert_eq!(page.selected, before);
     }
 
     #[test]

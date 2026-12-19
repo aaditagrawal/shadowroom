@@ -102,6 +102,27 @@ struct PaintedMarks {
     notches: Vec<f32>,
 }
 
+/// A filtered edit and Undo can restore the old length before a redraw.
+/// Only advance the cached epoch for edits that keep the same rows.
+pub(super) fn update_cached(
+    cache: &mut Option<(CacheKey, Rc<Ledger>)>,
+    epoch: u64,
+    membership_changed: bool,
+    changes: Vec<(usize, Mark, Mark)>,
+) {
+    if membership_changed {
+        *cache = None;
+    } else if let Some(((when, ..), ledger)) = cache
+        && *when == epoch
+    {
+        let ledger = Rc::make_mut(ledger);
+        for (position, before, after) in changes {
+            ledger.update(position, before, after);
+        }
+        *when = epoch.wrapping_add(1);
+    }
+}
+
 impl Ledger {
     fn painted_marks(&self, track: Track) -> Rc<PaintedMarks> {
         let mut cached = self.painted.borrow_mut();
@@ -256,17 +277,22 @@ impl Track {
     }
 }
 
-/// Every mark in Unreviewed is known even as a decision removes a frame.
-/// Keep exact bucket sizes for subsequent in-place updates.
-fn unreviewed_buckets(frames: usize, cells: usize) -> Ledger {
+/// A uniform view only needs a pass over the visible buckets. Keep their
+/// exact sizes so a later in-place edit can change the majority.
+fn uniform_buckets(frames: usize, cells: usize, mark: Mark) -> Ledger {
     debug_assert!(cells > 0 && cells < frames);
     Ledger {
         frames,
-        cells: vec![Mark::Unreviewed; cells],
+        picks: if mark == Mark::Pick { frames } else { 0 },
+        rejects: if mark == Mark::Reject { frames } else { 0 },
+        reviewed: if mark == Mark::Unreviewed { 0 } else { frames },
+        cells: vec![mark; cells],
         counts: (0..cells)
             .map(|i| {
                 let n = cell_start(i + 1, frames, cells) - cell_start(i, frames, cells);
-                [n as u32, 0, 0, 0]
+                let mut counts = [0; 4];
+                counts[mark as usize] = n as u32;
+                counts
             })
             .collect(),
         ..Ledger::default()
@@ -467,10 +493,8 @@ impl CatalogSelection {
             Vec::new()
         } else if self.len() < 2 {
             vec![(current, current + 1)]
-        } else if let Some(span) = &self.span
-            && span.contains(&current)
-        {
-            vec![(span.start, span.end)]
+        } else if let Some(runs) = self.known_runs(Some(current)) {
+            runs
         } else if self.len() >= frames / 4 {
             selection_runs((0..frames).filter(|&pos| pos == current || self.contains(&id_at(pos))))
         } else {
@@ -531,9 +555,21 @@ impl Workspace {
             return ledger.clone();
         }
         let frames = self.filtered.len();
+        let uniform = if self.filtered_reviewed == 0 {
+            Some(Mark::Unreviewed)
+        } else if self.filtered_picks == frames {
+            Some(Mark::Pick)
+        } else if self.filter == Filter::Rejects && !self.decision_membership_changed {
+            Some(Mark::Reject)
+        } else {
+            None
+        };
         let ledger = Rc::new(
-            if self.filtered_reviewed == 0 && cells > 0 && cells < frames {
-                unreviewed_buckets(frames, cells)
+            if let Some(mark) = uniform
+                && cells > 0
+                && cells < frames
+            {
+                uniform_buckets(frames, cells, mark)
             } else {
                 build(
                     frames,
@@ -969,6 +1005,49 @@ mod tests {
     }
 
     #[test]
+    fn unchecked_positions_project_like_full_membership_without_visiting_frames() {
+        let photos: Vec<_> = (0..100)
+            .rev()
+            .map(|id| Photo {
+                id,
+                ..Photo::default()
+            })
+            .collect();
+        let mut selected = super::CatalogSelection::default();
+        let frames = photos.len();
+        for range in [0..frames, 10..80] {
+            selected.select_range(range.clone(), false, 1, |i| &photos[i]);
+            for position in [11, range.start, range.end - 1, 66, 65, 11, 18] {
+                selected.toggle(position, 1, &photos[position]);
+                for current in [13, position] {
+                    let runs = selection_runs(
+                        (0..frames).filter(|&i| i == current || selected.contains(&photos[i].id)),
+                    );
+                    for (width, cells) in [(1_000., 100), (80., 40)] {
+                        let track = Track::free(width, frames);
+                        let projection = selected.selection_plates(
+                            track,
+                            frames,
+                            cells,
+                            current,
+                            |_| panic!("walked the visible frames"),
+                            |_| panic!("walked selected IDs"),
+                        );
+                        assert_eq!(
+                            projection.quads,
+                            selection_quads(&runs, track, frames, cells)
+                        );
+                        assert_eq!(
+                            projection.count,
+                            runs.iter().map(|(a, b)| b - a).sum::<usize>()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn selection_plates_band_across_filmstrip_gaps() {
         // Over the filmstrip: frames 1..4 form one band from the start of
         // frame 1 to the end of frame 3, crossing the 8 px gaps between them.
@@ -1037,17 +1116,35 @@ mod tests {
     }
 
     #[test]
-    fn unreviewed_buckets_match_a_full_pass_before_and_after_edits() {
+    fn uniform_buckets_match_a_full_pass_before_and_after_edits() {
         for (frames, cells) in [(2, 1), (997, 101), (1_001, 1_000), (100_003, 701)] {
-            let mut ledger = super::unreviewed_buckets(frames, cells);
-            let mut marks = vec![Mark::Unreviewed; frames];
-            assert_eq!(ledger, build(frames, cells, |i| marks[i], |_| None));
-            for i in [0, frames / 2, frames - 1] {
-                ledger.update(i, marks[i], Mark::Reject);
-                marks[i] = Mark::Reject;
+            for mark in [Mark::Unreviewed, Mark::Pick, Mark::Reject] {
+                let mut ledger = super::uniform_buckets(frames, cells, mark);
+                let mut marks = vec![mark; frames];
+                assert_eq!(ledger, build(frames, cells, |i| marks[i], |_| None));
+                for i in [0, frames / 2, frames - 1] {
+                    ledger.update(i, marks[i], Mark::Reviewed);
+                    marks[i] = Mark::Reviewed;
+                }
+                assert_eq!(ledger, build(frames, cells, |i| marks[i], |_| None));
             }
-            assert_eq!(ledger, build(frames, cells, |i| marks[i], |_| None));
         }
+    }
+
+    #[test]
+    fn filtered_reject_then_undo_without_a_paint_cannot_reuse_a_stale_mark() {
+        let ledger = build(8, 8, |_| Mark::Unreviewed, |_| None);
+        let mut cache = Some(((1, 8, 8), std::rc::Rc::new(ledger)));
+        // Reject hides the row. Undo brings it back without an in-place mark
+        // change, since at the start of Undo it has no visible position.
+        super::update_cached(
+            &mut cache,
+            1,
+            true,
+            vec![(2, Mark::Unreviewed, Mark::Reject)],
+        );
+        super::update_cached(&mut cache, 2, true, Vec::new());
+        assert!(cache.is_none());
     }
 
     #[test]

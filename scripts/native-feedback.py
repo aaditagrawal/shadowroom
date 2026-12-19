@@ -195,9 +195,7 @@ def main():
         run = extended.Run(binary, env, root, 1, dismiss_guide=False)
         runs.append(run)
         c = run.client
-        window = xd(
-            "search", "--all", "--pid", run.process.pid, "--name", "^Shadowroom$"
-        ).splitlines()[0]
+        window = s.owned_window(tool, run.process, env)
         xd("windowsize", window, 1600, 1000)
         xd("windowfocus", window)
         s.wait_for(
@@ -397,11 +395,15 @@ def main():
         )
         key("ctrl+a")
         xd("type", "--clearmodifiers", "Alpha")
-        time.sleep(0.12)
-        on = capture("caret-on")
-        time.sleep(0.50)
-        off = capture("caret-off")
-        for name, path in [("on", on), ("off", off)]:
+        s.wait_for(
+            lambda: run.state()["layout"]["import"]["active_text"] == "Alpha",
+            3,
+            "replacement job text",
+        )
+
+        def caret_crop(name):
+            path = capture("caret-" + name)
+            crop = root / f"caret-crop-{name}.png"
             subprocess.run(
                 [
                     "magick",
@@ -409,28 +411,35 @@ def main():
                     "-crop",
                     f"200x28+{x}+{y - 14}",
                     "+repage",
-                    str(root / f"caret-crop-{name}.png"),
+                    str(crop),
                 ],
                 check=True,
             )
-        difference = subprocess.run(
-            [
-                "magick",
-                "compare",
-                "-metric",
-                "AE",
-                str(root / "caret-crop-on.png"),
-                str(root / "caret-crop-off.png"),
-                "null:",
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
+            return crop
+
+        # Two full-window captures spaced 500 ms apart can land in the
+        # same blink phase on a busy software renderer. Sample several times.
+        time.sleep(0.12)
+        on = caret_crop("on")
+
+        def blinked():
+            difference = subprocess.run(
+                [
+                    "magick", "compare", "-metric", "AE", str(on),
+                    str(caret_crop("off")), "null:",
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            s.require(difference.returncode in (0, 1), "Caret comparison failed")
+            return difference.returncode == 1 and float(difference.stderr.split()[0]) > 0
+
+        s.wait_for(blinked, 5, "a visible caret blink in the Job field")
+        page = run.state()["layout"]["import"]
         s.require(
-            difference.returncode == 1
-            and float(difference.stderr.strip().split()[0]) > 0,
-            "Focused input pixels did not change across the caret blink",
+            page["active_field"] == 3 and page["active_text"] == "Alpha",
+            "Focus or text changed during the blink",
         )
         record(
             "text caret blinks visibly; Home/arrows/Delete and select-all edit at its position"
@@ -528,21 +537,25 @@ def main():
             30,
             "peaking display textures",
         )
-        time.sleep(0.25)
-        peaked = capture("focus-peaking-compare")
         layout = run.state()["layout"]
         crop = f"{int(layout['center_width'] - 32)}x{int(layout['photo_height'] - 60)}+{int(layout['sidebar_width'] + 16)}+106"
-        pixels = subprocess.check_output(
-            ["magick", str(peaked), "-crop", crop, "+repage", "-depth", "8", "rgb:-"]
-        )
-        s.require(
-            sum(
-                pixels[i] > 200 and pixels[i + 1] < 110 and pixels[i + 2] < 110
-                for i in range(0, len(pixels), 3)
+
+        def peaking_visible():
+            # Upload and presentation can trail the texture cache on a
+            # software renderer. Check the displayed checkerboard itself.
+            peaked = capture("focus-peaking-compare")
+            pixels = subprocess.check_output(
+                ["magick", str(peaked), "-crop", crop, "+repage", "-depth", "8", "rgb:-"]
             )
-            > 100,
-            "Focus peaking did not paint visible red detail",
-        )
+            count = 0
+            for red, green, blue in struct.iter_unpack("BBB", pixels):
+                if red > 200 and green < 110 and blue < 110:
+                    count += 1
+                    if count > 100:
+                        return True
+            return False
+
+        s.wait_for(peaking_visible, 10, "visible red focus peaking detail")
         key("f")
         s.require(not run.state()["focus_peaking"], "Focus peaking did not deactivate")
         record(

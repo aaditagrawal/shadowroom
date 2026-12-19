@@ -124,9 +124,7 @@ def exercise(binary, root, report):
             p["filename"].removesuffix(".bmp"): p["id"]
             for p in c.call("library_list", {"scope": "all"})["photos"]
         }
-        window = xd(
-            "search", "--all", "--pid", run.process.pid, "--name", "^Shadowroom$"
-        ).splitlines()[0]
+        window = s.owned_window(tool, run.process, env)
         s.require(
             xd("getwindowpid", window) == str(run.process.pid),
             "Owned native window required",

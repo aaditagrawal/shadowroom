@@ -56,20 +56,61 @@ fn best_matches<T: Ord>(matches: impl Iterator<Item = T>, limit: usize) -> (Vec<
     (best.into_sorted_vec(), total)
 }
 
+fn photo_rank(photo: &Photo, i: usize, needle: &[u8]) -> Option<(bool, usize, usize)> {
+    if photo.trashed {
+        return None;
+    }
+    let offset = find_folded(&photo.filename, needle)?;
+    // The catalog position breaks ties, including ties at the cutoff.
+    Some((offset != 0, photo.filename.len(), i))
+}
+
 fn photo_matches(
     photos: &[Photo],
     needle: &[u8],
     limit: usize,
 ) -> (Vec<(bool, usize, usize)>, usize) {
-    let matches = photos.iter().enumerate().filter_map(|(i, photo)| {
-        if photo.trashed {
-            return None;
-        }
-        let offset = find_folded(&photo.filename, needle)?;
-        // The catalog position breaks ties, including ties at the cutoff.
-        Some((offset != 0, photo.filename.len(), i))
-    });
+    let matches = photos
+        .iter()
+        .enumerate()
+        .filter_map(|(i, photo)| photo_rank(photo, i, needle));
     best_matches(matches, limit)
+}
+
+/// Kept with the palette cache, which resets on catalog and trash changes.
+/// Extending a substring can only narrow its matches. Reuse the previous
+/// positions only when no results were hidden by the row limit.
+#[derive(Default)]
+pub(super) struct CompleteMatches {
+    needle: Vec<u8>,
+    indices: Vec<usize>,
+}
+
+impl CompleteMatches {
+    fn search(
+        &mut self,
+        photos: &[Photo],
+        needle: &[u8],
+        limit: usize,
+    ) -> (Vec<(bool, usize, usize)>, usize) {
+        let result = if !self.needle.is_empty() && needle.starts_with(&self.needle) {
+            best_matches(
+                self.indices
+                    .iter()
+                    .filter_map(|&i| photo_rank(photos.get(i)?, i, needle)),
+                limit,
+            )
+        } else {
+            photo_matches(photos, needle, limit)
+        };
+        self.needle.clear();
+        self.indices.clear();
+        if result.0.len() == result.1 {
+            self.needle.extend_from_slice(needle);
+            self.indices.extend(result.0.iter().map(|m| m.2));
+        }
+        result
+    }
 }
 
 /// Photo rows (filename substring, prefix matches first) then folder rows
@@ -79,11 +120,13 @@ fn search_catalog(
     folders: &[folder_tree::FolderNode],
     query: &str,
     photos_only: bool,
+    matches: &mut CompleteMatches,
     scope_display: impl Fn(&str) -> String,
 ) -> Vec<PaletteItem> {
     let needle = query.trim().as_bytes();
     // A single ASCII byte matches nearly every file in the mixed palette.
     if needle.is_empty() || (needle.len() < 2 && !photos_only) {
+        *matches = CompleteMatches::default();
         return Vec::new();
     }
     let limit = if photos_only {
@@ -91,7 +134,7 @@ fn search_catalog(
     } else {
         GROUP_ROWS
     };
-    let (best, total) = photo_matches(photos, needle, limit);
+    let (best, total) = matches.search(photos, needle, limit);
     let mut items: Vec<_> = best
         .into_iter()
         .map(|(_, _, i)| {
@@ -162,12 +205,17 @@ impl Workspace {
         self.palette_cache.borrow_mut().take();
     }
 
-    pub(super) fn search_items(&self, query: &str) -> Vec<PaletteItem> {
+    pub(super) fn search_items(
+        &self,
+        query: &str,
+        matches: &mut CompleteMatches,
+    ) -> Vec<PaletteItem> {
         search_catalog(
             &self.photos,
             self.folder_tree.folders(),
             query,
             self.palette_photos,
+            matches,
             |scope| self.scope_display(scope),
         )
     }
@@ -222,8 +270,8 @@ impl Workspace {
 mod tests {
     // Explicit imports: the parent glob carries gpui::test, which shadows #[test].
     use super::{
-        Cmd, GROUP_ROWS, PHOTO_MODE_ROWS, Photo, find_folded, folder_tree::FolderTree,
-        photo_matches, search_catalog, starts_folded,
+        Cmd, GROUP_ROWS, PHOTO_MODE_ROWS, PaletteCache, Photo, find_folded,
+        folder_tree::FolderTree, photo_matches, search_catalog, starts_folded,
     };
 
     #[test]
@@ -250,8 +298,16 @@ mod tests {
                 ..Photo::default()
             })
             .collect();
-        let search =
-            |photos: &[Photo], query, only| search_catalog(photos, &[], query, only, str::to_owned);
+        let search = |photos: &[Photo], query, only| {
+            search_catalog(
+                photos,
+                &[],
+                query,
+                only,
+                &mut Default::default(),
+                str::to_owned,
+            )
+        };
         assert!(search(&photos, " i ", false).is_empty());
         assert!(search(&photos, "  ", true).is_empty());
         let rows = search(&photos, " i ", true);
@@ -289,13 +345,20 @@ mod tests {
             ..Photo::default()
         }];
         let search = |query, only| {
-            search_catalog(&photos, tree.folders(), query, only, |scope| {
-                if scope.starts_with("remote-root:") {
-                    "Desk / Card / Lake".into()
-                } else {
-                    scope.into()
-                }
-            })
+            search_catalog(
+                &photos,
+                tree.folders(),
+                query,
+                only,
+                &mut Default::default(),
+                |scope| {
+                    if scope.starts_with("remote-root:") {
+                        "Desk / Card / Lake".into()
+                    } else {
+                        scope.into()
+                    }
+                },
+            )
         };
         let rows = search("lake", false);
         assert_eq!(rows.len(), GROUP_ROWS + 1);
@@ -371,6 +434,96 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn only_complete_photo_results_can_be_narrowed() {
+        let mut photos: Vec<_> = (0..60)
+            .map(|i| Photo {
+                filename: format!("IMG_{i:02}.jpg"),
+                trashed: i == 56,
+                ..Photo::default()
+            })
+            .collect();
+        for name in ["xIMG_57.jpg", "IMG_5.jpg", "Été.jpg"] {
+            photos.push(Photo {
+                filename: name.into(),
+                ..Photo::default()
+            });
+        }
+        for limit in [GROUP_ROWS, PHOTO_MODE_ROWS] {
+            let mut previous = super::CompleteMatches::default();
+            for query in [
+                "IMG", "IMG_5", "IMG_57", "IMG_577", "IMG_5777", "IMG_5", "img_5", "img_57", "É",
+                "Ét", "img", "img_59",
+            ] {
+                let needle = query.as_bytes();
+                assert_eq!(
+                    previous.search(&photos, needle, limit),
+                    full_sort(&photos, needle, limit),
+                    "query {query:?}, limit {limit}"
+                );
+                assert!(previous.indices.len() <= limit);
+            }
+        }
+    }
+
+    #[test]
+    fn photo_search_resets_on_catalog_scope_and_mode_changes() {
+        fn context(slot: &mut Option<PaletteCache>, epoch: u64, only: bool) -> &mut PaletteCache {
+            PaletteCache::for_context(slot, ([false; 14], epoch), "off", 0, only, Vec::new)
+        }
+        fn find(cache: &mut PaletteCache, photos: &[Photo], query: &str) -> Vec<i64> {
+            search_catalog(
+                photos,
+                &[],
+                query,
+                cache.photos_only,
+                &mut cache.photo_matches,
+                str::to_owned,
+            )
+            .into_iter()
+            .map(|row| match row.command {
+                Cmd::RevealPhoto(id) => id,
+                _ => panic!("only photos were provided"),
+            })
+            .collect()
+        }
+        let mut photos: Vec<_> = ["other.jpg", "card.jpg", "card.png"]
+            .iter()
+            .enumerate()
+            .map(|(i, filename)| Photo {
+                id: i as i64 + 1,
+                filename: (*filename).into(),
+                ..Photo::default()
+            })
+            .collect();
+        let mut slot = None;
+        assert_eq!(find(context(&mut slot, 1, true), &photos, "card"), [2, 3]);
+        photos.remove(0);
+        assert_eq!(find(context(&mut slot, 2, true), &photos, "card."), [2, 3]);
+        photos.swap(0, 1);
+        assert_eq!(find(context(&mut slot, 3, true), &photos, "card.j"), [2]);
+        photos[0].filename = "card.jpeg".into();
+        assert_eq!(
+            find(context(&mut slot, 4, true), &photos, "card.jp"),
+            [2, 3]
+        );
+        photos[1].trashed = true;
+        assert!(find(context(&mut slot, 5, true), &photos, "card.jpg").is_empty());
+        photos[1].trashed = false;
+        assert_eq!(find(context(&mut slot, 6, true), &photos, "card.jpg"), [2]);
+        // A new scope advances the epoch even when the catalog stays unchanged.
+        let scoped = context(&mut slot, 7, true);
+        assert!(scoped.photo_matches.needle.is_empty());
+        assert_eq!(find(scoped, &photos, "c"), [2, 3]);
+        let mixed = context(&mut slot, 7, false);
+        assert!(mixed.photo_matches.needle.is_empty());
+        for short in ["", "  ", "c"] {
+            assert_eq!(find(mixed, &photos, "card"), [2, 3]);
+            assert!(find(mixed, &photos, short).is_empty());
+            assert!(mixed.photo_matches.needle.is_empty());
         }
     }
 

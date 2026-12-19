@@ -3,9 +3,9 @@ mod import_thumbnail;
 #[cfg(all(target_os = "linux", feature = "native-codecs"))]
 mod turbojpeg;
 mod video;
-use import_thumbnail::try_import_camera_thumbnail;
+use import_thumbnail::try_camera_thumbnail;
 use std::{
-    collections::{BTreeSet, HashMap, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     fs::{self, File},
     io::{BufReader, BufWriter, Cursor, Read, Write},
     path::{Path, PathBuf},
@@ -57,7 +57,9 @@ fn rendering_namespace_for(
         if native_color { "lcms" } else { "moxcms" },
         u8::from(native_codecs),
         u8::from(rust_heif),
-        u8::from(turbo),
+        // Full also produces cached Fit and thumbnail derivatives. Keep
+        // those distinct from the older scaled-only TurboJPEG path.
+        if turbo { 2 } else { 0 },
     )
 }
 
@@ -146,6 +148,9 @@ impl Preview {
 pub enum PreviewLookup {
     Busy,
     Missing,
+    /// No regular preview is available and the original failed to decode.
+    /// A provisional display texture must not cover the error.
+    Failed,
     Ready {
         preview: Arc<Preview>,
         camera_thumbnail: bool,
@@ -164,7 +169,7 @@ impl PreviewLookup {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Lookup {
     AtLeast,
-    Import,
+    Grid,
     Best,
 }
 
@@ -275,9 +280,18 @@ fn photo_key(photo: &crate::model::Photo, kind: PreviewKind) -> Key {
 struct Key {
     source: SourceKey,
     kind: PreviewKind,
-    /// A transient EXIF thumbnail is never a source of catalog pixels, hashes,
-    /// a disk cache entry, or a substitute for the normal 384 px thumbnail.
+    /// A transient EXIF thumbnail can paint the grid but never supplies a
+    /// hash, a disk cache entry, or the normal 384 px thumbnail.
     camera_thumbnail: bool,
+}
+
+impl Key {
+    fn catalog_camera_candidate(&self) -> bool {
+        self.source.remote.is_none()
+            && !self.source.sensor_raw
+            && self.source.size >= 512 * 1024
+            && import_thumbnail::is_jpeg(&self.source.path)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -288,6 +302,7 @@ enum GridPass {
     ImportVideo,
     Import,
     Catalog,
+    CatalogFirst,
 }
 
 impl GridPass {
@@ -379,6 +394,9 @@ struct PersistTask {
 struct State {
     queue: Vec<Task>,
     pending: HashMap<Key, u64>,
+    /// At most one path per worker. Keep a second tier for the same photo
+    /// queued so an idle worker can start another visible photo instead.
+    active_sources: HashSet<PathBuf>,
     /// The two most recent analysis requests (task sequence, catalog ID).
     /// An older or cancelled task can only lose the redraw optimization.
     analysis_requests: [Option<(u64, i64)>; 2],
@@ -442,6 +460,21 @@ impl State {
         self.enqueue_or_promote(key, generation, grid, false)
     }
 
+    fn take_task(&mut self, grid_only: bool) -> Option<Task> {
+        let index = self
+            .queue
+            .iter()
+            .enumerate()
+            .filter(|(_, task)| !grid_only || task.grid_jpeg(self.budget))
+            .filter(|(_, task)| !self.active_sources.contains(&task.key.source.path))
+            .max_by_key(|(_, task)| task.priority())?
+            .0;
+        let task = self.queue.swap_remove(index);
+        self.active_sources.insert(task.key.source.path.clone());
+        self.stats.active += 1;
+        Some(task)
+    }
+
     fn enqueue_or_promote(
         &mut self,
         mut key: Key,
@@ -459,7 +492,31 @@ impl State {
             }
             return false;
         }
-        if self.errors.contains_key(&key) || self.pending.contains_key(&key) {
+        if self.errors.contains_key(&key) {
+            return false;
+        }
+        if promote
+            && key.kind == PreviewKind::Full
+            && !key.camera_thumbnail
+            && !key.source.sensor_raw
+            && key.source.remote.is_none()
+        {
+            // Admitting a foreground zoom can evict its own smaller previews
+            // and force publish_preview to rebuild them before display. Prefer
+            // these exact-revision fallbacks to older neighbours, without
+            // pinning anything or consuming a fresh preview on the UI's behalf.
+            for kind in [PreviewKind::Thumbnail, PreviewKind::Fit] {
+                key.kind = kind;
+                let touched = self.tick();
+                if let Some(entry) = self.previews.get_mut(&key)
+                    && !entry.value.rendered_raw
+                {
+                    entry.touched = touched;
+                }
+            }
+            key.kind = PreviewKind::Full;
+        }
+        if self.pending.contains_key(&key) {
             return false;
         }
         if self.queue.len() >= QUEUE_CAPACITY {
@@ -492,7 +549,7 @@ impl State {
     /// Never discard queued persistence, loupe or background analysis work.
     fn clear_grid_queue(&mut self) {
         self.queue.retain(|task| {
-            if task.grid == GridPass::Other {
+            if task.grid == GridPass::Other || task.key.kind != PreviewKind::Thumbnail {
                 return true;
             }
             self.pending.remove(&task.key);
@@ -999,7 +1056,6 @@ struct Shared {
     disk_budget: AtomicU64,
     disk_bytes: AtomicU64,
     disk_write: Mutex<DiskState>,
-    source_locks: Vec<Mutex<()>>,
     raw_read: Mutex<()>,
     released_display: AtomicUsize,
 }
@@ -1055,6 +1111,7 @@ impl MediaPipeline {
             state: Mutex::new(State {
                 queue: Vec::with_capacity(QUEUE_CAPACITY),
                 pending: HashMap::new(),
+                active_sources: HashSet::new(),
                 analysis_requests: [None; 2],
                 previews: HashMap::new(),
                 sources: HashMap::new(),
@@ -1088,7 +1145,6 @@ impl MediaPipeline {
             disk_budget: AtomicU64::new(DEFAULT_DISK_BUDGET),
             disk_bytes: AtomicU64::new(0),
             disk_write: Mutex::new(DiskState::default()),
-            source_locks: (0..32).map(|_| Mutex::new(())).collect(),
             raw_read: Mutex::new(()),
             released_display: AtomicUsize::new(0),
         });
@@ -1172,6 +1228,9 @@ impl MediaPipeline {
         self.request_grid_thumbnails(requests, viewport_changed)
     }
 
+    /// Like Import, submit the visible cells again as previews arrive. Large
+    /// local JPEGs may supply an EXIF thumbnail on the first pass. The next
+    /// pass asks for the normal preview, behind cells still waiting for one.
     pub fn request_catalog_thumbnails<'a>(
         &self,
         visible: impl Iterator<Item = &'a crate::model::Photo>,
@@ -1213,7 +1272,15 @@ impl MediaPipeline {
         // The newest task wins within a tier. Refine only visible previews,
         // after the other visible tiles have had their first chance to paint.
         for (mut key, mut pass) in requests.into_iter().rev() {
-            if pass != GridPass::Catalog && pass != GridPass::ImportVideo {
+            if pass == GridPass::Catalog {
+                if key.catalog_camera_candidate() && !state.sources.contains_key(&key.source) {
+                    key.camera_thumbnail = true;
+                    if !state.previews.contains_key(&key) {
+                        pass = GridPass::CatalogFirst;
+                    }
+                    key.camera_thumbnail = false;
+                }
+            } else if pass != GridPass::ImportVideo {
                 key.camera_thumbnail = true;
                 if state.previews.contains_key(&key) {
                     if pass == GridPass::Ahead {
@@ -1233,13 +1300,13 @@ impl MediaPipeline {
         true
     }
 
-    /// Probe all usable tiers under one lock. Import alone opts into a
+    /// Probe all usable tiers under one lock. The grids may opt into a
     /// provisional EXIF thumbnail while waiting for a regular preview.
     pub fn grid_thumbnail(&self, photo: &crate::model::Photo, allow_camera: bool) -> PreviewLookup {
         self.lookup(
             self.photo_key(photo, PreviewKind::Thumbnail),
             if allow_camera {
-                Lookup::Import
+                Lookup::Grid
             } else {
                 Lookup::AtLeast
             },
@@ -1271,12 +1338,19 @@ impl MediaPipeline {
             state.best_key(&mut key);
         } else if let Some(kind) = state.satisfying_kind(&mut key) {
             key.kind = kind;
-        } else if policy == Lookup::Import {
+        } else if state.errors.contains_key(&key) {
+            return PreviewLookup::Failed;
+        } else if policy == Lookup::Grid {
             key.camera_thumbnail = true;
         } else {
             return PreviewLookup::Missing;
         }
         let Some(entry) = state.previews.get_mut(&key) else {
+            // Best falls back through Full and Fit to Thumbnail. Check the
+            // error in the same critical section as the cache miss.
+            if policy == Lookup::Best && state.errors.contains_key(&key) {
+                return PreviewLookup::Failed;
+            }
             return PreviewLookup::Missing;
         };
         entry.touched = touched;
@@ -1416,7 +1490,18 @@ impl MediaPipeline {
             {
                 state.errors.remove(&key);
             }
-            queued |= state.enqueue_or_promote(key, generation, GridPass::Other, promote);
+            // In Catalog the inspector requests a foreground Fit even
+            // before layout has submitted the first row of grid cells.
+            let pass = if keep_grid
+                && visible
+                && key.kind == PreviewKind::Fit
+                && key.catalog_camera_candidate()
+            {
+                GridPass::CatalogFirst
+            } else {
+                GridPass::Other
+            };
+            queued |= state.enqueue_or_promote(key, generation, pass, promote);
         }
         drop(state);
         if queued || changed {
@@ -1689,16 +1774,7 @@ fn worker_loop(shared: Arc<Shared>, grid_only: bool) {
                 if shared.stop.load(Ordering::Relaxed) {
                     return;
                 }
-                let next = state
-                    .queue
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, task)| !grid_only || task.grid_jpeg(state.budget))
-                    .max_by_key(|(_, task)| task.priority())
-                    .map(|(index, _)| index);
-                if let Some(index) = next {
-                    let task = state.queue.swap_remove(index);
-                    state.stats.active += 1;
+                if let Some(task) = state.take_task(grid_only) {
                     let start_helpers = !grid_only
                         && state.queue.len() >= 2
                         && shared.grid_workers.get().is_none()
@@ -1716,8 +1792,13 @@ fn worker_loop(shared: Arc<Shared>, grid_only: bool) {
         if state.pending.get(&task.key) == Some(&task.generation) {
             state.pending.remove(&task.key);
         }
+        // Even a cancelled generation owns its path until it finishes.
+        state.active_sources.remove(&task.key.source.path);
         state.stats.active = state.stats.active.saturating_sub(1);
         shared.wake.notify_all();
+        if !grid_only && !state.queue.is_empty() {
+            shared.grid_wake.notify_one();
+        }
         if !current(&shared, &task) {
             continue;
         }
@@ -1851,17 +1932,8 @@ fn process_task(shared: &Arc<Shared>, task: &Task, grid_only: bool) -> Result<()
     if !current(shared, task) {
         return Ok(());
     }
-    // Serialize work on the same original, so progressive requests reuse the compressed-source cache.
-    let digest = blake3::hash(task.key.source.path.as_os_str().as_encoded_bytes());
-    let stripe = digest.as_bytes()[0] as usize % shared.source_locks.len();
-    let _source_guard = shared.source_locks[stripe]
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if !current(shared, task) {
-        return Ok(());
-    }
     // A thumbnail worker may already have left the queue when the loupe requests
-    // Fit. Check again under the source lock, including another worker's pending
+    // Fit. Check again after claiming the source, including any pending
     // Fit task. Publishing Fit also publishes its thumbnail, so that worker will
     // find both tiers ready instead of decoding again.
     if task.key.kind == PreviewKind::Thumbnail {
@@ -1884,7 +1956,7 @@ fn process_task(shared: &Arc<Shared>, task: &Task, grid_only: bool) -> Result<()
     process_source_task(shared, task)
 }
 
-// Caller holds the source stripe for the entire cache/read/decode/publication.
+// The worker owns this path from queue removal through publication.
 fn process_source_task(shared: &Arc<Shared>, task: &Task) -> Result<()> {
     if !current(shared, task) {
         return Ok(());
@@ -1931,9 +2003,32 @@ fn process_source_task(shared: &Arc<Shared>, task: &Task) -> Result<()> {
         let (preview, permit) = video::decode(shared, task)?;
         return publish_preview(shared, task, preview, permit, false);
     }
+    if task.grid == GridPass::CatalogFirst && task.key.kind == PreviewKind::Fit {
+        // This worker owns the source. A separate grid request would
+        // have to wait for the histogram's Fit decode. Publish its temporary
+        // tile first without ever using it for the histogram itself.
+        let mut tile = task.clone();
+        tile.key.kind = PreviewKind::Thumbnail;
+        let missing = {
+            let state = shared.state.lock().unwrap();
+            !state.sources.contains_key(&tile.key.source)
+                && !state.previews.contains_key(&tile.key)
+                && !state.errors.contains_key(&tile.key)
+                && !state.previews.contains_key(&Key {
+                    camera_thumbnail: true,
+                    ..tile.key.clone()
+                })
+        };
+        if missing && try_camera_thumbnail(shared, &tile) {
+            shared.ready.notify();
+        }
+    }
     if task.key.kind == PreviewKind::Thumbnail
-        && matches!(task.grid, GridPass::Import | GridPass::Ahead)
-        && try_import_camera_thumbnail(shared, task)
+        && matches!(
+            task.grid,
+            GridPass::Import | GridPass::Ahead | GridPass::CatalogFirst
+        )
+        && try_camera_thumbnail(shared, task)
     {
         return Ok(());
     }
@@ -1984,13 +2079,28 @@ fn publish_preview(
     if !current(shared, task) {
         return Ok(());
     }
-    // Derive both cheaper levels without another original read/decode.
+    // Review often follows the grid, then zoom follows Fit. Keep the tiers
+    // for this exact revision instead of rescanning pixels and rewriting files.
+    // A camera thumbnail or a new sensor rendering cannot reuse these slots.
     let mut previews = Vec::new();
-    if task.key.kind == PreviewKind::Full {
-        previews.push(derive_preview(&preview, PreviewKind::Thumbnail));
-        previews.push(derive_preview(&preview, PreviewKind::Fit));
-    } else if task.key.kind == PreviewKind::Fit {
-        previews.push(derive_preview(&preview, PreviewKind::Thumbnail));
+    if task.key.kind != PreviewKind::Thumbnail {
+        let kinds = [PreviewKind::Thumbnail, PreviewKind::Fit];
+        let cached = if preview.rendered_raw || task.key.source.sensor_raw {
+            [false; 2]
+        } else {
+            let mut key = task.key.clone();
+            key.camera_thumbnail = false;
+            let state = shared.state.lock().unwrap();
+            kinds.map(|kind| {
+                key.kind = kind;
+                state.previews.contains_key(&key)
+            })
+        };
+        for (kind, ready) in kinds.into_iter().zip(cached) {
+            if kind != task.key.kind && !ready {
+                previews.push(derive_preview(&preview, kind));
+            }
+        }
     }
     previews.push(preview);
     {
@@ -3057,6 +3167,28 @@ fn triangle_weights(source: u32, target: u32, position: u32) -> (usize, Vec<f32>
     (first, weights)
 }
 
+// The triangle's support can include a zero-weight pixel at either
+// boundary. Opaque byte samples are finite, so these taps never contribute.
+fn byte_triangle_weights(source: u32, target: u32, position: u32) -> (usize, Vec<f32>) {
+    let (mut first, mut weights) = triangle_weights(source, target, position);
+    if weights.first() == Some(&0.) {
+        weights.remove(0);
+        first += 1;
+    }
+    if weights.last() == Some(&0.) {
+        weights.pop();
+    }
+    (first, weights)
+}
+
+/// Exact saturating round-to-nearest for a nonnegative channel. Multiplying
+/// by two preserves every half-integer boundary. The cast truncates, then
+/// an odd result rounds up, including an exact tie.
+fn round_byte(value: f32) -> u8 {
+    let doubled = ((value * 2.) as u16).min(2 * u16::from(u8::MAX));
+    ((doubled + 1) >> 1) as u8
+}
+
 fn resize_triangle_u8<const CHANNELS: usize>(
     pixels: &[u8],
     source_width: u32,
@@ -3070,13 +3202,13 @@ fn resize_triangle_u8<const CHANNELS: usize>(
     let source_stride = source_width as usize * CHANNELS;
     let stride = width as usize * CHANNELS;
     let horizontal: Vec<_> = (0..width)
-        .map(|x| triangle_weights(source_width, width, x))
+        .map(|x| byte_triangle_weights(source_width, width, x))
         .collect();
     let mut row = vec![0f32; source_stride];
     let mut output = vec![0u8; stride * height as usize];
     for (y, target) in output.chunks_exact_mut(stride).enumerate() {
         row.fill(0.0);
-        let (first, weights) = triangle_weights(source_height, height, y as u32);
+        let (first, weights) = byte_triangle_weights(source_height, height, y as u32);
         for (i, weight) in weights.into_iter().enumerate() {
             let start = (first + i) * source_stride;
             for (sum, value) in row.iter_mut().zip(&pixels[start..start + source_stride]) {
@@ -3092,7 +3224,7 @@ fn resize_triangle_u8<const CHANNELS: usize>(
                 }
             }
             for channel in 0..CHANNELS {
-                pixel[channel] = sums[channel].clamp(0.0, 255.0).round() as u8;
+                pixel[channel] = round_byte(sums[channel]);
             }
         }
     }
@@ -4174,6 +4306,49 @@ mod tests {
     }
 
     #[test]
+    fn byte_rounding_matches_the_reference_at_every_transition() {
+        let check = |value: f32| {
+            assert_eq!(
+                round_byte(value),
+                value.clamp(0., 255.).round() as u8,
+                "{value:?}"
+            );
+        };
+        for channel in 0..=u8::MAX {
+            let tie = f32::from(channel) + 0.5;
+            check(f32::from(channel));
+            check(f32::from_bits(tie.to_bits() - 1));
+            check(tie);
+            check(f32::from_bits(tie.to_bits() + 1));
+        }
+        for value in [
+            f32::NEG_INFINITY,
+            -0.5,
+            0.,
+            f32::MAX,
+            f32::INFINITY,
+            f32::NAN,
+        ] {
+            check(value);
+        }
+    }
+
+    #[test]
+    fn byte_triangle_matches_the_reference_at_scaled_jpeg_fit_widths() {
+        // The native half-resolution decodes of 20 and 24 MP landscape JPEGs
+        // are just wider than Fit. A narrow strip exercises every horizontal
+        // weight and representative vertical scaling ratios.
+        for (width, height, rows) in [(2592, 81, 80), (3000, 75, 64)] {
+            let rgb = image::RgbImage::from_fn(width, height, |x, y| {
+                image::Rgb([(x ^ y) as u8, (x * 131 + y * 17) as u8, (y * 89) as u8])
+            });
+            let reference = image::imageops::resize(&rgb, 2560, rows, FilterType::Triangle);
+            let resized = resize_triangle_u8::<3>(rgb.as_raw(), width, height, 2560, rows);
+            assert_eq!(resized.as_slice(), reference.as_raw().as_slice());
+        }
+    }
+
+    #[test]
     fn row_triangle_matches_image_for_opaque_rgb_rgba_and_grayscale() {
         for (w, h) in [
             (1, 1),
@@ -4344,6 +4519,82 @@ mod tests {
         encoded
     }
 
+    #[cfg(all(target_os = "linux", feature = "native-codecs"))]
+    #[test]
+    fn unscaled_jpeg_zoom_matches_fit_and_preserves_the_derived_thumbnail_hash() {
+        // A jump while zoomed can publish Full before the first thumbnail.
+        // Both cases have enough memory for a native decode on eligible hosts.
+        for (width, height) in [(384, 384), (2560, 96)] {
+            let image = image::RgbImage::from_fn(width, height, |x, y| {
+                image::Rgb([x as u8, (x ^ y) as u8, y as u8])
+            });
+            let mut bytes = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new(&mut bytes)
+                .encode_image(&image)
+                .unwrap();
+            let mut decoder = jpeg_decoder::Decoder::new(bytes.as_slice());
+            decoder.read_info().unwrap();
+            let source = turbojpeg::inspect(&bytes, decoder.info().unwrap())
+                .1
+                .unwrap();
+            assert!(source.decode(PreviewKind::Full, width, height).is_none());
+            let decode = |kind| decode_preview_bytes(&bytes, Path::new("test.jpg"), kind).unwrap();
+            let (fit, full) = (decode(PreviewKind::Fit), decode(PreviewKind::Full));
+            assert!(fit.rgba == full.rgba);
+            assert_eq!(fit.dhash, full.dhash);
+            let thumb = PreviewKind::Thumbnail;
+            let first_full = derive_preview(&full, thumb).dhash;
+            assert_eq!(derive_preview(&fit, thumb).dhash, first_full);
+            if width == 384 {
+                assert_eq!(decode(thumb).dhash, first_full);
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "native-codecs"))]
+    #[test]
+    fn full_jpeg_preserves_fine_detail_orientation_and_profile_across_backends() {
+        // Odd-sized single-pixel stripes expose any unintended IDCT scaling.
+        let image = DynamicImage::ImageRgb8(image::RgbImage::from_fn(2561, 513, |x, y| {
+            let stripe = if x % 2 == 0 { 15 } else { 165 };
+            image::Rgb([stripe, stripe + 40, stripe + (y / 8) as u8])
+        }));
+        let profile = Profile::new_srgb().icc().unwrap();
+        let late = profiled_jpeg(&image, &profile, 6);
+        // Move the same EXIF and ICC segments ahead of SOF. Late profiles
+        // must take the Rust path, early profiles are safe for TurboJPEG.
+        let marker = |id| late.windows(2).position(|s| s == [0xff, id]).unwrap();
+        let (exif, sos) = (marker(0xe1), marker(0xda));
+        let mut early = late.clone();
+        early[marker(0xc0)..sos].rotate_right(sos - exif);
+        let mut decoder = jpeg_decoder::Decoder::new(early.as_slice());
+        decoder.read_info().unwrap();
+        let info = decoder.info().unwrap();
+        assert!(turbojpeg::inspect(&late, info).1.is_none());
+        let source = turbojpeg::inspect(&early, info).1.unwrap();
+        let kind = PreviewKind::Full;
+        if turbojpeg::available() {
+            let native = source.decode(kind, 2561, 513).expect("native full JPEG");
+            let (pixels, icc, ..) = decode_pixels(&early, kind, 32 << 20).unwrap();
+            assert_eq!(pixels.as_bytes(), native);
+            assert_eq!(icc.as_ref(), Some(&profile));
+        }
+        let decode =
+            |bytes: &[u8]| decode_preview_bytes(bytes, Path::new("test.jpg"), kind).unwrap();
+        let (actual, reference) = (decode(&early), decode(&late));
+        for result in [&actual, &reference] {
+            assert_eq!(result.color_status, ColorStatus::ConvertedToSrgb);
+            assert_eq!((result.width, result.height), (513, 2561));
+            assert_eq!((result.source_width, result.source_height), (513, 2561));
+            assert!(result.rgba[0].abs_diff(result.rgba[513 * 4]) > 130);
+        }
+        let (mae, max, bias) = preview_error(&reference, &actual);
+        assert!(
+            mae < 1.0 && max <= 6 && bias.iter().all(|v| v.abs() < 0.5),
+            "MAE={mae}, max={max}, bias={bias:?}"
+        );
+    }
+
     #[test]
     fn scaled_jpeg_tiers_avoid_full_idct_and_keep_original_dimensions() {
         let bytes = jpeg(6000, 4001);
@@ -4462,6 +4713,36 @@ mod tests {
     }
 
     #[test]
+    fn busy_fit_only_blocks_its_own_path_including_across_generation_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let pipeline = MediaPipeline::new(temp.path().to_path_buf(), 128 * 1024 * 1024);
+        let mut state = pipeline.shared.state.lock().unwrap();
+        // These two names shared a lock in the 32-stripe scheduler.
+        let first = Path::new("frame-03.jpg");
+        let other = Path::new("frame-09.jpg");
+        let fit = make_key(first, 1, 65536, PreviewKind::Fit);
+        let tile = make_key(first, 2, 65536, PreviewKind::Thumbnail);
+        let next = make_key(other, 1, 65536, PreviewKind::Thumbnail);
+        assert!(state.enqueue(fit.clone(), 0, GridPass::CatalogFirst));
+        assert_eq!(state.take_task(false).unwrap().key, fit);
+        pipeline
+            .shared
+            .cancel_requested
+            .store(true, Ordering::Release);
+        apply_cancellation(&pipeline.shared, &mut state);
+        assert!(state.enqueue(next.clone(), 1, GridPass::Catalog));
+        assert!(state.enqueue(tile.clone(), 1, GridPass::CatalogFirst));
+        assert_eq!(state.take_task(true).unwrap().key, next);
+        assert!(state.take_task(false).is_none());
+        assert!(state.take_task(true).is_none());
+        state.active_sources.remove(first);
+        assert_eq!(state.take_task(true).unwrap().key, tile);
+        state.active_sources.clear();
+        state.pending.clear();
+        state.stats.active = 0;
+    }
+
+    #[test]
     fn concurrent_thumbnail_and_fit_share_one_source_read_and_decode() {
         for reverse in [false, true] {
             let directory = tempfile::tempdir().unwrap();
@@ -4469,12 +4750,13 @@ mod tests {
             let encoded = jpeg(1537, 1025);
             fs::write(&path, &encoded).unwrap();
             let pipeline = MediaPipeline::new(directory.path().join("cache"), 128 * 1024 * 1024);
-            let guards: Vec<_> = pipeline
+            pipeline
                 .shared
-                .source_locks
-                .iter()
-                .map(|lock| lock.lock().unwrap())
-                .collect();
+                .state
+                .lock()
+                .unwrap()
+                .active_sources
+                .insert(path.clone());
             let kinds = if reverse {
                 [PreviewKind::Fit, PreviewKind::Thumbnail]
             } else {
@@ -4483,7 +4765,7 @@ mod tests {
             let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
             for kind in kinds {
                 let key = make_key(&path, 1, encoded.len() as u64, kind);
-                // Source locks stop decoding, but workers can still contend for
+                // The active path stops decoding, but workers can still contend for
                 // the queue lock. Admit both requests before releasing them.
                 loop {
                     pipeline.request_with_size(&path, 1, encoded.len() as u64, kind);
@@ -4504,7 +4786,14 @@ mod tests {
                     std::thread::yield_now();
                 }
             }
-            drop(guards);
+            pipeline
+                .shared
+                .state
+                .lock()
+                .unwrap()
+                .active_sources
+                .remove(&path);
+            pipeline.shared.wake.notify_all();
             let fit = await_preview(&pipeline, &path, encoded.len() as u64, PreviewKind::Fit);
             let thumbnail = await_preview(
                 &pipeline,
@@ -4520,6 +4809,35 @@ mod tests {
             let state = pipeline.shared.state.lock().unwrap();
             assert_eq!(state.stats.source_reads, 1);
             assert_eq!(state.stats.decoded, 1);
+        }
+    }
+
+    #[test]
+    fn review_and_zoom_reuse_lower_tiers_only_for_the_same_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.jpg");
+        let pipeline = MediaPipeline::new(dir.path().join("cache"), 128 * 1024 * 1024);
+        let bytes = jpeg(1537, 1025);
+        fs::write(&path, &bytes).unwrap();
+        let kinds = [PreviewKind::Thumbnail, PreviewKind::Fit];
+        let get = |size, kind| await_preview(&pipeline, &path, size, kind);
+        let size = bytes.len() as u64;
+        let thumbnail = get(size, PreviewKind::Thumbnail);
+        let fit = get(size, PreviewKind::Fit);
+        assert!(Arc::ptr_eq(&get(size, PreviewKind::Thumbnail), &thumbnail));
+        assert_eq!(get(size, PreviewKind::Full).kind, PreviewKind::Full);
+        for (kind, original) in kinds.into_iter().zip([thumbnail, fit]) {
+            assert!(Arc::ptr_eq(&get(size, kind), &original));
+        }
+        let changed = jpeg(1025, 769);
+        fs::write(&path, &changed).unwrap();
+        let size = changed.len() as u64;
+        assert_ne!(size, bytes.len() as u64);
+        get(size, PreviewKind::Full);
+        for kind in kinds {
+            let derived = get(size, kind);
+            assert_eq!(derived.kind, kind);
+            assert_eq!((derived.source_width, derived.source_height), (1025, 769));
         }
     }
 
@@ -4573,7 +4891,7 @@ mod tests {
             fit_key.kind = PreviewKind::Fit;
             let generation = pipeline.shared.generation.load(Ordering::Relaxed);
             // Simulate the precise race: Thumbnail has already been selected,
-            // and a Fit request arrives before its source lock is acquired.
+            // and a Fit request arrives before it starts decoding.
             {
                 let mut state = pipeline.shared.state.lock().unwrap();
                 state.pending.insert(fit_key.clone(), generation);
@@ -5254,21 +5572,19 @@ mod tests {
     fn queue_is_bounded_and_fit_displaces_thumbnail() {
         let temp = tempfile::tempdir().unwrap();
         let pipeline = MediaPipeline::new(temp.path().to_path_buf(), 1_000_000);
-        // Hold both source stripes so workers cannot consume more than two requests.
-        let guards: Vec<_> = pipeline
+        // Keep both paths active while queuing distinct revisions.
+        let queued = Path::new("queued.jpg");
+        pipeline
             .shared
-            .source_locks
-            .iter()
-            .map(|lock| lock.lock().unwrap())
-            .collect();
+            .state
+            .lock()
+            .unwrap()
+            .active_sources
+            .extend([queued.to_path_buf(), PathBuf::from("selected.jpg")]);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         let mut i = 0;
         while pipeline.shared.state.lock().unwrap().queue.len() < QUEUE_CAPACITY {
-            pipeline.request(
-                Path::new(&format!("file-{i}.jpg")),
-                0,
-                PreviewKind::Thumbnail,
-            );
+            pipeline.request(queued, i, PreviewKind::Thumbnail);
             i += 1;
             assert!(std::time::Instant::now() < deadline);
         }
@@ -5294,8 +5610,7 @@ mod tests {
             0,
             PreviewKind::Fit
         )));
-        drop(state);
-        drop(guards);
+        assert!(state.stats.dropped_requests > 0);
     }
 
     pub(super) fn jpeg(width: u32, height: u32) -> Vec<u8> {
@@ -6389,6 +6704,55 @@ mod tests {
         assert!(state.previews.contains_key(&next));
         assert!(state.previews.contains_key(&pinned));
         assert!(!state.previews.contains_key(&previous));
+    }
+
+    #[test]
+    fn foreground_zoom_keeps_reusable_lower_tiers_recent_but_evictable() {
+        let temp = tempfile::tempdir().unwrap();
+        let bytes = tiny_preview().byte_len();
+        let pipeline = MediaPipeline::new(temp.path().into(), bytes * 6);
+        let mut state = pipeline.shared.state.lock().unwrap();
+        let key = |i, kind| Key {
+            kind,
+            ..tiny_key(i)
+        };
+        let thumb = tiny_key(0);
+        let fit = key(0, PreviewKind::Fit);
+        let full = key(0, PreviewKind::Full);
+        let mut stale = tiny_key(0);
+        stale.source.size += 1;
+        let mut camera = tiny_key(1);
+        camera.camera_thumbnail = true;
+        let sensor = key(1, PreviewKind::Fit);
+        let other = tiny_key(2);
+        for k in [&thumb, &fit, &stale, &camera, &sensor, &other] {
+            let mut preview = tiny_preview();
+            let p = Arc::get_mut(&mut preview).unwrap();
+            p.kind = k.kind;
+            p.rendered_raw = k == &sensor;
+            assert!(state.insert_preview(k.clone(), preview));
+        }
+        let previous = state.previews[&other].touched;
+        // Read-ahead gets no preference. Promotion of an in-flight Full
+        // should still help the selected photo without duplicating the job.
+        assert!(state.enqueue(full.clone(), 0, GridPass::Other));
+        assert!(state.previews[&fit].touched < previous);
+        assert!(state.previews[&thumb].touched < previous);
+        assert!(!state.enqueue_or_promote(full, 0, GridPass::Other, true));
+        assert!(state.enqueue_or_promote(key(1, PreviewKind::Full), 0, GridPass::Other, true));
+        assert_eq!(state.queue.len(), 2);
+        for k in [&stale, &camera, &sensor] {
+            assert!(state.previews[k].touched < previous);
+        }
+        assert!(state.evict_waiting(4 * bytes, 1));
+        assert!(state.previews.contains_key(&thumb));
+        assert!(state.previews.contains_key(&fit));
+        assert_eq!(state.memory, 2 * bytes);
+        assert_eq!(state.stats.memory_hits, 0);
+        assert!(state.evict_waiting(6 * bytes, 2));
+        assert!(state.previews.is_empty());
+        assert!(state.lru.is_empty());
+        state.begin_navigation(false);
     }
 
     #[test]

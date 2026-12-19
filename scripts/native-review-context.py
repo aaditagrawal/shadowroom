@@ -150,17 +150,23 @@ def exercise(args, root, report):
         move(strip["cells"][index - strip["start"]], y + height / 2)
 
     def expect_comparison(left, right, *, count=2, focus_left=False):
-        state = run.state()
-        s.require(
-            state["view"] == "compare"
-            and state["reference_id"] == ids[left]
-            and state["selected_id"] == ids[right]
-            and state["filtered_count"] == count
-            and state["focused_id"] == ids[left if focus_left else right]
-            and not state["selection"],
-            f"Expected {ids[left]} and {ids[right]} in order, got "
-            f"{state['reference_id']} and {state['selected_id']} with "
-            f"focus {state['focused_id']} and edit targets {state['selection']}",
+        active = ids[left if focus_left else right]
+
+        def matches():
+            state = run.state()
+            return (
+                state["view"] == "compare"
+                and state["reference_id"] == ids[left]
+                and state["selected_id"] == ids[right]
+                and state["filtered_count"] == count
+                and state["focused_id"] == active
+                and not state["selection"]
+            )
+
+        s.wait_for(
+            matches, 3,
+            f"Compare {ids[left]} and {ids[right]} in order, focus {active}, "
+            f"{count} filtered photos and no other edit targets",
         )
 
     def grid():
@@ -233,9 +239,7 @@ def exercise(args, root, report):
         run = extended.Run.__new__(extended.Run)
         extended.Run.__init__(run, binary, env, root, 1)
         c = run.client
-        window = xd(
-            "search", "--all", "--pid", run.process.pid, "--name", "^Shadowroom$"
-        ).splitlines()[0]
+        window = s.owned_window(tool, run.process, env)
         focus()
         xd("windowsize", window, 1600, 1000)
         c.call("import", {"path": str(source)})
@@ -300,6 +304,7 @@ def exercise(args, root, report):
         xd("click", 1)
         expect_comparison(5, 2, count=12)
         key("l")
+        s.wait_for(lambda: run.state()["view"] == "loupe", 3, "leave Compare for Review")
         c.call("select", {"id": ids[-1]})
         key("c")
         expect_comparison(11, 10, count=12)
@@ -338,10 +343,110 @@ def exercise(args, root, report):
         c.call("select", {"ids": [ids[8], ids[2]]})
         c.call("settings_set", {"settings": {"view_mode": "compare"}})
         expect_comparison(8, 2)
+        c.call("filter", {"filter": "unrated"})
+        for left, right, focus_left in [(8, 2, False), (2, 8, True)]:
+            if focus_left:
+                key("shift+b")
+                key("Tab")
+            expect_comparison(left, right, focus_left=focus_left)
+            for command in ("x", "ctrl+shift+z"):
+                key(command)
+                state = run.state()
+                s.require(
+                    state["view"] == "compare"
+                    and state["filtered_count"] == 1
+                    and state["reference_id"] is None
+                    and state["focused_id"] == ids[right if focus_left else left],
+                    "A hidden comparison pane still owns the next decision",
+                )
+                key("ctrl+z")
+                expect_comparison(left, right, focus_left=focus_left)
+            key("5")
+            s.require(
+                [
+                    c.call("photo_get", {"id": ids[i]})["photo"]["rating"]
+                    for i in (left, right)
+                ]
+                == ([5, 0] if focus_left else [0, 5]),
+                "The next rating after Undo went to the wrong comparison pane",
+            )
+            key("ctrl+z")
+            expect_comparison(left, right, focus_left=focus_left)
+        c.call("filter", {"filter": "all"})
+        record("Filtered Compare restores pane order and focus after Undo and Redo")
         grid()
         record(
             "Review filmstrip and Survey pairs open together and rate one side at a time"
         )
+
+        def expect_single(index):
+            state = run.state()
+            s.require(
+                state["focused_id"] == state["selected_id"] == ids[index]
+                and state["selection"] == [ids[index]],
+                f"Catalog focus and edit target disagree for {ids[index]}",
+            )
+
+        c.call("select", {"id": ids[0]})
+        key("5")
+        c.call("select", {"id": ids[3]})
+        key("ctrl+z")
+        expect_single(0)
+        key("p")
+        s.require(
+            [c.call("photo_get", {"id": ids[i]})["photo"]["flag"] for i in (0, 3)]
+            == ["Pick", "None"],
+            "Pick after Undo went to the previous selection",
+        )
+        key("ctrl+z")
+        for i in (6, 1):
+            c.call("flag", {"ids": [ids[i]], "flag": "pick"})
+        c.call("select", {"ids": [ids[0], ids[6]]})
+        c.call("filter", {"filter": "picks"})
+        expect_single(6)
+        key("ctrl+z")
+        expect_single(6)
+        key("ctrl+shift+z")
+        expect_single(1)
+        key("5")
+        c.call("filter", {"filter": "all", "min_rating": 5})
+        s.require(
+            run.state()["filtered_count"] == 1 and run.state()["selected_id"] == ids[1],
+            "Rating after Redo went to the wrong Pick",
+        )
+        key("ctrl+z")
+        s.require(
+            run.state()["filtered_count"] == 0, "Star filter retained a hidden row"
+        )
+        key("ctrl+shift+z")
+        s.require(run.state()["selected_id"] == ids[1], "Redo lost the restored row")
+        key("ctrl+z")
+        c.call("filter", {"filter": "all", "min_rating": 0})
+        key("ctrl+z")
+        key("ctrl+z")
+        record("Filtering, Undo and Redo keep Catalog focus and decisions together")
+
+        for shortcut, end in (("shift+Home", 9), ("ctrl+a", len(ids))):
+            c.call("select", {"id": ids[8]})
+            key(shortcut)
+            c.call("select", {"id": ids[3], "extend": True})
+            expected = [photo for photo in ids[:end] if photo != ids[3]]
+            key("Return")
+            page = c.call("library_list", {"scope": "filtered"})
+            s.require(
+                [p["id"] for p in page["photos"]] == expected
+                and run.state()["focused_id"] == ids[2],
+                f"Review lost the order or unchecked photo after {shortcut}",
+            )
+            key("4")
+            key("g")
+            s.require(
+                set(run.state()["selection"]) == set(expected)
+                and c.call("photo_get", {"id": ids[2]})["photo"]["rating"] == 4,
+                f"Rating in Review changed the selection after {shortcut}",
+            )
+            key("ctrl+z")
+        record("Review preserves gaps in Shift ranges and Select All after a rating")
 
         subset = ids[4:7]
         for shortcut in ("Return", "l"):
@@ -609,9 +714,11 @@ def exercise(args, root, report):
             expected = before.copy()
             for photo in chosen:
                 expected[photo] = "Pick" if photo == active else "Reject"
-            s.require(flags() == expected, f"{mode} edited hidden burst members")
+            s.wait_for(lambda: flags() == expected, 3, f"{mode} edits only the selected pair or subset")
             key("ctrl+z")
-            s.require(flags() == before, f"Undo did not restore {mode} flags")
+            s.wait_for(lambda: flags() == before, 3, f"Undo restores all {mode} flags")
+            run.durable()
+            s.require(flags() == before, f"{mode} flags changed after saving Undo")
             grid()
         record("Pick Burst Winner respects scoped Review and Compare, with one Undo")
 

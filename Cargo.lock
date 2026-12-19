@@ -5345,7 +5345,7 @@ dependencies = [
 
 [[package]]
 name = "shadowroom"
-version = "0.2.22"
+version = "0.2.23"
 dependencies = [
  "anyhow",
  "ashpd 0.11.1",
@@ -5378,6 +5378,7 @@ dependencies = [
  "tiff",
  "unicode-segmentation",
  "walkdir",
+ "x11rb",
 ]
 
 [[package]]

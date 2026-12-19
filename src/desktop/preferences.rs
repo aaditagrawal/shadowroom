@@ -396,6 +396,17 @@ impl Draft {
 
     /// Top-level settings keys this draft would commit.
     pub fn changed_keys(&self) -> Vec<String> {
+        // Browsing the tabs normally leaves the draft untouched. Avoid
+        // serializing both settings on each frame. Path equality ignores
+        // spelling changes such as an extra slash, but the JSON patch doesn't.
+        fn path_spellings(settings: &Settings) -> impl Iterator<Item = &std::ffi::OsStr> {
+            std::iter::once(&settings.ingest_library_root)
+                .chain(&settings.ingest_backup_roots)
+                .map(|path| path.as_os_str())
+        }
+        if !self.changed() && path_spellings(&self.settings).eq(path_spellings(&self.baseline)) {
+            return Vec::new();
+        }
         let mut keys: Vec<String> = match self.patch() {
             Value::Object(map) => map.into_iter().map(|(key, _)| key).collect(),
             _ => Vec::new(),
@@ -407,7 +418,7 @@ impl Draft {
         keys
     }
 
-    /// Unsaved changes shown in the footer and the discard prompt.
+    #[cfg(test)]
     pub fn changed_count(&self) -> usize {
         self.changed_keys().len()
     }
@@ -610,6 +621,34 @@ mod tests {
         assert_eq!(section_for("theme_mode"), PreferencesSection::Appearance);
         draft.edit(&Cmd::Font(active.interface_font.clone()), None);
         assert_eq!(draft.changed_count(), 2, "reverting an edit clears it");
+    }
+
+    #[test]
+    fn changed_keys_preserve_path_spelling_extra_fields_and_imported_themes() {
+        let mut active = Settings::default();
+        active.ingest_backup_roots.push("backups".into());
+        active.extra.insert("future".into(), json!({"value":1}));
+        let mut draft = Draft::new(&active, &[]);
+        assert!(draft.changed_keys().is_empty());
+
+        draft.settings.ingest_library_root.push(".");
+        assert_eq!(draft.settings, active);
+        assert_eq!(draft.changed_keys(), vec!["ingest_library_root"]);
+        draft.settings = active.clone();
+        draft.settings.ingest_backup_roots[0].push(".");
+        assert_eq!(draft.settings, active);
+        assert_eq!(draft.changed_keys(), vec!["ingest_backup_roots"]);
+
+        draft.settings = active.clone();
+        draft
+            .settings
+            .extra
+            .insert("future".into(), json!({"value":2}));
+        assert_eq!(draft.changed_keys(), vec!["future"]);
+        draft.settings = active;
+        assert!(draft.changed_keys().is_empty());
+        draft.imports.push("matching theme".into());
+        assert_eq!(draft.changed_keys(), vec!["theme"]);
     }
 
     #[test]

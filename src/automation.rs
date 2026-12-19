@@ -1,10 +1,10 @@
 //! MCP stdio facade over a bounded, authenticated loopback bridge to the GPUI app.
 //! This module never launches processes, evaluates commands, or changes photo files.
 use anyhow::{Context, Result, bail};
-use crossbeam_channel::{Receiver, Sender, bounded};
+use crossbeam_channel::{Receiver, SendError, Sender, TrySendError, bounded};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use std::{
     fs::{self, OpenOptions},
     io::{self, BufRead, BufReader, Read, Write},
@@ -24,7 +24,55 @@ const WORKERS: usize = 4;
 const FRAME_TIMEOUT: Duration = Duration::from_secs(2);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const PROTOCOLS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+type ToolReply = std::result::Result<Box<RawValue>, String>;
 type AppReply = std::result::Result<Value, String>;
+
+/// The UI can hand over an ordinary value or serialize a page directly
+/// from borrowed photos. Only the socket worker writes the envelope.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum Payload {
+    Json(Value),
+    Encoded(Box<RawValue>),
+}
+
+/// Keep the integration's value-based send/try_send interface. Only
+/// respond_serialized submits encoded data through the underlying sender.
+#[derive(Debug, Clone)]
+pub struct AutomationReply(Sender<std::result::Result<Payload, String>>);
+
+impl AutomationReply {
+    fn original(result: std::result::Result<Payload, String>) -> AppReply {
+        result.map(|payload| match payload {
+            Payload::Json(value) => value,
+            Payload::Encoded(_) => unreachable!("send and try_send take JSON values"),
+        })
+    }
+
+    pub fn send(&self, response: AppReply) -> Result<(), SendError<AppReply>> {
+        self.0
+            .send(response.map(Payload::Json))
+            .map_err(|error| SendError(Self::original(error.0)))
+    }
+
+    pub fn try_send(&self, response: AppReply) -> Result<(), TrySendError<AppReply>> {
+        self.0
+            .try_send(response.map(Payload::Json))
+            .map_err(|error| match error {
+                TrySendError::Full(value) => TrySendError::Full(Self::original(value)),
+                TrySendError::Disconnected(value) => {
+                    TrySendError::Disconnected(Self::original(value))
+                }
+            })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum WireReply<T> {
+    Result(T),
+    Error(String),
+}
 
 struct AcceptedConnection {
     stream: TcpStream,
@@ -64,12 +112,19 @@ fn bridge_diagnostic(
 pub struct AutomationRequest {
     pub method: String,
     pub params: Value,
-    pub reply: Sender<AppReply>,
+    pub reply: AutomationReply,
     /// The UI must reject a request before dispatch if this instant has passed.
     pub deadline: Instant,
     pub request_id: String,
 }
 impl AutomationRequest {
+    pub fn respond_serialized(&self, value: &impl Serialize) {
+        let result = serde_json::value::to_raw_value(value)
+            .map(Payload::Encoded)
+            .map_err(|error| format!("Serialize desktop response: {error}"));
+        let _ = self.reply.0.try_send(result);
+    }
+
     pub fn is_expired(&self) -> bool {
         Instant::now() >= self.deadline
     }
@@ -451,7 +506,7 @@ fn handle_connection_at(
     )
     .and_then(|line| line.context("Empty IPC request"))
     .and_then(|line| serde_json::from_slice::<WireRequest>(&line).context("Invalid IPC JSON"));
-    let result: AppReply = match request {
+    let result = match request {
         Err(error) => Err(error.to_string()),
         // Parsing or scheduling may consume the remaining frame time even when
         // the socket supplied a complete frame in one read.
@@ -461,7 +516,7 @@ fn handle_connection_at(
         Ok(request) if !constant_time_eq(&request.token, token) => {
             Err("Authentication failed".into())
         }
-        Ok(request) if request.method == "__ping" => Ok(json!({"alive":true})),
+        Ok(request) if request.method == "__ping" => Ok(Payload::Json(json!({"alive":true}))),
         Ok(request) => match normalize_arguments(&request.method, request.params) {
             Err(error) => Err(error),
             Ok(params) => {
@@ -478,7 +533,7 @@ fn handle_connection_at(
                 let request = AutomationRequest {
                     method: request.method,
                     params,
-                    reply: reply_tx,
+                    reply: AutomationReply(reply_tx),
                     deadline,
                     request_id,
                 };
@@ -513,11 +568,9 @@ fn handle_connection_at(
             }
         },
     };
-    // Move the potentially large result into its envelope instead of cloning
-    // the complete Value tree through json! / Serialize for Value.
     let response = match result {
-        Ok(value) => Value::Object(serde_json::Map::from_iter([("result".into(), value)])),
-        Err(message) => json!({"error":message}),
+        Ok(value) => WireReply::Result(value),
+        Err(message) => WireReply::Error(message),
     };
     write_json(
         &mut DeadlineStream {
@@ -528,8 +581,8 @@ fn handle_connection_at(
         RESPONSE_LIMIT,
     )
 }
-fn forward_at(path: &Path, method: &str, params: Value) -> AppReply {
-    let result = (|| -> Result<Value> {
+fn forward_at(path: &Path, method: &str, params: Value) -> ToolReply {
+    let result = (|| -> Result<Box<RawValue>> {
         let manifest = read_manifest(path)?;
         let mut stream = TcpStream::connect_timeout(&manifest.address, Duration::from_secs(1))
             .context(
@@ -547,14 +600,12 @@ fn forward_at(path: &Path, method: &str, params: Value) -> AppReply {
         )?;
         let line = read_line_limited(&mut BufReader::new(stream), RESPONSE_LIMIT)?
             .context("Desktop closed the automation connection")?;
-        let mut value: Value = serde_json::from_slice(&line).context("Invalid desktop response")?;
-        if let Some(error) = value.get("error") {
-            bail!("{}", error.as_str().unwrap_or("Desktop request failed"));
+        // Validate the JSON once and retain its original representation for
+        // both MCP fields. No intermediate map or string per metadata field.
+        match serde_json::from_slice(&line).context("Invalid desktop response")? {
+            WireReply::Result(value) => Ok(value),
+            WireReply::Error(message) => bail!("{message}"),
         }
-        value
-            .as_object_mut()
-            .and_then(|object| object.remove("result"))
-            .context("Desktop response has no result")
     })();
     result.map_err(|error| format!("{error:#}"))
 }
@@ -628,7 +679,7 @@ fn read_line_limited(reader: &mut impl BufRead, maximum: usize) -> Result<Option
     }
     Ok(Some(bytes))
 }
-fn write_json(writer: &mut impl Write, value: &Value, maximum: usize) -> Result<()> {
+fn write_json(writer: &mut impl Write, value: &impl Serialize, maximum: usize) -> Result<()> {
     let mut bytes = serde_json::to_vec(value)?;
     if bytes.len() + 1 > maximum {
         bail!("JSON response exceeds {maximum} bytes; use smaller library pages");
@@ -650,7 +701,7 @@ pub fn run_mcp_stdio() -> Result<()> {
 fn run_stdio(
     mut input: impl BufRead,
     mut output: impl Write,
-    mut dispatch: impl FnMut(&str, Value) -> AppReply,
+    mut dispatch: impl FnMut(&str, Value) -> ToolReply,
 ) -> Result<()> {
     let mut session = McpSession::default();
     loop {
@@ -681,10 +732,17 @@ fn run_stdio(
 /// A tool result is wrapped twice (escaped text plus structured content), so a
 /// desktop reply within RESPONSE_LIMIT can still exceed the stdio frame limit.
 /// That is one failed request, not a reason to end the client's MCP session.
-fn write_stdio_response(output: &mut impl Write, response: Value, maximum: usize) -> Result<()> {
+fn write_stdio_response(
+    output: &mut impl Write,
+    response: McpResponse,
+    maximum: usize,
+) -> Result<()> {
     let mut bytes = serde_json::to_vec(&response)?;
     if bytes.len() + 1 > maximum {
-        let id = response.get("id").cloned().unwrap_or(Value::Null);
+        let id = match response {
+            McpResponse::Json(value) => value.get("id").cloned().unwrap_or(Value::Null),
+            McpResponse::Tool { id, .. } => id,
+        };
         bytes = serde_json::to_vec(&rpc_error(
             id,
             -32603,
@@ -696,6 +754,58 @@ fn write_stdio_response(output: &mut impl Write, response: Value, maximum: usize
     output.flush()?;
     Ok(())
 }
+#[derive(Serialize)]
+#[serde(untagged)]
+enum McpResponse {
+    Json(Value),
+    Tool {
+        jsonrpc: &'static str,
+        id: Value,
+        #[serde(serialize_with = "serialize_tool")]
+        result: Box<RawValue>,
+    },
+}
+
+/// MCP needs the same reply as escaped text and as a structured object.
+/// Borrow the validated payload for both, also preserving non-object tools.
+fn serialize_tool<S: serde::Serializer>(
+    value: &RawValue,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum Structured<'a> {
+        Object(&'a RawValue),
+        Wrapped { value: &'a RawValue },
+    }
+    #[derive(Serialize)]
+    struct Text<'a> {
+        r#type: &'static str,
+        text: &'a str,
+    }
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Output<'a> {
+        content: [Text<'a>; 1],
+        structured_content: Structured<'a>,
+        is_error: bool,
+    }
+    let text = value.get();
+    Output {
+        content: [Text {
+            r#type: "text",
+            text,
+        }],
+        structured_content: if text.trim_start().starts_with('{') {
+            Structured::Object(value)
+        } else {
+            Structured::Wrapped { value }
+        },
+        is_error: false,
+    }
+    .serialize(serializer)
+}
+
 #[derive(Default)]
 struct McpSession {
     initialized: bool,
@@ -704,8 +814,8 @@ impl McpSession {
     fn handle(
         &mut self,
         request: Value,
-        dispatch: &mut impl FnMut(&str, Value) -> AppReply,
-    ) -> Option<Value> {
+        dispatch: &mut impl FnMut(&str, Value) -> ToolReply,
+    ) -> Option<McpResponse> {
         let Some(object) = request.as_object() else {
             return Some(rpc_error(
                 Value::Null,
@@ -800,18 +910,12 @@ impl McpSession {
                 match normalize_arguments(name, arguments)
                     .and_then(|arguments| dispatch(name, arguments))
                 {
-                    Ok(value) => {
-                        let text = serde_json::to_string(&value).unwrap_or_default();
-                        let structured = if value.is_object() {
-                            value
-                        } else {
-                            Value::Object(serde_json::Map::from_iter([("value".into(), value)]))
-                        };
-                        Value::Object(serde_json::Map::from_iter([
-                            ("content".into(), json!([{"type":"text","text":text}])),
-                            ("structuredContent".into(), structured),
-                            ("isError".into(), Value::Bool(false)),
-                        ]))
+                    Ok(result) => {
+                        return Some(McpResponse::Tool {
+                            jsonrpc: "2.0",
+                            id,
+                            result,
+                        });
                     }
                     Err(message) => {
                         json!({"content":[{"type":"text","text":message}],"isError":true})
@@ -820,15 +924,17 @@ impl McpSession {
             }
             _ => return Some(rpc_error(id, -32601, &format!("Unknown method: {method}"))),
         };
-        Some(Value::Object(serde_json::Map::from_iter([
-            ("jsonrpc".into(), Value::String("2.0".into())),
-            ("id".into(), id),
-            ("result".into(), result),
-        ])))
+        Some(McpResponse::Json(Value::Object(
+            serde_json::Map::from_iter([
+                ("jsonrpc".into(), Value::String("2.0".into())),
+                ("id".into(), id),
+                ("result".into(), result),
+            ]),
+        )))
     }
 }
-fn rpc_error(id: Value, code: i64, message: &str) -> Value {
-    json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
+fn rpc_error(id: Value, code: i64, message: &str) -> McpResponse {
+    McpResponse::Json(json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}}))
 }
 
 /// Public for CLI discovery and integration checks. Schemas are also enforced at IPC ingress.
@@ -1405,12 +1511,18 @@ mod tests {
         let mut calls = 0;
         let mut dispatch = |_: &str, params: Value| {
             calls += 1;
-            Ok(json!({"nested":{"values":[1,2,3]},"params":params}))
+            Ok(serde_json::value::to_raw_value(
+                &json!({"nested":{"values":[1,2,3]},"params":params}),
+            )
+            .unwrap())
         };
         assert_eq!(
-            session
-                .handle(initialize("2025-06-18"), &mut dispatch)
-                .unwrap()["result"]["protocolVersion"],
+            serde_json::to_value(
+                session
+                    .handle(initialize("2025-06-18"), &mut dispatch)
+                    .unwrap()
+            )
+            .unwrap()["result"]["protocolVersion"],
             "2025-06-18"
         );
         assert!(
@@ -1422,6 +1534,7 @@ mod tests {
                 .is_none()
         );
         let result=session.handle(json!({"jsonrpc":"2.0","id":"call","method":"tools/call","params":{"name":"library_list","arguments":{}}}),&mut dispatch).unwrap();
+        let result = serde_json::to_value(result).unwrap();
         assert_eq!(
             result["result"]["structuredContent"]["nested"]["values"],
             json!([1, 2, 3])
@@ -1437,6 +1550,44 @@ mod tests {
         );
         assert_eq!(calls, 1);
     }
+    #[test]
+    fn tool_content_preserves_json_types_and_escapes_one_frame() {
+        for value in [
+            json!({"path":"a\nb\"📷","meta":{"num":18446744073709551615u64}}),
+            json!([1, true, null]),
+            json!("{}"),
+            Value::Null,
+        ] {
+            let mut frame = Vec::new();
+            write_stdio_response(
+                &mut frame,
+                McpResponse::Tool {
+                    jsonrpc: "2.0",
+                    id: json!(7),
+                    result: serde_json::value::to_raw_value(&value).unwrap(),
+                },
+                RESPONSE_LIMIT,
+            )
+            .unwrap();
+            assert_eq!(frame.iter().filter(|&&byte| byte == b'\n').count(), 1);
+            let response: Value = serde_json::from_slice(&frame).unwrap();
+            assert_eq!(response["id"], 7);
+            let output = &response["result"];
+            assert_eq!(output["isError"], false);
+            assert_eq!(output["content"][0]["type"], "text");
+            let text = output["content"][0]["text"].as_str().unwrap();
+            assert_eq!(serde_json::from_str::<Value>(text).unwrap(), value);
+            assert_eq!(
+                output["structuredContent"],
+                if value.is_object() {
+                    value
+                } else {
+                    json!({"value":value})
+                }
+            );
+        }
+    }
+
     #[test]
     fn stdio_is_json_only_and_recovers_parse_error() {
         let input = format!(
@@ -1492,7 +1643,7 @@ mod tests {
         let quotes = "\"".repeat(RESPONSE_LIMIT - 64);
         let mut output = Vec::new();
         run_stdio(io::Cursor::new(input), &mut output, |_, _| {
-            Ok(json!({ "q": quotes }))
+            Ok(serde_json::value::to_raw_value(&json!({ "q": quotes })).unwrap())
         })
         .unwrap();
         let lines: Vec<Value> = String::from_utf8(output)
@@ -1592,10 +1743,7 @@ mod tests {
         let payload_size = 7 * 1024 * 1024;
         let app = thread::spawn(move || {
             let request = rx.recv_timeout(Duration::from_secs(2)).unwrap();
-            request
-                .reply
-                .send(Ok(json!({"payload":"x".repeat(payload_size)})))
-                .unwrap();
+            request.respond_serialized(&json!({"payload":"x".repeat(payload_size)}));
         });
         let request = serde_json::to_vec(
             &json!({"token":"test-token","method":"workspace_state","params":{}}),
@@ -1639,14 +1787,12 @@ mod tests {
         let handler = thread::spawn(move || {
             let request = requests.recv_timeout(Duration::from_secs(2)).unwrap();
             assert_eq!(request.method, "photo_get");
-            request
-                .reply
-                .send(Ok(
-                    json!({"id":7,"metadata":{"camera":"Test"},"flags":["pick"]}),
-                ))
-                .unwrap();
+            let _ = request.reply.send(Ok(
+                json!({"id":7,"metadata":{"camera":"Test"},"flags":["pick"]}),
+            ));
         });
         let result = forward_at(&path, "photo_get", json!({"id":7})).unwrap();
+        let result: Value = serde_json::from_str(result.get()).unwrap();
         assert_eq!(result["metadata"]["camera"], "Test");
         handler.join().unwrap();
         let mut stream = TcpStream::connect(manifest.address).unwrap();

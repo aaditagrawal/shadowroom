@@ -1384,6 +1384,65 @@ fn repeated_plans_keep_stock_names_and_match_fresh_expansion() {
 }
 
 #[test]
+fn checkbox_replans_match_fresh_names_collisions_and_sequence_state() {
+    let f = Fixture::new();
+    fs::create_dir(f.source.join("more")).unwrap();
+    for filename in [
+        "A.ORF",
+        "A.JPG",
+        "A.XMP",
+        "A-1.JPG",
+        "B.JPG",
+        "C.MOV",
+        "more/A.JPG",
+    ] {
+        f.write(filename, filename.as_bytes());
+    }
+    let mut scan = f.scan();
+    for group in &mut scan.groups {
+        group.capture_ms = 1_800_000_000_000;
+    }
+    let ids: Vec<_> = scan.groups.iter().map(|g| g.id).collect();
+    assert_eq!(ids.len(), 5);
+    for (folder, file) in [
+        ("{date}{_job}", "{original}"),
+        ("{seq_day}", "{original}"),
+        ("", "{seq_stored:4}_{seq_session}_{letter}"),
+        ("{letter}", "{original}"),
+        ("", "same"),
+    ] {
+        let mut options = queue_options(&f);
+        options.include_videos = true;
+        options.video_folder = "Clips/".into();
+        options.folder_template = folder.into();
+        options.file_template = file.into();
+        options.selected_ids = Some(ids.clone());
+        let mut previous = plan(&scan, options.clone(), SequenceState::default()).unwrap();
+        for mask in [30, 31, 14, 28, 7, 0, 21, 31] {
+            let checked = ids
+                .iter()
+                .enumerate()
+                .filter_map(|(index, &id)| (mask & (1 << index) != 0).then_some(id));
+            options.selected_ids = Some(checked.collect());
+            let fresh = plan(&scan, options.clone(), SequenceState::default()).unwrap();
+            let updated = plan_with_previous(
+                &scan,
+                options.clone(),
+                SequenceState::default(),
+                Some(previous),
+            )
+            .unwrap();
+            assert_eq!(
+                serde_json::to_value(&updated).unwrap(),
+                serde_json::to_value(&fresh).unwrap(),
+                "{folder}/{file} checks {mask}"
+            );
+            previous = updated;
+        }
+    }
+}
+
+#[test]
 fn repeated_plans_rebuild_changed_names_selection_routes_and_counters() {
     let f = Fixture::new();
     f.write("A.JPG", b"photo");

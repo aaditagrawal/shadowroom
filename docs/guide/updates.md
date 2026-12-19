@@ -1,4 +1,16 @@
-# Shadowroom 0.2.22
+# Shadowroom 0.2.23
+
+**Find the right frame sooner.** When you open a folder of large JPEGs in [Catalog](review.md#find-your-place-while-scrolling), the camera's small preview can appear first. The sharper thumbnail replaces it as it loads. Grouping and the histogram use the decoded photo.
+
+**Check focus across a burst.** Zoom to 100% in [Review](review.md), step forward, then step back. Shadowroom keeps the previous full-size photo available when memory allows. **Survey** can show a group sooner by using thumbnails that already cover their cells. Larger cells and focus peaking still request sharper previews.
+
+**Inspect a photo before importing.** When you pause on a local JPEG in the [Import grid](import.md), Shadowroom can prepare the larger preview before you press **Enter**. Open **History** and scroll through a long list of errors without changing the photos you checked.
+
+**Export a batch.** Shadowroom can finish writing several files at once. It still checks each copy against its source and waits for the export to finish when you quit.
+
+**Undo in a filtered view.** When a photo disappears after a flag or rating change, Undo brings it back and restores the active photo. In Compare, the next rating goes to the highlighted side.
+
+## Shadowroom 0.2.22
 
 **Review just this import.** Choose **Cull Imported Photos** to see the photos from the job you just finished, even when a video went to another folder. The **Imported photos** chip shows when the view is limited. Clear it to see the rest of the library. [Copy and verify](import.md#copy-and-verify).
 

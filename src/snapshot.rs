@@ -51,6 +51,10 @@ impl PhotoDelta {
         if newer.is_empty() {
             return;
         }
+        if self.is_empty() {
+            *self = newer;
+            return;
+        }
         let replaced: HashSet<i64> = newer.ids().collect();
         self.upserts.retain(|photo| !replaced.contains(&photo.id));
         self.removed.retain(|id| !replaced.contains(id));
@@ -68,6 +72,12 @@ pub fn apply_delta(
     index: &HashMap<i64, usize>,
     delta: PhotoDelta,
 ) -> bool {
+    if photos.is_empty() {
+        // An initial snapshot already owns the whole list. Keep its storage.
+        *photos = delta.upserts;
+        photos.sort_by(snapshot_order);
+        return !photos.is_empty();
+    }
     let mut changed = false;
     let mut resort = false;
     for photo in delta.upserts {
@@ -114,9 +124,9 @@ pub fn positions(photos: &[Photo]) -> HashMap<i64, usize> {
         .collect()
 }
 
-/// The grouping input differs: membership, order, or a field the grouping
-/// comparator or partitioner reads.
-fn grouping_changed(old: &Photo, new: &Photo) -> bool {
+/// The worker can patch individual hashes. Membership, order and all other
+/// grouping fields require a new input, as does withdrawing a hash.
+fn replace_grouping(old: &Photo, new: &Photo) -> bool {
     old.trashed != new.trashed
         || !same_position(old, new)
         || old.source != new.source
@@ -125,7 +135,7 @@ fn grouping_changed(old: &Photo, new: &Photo) -> bool {
         || old.modified_at != new.modified_at
         || old.folder != new.folder
         || old.camera != new.camera
-        || old.dhash != new.dhash
+        || (old.dhash.is_some() && new.dhash.is_none())
 }
 
 /// Result of one [`SnapshotBuilder::refresh`].
@@ -136,6 +146,8 @@ pub struct Refresh {
     /// The grouping input changed and [`SnapshotBuilder::samples`] must be
     /// regrouped; groups computed for the previous input remain valid otherwise.
     pub regroup: bool,
+    /// When nonempty, these are the only changes to the grouping input.
+    pub(crate) grouping_hashes: Vec<(i64, u64)>,
     /// Publish even an empty delta on startup or after withdrawing a hand-off.
     pub required: bool,
 }
@@ -155,11 +167,14 @@ enum Publication {
 pub struct SnapshotBuilder {
     photos: Vec<Photo>,
     index: HashMap<i64, usize>,
+    cursor: crate::catalog::PhotoCursor,
     /// Catalog revision and stored dhash (before pending-hash overlays) of
     /// every photo in `photos`.
     stored: HashMap<i64, (i64, Option<u64>)>,
     /// IDs whose published change never reached the UI.
     dirty: HashSet<i64>,
+    /// Revisit an overlay even when it disappears without a database write.
+    overlaid: HashSet<i64>,
     publication: Publication,
 }
 
@@ -167,6 +182,13 @@ impl SnapshotBuilder {
     /// Sorted by [`snapshot_order`]; equals a full catalog reload.
     pub fn photos(&self) -> &[Photo] {
         &self.photos
+    }
+    /// A save that changes Trash membership must also update the actor's
+    /// grouping input, even when the UI has no pending snapshot to replace.
+    pub(crate) fn changes_membership(&self, decision: &crate::model::PhotoDecision) -> bool {
+        self.index
+            .get(&decision.id)
+            .is_none_or(|&i| self.photos[i].trashed != decision.trashed)
     }
     /// A published delta was taken back before the UI applied it: the UI's
     /// rows for its IDs are unknown, so the next refresh resends them.
@@ -182,16 +204,30 @@ impl SnapshotBuilder {
         hashes: &HashMap<i64, u64>,
     ) -> anyhow::Result<Refresh> {
         let stored = &self.stored;
-        let rows = catalog.photo_revisions(|id, revision| {
+        let extra = self
+            .dirty
+            .iter()
+            .chain(&self.overlaid)
+            .chain(hashes.keys())
+            .copied();
+        let changes = catalog.photo_changes(&mut self.cursor, extra, |id, revision| {
             stored.get(&id).is_none_or(|&(known, _)| known != revision)
         })?;
-        let mut delta = PhotoDelta::default();
+        let mut missing = changes
+            .scope
+            .unwrap_or_else(|| self.stored.keys().chain(&self.dirty).copied().collect());
+        let mut delta = PhotoDelta {
+            upserts: Vec::with_capacity(changes.rows.len()),
+            removed: Vec::new(),
+        };
+        self.stored
+            .reserve(changes.rows.len().saturating_sub(self.stored.len()));
         let required = self.publication != Publication::Current;
-        let mut regroup = self.publication == Publication::Initial;
-        let mut seen = HashSet::with_capacity(rows.len());
-        for row in rows {
+        let mut replace = self.publication == Publication::Initial;
+        let mut grouping_hashes = Vec::new();
+        for row in changes.rows {
             let id = row.decision.id;
-            seen.insert(id);
+            missing.remove(&id);
             let forced = self.dirty.contains(&id);
             let current = self.index.get(&id).map(|&position| &self.photos[position]);
             let next = match row.photo {
@@ -222,36 +258,81 @@ impl SnapshotBuilder {
                 }
             };
             if let Some(photo) = next {
-                regroup |= current.is_none_or(|current| grouping_changed(current, &photo));
+                if !replace {
+                    match current {
+                        Some(old) if !replace_grouping(old, &photo) => {
+                            if let Some(hash) = photo.dhash
+                                && old.dhash != Some(hash)
+                            {
+                                grouping_hashes.push((id, hash));
+                            }
+                        }
+                        _ => replace = true,
+                    }
+                }
                 delta.upserts.push(photo);
             }
         }
-        self.stored.retain(|id, _| {
-            let present = seen.contains(id);
-            if !present {
-                delta.removed.push(*id);
-            }
-            present
-        });
-        // A withdrawn removal: the UI may still show a row the baseline lacks.
-        for &id in &self.dirty {
-            if !seen.contains(&id) && !self.index.contains_key(&id) {
+        for id in missing {
+            if self.stored.remove(&id).is_some() || self.dirty.contains(&id) {
                 delta.removed.push(id);
             }
         }
         self.dirty.clear();
-        regroup |= !delta.removed.is_empty();
-        let baseline = PhotoDelta {
-            upserts: delta.upserts.clone(),
-            removed: delta.removed.clone(),
-        };
-        if apply_delta(&mut self.photos, &self.index, baseline) {
+        self.overlaid.clear();
+        self.overlaid.extend(hashes.keys().copied());
+        replace |= !delta.removed.is_empty();
+        if replace {
+            grouping_hashes.clear();
+        }
+        if self.photos.is_empty() {
+            // Sort once before cloning so the UI receives a sorted list too.
+            delta.upserts.sort_by(snapshot_order);
+            self.photos = delta.upserts.clone();
             self.index = positions(&self.photos);
+        } else if delta.removed.is_empty()
+            && !delta.upserts.is_empty()
+            && delta.upserts.iter().all(|p| {
+                !self.index.contains_key(&p.id)
+                    && snapshot_order(self.photos.last().unwrap(), p).is_lt()
+            })
+        {
+            // A later shoot leaves every previous position unchanged.
+            delta.upserts.sort_by(snapshot_order);
+            let start = self.photos.len();
+            self.index.extend(
+                delta
+                    .upserts
+                    .iter()
+                    .enumerate()
+                    .map(|(offset, photo)| (photo.id, start + offset)),
+            );
+            self.photos.extend_from_slice(&delta.upserts);
+        } else if delta.removed.is_empty()
+            && delta.upserts.iter().all(|p| {
+                self.index
+                    .get(&p.id)
+                    .is_some_and(|&i| same_position(&self.photos[i], p))
+            })
+        {
+            // Decisions and hashes never move rows. Preserve the position map.
+            for photo in &delta.upserts {
+                self.photos[self.index[&photo.id]].clone_from(photo);
+            }
+        } else {
+            let baseline = PhotoDelta {
+                upserts: delta.upserts.clone(),
+                removed: delta.removed.clone(),
+            };
+            if apply_delta(&mut self.photos, &self.index, baseline) {
+                self.index = positions(&self.photos);
+            }
         }
         self.publication = Publication::Current;
         Ok(Refresh {
             delta,
-            regroup,
+            regroup: replace || !grouping_hashes.is_empty(),
+            grouping_hashes,
             required,
         })
     }
@@ -437,11 +518,17 @@ mod tests {
                 let expected = full_rebuild(&catalog, &hashes);
                 assert_eq!(builder.photos(), expected, "seed {seed} step {step}");
                 let samples = builder.samples();
-                if refresh.regroup {
-                    grouped = Some(samples);
-                } else {
-                    assert_eq!(grouped.as_ref(), Some(&samples), "seed {seed} step {step}");
+                if !refresh.grouping_hashes.is_empty() {
+                    assert!(refresh.regroup);
+                    for &(id, hash) in &refresh.grouping_hashes {
+                        if let Some(p) = grouped.as_mut().unwrap().iter_mut().find(|p| p.id == id) {
+                            p.dhash = Some(hash);
+                        }
+                    }
+                } else if refresh.regroup {
+                    grouped = Some(samples.clone());
                 }
+                assert_eq!(grouped.as_ref(), Some(&samples), "seed {seed} step {step}");
                 // Same hand-off as publish_with_hashes.
                 let mut delta = refresh.delta;
                 if let Some(mut older) = pending.take() {
@@ -493,6 +580,129 @@ mod tests {
             removed: vec![42],
         };
         assert!(!apply_delta(&mut photos, &positions(&base), delta));
+    }
+
+    #[test]
+    fn snapshots_handle_concurrent_readers_external_writers_and_rollbacks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library");
+        let catalog = Catalog::open(&path).unwrap();
+        let mut a = SnapshotBuilder::default();
+        let mut b = SnapshotBuilder::default();
+        let refresh = |builder: &mut SnapshotBuilder, catalog: &Catalog| {
+            let changes = builder.refresh(catalog, &HashMap::new()).unwrap();
+            assert_eq!(builder.photos(), full_rebuild(catalog, &HashMap::new()));
+            changes.delta
+        };
+        catalog.upsert_photos(&[photo(1, 1), photo(2, 2)]).unwrap();
+        assert_eq!(refresh(&mut a, &catalog).upserts.len(), 2);
+        assert_eq!(refresh(&mut b, &catalog).upserts.len(), 2);
+        catalog.clone().set_rating(1, 4).unwrap();
+        assert_eq!(refresh(&mut a, &catalog).upserts.len(), 1);
+        assert_eq!(refresh(&mut b, &catalog).upserts.len(), 1);
+        catalog
+            .connection
+            .lock()
+            .unwrap()
+            .execute_batch("BEGIN; DELETE FROM photos; ROLLBACK;")
+            .unwrap();
+        assert!(refresh(&mut b, &catalog).is_empty());
+        let writer = Catalog::open(&path).unwrap();
+        writer.set_rating(2, 5).unwrap();
+        assert_eq!(refresh(&mut b, &catalog).upserts[0].rating, 5);
+        assert!(refresh(&mut b, &writer).is_empty());
+        writer
+            .set_offline(std::path::Path::new("/p"), true)
+            .unwrap();
+        assert_eq!(refresh(&mut b, &writer).removed.len(), 2);
+        writer
+            .set_offline(std::path::Path::new("/p"), false)
+            .unwrap();
+        assert_eq!(refresh(&mut b, &writer).upserts.len(), 2);
+        writer
+            .connection
+            .lock()
+            .unwrap()
+            .execute_batch("DELETE FROM photos")
+            .unwrap();
+        assert_eq!(refresh(&mut b, &writer).removed.len(), 2);
+        assert_eq!(refresh(&mut a, &catalog).removed.len(), 2);
+    }
+
+    #[test]
+    fn grouping_patches_new_hashes_only_on_unchanged_streams() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Catalog::open(&dir.path().join("library")).unwrap();
+        catalog.upsert_photos(&[photo(1, 1), photo(2, 2)]).unwrap();
+        let mut builder = SnapshotBuilder::default();
+        let hashes = HashMap::from([(1, 0)]);
+        let first = builder.refresh(&catalog, &hashes).unwrap();
+        assert!(first.regroup && first.grouping_hashes.is_empty());
+        catalog.set_rating(2, 4).unwrap();
+        let hashes = HashMap::from([(1, 42)]);
+        let patch = builder.refresh(&catalog, &hashes).unwrap();
+        assert_eq!(patch.grouping_hashes, [(1, 42)]);
+        let cleared = builder.refresh(&catalog, &HashMap::new()).unwrap();
+        assert!(cleared.regroup && cleared.grouping_hashes.is_empty());
+        catalog.upsert_photos(&[photo(3, 3)]).unwrap();
+        let appended = builder.refresh(&catalog, &hashes).unwrap();
+        assert!(appended.regroup && appended.grouping_hashes.is_empty());
+        assert_eq!(builder.photos(), full_rebuild(&catalog, &hashes));
+    }
+
+    #[test]
+    fn sparse_snapshot_retries_failed_reads_and_retires_unsaved_hashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Catalog::open(&dir.path().join("library")).unwrap();
+        let mut builder = SnapshotBuilder::default();
+        // The catalog allocates IDs in lexicographic path order.
+        let sample = |id, time| Photo {
+            path: format!("/p/{id:03}").into(),
+            ..photo(id, time)
+        };
+        let rows = (1..=100).map(|id| sample(id, id)).collect::<Vec<_>>();
+        catalog.upsert_photos(&rows).unwrap();
+        let hashes = HashMap::from([(1, 84), (999, 25)]);
+        builder.refresh(&catalog, &hashes).unwrap();
+        assert_eq!(builder.photos()[0].dhash, Some(84));
+        catalog.set_rating(2, 4).unwrap();
+        catalog
+            .connection
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE photos SET data='{\"width\":\"broken\"}' WHERE id=3",
+                [],
+            )
+            .unwrap();
+        assert!(builder.refresh(&catalog, &HashMap::new()).is_err());
+        assert_eq!(builder.photos()[1].rating, 0);
+        catalog.upsert_photos(&[sample(3, 300)]).unwrap();
+        let result = builder.refresh(&catalog, &HashMap::new()).unwrap();
+        assert_eq!(result.delta.ids().collect::<Vec<_>>(), vec![1, 2, 3]);
+        assert!(result.regroup);
+        assert_eq!(builder.photos(), full_rebuild(&catalog, &HashMap::new()));
+        assert!(
+            builder
+                .refresh(&catalog, &HashMap::new())
+                .unwrap()
+                .delta
+                .is_empty()
+        );
+        let changes = catalog
+            .photo_changes(&mut builder.cursor, std::iter::empty(), |_, _| true)
+            .unwrap();
+        assert_eq!(changes.scope, Some(HashSet::new()));
+        assert!(changes.rows.is_empty());
+        catalog.set_rating(2, 1).unwrap();
+        catalog.set_rating(2, 2).unwrap();
+        let changes = catalog
+            .photo_changes(&mut builder.cursor, std::iter::empty(), |_, _| false)
+            .unwrap();
+        assert_eq!(changes.scope, Some(HashSet::from([2])));
+        assert_eq!(changes.rows.len(), 1);
+        assert!(changes.rows[0].photo.is_none());
+        assert_eq!(changes.rows[0].decision.rating, 2);
     }
 
     #[test]

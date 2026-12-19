@@ -603,17 +603,19 @@ impl Workspace {
         if !kind.copies_originals() {
             return;
         }
-        let media: Vec<PathBuf> = self
+        let groups: Vec<_> = self
             .export_candidates(kind, &ids)
-            .flat_map(|photo| {
-                std::iter::once(photo.path.clone()).chain(photo.companion_path.clone())
-            })
+            .map(|photo| (photo.path.clone(), photo.companion_path.clone()))
             .collect();
         cx.spawn(async move |this, cx| {
             let count = cx
                 .background_executor()
                 .spawn(async move {
-                    shadowroom::catalog::export_sidecar_count(media.iter().map(PathBuf::as_path))
+                    shadowroom::catalog::export_sidecar_count_by_group(
+                        groups.iter().map(|(path, companion)| {
+                            std::iter::once(path.as_path()).chain(companion.as_deref())
+                        })
+                    )
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {

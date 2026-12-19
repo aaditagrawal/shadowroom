@@ -177,9 +177,7 @@ def exercise(args, root, report):
             photo["id"] for photo in c.call("library_list", {"scope": "all"})["photos"]
         ]
         a, b, outsider = ids[:3]
-        window = xd(
-            "search", "--all", "--pid", run.process.pid, "--name", "^Shadowroom$"
-        ).splitlines()[0]
+        window = s.owned_window(tool, run.process, env)
         owned_focus()
         xd("windowsize", window, 1600, 1000)
         time.sleep(0.3)

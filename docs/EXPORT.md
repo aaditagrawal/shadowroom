@@ -42,6 +42,10 @@ The group reservation is coordinated through exclusive file creation and rollbac
 
 ## Verification and failure handling
 
+The export worker can sync several pending files at once. It keeps groups together and checks the batch between groups. A batch drains before the next group would exceed 64 files or an estimated 32 MiB, or when at least 100 ms has elapsed. One large group can exceed the byte or time threshold. If no helper can start, the worker syncs files itself. A single-photo export uses that same inline path.
+
+Syncs may finish in a different order from the export plan. Verification, file naming after a rollback, and the manifest follow plan order. A file still needs a successful sync and verification to count as complete. Quitting waits for accepted exports, including any outstanding syncs.
+
 Each member is copied with a fixed 64 KiB buffer while computing a BLAKE3 digest. Reads are limited to the initial source size plus one detection byte, so a continually growing source cannot prolong the copy indefinitely. Growth fails before excess bytes reach the output. The output is synced, then reopened for a bounded byte-count and digest comparison. Open-handle and current-path metadata must still match the initial identity, size and modification time; Unix also checks change time. Source and verification opens reject terminal symlinks and special files on Unix. These checks detect ordinary concurrent changes; they are not an atomic filesystem snapshot or a sandbox against ancestor-directory races. The source is read once; verification adds a destination read, without decoding or modifying the photograph.
 
 If a source/companion/sidecar cannot be read, writing or syncing fails, or verification fails, the worker removes all newly reserved outputs from that group. Files verified earlier in the failed group are marked rolled back. Completed independent groups remain. Cleanup verifies the reserved file identity before deletion on Unix, so a path replaced by another process is left untouched and reported as a cleanup failure. Cleanup failures are explicit in the report.

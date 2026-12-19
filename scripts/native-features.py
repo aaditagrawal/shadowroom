@@ -223,14 +223,7 @@ def exercise(args, root, report):
             screenshot = None
             tool = smoke.xdotool_path(None)
             if tool and shutil.which("import"):
-                tool_env = env.copy()
-                libraries = tool.parent.parent / "lib64"
-                if libraries.is_dir():
-                    tool_env["LD_LIBRARY_PATH"] = str(libraries) + (":" + tool_env["LD_LIBRARY_PATH"] if tool_env.get("LD_LIBRARY_PATH") else "")
-                windows = subprocess.run([str(tool), "search", "--all", "--pid", str(run.process.pid), "--name", "^Shadowroom$"], env=tool_env, capture_output=True, text=True, timeout=3, check=True).stdout.splitlines()
-                window = next(window for window in windows if window.isdigit())
-                owner = subprocess.run([str(tool), "getwindowpid", window], env=tool_env, capture_output=True, text=True, timeout=3, check=True).stdout.strip()
-                require(owner == str(run.process.pid), "Refusing to capture another process's window")
+                window = smoke.owned_window(tool, run.process, env)
                 target = root / "actual-heif-loupe.png"
                 subprocess.run(["import", "-window", window, str(target)], env=env, capture_output=True, timeout=5, check=True)
                 screenshot = str(target)

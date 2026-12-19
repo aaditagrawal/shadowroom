@@ -39,12 +39,7 @@ pub fn group_photos(photos: &[Photo], options: GroupingOptions) -> Vec<Vec<i64>>
     if options.mode == GroupingMode::Off {
         return photos.iter().map(|p| vec![p.id]).collect();
     }
-    let nodes = photo_nodes(photos);
-    let streams = sorted_streams(photos, &nodes);
-    group_nodes(&nodes, &streams, options)
-        .into_iter()
-        .map(|(_, ids)| ids)
-        .collect()
+    GroupSamples::new(photos.iter()).groups(options)
 }
 
 #[derive(Clone, Copy)]
@@ -78,40 +73,60 @@ fn clock_domain(photo: &Photo) -> ClockDomain {
     }
 }
 
-fn photo_nodes(photos: &[Photo]) -> Vec<GroupNode> {
-    photos
-        .iter()
-        .enumerate()
-        .map(|(order, p)| GroupNode {
-            id: p.id,
-            time: timestamp(p),
-            hash: p.dhash,
-            order,
-        })
-        .collect()
+/// A grouping snapshot keeps stream identity as an index. The camera,
+/// folder, clock and remote provenance are borrowed only during collection.
+/// Changing modes can reuse the streams, including all subsequent hashes.
+#[derive(Default)]
+pub(crate) struct GroupSamples {
+    nodes: Vec<GroupNode>,
+    streams: Vec<Vec<usize>>,
 }
-fn sorted_streams(photos: &[Photo], nodes: &[GroupNode]) -> Vec<Vec<usize>> {
-    // Intern stream identities once. The hot sort/union paths touch compact
-    // integer indices and nodes, never Photo's large strings/metadata.
-    let mut identities = HashMap::<_, usize>::new();
-    let mut streams: Vec<Vec<usize>> = Vec::new();
-    let mut previous = None;
-    for (i, p) in photos.iter().enumerate() {
-        let key = (p.grouping_key(), clock_domain(p));
-        let stream = match previous {
-            Some((previous_key, stream)) if previous_key == key => stream,
-            _ => *identities.entry(key).or_insert_with(|| {
-                streams.push(Vec::new());
-                streams.len() - 1
-            }),
-        };
-        streams[stream].push(i);
-        previous = Some((key, stream));
+
+impl GroupSamples {
+    pub(crate) fn new<'a>(photos: impl Iterator<Item = &'a Photo>) -> Self {
+        let (min, max) = photos.size_hint();
+        let mut nodes = Vec::with_capacity(max.unwrap_or(min));
+        let mut identities = HashMap::<_, usize>::new();
+        let mut streams: Vec<Vec<usize>> = Vec::new();
+        let mut previous = None;
+        for (i, p) in photos.enumerate() {
+            nodes.push(GroupNode {
+                id: p.id,
+                time: timestamp(p),
+                hash: p.dhash,
+                order: i,
+            });
+            let key = (p.grouping_key(), clock_domain(p));
+            let stream = match previous {
+                Some((previous_key, stream)) if previous_key == key => stream,
+                _ => *identities.entry(key).or_insert_with(|| {
+                    streams.push(Vec::new());
+                    streams.len() - 1
+                }),
+            };
+            streams[stream].push(i);
+            previous = Some((key, stream));
+        }
+        for stream in &mut streams {
+            stream.sort_unstable_by_key(|&i| (nodes[i].time, i));
+        }
+        Self { nodes, streams }
     }
-    for stream in &mut streams {
-        stream.sort_unstable_by_key(|&i| (nodes[i].time, i));
+    pub(crate) fn positions(&self) -> HashMap<i64, usize> {
+        self.nodes
+            .iter()
+            .map(|node| (node.id, node.order))
+            .collect()
     }
-    streams
+    pub(crate) fn set_hash(&mut self, index: usize, hash: u64) {
+        self.nodes[index].hash = Some(hash);
+    }
+    pub(crate) fn groups(&self, options: GroupingOptions) -> Vec<Vec<i64>> {
+        group_nodes(&self.nodes, &self.streams, options)
+            .into_iter()
+            .map(|(_, ids)| ids)
+            .collect()
+    }
 }
 fn group_nodes(
     nodes: &[GroupNode],
@@ -269,13 +284,15 @@ pub struct GroupingCache {
 }
 impl GroupingCache {
     pub fn new(photos: &[Photo], options: GroupingOptions) -> Self {
-        let nodes = photo_nodes(photos);
-        let streams = sorted_streams(photos, &nodes);
+        Self::from_samples(&GroupSamples::new(photos.iter()), options)
+    }
+    pub(crate) fn from_samples(samples: &GroupSamples, options: GroupingOptions) -> Self {
+        let GroupSamples { nodes, streams } = samples;
         let mut cache = Self {
             options,
             components: Vec::new(),
-            positions: HashMap::with_capacity(photos.len()),
-            heads: vec![None; photos.len()],
+            positions: HashMap::with_capacity(nodes.len()),
+            heads: vec![None; nodes.len()],
             dirty_components: Vec::new(),
         };
         // No compatible edge can cross a gap, including representative and span

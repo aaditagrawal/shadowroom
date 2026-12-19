@@ -1,0 +1,3594 @@
+{
+  "format": 1,
+  "system": "Fedora 45 x86_64, Intel Core i5-10300H, 8 logical CPUs, Intel graphics, private 1920 × 1200 Xwayland at 1× and 59.88 Hz. Local XFS, warm OS file cache. optimized Linux builds.",
+  "baseline": {
+    "version": "0.2.22",
+    "sha256": "28962a983bbf8b09e72ba32cd109a0653a21b1d63724763af4d7d7ff089b747d"
+  },
+  "candidate": {
+    "version": "0.2.23",
+    "sha256": "f813aae4b8aacefd5a8bfe4d4f74c031eeb992da4a5dfaaf0b220ca93a968407"
+  },
+  "method": "A is 0.2.22 and B is 0.2.23. Samples are grouped by build in trial order. Compare medians only within each action. Physical scan-out is excluded. Some actions have multiple samples per launch.",
+  "probes": {
+    "cam": {
+      "script": "scripts/native-catalog-benchmark.py",
+      "options": "--camera-grid --count 96 --folders 1",
+      "order": "ABBA"
+    },
+    "emb": {
+      "script": "scripts/native-catalog-benchmark.py",
+      "options": "--camera-grid --count 96 --folders 1 --embedded",
+      "order": "ABBABAAB"
+    },
+    "paint": {
+      "script": "scripts/native-catalog-benchmark.py",
+      "options": "--count 12000 --folders 120",
+      "order": "ABBABAAB"
+    },
+    "review": {
+      "script": "scripts/native-review-benchmark.py",
+      "options": "--samples 3",
+      "order": "BAAB"
+    },
+    "group": {
+      "script": "scripts/native-group-benchmark.py",
+      "options": "--samples 12",
+      "order": "ABBA"
+    },
+    "history": {
+      "script": "scripts/native-import-events.py",
+      "options": "--scenario history --repeat 4 --compare-with OLD",
+      "order": "ABBAABBA"
+    },
+    "loupe": {
+      "script": "scripts/native-import-events.py",
+      "options": "--scenario loupe --repeat 3 --compare-with OLD",
+      "order": "ABBAAB"
+    },
+    "checks": {
+      "script": "scripts/native-import-events.py",
+      "options": "--scenario checks --repeat 3 --compare-with OLD",
+      "order": "ABBAAB"
+    },
+    "export1": {
+      "script": "scripts/native-export-benchmark.py",
+      "options": "--count 1 --samples 2",
+      "order": "ABBA"
+    },
+    "export256": {
+      "script": "scripts/native-export-benchmark.py",
+      "options": "--count 256 --samples 2",
+      "order": "ABBA"
+    }
+  },
+  "measurements": [
+    {
+      "probe": "cam",
+      "view": "Catalog · 20 MP · No thumbnail · New catalog",
+      "action": "First image",
+      "category": "visible",
+      "baseline_ms": [
+        122.668,
+        131.787
+      ],
+      "candidate_ms": [
+        85.596,
+        86.62
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. No embedded preview. Fresh catalog, from Ctrl+Enter in Open Folder. First color match across two scanlines in the first row. A single frame can shift the result. Median of 2 observations per build."
+    },
+    {
+      "probe": "cam",
+      "view": "Catalog · 20 MP · No thumbnail · New catalog",
+      "action": "Open Folder · half page",
+      "category": "visible",
+      "baseline_ms": [
+        241.584,
+        244.017
+      ],
+      "candidate_ms": [
+        173.805,
+        173.526
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. No embedded preview. Fresh catalog, from Ctrl+Enter in Open Folder. 6 of 12 tile centers match. The partially visible row is excluded. Readback adds a few milliseconds. Median of 2 observations per build."
+    },
+    {
+      "probe": "cam",
+      "view": "Catalog · 20 MP · No thumbnail · New catalog",
+      "action": "Open Folder · whole page",
+      "category": "visible",
+      "baseline_ms": [
+        382.637,
+        443.174
+      ],
+      "candidate_ms": [
+        264.481,
+        260.905
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. No embedded preview. Fresh catalog, from Ctrl+Enter in Open Folder. All 12 complete tiles have the intended color. A temporary preview counts. The partially visible row is excluded. Readback adds a few milliseconds. Median of 2 observations per build."
+    },
+    {
+      "probe": "cam",
+      "view": "Catalog · 20 MP · No thumbnail · New catalog",
+      "action": "End to unseen rows · first tile",
+      "category": "visible",
+      "baseline_ms": [
+        184.582,
+        190.735
+      ],
+      "candidate_ms": [
+        139.522,
+        134.341
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. No embedded preview. Starts with the key press. Selection and visible range checked after the jump. First matching tile center at the destination. The partially visible row is excluded. Readback adds a few milliseconds. Median of 2 observations per build."
+    },
+    {
+      "probe": "cam",
+      "view": "Catalog · 20 MP · No thumbnail · New catalog",
+      "action": "End to unseen rows · half page",
+      "category": "visible",
+      "baseline_ms": [
+        287.686,
+        318.456
+      ],
+      "candidate_ms": [
+        226.671,
+        204.846
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. No embedded preview. Starts with the key press. Selection and visible range checked after the jump. 6 of 12 tile centers match. The partially visible row is excluded. Readback adds a few milliseconds. Median of 2 observations per build."
+    },
+    {
+      "probe": "cam",
+      "view": "Catalog · 20 MP · No thumbnail · New catalog",
+      "action": "End to unseen rows · whole page",
+      "category": "visible",
+      "baseline_ms": [
+        364.5,
+        379.77
+      ],
+      "candidate_ms": [
+        284.368,
+        286.521
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. No embedded preview. Starts with the key press. Selection and visible range checked after the jump. All 12 complete tiles have the intended color. A temporary preview counts. The partially visible row is excluded. Readback adds a few milliseconds. Median of 2 observations per build."
+    },
+    {
+      "probe": "cam",
+      "view": "Catalog · 20 MP · No thumbnail · New catalog",
+      "action": "Home · first tile",
+      "category": "visible",
+      "baseline_ms": [
+        29.546,
+        27.688
+      ],
+      "candidate_ms": [
+        35.41,
+        37.318
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. No embedded preview. Starts with the key press. Selection and visible range checked after the jump. First matching tile center at the destination. The partially visible row is excluded. Readback adds a few milliseconds. Median of 2 observations per build."
+    },
+    {
+      "probe": "cam",
+      "view": "Catalog · 20 MP · No thumbnail · New catalog",
+      "action": "Home · half page",
+      "category": "visible",
+      "baseline_ms": [
+        29.546,
+        27.688
+      ],
+      "candidate_ms": [
+        35.41,
+        37.318
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. No embedded preview. Starts with the key press. Selection and visible range checked after the jump. 6 of 12 tile centers match. The partially visible row is excluded. Readback adds a few milliseconds. Median of 2 observations per build."
+    },
+    {
+      "probe": "cam",
+      "view": "Catalog · 20 MP · No thumbnail · New catalog",
+      "action": "Home · whole page",
+      "category": "visible",
+      "baseline_ms": [
+        29.546,
+        27.688
+      ],
+      "candidate_ms": [
+        35.41,
+        37.318
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. No embedded preview. Starts with the key press. Selection and visible range checked after the jump. All 12 complete tiles have the intended color. A temporary preview counts. The partially visible row is excluded. Readback adds a few milliseconds. Median of 2 observations per build."
+    },
+    {
+      "probe": "cam",
+      "view": "Catalog · 20 MP · No thumbnail · New catalog",
+      "action": "Repeat End · first tile",
+      "category": "visible",
+      "baseline_ms": [
+        35.361,
+        38.52
+      ],
+      "candidate_ms": [
+        40.222,
+        39.172
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. No embedded preview. Starts with the key press. Selection and visible range checked after the jump. First matching tile center at the destination. The partially visible row is excluded. Readback adds a few milliseconds. Median of 2 observations per build."
+    },
+    {
+      "probe": "cam",
+      "view": "Catalog · 20 MP · No thumbnail · New catalog",
+      "action": "Repeat End · half page",
+      "category": "visible",
+      "baseline_ms": [
+        35.361,
+        38.52
+      ],
+      "candidate_ms": [
+        40.222,
+        39.172
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. No embedded preview. Starts with the key press. Selection and visible range checked after the jump. 6 of 12 tile centers match. The partially visible row is excluded. Readback adds a few milliseconds. Median of 2 observations per build."
+    },
+    {
+      "probe": "cam",
+      "view": "Catalog · 20 MP · No thumbnail · New catalog",
+      "action": "Repeat End · whole page",
+      "category": "visible",
+      "baseline_ms": [
+        35.361,
+        42.111
+      ],
+      "candidate_ms": [
+        43.735,
+        39.172
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. No embedded preview. Starts with the key press. Selection and visible range checked after the jump. All 12 complete tiles have the intended color. A temporary preview counts. The partially visible row is excluded. Readback adds a few milliseconds. Median of 2 observations per build."
+    },
+    {
+      "probe": "cam",
+      "view": "Catalog · 20 MP · No thumbnail · New catalog",
+      "action": "Repeat Home · first tile",
+      "category": "visible",
+      "baseline_ms": [
+        32.272,
+        36.258
+      ],
+      "candidate_ms": [
+        35.44,
+        31.534
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. No embedded preview. Starts with the key press. Selection and visible range checked after the jump. First matching tile center at the destination. The partially visible row is excluded. Readback adds a few milliseconds. Median of 2 observations per build."
+    },
+    {
+      "probe": "cam",
+      "view": "Catalog · 20 MP · No thumbnail · New catalog",
+      "action": "Repeat Home · half page",
+      "category": "visible",
+      "baseline_ms": [
+        32.272,
+        36.258
+      ],
+      "candidate_ms": [
+        35.44,
+        31.534
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. No embedded preview. Starts with the key press. Selection and visible range checked after the jump. 6 of 12 tile centers match. The partially visible row is excluded. Readback adds a few milliseconds. Median of 2 observations per build."
+    },
+    {
+      "probe": "cam",
+      "view": "Catalog · 20 MP · No thumbnail · New catalog",
+      "action": "Repeat Home · whole page",
+      "category": "visible",
+      "baseline_ms": [
+        32.272,
+        36.258
+      ],
+      "candidate_ms": [
+        35.44,
+        31.534
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. No embedded preview. Starts with the key press. Selection and visible range checked after the jump. All 12 complete tiles have the intended color. A temporary preview counts. The partially visible row is excluded. Readback adds a few milliseconds. Median of 2 observations per build."
+    },
+    {
+      "probe": "cam",
+      "view": "Catalog · 20 MP · No thumbnail · Cached",
+      "action": "First image",
+      "category": "visible",
+      "baseline_ms": [
+        163.518,
+        188.915
+      ],
+      "candidate_ms": [
+        212.543,
+        125.705
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. No embedded preview. New process with the same catalog and disk cache, from launch. Test driver can give the window focus 32 ms after mapping. First color match across two scanlines in the first row. A single frame can shift the result. Median of 2 observations per build."
+    },
+    {
+      "probe": "cam",
+      "view": "Catalog · 20 MP · No thumbnail · Cached",
+      "action": "Reopen Catalog · half page",
+      "category": "visible",
+      "baseline_ms": [
+        164.225,
+        189.255
+      ],
+      "candidate_ms": [
+        214.344,
+        141.653
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. No embedded preview. New process with the same catalog and disk cache, from launch. Test driver can give the window focus 32 ms after mapping. 6 of 12 tile centers match. The partially visible row is excluded. Readback adds a few milliseconds. Median of 2 observations per build."
+    },
+    {
+      "probe": "cam",
+      "view": "Catalog · 20 MP · No thumbnail · Cached",
+      "action": "Reopen Catalog · whole page",
+      "category": "visible",
+      "baseline_ms": [
+        182.901,
+        189.255
+      ],
+      "candidate_ms": [
+        251.903,
+        184.4
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. No embedded preview. New process with the same catalog and disk cache, from launch. Test driver can give the window focus 32 ms after mapping. All 12 complete tiles have the intended color. A temporary preview counts. The partially visible row is excluded. Readback adds a few milliseconds. Median of 2 observations per build."
+    },
+    {
+      "probe": "cam",
+      "view": "Catalog · 20 MP · No thumbnail · Cached",
+      "action": "End to unseen rows · first tile",
+      "category": "visible",
+      "baseline_ms": [
+        67.363,
+        35.604
+      ],
+      "candidate_ms": [
+        60.219,
+        63.031
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. No embedded preview. Starts with the key press. Selection and visible range checked after the jump. First matching tile center at the destination. The partially visible row is excluded. Readback adds a few milliseconds. Median of 2 observations per build."
+    },
+    {
+      "probe": "cam",
+      "view": "Catalog · 20 MP · No thumbnail · Cached",
+      "action": "End to unseen rows · half page",
+      "category": "visible",
+      "baseline_ms": [
+        77.606,
+        71.307
+      ],
+      "candidate_ms": [
+        60.219,
+        75.728
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. No embedded preview. Starts with the key press. Selection and visible range checked after the jump. 6 of 12 tile centers match. The partially visible row is excluded. Readback adds a few milliseconds. Median of 2 observations per build."
+    },
+    {
+      "probe": "cam",
+      "view": "Catalog · 20 MP · No thumbnail · Cached",
+      "action": "End to unseen rows · whole page",
+      "category": "visible",
+      "baseline_ms": [
+        115.011,
+        118.511
+      ],
+      "candidate_ms": [
+        105.207,
+        111.924
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. No embedded preview. Starts with the key press. Selection and visible range checked after the jump. All 12 complete tiles have the intended color. A temporary preview counts. The partially visible row is excluded. Readback adds a few milliseconds. Median of 2 observations per build."
+    },
+    {
+      "probe": "cam",
+      "view": "Catalog · 20 MP · No thumbnail · Cached",
+      "action": "Home · first tile",
+      "category": "visible",
+      "baseline_ms": [
+        34.65,
+        26.323
+      ],
+      "candidate_ms": [
+        29.11,
+        33.326
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. No embedded preview. Starts with the key press. Selection and visible range checked after the jump. First matching tile center at the destination. The partially visible row is excluded. Readback adds a few milliseconds. Median of 2 observations per build."
+    },
+    {
+      "probe": "cam",
+      "view": "Catalog · 20 MP · No thumbnail · Cached",
+      "action": "Home · half page",
+      "category": "visible",
+      "baseline_ms": [
+        34.65,
+        26.323
+      ],
+      "candidate_ms": [
+        29.11,
+        33.326
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. No embedded preview. Starts with the key press. Selection and visible range checked after the jump. 6 of 12 tile centers match. The partially visible row is excluded. Readback adds a few milliseconds. Median of 2 observations per build."
+    },
+    {
+      "probe": "cam",
+      "view": "Catalog · 20 MP · No thumbnail · Cached",
+      "action": "Home · whole page",
+      "category": "visible",
+      "baseline_ms": [
+        34.65,
+        35.868
+      ],
+      "candidate_ms": [
+        29.11,
+        33.326
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. No embedded preview. Starts with the key press. Selection and visible range checked after the jump. All 12 complete tiles have the intended color. A temporary preview counts. The partially visible row is excluded. Readback adds a few milliseconds. Median of 2 observations per build."
+    },
+    {
+      "probe": "cam",
+      "view": "Catalog · 20 MP · No thumbnail · Cached",
+      "action": "Repeat End · first tile",
+      "category": "visible",
+      "baseline_ms": [
+        56.409,
+        39.184
+      ],
+      "candidate_ms": [
+        42.961,
+        41.241
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. No embedded preview. Starts with the key press. Selection and visible range checked after the jump. First matching tile center at the destination. The partially visible row is excluded. Readback adds a few milliseconds. Median of 2 observations per build."
+    },
+    {
+      "probe": "cam",
+      "view": "Catalog · 20 MP · No thumbnail · Cached",
+      "action": "Repeat End · half page",
+      "category": "visible",
+      "baseline_ms": [
+        56.409,
+        39.184
+      ],
+      "candidate_ms": [
+        42.961,
+        41.241
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. No embedded preview. Starts with the key press. Selection and visible range checked after the jump. 6 of 12 tile centers match. The partially visible row is excluded. Readback adds a few milliseconds. Median of 2 observations per build."
+    },
+    {
+      "probe": "cam",
+      "view": "Catalog · 20 MP · No thumbnail · Cached",
+      "action": "Repeat End · whole page",
+      "category": "visible",
+      "baseline_ms": [
+        56.409,
+        39.184
+      ],
+      "candidate_ms": [
+        46.559,
+        41.241
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. No embedded preview. Starts with the key press. Selection and visible range checked after the jump. All 12 complete tiles have the intended color. A temporary preview counts. The partially visible row is excluded. Readback adds a few milliseconds. Median of 2 observations per build."
+    },
+    {
+      "probe": "cam",
+      "view": "Catalog · 20 MP · No thumbnail · Cached",
+      "action": "Repeat Home · first tile",
+      "category": "visible",
+      "baseline_ms": [
+        32.507,
+        25.821
+      ],
+      "candidate_ms": [
+        31.081,
+        31.726
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. No embedded preview. Starts with the key press. Selection and visible range checked after the jump. First matching tile center at the destination. The partially visible row is excluded. Readback adds a few milliseconds. Median of 2 observations per build."
+    },
+    {
+      "probe": "cam",
+      "view": "Catalog · 20 MP · No thumbnail · Cached",
+      "action": "Repeat Home · half page",
+      "category": "visible",
+      "baseline_ms": [
+        32.507,
+        25.821
+      ],
+      "candidate_ms": [
+        31.081,
+        31.726
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. No embedded preview. Starts with the key press. Selection and visible range checked after the jump. 6 of 12 tile centers match. The partially visible row is excluded. Readback adds a few milliseconds. Median of 2 observations per build."
+    },
+    {
+      "probe": "cam",
+      "view": "Catalog · 20 MP · No thumbnail · Cached",
+      "action": "Repeat Home · whole page",
+      "category": "visible",
+      "baseline_ms": [
+        32.507,
+        25.821
+      ],
+      "candidate_ms": [
+        31.081,
+        31.726
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. No embedded preview. Starts with the key press. Selection and visible range checked after the jump. All 12 complete tiles have the intended color. A temporary preview counts. The partially visible row is excluded. Readback adds a few milliseconds. Median of 2 observations per build."
+    },
+    {
+      "probe": "emb",
+      "view": "Catalog · 20 MP · With thumbnail · New catalog",
+      "action": "First image",
+      "category": "visible",
+      "baseline_ms": [
+        139.573,
+        195.685,
+        165.914,
+        114.237
+      ],
+      "candidate_ms": [
+        44.456,
+        48.801,
+        43.951,
+        100.395
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. A 160 × 120 embedded JPEG has a different blue channel so we can detect when the true decode replaces it. Fresh catalog, from Ctrl+Enter in Open Folder. First color match across two scanlines in the first row. A single frame can shift the result. Median of 4 observations per build."
+    },
+    {
+      "probe": "emb",
+      "view": "Catalog · 20 MP · With thumbnail · New catalog",
+      "action": "Open Folder · half page",
+      "category": "visible",
+      "baseline_ms": [
+        277.985,
+        301.206,
+        430.811,
+        301.874
+      ],
+      "candidate_ms": [
+        46.101,
+        51.366,
+        54.146,
+        125.144
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. A 160 × 120 embedded JPEG has a different blue channel so we can detect when the true decode replaces it. Fresh catalog, from Ctrl+Enter in Open Folder. 6 of 12 tile centers match. The partially visible row is excluded. Readback adds a few milliseconds. Median of 4 observations per build."
+    },
+    {
+      "probe": "emb",
+      "view": "Catalog · 20 MP · With thumbnail · New catalog",
+      "action": "Open Folder · whole page",
+      "category": "visible",
+      "baseline_ms": [
+        350.759,
+        411.099,
+        567.046,
+        376.85
+      ],
+      "candidate_ms": [
+        46.101,
+        51.366,
+        58.03,
+        143.818
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. A 160 × 120 embedded JPEG has a different blue channel so we can detect when the true decode replaces it. Fresh catalog, from Ctrl+Enter in Open Folder. All 12 complete tiles have the intended color. A temporary preview counts. The partially visible row is excluded. Readback adds a few milliseconds. Median of 4 observations per build."
+    },
+    {
+      "probe": "emb",
+      "view": "Catalog · 20 MP · With thumbnail · New catalog",
+      "action": "Open Folder · final detail",
+      "category": "visible",
+      "baseline_ms": [
+        350.759,
+        411.099,
+        567.046,
+        376.85
+      ],
+      "candidate_ms": [
+        247.707,
+        309.031,
+        307.371,
+        412.458
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. A 160 × 120 embedded JPEG has a different blue channel so we can detect when the true decode replaces it. Fresh catalog, from Ctrl+Enter in Open Folder. All 12 match the true original, including the blue channel. The partially visible row is excluded. Readback adds a few milliseconds. Median of 4 observations per build."
+    },
+    {
+      "probe": "emb",
+      "view": "Catalog · 20 MP · With thumbnail · New catalog",
+      "action": "End to unseen rows · first tile",
+      "category": "visible",
+      "baseline_ms": [
+        183.148,
+        161.536,
+        336.044,
+        171.205
+      ],
+      "candidate_ms": [
+        21.596,
+        40.305,
+        23.927,
+        28.876
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. A 160 × 120 embedded JPEG has a different blue channel so we can detect when the true decode replaces it. Starts with the key press. Selection and visible range checked after the jump. First matching tile center at the destination. The partially visible row is excluded. Readback adds a few milliseconds. Median of 4 observations per build."
+    },
+    {
+      "probe": "emb",
+      "view": "Catalog · 20 MP · With thumbnail · New catalog",
+      "action": "End to unseen rows · half page",
+      "category": "visible",
+      "baseline_ms": [
+        311.87,
+        298.162,
+        538.283,
+        280.671
+      ],
+      "candidate_ms": [
+        25.427,
+        40.305,
+        23.927,
+        39.419
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. A 160 × 120 embedded JPEG has a different blue channel so we can detect when the true decode replaces it. Starts with the key press. Selection and visible range checked after the jump. 6 of 12 tile centers match. The partially visible row is excluded. Readback adds a few milliseconds. Median of 4 observations per build."
+    },
+    {
+      "probe": "emb",
+      "view": "Catalog · 20 MP · With thumbnail · New catalog",
+      "action": "End to unseen rows · whole page",
+      "category": "visible",
+      "baseline_ms": [
+        364.36,
+        363.385,
+        665.487,
+        330.283
+      ],
+      "candidate_ms": [
+        25.427,
+        69.135,
+        41.915,
+        79.75
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. A 160 × 120 embedded JPEG has a different blue channel so we can detect when the true decode replaces it. Starts with the key press. Selection and visible range checked after the jump. All 12 complete tiles have the intended color. A temporary preview counts. The partially visible row is excluded. Readback adds a few milliseconds. Median of 4 observations per build."
+    },
+    {
+      "probe": "emb",
+      "view": "Catalog · 20 MP · With thumbnail · New catalog",
+      "action": "End to unseen rows · final detail",
+      "category": "visible",
+      "baseline_ms": [
+        364.36,
+        363.385,
+        665.487,
+        330.283
+      ],
+      "candidate_ms": [
+        306.705,
+        455.289,
+        328.723,
+        315.415
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. A 160 × 120 embedded JPEG has a different blue channel so we can detect when the true decode replaces it. Starts with the key press. Selection and visible range checked after the jump. All 12 match the true original, including the blue channel. The partially visible row is excluded. Readback adds a few milliseconds. Median of 4 observations per build."
+    },
+    {
+      "probe": "emb",
+      "view": "Catalog · 20 MP · With thumbnail · New catalog",
+      "action": "Home · first tile",
+      "category": "visible",
+      "baseline_ms": [
+        31.688,
+        38.565,
+        43.778,
+        49.991
+      ],
+      "candidate_ms": [
+        40.804,
+        47.618,
+        30.057,
+        38.208
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. A 160 × 120 embedded JPEG has a different blue channel so we can detect when the true decode replaces it. Starts with the key press. Selection and visible range checked after the jump. First matching tile center at the destination. The partially visible row is excluded. Readback adds a few milliseconds. Median of 4 observations per build."
+    },
+    {
+      "probe": "emb",
+      "view": "Catalog · 20 MP · With thumbnail · New catalog",
+      "action": "Home · half page",
+      "category": "visible",
+      "baseline_ms": [
+        31.688,
+        38.565,
+        43.778,
+        49.991
+      ],
+      "candidate_ms": [
+        40.804,
+        47.618,
+        30.057,
+        38.208
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. A 160 × 120 embedded JPEG has a different blue channel so we can detect when the true decode replaces it. Starts with the key press. Selection and visible range checked after the jump. 6 of 12 tile centers match. The partially visible row is excluded. Readback adds a few milliseconds. Median of 4 observations per build."
+    },
+    {
+      "probe": "emb",
+      "view": "Catalog · 20 MP · With thumbnail · New catalog",
+      "action": "Home · whole page",
+      "category": "visible",
+      "baseline_ms": [
+        31.688,
+        42.145,
+        47.502,
+        49.991
+      ],
+      "candidate_ms": [
+        40.804,
+        47.618,
+        30.057,
+        38.208
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. A 160 × 120 embedded JPEG has a different blue channel so we can detect when the true decode replaces it. Starts with the key press. Selection and visible range checked after the jump. All 12 complete tiles have the intended color. A temporary preview counts. The partially visible row is excluded. Readback adds a few milliseconds. Median of 4 observations per build."
+    },
+    {
+      "probe": "emb",
+      "view": "Catalog · 20 MP · With thumbnail · New catalog",
+      "action": "Repeat End · first tile",
+      "category": "visible",
+      "baseline_ms": [
+        40.219,
+        35.538,
+        44.396,
+        29.917
+      ],
+      "candidate_ms": [
+        40.613,
+        50.872,
+        38.313,
+        36.533
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. A 160 × 120 embedded JPEG has a different blue channel so we can detect when the true decode replaces it. Starts with the key press. Selection and visible range checked after the jump. First matching tile center at the destination. The partially visible row is excluded. Readback adds a few milliseconds. Median of 4 observations per build."
+    },
+    {
+      "probe": "emb",
+      "view": "Catalog · 20 MP · With thumbnail · New catalog",
+      "action": "Repeat End · half page",
+      "category": "visible",
+      "baseline_ms": [
+        40.219,
+        35.538,
+        44.396,
+        29.917
+      ],
+      "candidate_ms": [
+        40.613,
+        59.902,
+        38.313,
+        36.533
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. A 160 × 120 embedded JPEG has a different blue channel so we can detect when the true decode replaces it. Starts with the key press. Selection and visible range checked after the jump. 6 of 12 tile centers match. The partially visible row is excluded. Readback adds a few milliseconds. Median of 4 observations per build."
+    },
+    {
+      "probe": "emb",
+      "view": "Catalog · 20 MP · With thumbnail · New catalog",
+      "action": "Repeat End · whole page",
+      "category": "visible",
+      "baseline_ms": [
+        40.219,
+        39.212,
+        44.396,
+        29.917
+      ],
+      "candidate_ms": [
+        40.613,
+        59.902,
+        38.313,
+        36.533
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. A 160 × 120 embedded JPEG has a different blue channel so we can detect when the true decode replaces it. Starts with the key press. Selection and visible range checked after the jump. All 12 complete tiles have the intended color. A temporary preview counts. The partially visible row is excluded. Readback adds a few milliseconds. Median of 4 observations per build."
+    },
+    {
+      "probe": "emb",
+      "view": "Catalog · 20 MP · With thumbnail · New catalog",
+      "action": "Repeat Home · first tile",
+      "category": "visible",
+      "baseline_ms": [
+        27.739,
+        31.114,
+        34.914,
+        34.034
+      ],
+      "candidate_ms": [
+        30.011,
+        31.843,
+        33.562,
+        30.813
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. A 160 × 120 embedded JPEG has a different blue channel so we can detect when the true decode replaces it. Starts with the key press. Selection and visible range checked after the jump. First matching tile center at the destination. The partially visible row is excluded. Readback adds a few milliseconds. Median of 4 observations per build."
+    },
+    {
+      "probe": "emb",
+      "view": "Catalog · 20 MP · With thumbnail · New catalog",
+      "action": "Repeat Home · half page",
+      "category": "visible",
+      "baseline_ms": [
+        27.739,
+        31.114,
+        34.914,
+        34.034
+      ],
+      "candidate_ms": [
+        30.011,
+        31.843,
+        33.562,
+        30.813
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. A 160 × 120 embedded JPEG has a different blue channel so we can detect when the true decode replaces it. Starts with the key press. Selection and visible range checked after the jump. 6 of 12 tile centers match. The partially visible row is excluded. Readback adds a few milliseconds. Median of 4 observations per build."
+    },
+    {
+      "probe": "emb",
+      "view": "Catalog · 20 MP · With thumbnail · New catalog",
+      "action": "Repeat Home · whole page",
+      "category": "visible",
+      "baseline_ms": [
+        27.739,
+        31.114,
+        38.533,
+        34.034
+      ],
+      "candidate_ms": [
+        33.54,
+        31.843,
+        33.562,
+        30.813
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. A 160 × 120 embedded JPEG has a different blue channel so we can detect when the true decode replaces it. Starts with the key press. Selection and visible range checked after the jump. All 12 complete tiles have the intended color. A temporary preview counts. The partially visible row is excluded. Readback adds a few milliseconds. Median of 4 observations per build."
+    },
+    {
+      "probe": "emb",
+      "view": "Catalog · 20 MP · With thumbnail · Cached",
+      "action": "First image",
+      "category": "visible",
+      "baseline_ms": [
+        139.312,
+        160.643,
+        215.097,
+        191.604
+      ],
+      "candidate_ms": [
+        142.531,
+        164.607,
+        122.389,
+        153.278
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. A 160 × 120 embedded JPEG has a different blue channel so we can detect when the true decode replaces it. New process with the same catalog and disk cache, from launch. Test driver can give the window focus 32 ms after mapping. First color match across two scanlines in the first row. A single frame can shift the result. Median of 4 observations per build."
+    },
+    {
+      "probe": "emb",
+      "view": "Catalog · 20 MP · With thumbnail · Cached",
+      "action": "Reopen Catalog · half page",
+      "category": "visible",
+      "baseline_ms": [
+        139.984,
+        165.666,
+        215.74,
+        199.42
+      ],
+      "candidate_ms": [
+        159.778,
+        167.207,
+        146.273,
+        156.554
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. A 160 × 120 embedded JPEG has a different blue channel so we can detect when the true decode replaces it. New process with the same catalog and disk cache, from launch. Test driver can give the window focus 32 ms after mapping. 6 of 12 tile centers match. The partially visible row is excluded. Readback adds a few milliseconds. Median of 4 observations per build."
+    },
+    {
+      "probe": "emb",
+      "view": "Catalog · 20 MP · With thumbnail · Cached",
+      "action": "Reopen Catalog · whole page",
+      "category": "visible",
+      "baseline_ms": [
+        168.552,
+        182.314,
+        233.826,
+        213.234
+      ],
+      "candidate_ms": [
+        194.623,
+        203.26,
+        164.217,
+        192.413
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. A 160 × 120 embedded JPEG has a different blue channel so we can detect when the true decode replaces it. New process with the same catalog and disk cache, from launch. Test driver can give the window focus 32 ms after mapping. All 12 complete tiles have the intended color. A temporary preview counts. The partially visible row is excluded. Readback adds a few milliseconds. Median of 4 observations per build."
+    },
+    {
+      "probe": "emb",
+      "view": "Catalog · 20 MP · With thumbnail · Cached",
+      "action": "End to unseen rows · first tile",
+      "category": "visible",
+      "baseline_ms": [
+        38.803,
+        62.465,
+        48.213,
+        39.342
+      ],
+      "candidate_ms": [
+        36.87,
+        23.911,
+        67.564,
+        72.496
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. A 160 × 120 embedded JPEG has a different blue channel so we can detect when the true decode replaces it. Starts with the key press. Selection and visible range checked after the jump. First matching tile center at the destination. The partially visible row is excluded. Readback adds a few milliseconds. Median of 4 observations per build."
+    },
+    {
+      "probe": "emb",
+      "view": "Catalog · 20 MP · With thumbnail · Cached",
+      "action": "End to unseen rows · half page",
+      "category": "visible",
+      "baseline_ms": [
+        86.681,
+        62.465,
+        89.812,
+        81.289
+      ],
+      "candidate_ms": [
+        71.287,
+        65.965,
+        67.564,
+        76.209
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. A 160 × 120 embedded JPEG has a different blue channel so we can detect when the true decode replaces it. Starts with the key press. Selection and visible range checked after the jump. 6 of 12 tile centers match. The partially visible row is excluded. Readback adds a few milliseconds. Median of 4 observations per build."
+    },
+    {
+      "probe": "emb",
+      "view": "Catalog · 20 MP · With thumbnail · Cached",
+      "action": "End to unseen rows · whole page",
+      "category": "visible",
+      "baseline_ms": [
+        137.041,
+        115.851,
+        135.826,
+        121.898
+      ],
+      "candidate_ms": [
+        112.737,
+        110.64,
+        111.292,
+        113.446
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. A 160 × 120 embedded JPEG has a different blue channel so we can detect when the true decode replaces it. Starts with the key press. Selection and visible range checked after the jump. All 12 complete tiles have the intended color. A temporary preview counts. The partially visible row is excluded. Readback adds a few milliseconds. Median of 4 observations per build."
+    },
+    {
+      "probe": "emb",
+      "view": "Catalog · 20 MP · With thumbnail · Cached",
+      "action": "Home · first tile",
+      "category": "visible",
+      "baseline_ms": [
+        38.231,
+        29.093,
+        38.931,
+        41.58
+      ],
+      "candidate_ms": [
+        33.792,
+        34.468,
+        42.007,
+        38.319
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. A 160 × 120 embedded JPEG has a different blue channel so we can detect when the true decode replaces it. Starts with the key press. Selection and visible range checked after the jump. First matching tile center at the destination. The partially visible row is excluded. Readback adds a few milliseconds. Median of 4 observations per build."
+    },
+    {
+      "probe": "emb",
+      "view": "Catalog · 20 MP · With thumbnail · Cached",
+      "action": "Home · half page",
+      "category": "visible",
+      "baseline_ms": [
+        38.231,
+        37.723,
+        38.931,
+        41.58
+      ],
+      "candidate_ms": [
+        33.792,
+        34.468,
+        42.007,
+        38.319
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. A 160 × 120 embedded JPEG has a different blue channel so we can detect when the true decode replaces it. Starts with the key press. Selection and visible range checked after the jump. 6 of 12 tile centers match. The partially visible row is excluded. Readback adds a few milliseconds. Median of 4 observations per build."
+    },
+    {
+      "probe": "emb",
+      "view": "Catalog · 20 MP · With thumbnail · Cached",
+      "action": "Home · whole page",
+      "category": "visible",
+      "baseline_ms": [
+        41.927,
+        37.723,
+        38.931,
+        41.58
+      ],
+      "candidate_ms": [
+        33.792,
+        34.468,
+        42.007,
+        38.319
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. A 160 × 120 embedded JPEG has a different blue channel so we can detect when the true decode replaces it. Starts with the key press. Selection and visible range checked after the jump. All 12 complete tiles have the intended color. A temporary preview counts. The partially visible row is excluded. Readback adds a few milliseconds. Median of 4 observations per build."
+    },
+    {
+      "probe": "emb",
+      "view": "Catalog · 20 MP · With thumbnail · Cached",
+      "action": "Repeat End · first tile",
+      "category": "visible",
+      "baseline_ms": [
+        36.648,
+        38.616,
+        73.879,
+        34.026
+      ],
+      "candidate_ms": [
+        30.433,
+        31.815,
+        38.109,
+        30.186
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. A 160 × 120 embedded JPEG has a different blue channel so we can detect when the true decode replaces it. Starts with the key press. Selection and visible range checked after the jump. First matching tile center at the destination. The partially visible row is excluded. Readback adds a few milliseconds. Median of 4 observations per build."
+    },
+    {
+      "probe": "emb",
+      "view": "Catalog · 20 MP · With thumbnail · Cached",
+      "action": "Repeat End · half page",
+      "category": "visible",
+      "baseline_ms": [
+        36.648,
+        38.616,
+        73.879,
+        39.879
+      ],
+      "candidate_ms": [
+        30.433,
+        31.815,
+        38.109,
+        30.186
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. A 160 × 120 embedded JPEG has a different blue channel so we can detect when the true decode replaces it. Starts with the key press. Selection and visible range checked after the jump. 6 of 12 tile centers match. The partially visible row is excluded. Readback adds a few milliseconds. Median of 4 observations per build."
+    },
+    {
+      "probe": "emb",
+      "view": "Catalog · 20 MP · With thumbnail · Cached",
+      "action": "Repeat End · whole page",
+      "category": "visible",
+      "baseline_ms": [
+        36.648,
+        38.616,
+        73.879,
+        39.879
+      ],
+      "candidate_ms": [
+        30.433,
+        31.815,
+        41.785,
+        30.186
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. A 160 × 120 embedded JPEG has a different blue channel so we can detect when the true decode replaces it. Starts with the key press. Selection and visible range checked after the jump. All 12 complete tiles have the intended color. A temporary preview counts. The partially visible row is excluded. Readback adds a few milliseconds. Median of 4 observations per build."
+    },
+    {
+      "probe": "emb",
+      "view": "Catalog · 20 MP · With thumbnail · Cached",
+      "action": "Repeat Home · first tile",
+      "category": "visible",
+      "baseline_ms": [
+        30.125,
+        31.007,
+        34.228,
+        32.914
+      ],
+      "candidate_ms": [
+        31.835,
+        32.06,
+        48.093,
+        22.114
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. A 160 × 120 embedded JPEG has a different blue channel so we can detect when the true decode replaces it. Starts with the key press. Selection and visible range checked after the jump. First matching tile center at the destination. The partially visible row is excluded. Readback adds a few milliseconds. Median of 4 observations per build."
+    },
+    {
+      "probe": "emb",
+      "view": "Catalog · 20 MP · With thumbnail · Cached",
+      "action": "Repeat Home · half page",
+      "category": "visible",
+      "baseline_ms": [
+        30.125,
+        31.007,
+        34.228,
+        32.914
+      ],
+      "candidate_ms": [
+        31.835,
+        32.06,
+        48.093,
+        29.086
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. A 160 × 120 embedded JPEG has a different blue channel so we can detect when the true decode replaces it. Starts with the key press. Selection and visible range checked after the jump. 6 of 12 tile centers match. The partially visible row is excluded. Readback adds a few milliseconds. Median of 4 observations per build."
+    },
+    {
+      "probe": "emb",
+      "view": "Catalog · 20 MP · With thumbnail · Cached",
+      "action": "Repeat Home · whole page",
+      "category": "visible",
+      "baseline_ms": [
+        30.125,
+        31.007,
+        42.578,
+        32.914
+      ],
+      "candidate_ms": [
+        31.835,
+        32.06,
+        48.093,
+        29.086
+      ],
+      "notes": "Private Intel Xwayland with optimized Linux builds. 96 synthetic JPEGs at 5,184 × 3,888 with EXIF. A 160 × 120 embedded JPEG has a different blue channel so we can detect when the true decode replaces it. Starts with the key press. Selection and visible range checked after the jump. All 12 complete tiles have the intended color. A temporary preview counts. The partially visible row is excluded. Readback adds a few milliseconds. Median of 4 observations per build."
+    },
+    {
+      "probe": "paint",
+      "view": "Catalog · 12,000 JPEGs",
+      "action": "Open Folder to first image",
+      "category": "visible",
+      "baseline_ms": [
+        87.087,
+        83.393,
+        92.853,
+        85.803
+      ],
+      "candidate_ms": [
+        45.768,
+        56.601,
+        49.795,
+        67.092
+      ],
+      "notes": "Private Xwayland on Intel graphics. 120 folders of 100 synthetic JPEGs. New profile, starting with Ctrl+Enter in Open Folder. Stops when first-row scanlines confirm thumbnail color. A single frame can shift the result. Median of 4 observations per build."
+    },
+    {
+      "probe": "paint",
+      "view": "Catalog · 12,000 JPEGs",
+      "action": "Launch to first image",
+      "category": "visible",
+      "baseline_ms": [
+        193.67,
+        139.459,
+        179.574,
+        213.288
+      ],
+      "candidate_ms": [
+        142.447,
+        133.559,
+        196.676,
+        134.416
+      ],
+      "notes": "Private Xwayland on Intel graphics. 120 folders of 100 synthetic JPEGs. Returning profile with cached thumbnails. Timed from process launch. The driver gives focus once the app is ready and 32 ms have passed since mapping. Sampling starts before focus. Stops when first-row scanlines confirm thumbnail color. A single frame can shift the result. Median of 4 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · first pixels",
+      "action": "Enter Review",
+      "category": "visible",
+      "baseline_ms": [
+        23.14053,
+        25.605165
+      ],
+      "candidate_ms": [
+        46.624367,
+        24.553992
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Key or pointer input to the first change in the sampled photo area. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · first pixels",
+      "action": "Return to Catalog",
+      "category": "visible",
+      "baseline_ms": [
+        20.666723,
+        19.282637
+      ],
+      "candidate_ms": [
+        24.590452,
+        27.510171
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Key or pointer input to the first change in the sampled photo area. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · first pixels",
+      "action": "Enter Review again",
+      "category": "visible",
+      "baseline_ms": [
+        38.914514,
+        26.7365,
+        16.509372,
+        24.916129,
+        15.906346,
+        16.75571
+      ],
+      "candidate_ms": [
+        17.876417,
+        18.101526,
+        33.227111,
+        32.142872,
+        19.930609,
+        15.713614
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Key or pointer input to the first change in the sampled photo area. Median of 6 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · first pixels",
+      "action": "Next photo",
+      "category": "visible",
+      "baseline_ms": [
+        20.379843,
+        25.742695,
+        19.837546,
+        23.085889,
+        19.347836,
+        25.486133
+      ],
+      "candidate_ms": [
+        23.917106,
+        19.48983,
+        26.541463,
+        26.930437,
+        19.49442,
+        19.113218
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Key or pointer input to the first change in the sampled photo area. Median of 6 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · first pixels",
+      "action": "Previous photo",
+      "category": "visible",
+      "baseline_ms": [
+        15.228361,
+        19.209457,
+        24.818297,
+        19.435723,
+        18.862748,
+        28.20925
+      ],
+      "candidate_ms": [
+        19.888254,
+        19.379997,
+        29.595731,
+        32.277917,
+        26.655859,
+        37.710897
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Key or pointer input to the first change in the sampled photo area. Median of 6 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · first pixels",
+      "action": "Back to warm Catalog",
+      "category": "visible",
+      "baseline_ms": [
+        32.451779,
+        19.897317,
+        25.233002,
+        32.262422,
+        47.73911,
+        19.265637
+      ],
+      "candidate_ms": [
+        37.424798,
+        41.486631,
+        19.427677,
+        27.58981,
+        33.200265,
+        26.898636
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Key or pointer input to the first change in the sampled photo area. Median of 6 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · first pixels",
+      "action": "Reopen first photo",
+      "category": "visible",
+      "baseline_ms": [
+        20.451547,
+        28.619694
+      ],
+      "candidate_ms": [
+        30.661584,
+        28.346971
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Key or pointer input to the first change in the sampled photo area. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · first pixels",
+      "action": "Jump to unseen photo",
+      "category": "visible",
+      "baseline_ms": [
+        13.744923,
+        27.269242
+      ],
+      "candidate_ms": [
+        21.070779,
+        16.053277
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Key or pointer input to the first change in the sampled photo area. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · first pixels",
+      "action": "Return to first photo",
+      "category": "visible",
+      "baseline_ms": [
+        19.323005,
+        31.878291
+      ],
+      "candidate_ms": [
+        41.222152,
+        19.05365
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Key or pointer input to the first change in the sampled photo area. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · first pixels",
+      "action": "Zoom to 100%",
+      "category": "visible",
+      "baseline_ms": [
+        41.283946,
+        30.169179
+      ],
+      "candidate_ms": [
+        24.639848,
+        26.540516
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Key or pointer input to the first change in the sampled photo area. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · first pixels",
+      "action": "Return to Fit",
+      "category": "visible",
+      "baseline_ms": [
+        26.982437,
+        30.616868
+      ],
+      "candidate_ms": [
+        29.823463,
+        36.448749
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Key or pointer input to the first change in the sampled photo area. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · first pixels",
+      "action": "Repeat zoom",
+      "category": "visible",
+      "baseline_ms": [
+        16.012961,
+        25.125909,
+        29.899349,
+        24.297588,
+        15.66277,
+        29.263336
+      ],
+      "candidate_ms": [
+        27.944851,
+        36.132283,
+        16.019616,
+        21.694636,
+        16.423224,
+        16.093783
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Key or pointer input to the first change in the sampled photo area. Median of 6 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · first pixels",
+      "action": "Repeat Fit",
+      "category": "visible",
+      "baseline_ms": [
+        22.548065,
+        29.12714,
+        33.260282,
+        28.641292,
+        18.998965,
+        38.497863
+      ],
+      "candidate_ms": [
+        19.8594,
+        19.997705,
+        25.861956,
+        24.494524,
+        20.890238,
+        19.532446
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Key or pointer input to the first change in the sampled photo area. Median of 6 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · first pixels",
+      "action": "Zoom before pan",
+      "category": "visible",
+      "baseline_ms": [
+        17.715621,
+        20.51482
+      ],
+      "candidate_ms": [
+        15.584506,
+        20.779543
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Key or pointer input to the first change in the sampled photo area. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · first pixels",
+      "action": "Drag across photo",
+      "category": "visible",
+      "baseline_ms": [
+        18.811826,
+        22.93498,
+        24.299739,
+        19.566576,
+        19.646961,
+        20.534984,
+        21.908134,
+        19.392696,
+        23.20417,
+        41.438162,
+        21.293713,
+        32.59611
+      ],
+      "candidate_ms": [
+        22.553144,
+        19.644741,
+        19.634053,
+        18.977015,
+        22.536875,
+        21.037552,
+        38.94445,
+        24.852756,
+        20.095107,
+        18.700605,
+        20.129326,
+        22.506485
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Key or pointer input to the first change in the sampled photo area. Median of 12 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · first pixels",
+      "action": "Zoomed next photo",
+      "category": "visible",
+      "baseline_ms": [
+        32.776809,
+        19.722341
+      ],
+      "candidate_ms": [
+        27.788914,
+        29.458956
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Key or pointer input to the first change in the sampled photo area. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · first pixels",
+      "action": "Zoomed previous photo",
+      "category": "visible",
+      "baseline_ms": [
+        27.573653,
+        17.23564
+      ],
+      "candidate_ms": [
+        13.345898,
+        15.34269
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Key or pointer input to the first change in the sampled photo area. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · first pixels",
+      "action": "Return to Fit after stepping",
+      "category": "visible",
+      "baseline_ms": [
+        30.105733,
+        17.226441
+      ],
+      "candidate_ms": [
+        31.054713,
+        41.144212
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Key or pointer input to the first change in the sampled photo area. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · first pixels",
+      "action": "Compare neighbors",
+      "category": "visible",
+      "baseline_ms": [
+        23.166849,
+        26.947552
+      ],
+      "candidate_ms": [
+        27.841942,
+        23.138985
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Key or pointer input to the first change in the sampled photo area. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · first pixels",
+      "action": "Next candidate",
+      "category": "visible",
+      "baseline_ms": [
+        29.557416,
+        19.68207,
+        27.989844,
+        29.940386,
+        19.314883,
+        32.219043
+      ],
+      "candidate_ms": [
+        37.373325,
+        60.972549,
+        28.495733,
+        28.249301,
+        16.232534,
+        29.069677
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Key or pointer input to the first change in the sampled photo area. Median of 6 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · first pixels",
+      "action": "Previous candidate",
+      "category": "visible",
+      "baseline_ms": [
+        18.861806,
+        19.320305,
+        18.876585,
+        17.071875,
+        19.392489,
+        16.915956
+      ],
+      "candidate_ms": [
+        31.938789,
+        36.917573,
+        36.111391,
+        20.291329,
+        16.757417,
+        19.268676
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Key or pointer input to the first change in the sampled photo area. Median of 6 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · first pixels",
+      "action": "Leave Compare",
+      "category": "visible",
+      "baseline_ms": [
+        27.862848,
+        34.240925
+      ],
+      "candidate_ms": [
+        83.902787,
+        22.618638
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Key or pointer input to the first change in the sampled photo area. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · first pixels",
+      "action": "Compare selected pair",
+      "category": "visible",
+      "baseline_ms": [
+        38.70478,
+        21.442214
+      ],
+      "candidate_ms": [
+        44.703531,
+        21.716859
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Key or pointer input to the first change in the sampled photo area. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · first pixels",
+      "action": "Swap pair",
+      "category": "visible",
+      "baseline_ms": [
+        15.80055,
+        26.213592
+      ],
+      "candidate_ms": [
+        26.480688,
+        31.851774
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Key or pointer input to the first change in the sampled photo area. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · first pixels",
+      "action": "Leave paired Compare",
+      "category": "visible",
+      "baseline_ms": [
+        15.837944,
+        29.031643
+      ],
+      "candidate_ms": [
+        21.790482,
+        25.841501
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Key or pointer input to the first change in the sampled photo area. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · first pixels",
+      "action": "Survey eight photos",
+      "category": "visible",
+      "baseline_ms": [
+        31.010099,
+        37.351891
+      ],
+      "candidate_ms": [
+        32.551033,
+        40.392457
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Key or pointer input to the first change in the sampled photo area. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · first pixels",
+      "action": "Leave Survey",
+      "category": "visible",
+      "baseline_ms": [
+        33.931668,
+        15.697921,
+        15.542789,
+        13.393535,
+        13.129075,
+        15.990852
+      ],
+      "candidate_ms": [
+        43.722308,
+        31.700691,
+        16.90124,
+        32.882672,
+        13.900373,
+        16.106234
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Key or pointer input to the first change in the sampled photo area. Median of 6 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · first pixels",
+      "action": "Repeat Survey",
+      "category": "visible",
+      "baseline_ms": [
+        28.087392,
+        27.765305,
+        30.455584,
+        20.05207
+      ],
+      "candidate_ms": [
+        35.221379,
+        40.862943,
+        16.971607,
+        20.81751
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Key or pointer input to the first change in the sampled photo area. Median of 4 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · first pixels",
+      "action": "Tap forward rapidly",
+      "category": "visible",
+      "baseline_ms": [
+        26.037418,
+        32.42777
+      ],
+      "candidate_ms": [
+        36.337512,
+        23.831243
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Key or pointer input to the first change in the sampled photo area. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · first pixels",
+      "action": "Tap back rapidly",
+      "category": "visible",
+      "baseline_ms": [
+        25.076173,
+        29.99647
+      ],
+      "candidate_ms": [
+        20.508867,
+        56.603289
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Key or pointer input to the first change in the sampled photo area. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · first pixels",
+      "action": "Hold forward",
+      "category": "visible",
+      "baseline_ms": [
+        23.545903,
+        23.698282
+      ],
+      "candidate_ms": [
+        45.56953,
+        19.483965
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Key or pointer input to the first change in the sampled photo area. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · first pixels",
+      "action": "Hold back",
+      "category": "visible",
+      "baseline_ms": [
+        35.216143,
+        33.637852
+      ],
+      "candidate_ms": [
+        21.398841,
+        29.016171
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Key or pointer input to the first change in the sampled photo area. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · settled pixels",
+      "action": "Enter Review",
+      "category": "visible",
+      "baseline_ms": [
+        89.821849,
+        86.533893
+      ],
+      "candidate_ms": [
+        119.897779,
+        89.896265
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Input until the final sampled pixels appeared and stayed stable. Includes the gesture duration for drags and held or repeated keys. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · settled pixels",
+      "action": "Return to Catalog",
+      "category": "visible",
+      "baseline_ms": [
+        20.666723,
+        19.282637
+      ],
+      "candidate_ms": [
+        24.590452,
+        27.510171
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Input until the final sampled pixels appeared and stayed stable. Includes the gesture duration for drags and held or repeated keys. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · settled pixels",
+      "action": "Enter Review again",
+      "category": "visible",
+      "baseline_ms": [
+        38.914514,
+        26.7365,
+        16.509372,
+        24.916129,
+        15.906346,
+        16.75571
+      ],
+      "candidate_ms": [
+        17.876417,
+        18.101526,
+        33.227111,
+        32.142872,
+        19.930609,
+        15.713614
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Input until the final sampled pixels appeared and stayed stable. Includes the gesture duration for drags and held or repeated keys. Median of 6 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · settled pixels",
+      "action": "Next photo",
+      "category": "visible",
+      "baseline_ms": [
+        20.379843,
+        25.742695,
+        19.837546,
+        23.085889,
+        19.347836,
+        25.486133
+      ],
+      "candidate_ms": [
+        23.917106,
+        19.48983,
+        26.541463,
+        26.930437,
+        19.49442,
+        19.113218
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Input until the final sampled pixels appeared and stayed stable. Includes the gesture duration for drags and held or repeated keys. Median of 6 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · settled pixels",
+      "action": "Previous photo",
+      "category": "visible",
+      "baseline_ms": [
+        15.228361,
+        19.209457,
+        24.818297,
+        19.435723,
+        18.862748,
+        28.20925
+      ],
+      "candidate_ms": [
+        19.888254,
+        19.379997,
+        29.595731,
+        32.277917,
+        26.655859,
+        37.710897
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Input until the final sampled pixels appeared and stayed stable. Includes the gesture duration for drags and held or repeated keys. Median of 6 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · settled pixels",
+      "action": "Back to warm Catalog",
+      "category": "visible",
+      "baseline_ms": [
+        32.451779,
+        19.897317,
+        25.233002,
+        32.262422,
+        47.73911,
+        19.265637
+      ],
+      "candidate_ms": [
+        37.424798,
+        41.486631,
+        19.427677,
+        27.58981,
+        33.200265,
+        26.898636
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Input until the final sampled pixels appeared and stayed stable. Includes the gesture duration for drags and held or repeated keys. Median of 6 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · settled pixels",
+      "action": "Reopen first photo",
+      "category": "visible",
+      "baseline_ms": [
+        20.451547,
+        28.619694
+      ],
+      "candidate_ms": [
+        30.661584,
+        28.346971
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Input until the final sampled pixels appeared and stayed stable. Includes the gesture duration for drags and held or repeated keys. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · settled pixels",
+      "action": "Jump to unseen photo",
+      "category": "visible",
+      "baseline_ms": [
+        312.633611,
+        254.666992
+      ],
+      "candidate_ms": [
+        248.791776,
+        249.924659
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Input until the final sampled pixels appeared and stayed stable. Includes the gesture duration for drags and held or repeated keys. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · settled pixels",
+      "action": "Return to first photo",
+      "category": "visible",
+      "baseline_ms": [
+        19.323005,
+        31.878291
+      ],
+      "candidate_ms": [
+        41.222152,
+        19.05365
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Input until the final sampled pixels appeared and stayed stable. Includes the gesture duration for drags and held or repeated keys. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · settled pixels",
+      "action": "Zoom to 100%",
+      "category": "visible",
+      "baseline_ms": [
+        1078.062665,
+        614.842445
+      ],
+      "candidate_ms": [
+        391.202571,
+        300.860229
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Input until the final sampled pixels appeared and stayed stable. Includes the gesture duration for drags and held or repeated keys. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · settled pixels",
+      "action": "Return to Fit",
+      "category": "visible",
+      "baseline_ms": [
+        26.982437,
+        30.616868
+      ],
+      "candidate_ms": [
+        29.823463,
+        36.448749
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Input until the final sampled pixels appeared and stayed stable. Includes the gesture duration for drags and held or repeated keys. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · settled pixels",
+      "action": "Repeat zoom",
+      "category": "visible",
+      "baseline_ms": [
+        16.012961,
+        25.125909,
+        29.899349,
+        24.297588,
+        15.66277,
+        29.263336
+      ],
+      "candidate_ms": [
+        27.944851,
+        36.132283,
+        16.019616,
+        21.694636,
+        16.423224,
+        16.093783
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Input until the final sampled pixels appeared and stayed stable. Includes the gesture duration for drags and held or repeated keys. Median of 6 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · settled pixels",
+      "action": "Repeat Fit",
+      "category": "visible",
+      "baseline_ms": [
+        22.548065,
+        29.12714,
+        33.260282,
+        28.641292,
+        18.998965,
+        38.497863
+      ],
+      "candidate_ms": [
+        19.8594,
+        19.997705,
+        25.861956,
+        24.494524,
+        20.890238,
+        19.532446
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Input until the final sampled pixels appeared and stayed stable. Includes the gesture duration for drags and held or repeated keys. Median of 6 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · settled pixels",
+      "action": "Zoom before pan",
+      "category": "visible",
+      "baseline_ms": [
+        17.715621,
+        20.51482
+      ],
+      "candidate_ms": [
+        15.584506,
+        20.779543
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Input until the final sampled pixels appeared and stayed stable. Includes the gesture duration for drags and held or repeated keys. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · settled pixels",
+      "action": "Drag across photo",
+      "category": "visible",
+      "baseline_ms": [
+        204.111019,
+        204.382735,
+        206.464597,
+        214.644231,
+        196.001104,
+        204.297982,
+        206.886403,
+        200.420646,
+        198.298908,
+        205.035743,
+        223.843049,
+        197.155647
+      ],
+      "candidate_ms": [
+        206.275349,
+        203.093685,
+        200.541364,
+        203.266245,
+        204.186476,
+        208.987447,
+        222.165556,
+        205.964691,
+        209.576213,
+        205.91475,
+        207.278741,
+        204.393059
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Input until the final sampled pixels appeared and stayed stable. Includes the gesture duration for drags and held or repeated keys. Median of 12 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · settled pixels",
+      "action": "Zoomed next photo",
+      "category": "visible",
+      "baseline_ms": [
+        129.702725,
+        102.819319
+      ],
+      "candidate_ms": [
+        106.846135,
+        103.072192
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Input until the final sampled pixels appeared and stayed stable. Includes the gesture duration for drags and held or repeated keys. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · settled pixels",
+      "action": "Zoomed previous photo",
+      "category": "visible",
+      "baseline_ms": [
+        525.246576,
+        538.468942
+      ],
+      "candidate_ms": [
+        13.345898,
+        15.34269
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Input until the final sampled pixels appeared and stayed stable. Includes the gesture duration for drags and held or repeated keys. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · settled pixels",
+      "action": "Return to Fit after stepping",
+      "category": "visible",
+      "baseline_ms": [
+        30.105733,
+        17.226441
+      ],
+      "candidate_ms": [
+        31.054713,
+        41.144212
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Input until the final sampled pixels appeared and stayed stable. Includes the gesture duration for drags and held or repeated keys. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · settled pixels",
+      "action": "Compare neighbors",
+      "category": "visible",
+      "baseline_ms": [
+        23.166849,
+        26.947552
+      ],
+      "candidate_ms": [
+        27.841942,
+        23.138985
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Input until the final sampled pixels appeared and stayed stable. Includes the gesture duration for drags and held or repeated keys. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · settled pixels",
+      "action": "Next candidate",
+      "category": "visible",
+      "baseline_ms": [
+        29.557416,
+        19.68207,
+        27.989844,
+        29.940386,
+        19.314883,
+        32.219043
+      ],
+      "candidate_ms": [
+        37.373325,
+        60.972549,
+        28.495733,
+        28.249301,
+        16.232534,
+        29.069677
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Input until the final sampled pixels appeared and stayed stable. Includes the gesture duration for drags and held or repeated keys. Median of 6 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · settled pixels",
+      "action": "Previous candidate",
+      "category": "visible",
+      "baseline_ms": [
+        18.861806,
+        19.320305,
+        18.876585,
+        17.071875,
+        19.392489,
+        16.915956
+      ],
+      "candidate_ms": [
+        31.938789,
+        36.917573,
+        36.111391,
+        20.291329,
+        16.757417,
+        19.268676
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Input until the final sampled pixels appeared and stayed stable. Includes the gesture duration for drags and held or repeated keys. Median of 6 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · settled pixels",
+      "action": "Leave Compare",
+      "category": "visible",
+      "baseline_ms": [
+        27.862848,
+        34.240925
+      ],
+      "candidate_ms": [
+        83.902787,
+        22.618638
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Input until the final sampled pixels appeared and stayed stable. Includes the gesture duration for drags and held or repeated keys. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · settled pixels",
+      "action": "Compare selected pair",
+      "category": "visible",
+      "baseline_ms": [
+        260.450406,
+        261.972459
+      ],
+      "candidate_ms": [
+        390.976353,
+        226.215366
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Input until the final sampled pixels appeared and stayed stable. Includes the gesture duration for drags and held or repeated keys. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · settled pixels",
+      "action": "Swap pair",
+      "category": "visible",
+      "baseline_ms": [
+        15.80055,
+        26.213592
+      ],
+      "candidate_ms": [
+        26.480688,
+        31.851774
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Input until the final sampled pixels appeared and stayed stable. Includes the gesture duration for drags and held or repeated keys. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · settled pixels",
+      "action": "Leave paired Compare",
+      "category": "visible",
+      "baseline_ms": [
+        199.305732,
+        213.371697
+      ],
+      "candidate_ms": [
+        229.69335,
+        176.615239
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Input until the final sampled pixels appeared and stayed stable. Includes the gesture duration for drags and held or repeated keys. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · settled pixels",
+      "action": "Survey eight photos",
+      "category": "visible",
+      "baseline_ms": [
+        861.569684,
+        1053.362668
+      ],
+      "candidate_ms": [
+        171.624193,
+        172.693686
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Input until the final sampled pixels appeared and stayed stable. Includes the gesture duration for drags and held or repeated keys. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · settled pixels",
+      "action": "Leave Survey",
+      "category": "visible",
+      "baseline_ms": [
+        65.258203,
+        15.697921,
+        15.542789,
+        53.612001,
+        13.129075,
+        15.990852
+      ],
+      "candidate_ms": [
+        43.722308,
+        31.700691,
+        16.90124,
+        32.882672,
+        17.443964,
+        16.106234
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Input until the final sampled pixels appeared and stayed stable. Includes the gesture duration for drags and held or repeated keys. Median of 6 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · settled pixels",
+      "action": "Repeat Survey",
+      "category": "visible",
+      "baseline_ms": [
+        28.087392,
+        27.765305,
+        30.455584,
+        20.05207
+      ],
+      "candidate_ms": [
+        35.221379,
+        40.862943,
+        16.971607,
+        20.81751
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Input until the final sampled pixels appeared and stayed stable. Includes the gesture duration for drags and held or repeated keys. Median of 4 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · settled pixels",
+      "action": "Tap forward rapidly",
+      "category": "visible",
+      "baseline_ms": [
+        651.381467,
+        682.023063
+      ],
+      "candidate_ms": [
+        637.563764,
+        571.047323
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Input until the final sampled pixels appeared and stayed stable. Includes the gesture duration for drags and held or repeated keys. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · settled pixels",
+      "action": "Tap back rapidly",
+      "category": "visible",
+      "baseline_ms": [
+        371.79615,
+        393.849234
+      ],
+      "candidate_ms": [
+        445.849922,
+        399.347585
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Input until the final sampled pixels appeared and stayed stable. Includes the gesture duration for drags and held or repeated keys. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · settled pixels",
+      "action": "Hold forward",
+      "category": "visible",
+      "baseline_ms": [
+        1267.523517,
+        1355.805453
+      ],
+      "candidate_ms": [
+        1315.279427,
+        1210.736836
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Input until the final sampled pixels appeared and stayed stable. Includes the gesture duration for drags and held or repeated keys. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · settled pixels",
+      "action": "Hold back",
+      "category": "visible",
+      "baseline_ms": [
+        1318.57129,
+        1423.586556
+      ],
+      "candidate_ms": [
+        1332.538413,
+        1306.116389
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Input until the final sampled pixels appeared and stayed stable. Includes the gesture duration for drags and held or repeated keys. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · drawing CPU",
+      "action": "Enter Review",
+      "category": "processing",
+      "baseline_ms": [
+        38.276874,
+        30.565831
+      ],
+      "candidate_ms": [
+        42.370868,
+        27.301291
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Total foreground CPU spent drawing across the full interaction. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · drawing CPU",
+      "action": "Return to Catalog",
+      "category": "processing",
+      "baseline_ms": [
+        4.719442,
+        3.398027
+      ],
+      "candidate_ms": [
+        3.378554,
+        3.304408
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Total foreground CPU spent drawing across the full interaction. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · drawing CPU",
+      "action": "Enter Review again",
+      "category": "processing",
+      "baseline_ms": [
+        2.694521,
+        2.383463,
+        2.454485,
+        2.339775,
+        2.206904,
+        2.111926
+      ],
+      "candidate_ms": [
+        3.991339,
+        3.900053,
+        3.380964,
+        2.926396,
+        2.381042,
+        2.568279
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Total foreground CPU spent drawing across the full interaction. Median of 6 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · drawing CPU",
+      "action": "Next photo",
+      "category": "processing",
+      "baseline_ms": [
+        11.729276,
+        3.316943,
+        3.243317,
+        10.927102,
+        3.141023,
+        3.231059
+      ],
+      "candidate_ms": [
+        14.580967,
+        3.853497,
+        4.429632,
+        12.989991,
+        3.505556,
+        3.541558
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Total foreground CPU spent drawing across the full interaction. Median of 6 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · drawing CPU",
+      "action": "Previous photo",
+      "category": "processing",
+      "baseline_ms": [
+        5.735524,
+        5.50311,
+        5.360904,
+        5.460129,
+        5.381065,
+        5.126632
+      ],
+      "candidate_ms": [
+        7.354248,
+        8.209555,
+        7.009463,
+        5.388076,
+        8.670599,
+        5.635246
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Total foreground CPU spent drawing across the full interaction. Median of 6 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · drawing CPU",
+      "action": "Back to warm Catalog",
+      "category": "processing",
+      "baseline_ms": [
+        3.171644,
+        3.656238,
+        3.098895,
+        3.128112,
+        3.346156,
+        3.100631
+      ],
+      "candidate_ms": [
+        3.306847,
+        3.652745,
+        4.524628,
+        3.456272,
+        3.570131,
+        4.171476
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Total foreground CPU spent drawing across the full interaction. Median of 6 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · drawing CPU",
+      "action": "Reopen first photo",
+      "category": "processing",
+      "baseline_ms": [
+        2.378317,
+        2.314353
+      ],
+      "candidate_ms": [
+        3.641262,
+        2.666626
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Total foreground CPU spent drawing across the full interaction. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · drawing CPU",
+      "action": "Jump to unseen photo",
+      "category": "processing",
+      "baseline_ms": [
+        47.010447,
+        41.585004
+      ],
+      "candidate_ms": [
+        33.181834,
+        34.992519
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Total foreground CPU spent drawing across the full interaction. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · drawing CPU",
+      "action": "Return to first photo",
+      "category": "processing",
+      "baseline_ms": [
+        3.923565,
+        3.053739
+      ],
+      "candidate_ms": [
+        4.759028,
+        3.498186
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Total foreground CPU spent drawing across the full interaction. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · drawing CPU",
+      "action": "Zoom to 100%",
+      "category": "processing",
+      "baseline_ms": [
+        50.914574,
+        59.033308
+      ],
+      "candidate_ms": [
+        44.871065,
+        40.104385
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Total foreground CPU spent drawing across the full interaction. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · drawing CPU",
+      "action": "Return to Fit",
+      "category": "processing",
+      "baseline_ms": [
+        7.14051,
+        11.032627
+      ],
+      "candidate_ms": [
+        10.542685,
+        6.60089
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Total foreground CPU spent drawing across the full interaction. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · drawing CPU",
+      "action": "Repeat zoom",
+      "category": "processing",
+      "baseline_ms": [
+        4.782683,
+        4.884345,
+        5.684296,
+        4.756747,
+        4.886244,
+        6.198631
+      ],
+      "candidate_ms": [
+        3.963437,
+        4.148526,
+        2.481648,
+        2.250363,
+        2.685042,
+        2.8105
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Total foreground CPU spent drawing across the full interaction. Median of 6 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · drawing CPU",
+      "action": "Repeat Fit",
+      "category": "processing",
+      "baseline_ms": [
+        2.205734,
+        2.049761,
+        2.469061,
+        2.459226,
+        4.80433,
+        2.219231
+      ],
+      "candidate_ms": [
+        2.168056,
+        2.582377,
+        2.511374,
+        2.380202,
+        2.525428,
+        2.186312
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Total foreground CPU spent drawing across the full interaction. Median of 6 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · drawing CPU",
+      "action": "Zoom before pan",
+      "category": "processing",
+      "baseline_ms": [
+        5.355666,
+        4.70789
+      ],
+      "candidate_ms": [
+        2.296637,
+        2.702188
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Total foreground CPU spent drawing across the full interaction. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · drawing CPU",
+      "action": "Drag across photo",
+      "category": "processing",
+      "baseline_ms": [
+        28.01723,
+        23.149659,
+        32.099552,
+        25.073602,
+        26.20559,
+        27.879226,
+        25.547558,
+        24.979163,
+        26.924673,
+        24.259358,
+        23.414682,
+        19.473943
+      ],
+      "candidate_ms": [
+        24.869507,
+        29.594819,
+        32.157409,
+        33.67691,
+        30.507323,
+        29.429054,
+        25.676569,
+        40.478896,
+        26.600993,
+        32.508162,
+        48.24586,
+        23.712379
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Total foreground CPU spent drawing across the full interaction. Median of 12 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · drawing CPU",
+      "action": "Zoomed next photo",
+      "category": "processing",
+      "baseline_ms": [
+        25.483685,
+        27.407418
+      ],
+      "candidate_ms": [
+        25.899425,
+        24.958482
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Total foreground CPU spent drawing across the full interaction. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · drawing CPU",
+      "action": "Zoomed previous photo",
+      "category": "processing",
+      "baseline_ms": [
+        34.421579,
+        27.129764
+      ],
+      "candidate_ms": [
+        16.004442,
+        16.723329
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Total foreground CPU spent drawing across the full interaction. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · drawing CPU",
+      "action": "Return to Fit after stepping",
+      "category": "processing",
+      "baseline_ms": [
+        13.779179,
+        17.438504
+      ],
+      "candidate_ms": [
+        20.554271,
+        22.919598
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Total foreground CPU spent drawing across the full interaction. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · drawing CPU",
+      "action": "Compare neighbors",
+      "category": "processing",
+      "baseline_ms": [
+        14.471033,
+        18.35645
+      ],
+      "candidate_ms": [
+        16.958401,
+        15.959045
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Total foreground CPU spent drawing across the full interaction. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · drawing CPU",
+      "action": "Next candidate",
+      "category": "processing",
+      "baseline_ms": [
+        19.158893,
+        4.288664,
+        3.210041,
+        18.491492,
+        3.271632,
+        3.18374
+      ],
+      "candidate_ms": [
+        23.520754,
+        5.922862,
+        9.890956,
+        17.038755,
+        3.266782,
+        4.78303
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Total foreground CPU spent drawing across the full interaction. Median of 6 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · drawing CPU",
+      "action": "Previous candidate",
+      "category": "processing",
+      "baseline_ms": [
+        3.853864,
+        5.261515,
+        5.637777,
+        3.456308,
+        3.446206,
+        6.975138
+      ],
+      "candidate_ms": [
+        4.606756,
+        5.935895,
+        5.896637,
+        4.569181,
+        3.186794,
+        5.966248
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Total foreground CPU spent drawing across the full interaction. Median of 6 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · drawing CPU",
+      "action": "Leave Compare",
+      "category": "processing",
+      "baseline_ms": [
+        13.132522,
+        11.902846
+      ],
+      "candidate_ms": [
+        20.523516,
+        15.192419
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Total foreground CPU spent drawing across the full interaction. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · drawing CPU",
+      "action": "Compare selected pair",
+      "category": "processing",
+      "baseline_ms": [
+        19.940623,
+        19.311062
+      ],
+      "candidate_ms": [
+        35.640507,
+        23.965159
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Total foreground CPU spent drawing across the full interaction. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · drawing CPU",
+      "action": "Swap pair",
+      "category": "processing",
+      "baseline_ms": [
+        3.348167,
+        3.319933
+      ],
+      "candidate_ms": [
+        5.772384,
+        3.891063
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Total foreground CPU spent drawing across the full interaction. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · drawing CPU",
+      "action": "Leave paired Compare",
+      "category": "processing",
+      "baseline_ms": [
+        52.669072,
+        43.832739
+      ],
+      "candidate_ms": [
+        56.040388,
+        52.100951
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Total foreground CPU spent drawing across the full interaction. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · drawing CPU",
+      "action": "Survey eight photos",
+      "category": "processing",
+      "baseline_ms": [
+        58.706168,
+        107.360091
+      ],
+      "candidate_ms": [
+        32.516266,
+        39.54577
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Total foreground CPU spent drawing across the full interaction. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · drawing CPU",
+      "action": "Leave Survey",
+      "category": "processing",
+      "baseline_ms": [
+        14.408518,
+        4.020974,
+        4.138183,
+        14.687137,
+        4.063603,
+        4.206601
+      ],
+      "candidate_ms": [
+        15.221472,
+        7.463474,
+        4.327252,
+        11.160592,
+        3.932578,
+        4.285968
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Total foreground CPU spent drawing across the full interaction. Median of 6 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · drawing CPU",
+      "action": "Repeat Survey",
+      "category": "processing",
+      "baseline_ms": [
+        4.232152,
+        3.435271,
+        5.62171,
+        3.424556
+      ],
+      "candidate_ms": [
+        5.81471,
+        4.319294,
+        3.272402,
+        3.474793
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Total foreground CPU spent drawing across the full interaction. Median of 4 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · drawing CPU",
+      "action": "Tap forward rapidly",
+      "category": "processing",
+      "baseline_ms": [
+        99.037366,
+        125.771322
+      ],
+      "candidate_ms": [
+        100.172771,
+        103.672505
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Total foreground CPU spent drawing across the full interaction. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · drawing CPU",
+      "action": "Tap back rapidly",
+      "category": "processing",
+      "baseline_ms": [
+        74.851875,
+        89.325399
+      ],
+      "candidate_ms": [
+        113.110393,
+        65.185269
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Total foreground CPU spent drawing across the full interaction. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · drawing CPU",
+      "action": "Hold forward",
+      "category": "processing",
+      "baseline_ms": [
+        104.42864,
+        106.516049
+      ],
+      "candidate_ms": [
+        106.458655,
+        100.761684
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Total foreground CPU spent drawing across the full interaction. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · drawing CPU",
+      "action": "Hold back",
+      "category": "processing",
+      "baseline_ms": [
+        114.019618,
+        123.752988
+      ],
+      "candidate_ms": [
+        115.587618,
+        119.221302
+      ],
+      "notes": "40 paths to textured 5,184 × 3,888 JPEGs. 512 MiB setting. Private Xwayland, Intel graphics. Total foreground CPU spent drawing across the full interaction. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · after last input",
+      "action": "Drag across photo",
+      "category": "visible",
+      "baseline_ms": [
+        26.180185,
+        19.389609,
+        24.793959,
+        26.48751,
+        18.389368,
+        27.016487,
+        17.894239,
+        18.375905,
+        21.315832,
+        15.802314,
+        31.043184,
+        18.950103
+      ],
+      "candidate_ms": [
+        27.194033,
+        24.729266,
+        21.66002,
+        25.83251,
+        24.900708,
+        28.903401,
+        30.446546,
+        27.741851,
+        30.347838,
+        25.078945,
+        24.415242,
+        26.133131
+      ],
+      "notes": "Private Intel Xwayland. 40 textured 20 MP JPEGs, 512 MiB setting. Last motion or key press to final stable pixels. Excludes time spent issuing the earlier inputs. Median of 12 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · after last input",
+      "action": "Tap forward rapidly",
+      "category": "visible",
+      "baseline_ms": [
+        290.075786,
+        324.486154
+      ],
+      "candidate_ms": [
+        284.072259,
+        215.208754
+      ],
+      "notes": "Private Intel Xwayland. 40 textured 20 MP JPEGs, 512 MiB setting. Last motion or key press to final stable pixels. Excludes time spent issuing the earlier inputs. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · after last input",
+      "action": "Tap back rapidly",
+      "category": "visible",
+      "baseline_ms": [
+        17.911634,
+        36.379425
+      ],
+      "candidate_ms": [
+        91.627954,
+        31.301981
+      ],
+      "notes": "Private Intel Xwayland. 40 textured 20 MP JPEGs, 512 MiB setting. Last motion or key press to final stable pixels. Excludes time spent issuing the earlier inputs. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · after last input",
+      "action": "Hold forward",
+      "category": "visible",
+      "baseline_ms": [
+        193.91853,
+        294.313821
+      ],
+      "candidate_ms": [
+        248.033725,
+        148.670838
+      ],
+      "notes": "Private Intel Xwayland. 40 textured 20 MP JPEGs, 512 MiB setting. Last motion or key press to final stable pixels. Excludes time spent issuing the earlier inputs. Median of 2 observations per build."
+    },
+    {
+      "probe": "review",
+      "view": "Review · 20 MP · after last input",
+      "action": "Hold back",
+      "category": "visible",
+      "baseline_ms": [
+        253.887388,
+        356.152354
+      ],
+      "candidate_ms": [
+        270.961665,
+        232.548164
+      ],
+      "notes": "Private Intel Xwayland. 40 textured 20 MP JPEGs, 512 MiB setting. Last motion or key press to final stable pixels. Excludes time spent issuing the earlier inputs. Median of 2 observations per build."
+    },
+    {
+      "probe": "group",
+      "view": "Group Bursts · 256 photos",
+      "action": "Group after a pause",
+      "category": "visible",
+      "baseline_ms": [
+        395.811,
+        372.694,
+        401.515,
+        384.787,
+        386.367,
+        389.178,
+        389.713,
+        373.838,
+        396.844,
+        379.357,
+        395.977,
+        374.891
+      ],
+      "candidate_ms": [
+        38.03,
+        30.896,
+        37.281,
+        27.051,
+        37.788,
+        45.745,
+        21.286,
+        28.616,
+        39.914,
+        31.083,
+        35.11,
+        30.094
+      ],
+      "notes": "Private Intel Xwayland. Toolbar click until the 1/256 badge matched the shared reference or the window returned to its own ungrouped pixels. Hashes warmed first. Median of 12 observations per build."
+    },
+    {
+      "probe": "group",
+      "view": "Group Bursts · 256 photos",
+      "action": "Regroup quickly",
+      "category": "visible",
+      "baseline_ms": [
+        385.407,
+        89.627,
+        371.436,
+        81.093,
+        375.862,
+        92.468,
+        405.202,
+        104.48,
+        388.178,
+        89.034,
+        407.353,
+        76.43
+      ],
+      "candidate_ms": [
+        32.908,
+        24.206,
+        37.912,
+        32.546,
+        39.187,
+        29.852,
+        33.751,
+        34.566,
+        34.449,
+        35.877,
+        36.663,
+        33.674
+      ],
+      "notes": "Private Intel Xwayland. Toolbar click until the 1/256 badge matched the shared reference or the window returned to its own ungrouped pixels. Hashes warmed first. Median of 12 observations per build."
+    },
+    {
+      "probe": "group",
+      "view": "Group Bursts · 256 photos",
+      "action": "Turn off grouping",
+      "category": "visible",
+      "baseline_ms": [
+        34.64,
+        39.565,
+        27.999,
+        29.887,
+        39.372,
+        22.657,
+        35.951,
+        29.932,
+        31.216,
+        23.743,
+        25.49,
+        33.992,
+        27.301,
+        31.771,
+        31.003,
+        27.754,
+        53.08,
+        31.946,
+        30.463,
+        27.066,
+        40.698,
+        48.437,
+        33.115,
+        34.584
+      ],
+      "candidate_ms": [
+        28.538,
+        33.014,
+        43.791,
+        30.043,
+        30.539,
+        31.944,
+        33.571,
+        28.603,
+        32.106,
+        28.645,
+        35.483,
+        31.324,
+        30.119,
+        34.856,
+        30.984,
+        28.895,
+        29.348,
+        34.676,
+        29.908,
+        32.066,
+        30.351,
+        29.922,
+        31.28,
+        34.857
+      ],
+      "notes": "Private Intel Xwayland. Toolbar click until the 1/256 badge matched the shared reference or the window returned to its own ungrouped pixels. Hashes warmed first. Median of 24 observations per build."
+    },
+    {
+      "probe": "history",
+      "view": "Import History",
+      "action": "Open Import History",
+      "category": "visible",
+      "baseline_ms": [
+        74.88,
+        84.92,
+        59.11,
+        68.12
+      ],
+      "candidate_ms": [
+        38.17,
+        41.85,
+        41.82,
+        53.11
+      ],
+      "notes": "Private Intel Xwayland, fresh profile and app cache. 100 jobs, 2,500 failed paths in the most recent job. Starts with the History click and checks 19 visible success rows below the failure. Timing includes xdotool startup. Median of 4 observations per build."
+    },
+    {
+      "probe": "history",
+      "view": "Import History",
+      "action": "Open Import History · CPU",
+      "category": "processing",
+      "baseline_ms": [
+        41.98589,
+        39.47699,
+        39.171526,
+        38.147439
+      ],
+      "candidate_ms": [
+        18.352891,
+        18.904093,
+        18.181837,
+        20.968936
+      ],
+      "notes": "Private Intel Xwayland, fresh profile and app cache. 100 jobs, 2,500 failed paths in the most recent job. Starts with the History click and checks 19 visible success rows below the failure. Measures process CPU across all threads through the same endpoint. Median of 4 observations per build."
+    },
+    {
+      "probe": "history",
+      "view": "Import History",
+      "action": "Expand a failed job",
+      "category": "visible",
+      "baseline_ms": [
+        457.29,
+        447.67,
+        423.85,
+        407.42
+      ],
+      "candidate_ms": [
+        39.27,
+        38.96,
+        34.57,
+        37.53
+      ],
+      "notes": "Private Intel Xwayland, fresh profile and app cache. 100 jobs, 2,500 failed paths in the most recent job. Click to four visible bands of failure text. Checked every failure and retry path separately. Timing includes xdotool startup. Median of 4 observations per build."
+    },
+    {
+      "probe": "history",
+      "view": "Import History",
+      "action": "Expand a failed job · CPU",
+      "category": "processing",
+      "baseline_ms": [
+        431.178794,
+        424.624637,
+        399.736265,
+        386.553732
+      ],
+      "candidate_ms": [
+        10.247501,
+        7.38872,
+        6.789065,
+        6.310399
+      ],
+      "notes": "Private Intel Xwayland, fresh profile and app cache. 100 jobs, 2,500 failed paths in the most recent job. Click to four visible bands of failure text. Checked every failure and retry path separately. Measures process CPU across all threads through the same endpoint. Median of 4 observations per build."
+    },
+    {
+      "probe": "loupe",
+      "view": "Import · grid focus",
+      "action": "Enter on untouched grid · first pixels",
+      "category": "visible",
+      "baseline_ms": [
+        16.11,
+        29.89,
+        17.52
+      ],
+      "candidate_ms": [
+        29.19,
+        19.45,
+        28.06
+      ],
+      "notes": "Private Intel Xwayland, fresh profile and app cache. 22 striped 20 MP JPEGs, 512 MiB setting. First sampled change with the correct photo color, which can be an interim preview. Median of 3 observations per build."
+    },
+    {
+      "probe": "loupe",
+      "view": "Import · grid focus",
+      "action": "Enter on untouched grid · finished Fit",
+      "category": "visible",
+      "baseline_ms": [
+        225.35,
+        242.49,
+        218.63
+      ],
+      "candidate_ms": [
+        172.09,
+        186.97,
+        185.94
+      ],
+      "notes": "Private Intel Xwayland, fresh profile and app cache. 22 striped 20 MP JPEGs, 512 MiB setting. Last change in the 240-pixel scanline at the requested scale. Verified color and stripe detail. Median of 3 observations per build."
+    },
+    {
+      "probe": "loupe",
+      "view": "Import · grid focus",
+      "action": "Enter after 800 ms pause · first pixels",
+      "category": "visible",
+      "baseline_ms": [
+        18.09,
+        15.21,
+        11.73
+      ],
+      "candidate_ms": [
+        26.82,
+        45.9,
+        16.18
+      ],
+      "notes": "Private Intel Xwayland, fresh profile and app cache. 22 striped 20 MP JPEGs, 512 MiB setting. Seven arrows then 800 ms of rest. Timing starts with Enter. Preparation can start during the pause. First sampled change with the correct photo color, which can be an interim preview. Median of 3 observations per build."
+    },
+    {
+      "probe": "loupe",
+      "view": "Import · grid focus",
+      "action": "Enter after 800 ms pause · finished Fit",
+      "category": "visible",
+      "baseline_ms": [
+        197.76,
+        235.72,
+        211.88
+      ],
+      "candidate_ms": [
+        26.82,
+        45.9,
+        16.18
+      ],
+      "notes": "Private Intel Xwayland, fresh profile and app cache. 22 striped 20 MP JPEGs, 512 MiB setting. Seven arrows then 800 ms of rest. Timing starts with Enter. Preparation can start during the pause. Last change in the 240-pixel scanline at the requested scale. Verified color and stripe detail. Median of 3 observations per build."
+    },
+    {
+      "probe": "loupe",
+      "view": "Import · grid focus",
+      "action": "Zoom to 100% · first pixels",
+      "category": "visible",
+      "baseline_ms": [
+        16.1,
+        17.2,
+        29.13
+      ],
+      "candidate_ms": [
+        23.11,
+        28.45,
+        45.96
+      ],
+      "notes": "Private Intel Xwayland, fresh profile and app cache. 22 striped 20 MP JPEGs, 512 MiB setting. First sampled change with the correct photo color, which can be an interim preview. Median of 3 observations per build."
+    },
+    {
+      "probe": "loupe",
+      "view": "Import · grid focus",
+      "action": "Zoom to 100% · full pixels",
+      "category": "visible",
+      "baseline_ms": [
+        501.25,
+        476.22,
+        494.4
+      ],
+      "candidate_ms": [
+        256.33,
+        256.07,
+        256.24
+      ],
+      "notes": "Private Intel Xwayland, fresh profile and app cache. 22 striped 20 MP JPEGs, 512 MiB setting. Last change in the 240-pixel scanline at the requested scale. Verified color and stripe detail. Median of 3 observations per build."
+    },
+    {
+      "probe": "loupe",
+      "view": "Import · grid focus",
+      "action": "Return to Fit · finished Fit",
+      "category": "visible",
+      "baseline_ms": [
+        15.49,
+        19.25,
+        15.58
+      ],
+      "candidate_ms": [
+        16.66,
+        33.22,
+        48.78
+      ],
+      "notes": "Private Intel Xwayland, fresh profile and app cache. 22 striped 20 MP JPEGs, 512 MiB setting. Last change in the 240-pixel scanline at the requested scale. Verified color and stripe detail. Median of 3 observations per build."
+    },
+    {
+      "probe": "loupe",
+      "view": "Import · grid focus",
+      "action": "Next photo · first pixels",
+      "category": "visible",
+      "baseline_ms": [
+        64.67,
+        13.01,
+        82.24
+      ],
+      "candidate_ms": [
+        13.51,
+        13.63,
+        31.15
+      ],
+      "notes": "Private Intel Xwayland, fresh profile and app cache. 22 striped 20 MP JPEGs, 512 MiB setting. First sampled change with the correct photo color, which can be an interim preview. Median of 3 observations per build."
+    },
+    {
+      "probe": "loupe",
+      "view": "Import · grid focus",
+      "action": "Next photo · finished Fit",
+      "category": "visible",
+      "baseline_ms": [
+        64.67,
+        72.32,
+        82.24
+      ],
+      "candidate_ms": [
+        13.51,
+        13.63,
+        31.15
+      ],
+      "notes": "Private Intel Xwayland, fresh profile and app cache. 22 striped 20 MP JPEGs, 512 MiB setting. Last change in the 240-pixel scanline at the requested scale. Verified color and stripe detail. Median of 3 observations per build."
+    },
+    {
+      "probe": "loupe",
+      "view": "Import · grid focus",
+      "action": "Pause before Enter · CPU",
+      "category": "processing",
+      "baseline_ms": [
+        48.494596,
+        47.818191,
+        49.858838
+      ],
+      "candidate_ms": [
+        211.523942,
+        203.181664,
+        192.453614
+      ],
+      "notes": "Private Intel Xwayland, fresh profile and app cache. Process CPU across all threads starting at the first of seven arrow keys. Ends before Enter after the 800 ms pause. Median of 3 observations per build."
+    },
+    {
+      "probe": "loupe",
+      "view": "Import · grid focus",
+      "action": "Arrows through settled photo · CPU",
+      "category": "processing",
+      "baseline_ms": [
+        547.166749,
+        634.006782,
+        601.511137
+      ],
+      "candidate_ms": [
+        513.093578,
+        485.839334,
+        503.446815
+      ],
+      "notes": "Private Intel Xwayland, fresh profile and app cache. Process CPU across all threads starting at the first of seven arrow keys. Includes the pause, Enter and preview completion. Median of 3 observations per build."
+    },
+    {
+      "probe": "checks",
+      "view": "Import plan · 12,000 photos",
+      "action": "Scan to plan",
+      "category": "processing",
+      "baseline_ms": [
+        220.93,
+        299.55,
+        271.41
+      ],
+      "candidate_ms": [
+        459.79,
+        283.42,
+        224.46
+      ],
+      "notes": "Private Intel Xwayland, fresh profile and app cache. 12,000 JPEGs, 120 folders, original filenames. Starts at scan request or keyboard input. Ends at the approved plan including local polling. Exact IDs rechecked after settling. Median of 3 observations per build."
+    },
+    {
+      "probe": "checks",
+      "view": "Import plan · 12,000 photos",
+      "action": "Uncheck one",
+      "category": "processing",
+      "baseline_ms": [
+        71.68,
+        89.1,
+        86.78
+      ],
+      "candidate_ms": [
+        76.78,
+        50.32,
+        36.74
+      ],
+      "notes": "Private Intel Xwayland, fresh profile and app cache. 12,000 JPEGs, 120 folders, original filenames. Starts at scan request or keyboard input. Ends at the approved plan including local polling. Exact IDs rechecked after settling. Median of 3 observations per build."
+    },
+    {
+      "probe": "checks",
+      "view": "Import plan · 12,000 photos",
+      "action": "Check all",
+      "category": "processing",
+      "baseline_ms": [
+        64.91,
+        68.72,
+        66.3
+      ],
+      "candidate_ms": [
+        51.38,
+        54.96,
+        43.26
+      ],
+      "notes": "Private Intel Xwayland, fresh profile and app cache. 12,000 JPEGs, 120 folders, original filenames. Starts at scan request or keyboard input. Ends at the approved plan including local polling. Exact IDs rechecked after settling. Median of 3 observations per build."
+    },
+    {
+      "probe": "checks",
+      "view": "Import plan · 12,000 photos",
+      "action": "Confirm job code",
+      "category": "processing",
+      "baseline_ms": [
+        108.18,
+        110.03,
+        138.51
+      ],
+      "candidate_ms": [
+        38.93,
+        42.49,
+        29.8
+      ],
+      "notes": "Private Intel Xwayland, fresh profile and app cache. 12,000 JPEGs, 120 folders, original filenames. Starts at scan request or keyboard input. Ends at the approved plan including local polling. Exact IDs rechecked after settling. Median of 3 observations per build."
+    },
+    {
+      "probe": "checks",
+      "view": "Import plan · 12,000 photos",
+      "action": "Five checks on one tile",
+      "category": "processing",
+      "baseline_ms": [
+        159.54,
+        158.37,
+        148.64
+      ],
+      "candidate_ms": [
+        123.88,
+        133.29,
+        132.27
+      ],
+      "notes": "Private Intel Xwayland, fresh profile and app cache. 12,000 JPEGs, 120 folders, original filenames. Starts at scan request or keyboard input. Ends at the approved plan including local polling. Exact IDs rechecked after settling. Median of 3 observations per build."
+    },
+    {
+      "probe": "checks",
+      "view": "Import plan · 12,000 photos",
+      "action": "Five separate tiles",
+      "category": "processing",
+      "baseline_ms": [
+        443.37,
+        247.9,
+        222.82
+      ],
+      "candidate_ms": [
+        215.83,
+        221.95,
+        211.37
+      ],
+      "notes": "Private Intel Xwayland, fresh profile and app cache. 12,000 JPEGs, 120 folders, original filenames. Starts at scan request or keyboard input. Ends at the approved plan including local polling. Exact IDs rechecked after settling. Median of 3 observations per build."
+    },
+    {
+      "probe": "export1",
+      "view": "Export · 1 photo and 1 sidecar",
+      "action": "Create running manifest",
+      "category": "processing",
+      "baseline_ms": [
+        3.566808,
+        3.619992,
+        3.672589,
+        4.536409
+      ],
+      "candidate_ms": [
+        4.498467,
+        3.643975,
+        7.200279,
+        3.569927
+      ],
+      "notes": "Private Intel Xwayland. Two selections per launch, two launches per build. Ctrl+Enter in the destination chooser to first running manifest. Tiny BMP originals with existing XMP sidecars on local XFS. Verified content, manifest, digests and source modification times after timing. Median of 4 observations per build."
+    },
+    {
+      "probe": "export1",
+      "view": "Export · 1 photo and 1 sidecar",
+      "action": "Publish final manifest",
+      "category": "processing",
+      "baseline_ms": [
+        42.625998,
+        42.207095,
+        42.826864,
+        36.518948
+      ],
+      "candidate_ms": [
+        42.753857,
+        42.941898,
+        48.830486,
+        42.619899
+      ],
+      "notes": "Private Intel Xwayland. Two selections per launch, two launches per build. Ctrl+Enter in the destination chooser to final synchronized files and manifest replacement observed at the destination. Tiny BMP originals with existing XMP sidecars on local XFS. Verified content, manifest, digests and source modification times after timing. Median of 4 observations per build."
+    },
+    {
+      "probe": "export1",
+      "view": "Export · 1 photo and 1 sidecar",
+      "action": "Show export result",
+      "category": "visible",
+      "baseline_ms": [
+        71.060815,
+        70.475418,
+        61.652539,
+        65.388534
+      ],
+      "candidate_ms": [
+        76.158823,
+        64.462902,
+        71.295405,
+        70.447218
+      ],
+      "notes": "Private Intel Xwayland. Two selections per launch, two launches per build. Ctrl+Enter in the destination chooser to exact final status pixels including status transitions. The previous status can delay this endpoint. Tiny BMP originals with existing XMP sidecars on local XFS. Verified content, manifest, digests and source modification times after timing. Median of 4 observations per build."
+    },
+    {
+      "probe": "export256",
+      "view": "Export · 256 photos and 256 sidecars",
+      "action": "Create running manifest",
+      "category": "processing",
+      "baseline_ms": [
+        6.230786,
+        6.261096,
+        5.384208,
+        5.441039
+      ],
+      "candidate_ms": [
+        7.132742,
+        5.280245,
+        6.262943,
+        5.32639
+      ],
+      "notes": "Private Intel Xwayland. Two selections per launch, two launches per build. Ctrl+Enter in the destination chooser to first running manifest. Tiny BMP originals with existing XMP sidecars on local XFS. Verified content, manifest, digests and source modification times after timing. Median of 4 observations per build."
+    },
+    {
+      "probe": "export256",
+      "view": "Export · 256 photos and 256 sidecars",
+      "action": "Publish final manifest",
+      "category": "processing",
+      "baseline_ms": [
+        4479.065259,
+        4511.469485,
+        4507.258076,
+        4518.778202
+      ],
+      "candidate_ms": [
+        275.980723,
+        249.029317,
+        268.842434,
+        257.99394
+      ],
+      "notes": "Private Intel Xwayland. Two selections per launch, two launches per build. Ctrl+Enter in the destination chooser to final synchronized files and manifest replacement observed at the destination. Tiny BMP originals with existing XMP sidecars on local XFS. Verified content, manifest, digests and source modification times after timing. Median of 4 observations per build."
+    },
+    {
+      "probe": "export256",
+      "view": "Export · 256 photos and 256 sidecars",
+      "action": "Show export result",
+      "category": "visible",
+      "baseline_ms": [
+        4649.549593,
+        4690.68476,
+        4688.824586,
+        4691.798437
+      ],
+      "candidate_ms": [
+        307.126584,
+        286.833634,
+        297.899031,
+        287.729506
+      ],
+      "notes": "Private Intel Xwayland. Two selections per launch, two launches per build. Ctrl+Enter in the destination chooser to exact final status pixels including status transitions. The previous status can delay this endpoint. Tiny BMP originals with existing XMP sidecars on local XFS. Verified content, manifest, digests and source modification times after timing. Median of 4 observations per build."
+    }
+  ]
+}

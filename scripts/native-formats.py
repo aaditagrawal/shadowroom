@@ -24,16 +24,7 @@ def screenshot(run, env, target):
     tool = s.xdotool_path(None)
     if not tool or not shutil.which("import"):
         return None
-    tool_env = env.copy()
-    libraries = tool.parent.parent / "lib64"
-    if libraries.is_dir():
-        tool_env["LD_LIBRARY_PATH"] = str(libraries)
-    windows = subprocess.run([str(tool), "search", "--all", "--pid", str(run.process.pid), "--name", "^Shadowroom$"],
-                             env=tool_env, capture_output=True, text=True, timeout=3, check=True).stdout.splitlines()
-    window = next(w for w in windows if w.isdigit())
-    owner = subprocess.run([str(tool), "getwindowpid", window], env=tool_env, capture_output=True,
-                           text=True, timeout=3, check=True).stdout.strip()
-    s.require(owner == str(run.process.pid), "Refusing to capture another process")
+    window = s.owned_window(tool, run.process, env)
     subprocess.run(["import", "-window", window, str(target)], env=env, capture_output=True, timeout=5, check=True)
     return str(target)
 

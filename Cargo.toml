@@ -1,6 +1,6 @@
 [package]
 name = "shadowroom"
-version = "0.2.22"
+version = "0.2.23"
 edition = "2024"
 description = "A fast, keyboard-first, non-destructive photo culling workspace"
 license = "Apache-2.0"
@@ -11,7 +11,7 @@ categories = ["multimedia::images", "gui"]
 
 [features]
 default = ["desktop", "native-color", "native-codecs"]
-desktop = ["dep:gpui", "dep:ashpd", "dep:unicode-segmentation"]
+desktop = ["dep:gpui", "dep:ashpd", "dep:unicode-segmentation", "dep:x11rb"]
 # Load packaged/system LibRaw and Linux libheif for full codec coverage.
 native-codecs = ["dep:libloading"]
 # Optional established ICC backend for comparison and unsupported Rust profiles.
@@ -26,7 +26,7 @@ runtime-shaders = ["desktop", "gpui/runtime_shaders"]
 [dependencies]
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff", "webp", "bmp"] }
 kamadak-exif = "0.6"
@@ -55,6 +55,7 @@ gpui = { version = "0.2.2", optional = true }
 unicode-segmentation = { version = "1.13.3", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "=0.13.2", default-features = false, optional = true }
 heifer = { version = "=0.2.0", optional = true }
 # The XDG file-chooser portal with a real title, accept label and start folder
 # (GPUI's prompt_for_paths sets neither). The exact version and features GPUI

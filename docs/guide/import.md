@@ -103,7 +103,7 @@ Choose **Import** or press **Ctrl+Enter** from the Import view. Shadowroom reads
 
 - **Reveal** opens the destination. Check the files and any backup before reusing a card.
 - **Cull Imported Photos** opens the verified photos from this job for [review](review.md). Earlier shoots in the same folder stay out of the view. This also works when a job spans several dates or sends videos to a different folder. A video-only job has no photos to cull.
-- **History** lists previous jobs. Expand one and choose **Show Manifest** to find the exact paths and verification results.
+- **History** lists previous jobs. Use **↑** and **↓**, **Page Up** and **Page Down**, or **Home** and **End** to move through them. Expand a job and scroll over its errors to read them without moving the job list. **Show Manifest** reveals the report with the exact paths and verification results in your file manager. Press **Esc** to return to the same checked photos.
 - If something failed, choose **Details**, fix the problem, then **Retry Failed**. Leave the original files in place. [Resume after a missing card or failed copy](troubleshooting.md#the-import-stopped).
 
 Look for the **Imported photos** chip in Catalog. While it's there, **Ctrl+A** selects only the visible photos from this import. Choose the **×** on that chip to clear the limit, or open a folder to switch to it. After restarting, check the folder and the pick count before exporting.

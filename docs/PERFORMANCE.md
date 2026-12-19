@@ -1,5 +1,171 @@
 # Performance
 
+The [interaction map](INTERACTION-PERFORMANCE.md) defines what counts as a
+response in each view. The window tests start with a real key or pointer
+event and stop when the expected pixels appear. The worker tests measure
+only the named part of an action. Each ratio compares the same endpoint
+before and after the change.
+
+## Shadowroom 0.2.22 to 0.2.23
+
+The largest change on opening a folder of camera JPEGs was the time to
+recognize **all 12 photos on the first page**. That fell from 394 to 55 ms.
+The page finished sharpening in 308 ms. The two times differ because an
+embedded preview can fill a cell before the regular thumbnail is ready.
+
+| Catalog action | 0.2.22 | 0.2.23 | Observations per build |
+| --- | ---: | ---: | ---: |
+| Open a folder with 12,000 JPEGs, first image | 86 ms | 53 ms | 4 |
+| Reopen that catalog, launch to first image | 187 ms | 138 ms | 4 |
+| First photo, 20 MP JPEGs with embedded previews | 153 ms | 47 ms | 4 |
+| All 12 recognizable | 394 ms | 55 ms | 4 |
+| All 12 at final detail | 394 ms | 308 ms | 4 |
+| End to 12 unseen photos, all recognizable | 364 ms | 56 ms | 4 |
+| Same jump, all at final detail | 364 ms | 322 ms | 4 |
+| Relaunch with cached thumbnails, all 12 visible | 198 ms | 194 ms | 4 |
+| First photo, 20 MP JPEGs without embedded previews | 127 ms | 86 ms | 2 |
+| Same page, all 12 at final detail | 413 ms | 263 ms | 2 |
+| Home to the previous page without embedded previews | 29 ms | 36 ms | 2 |
+| Group Bursts after a pause, 256 photos | 388 ms | 33 ms | 12 |
+| Turn grouping back on quickly | 238 ms | 34 ms | 12 |
+| Turn grouping off | 31 ms | 31 ms | 24 |
+
+The grouping test starts after the app has calculated the similarity
+scores. It times the click through the appearance of the correct group
+badge or its removal. An explicit request can now interrupt the wait
+that batches automatic updates.
+
+| Review action, 20 MP JPEGs | 0.2.22 | 0.2.23 | Observations per build |
+| --- | ---: | ---: | ---: |
+| Enter Review, settled image | 88 ms | 105 ms | 2 |
+| Jump to an unseen photo | 284 ms | 249 ms | 2 |
+| Zoom to 100% for the first time | 846 ms | 346 ms | 2 |
+| Step forward at 100% | 116 ms | 105 ms | 2 |
+| Step back to the previous photo at 100% | 532 ms | 14 ms | 2 |
+| Compare two selected photos | 261 ms | 309 ms | 2 |
+| Survey eight photos for the first time | 957 ms | 172 ms | 2 |
+| Nine quick backward taps, first press to settled image | 383 ms | 423 ms | 2 |
+
+Stepping back reused a resident image. The two observations dropped from
+525 and 539 ms to 13 and 15 ms. This depends on the size of the image and
+the available display cache. The selected-pair result varied more, with
+226 and 391 ms in the new build. Treat the short runs as observations
+of these specific sequences.
+
+We also replayed grouping with the saved scores from all four Review
+sessions. One of the 40 photos differed by one bit in its 64-bit visual
+fingerprint. Different preview sizes can give [slightly different
+scores](MEDIA.md). Membership matched at the default threshold of 8.
+Of the 65 thresholds from 0 through 64, only 23 produced different
+Visual and Burst groups. Time grouping matched throughout.
+
+| Import action | 0.2.22 | 0.2.23 | Observations per build |
+| --- | ---: | ---: | ---: |
+| Open History with 100 jobs | 72 ms | 42 ms | 4 |
+| Expand a job with 2,500 errors, first rows visible | 436 ms | 38 ms | 4 |
+| Open a 20 MP JPEG without navigating, finished Fit | 225 ms | 186 ms | 3 |
+| Enter after a pause, first visible image | 15 ms | 27 ms | 3 |
+| Same input, finished Fit | 212 ms | 27 ms | 3 |
+| Zoom to 100%, full detail | 494 ms | 256 ms | 3 |
+| Return to Fit | 16 ms | 33 ms | 3 |
+| Next photo, finished Fit | 72 ms | 14 ms | 3 |
+
+Expanding History now draws only the rows near the viewport. Process CPU
+through the first visible errors fell from 412 to 7 ms. Opening a local
+JPEG after a pause moves work earlier. In the seven-arrow test, CPU before
+Enter went from 48 to 203 ms. CPU through completion of the whole sequence
+went from 602 to 503 ms. A quicker finished image can still mean a slower
+first frame, as the two Enter rows show.
+
+| Export action, one XMP sidecar per photo | 0.2.22 | 0.2.23 | Observations per build |
+| --- | ---: | ---: | ---: |
+| One photo, verified manifest on disk | 42.4 ms | 42.9 ms | 4 |
+| One photo, result on screen | 68 ms | 71 ms | 4 |
+| 256 photos, verified manifest on disk | 4,509 ms | 263 ms | 4 |
+| 256 photos, result on screen | 4,690 ms | 293 ms | 4 |
+
+Batching storage synchronization made the 512-file export **17.1× faster**
+through the final manifest and **16.0× faster** through the on-screen
+result. A single photo saw little change. Across both versions, a separate
+verifier matched all 4,624 output files to the BLAKE3 hashes in their
+manifests, including the run that quit during export.
+
+### How to read these times
+
+These are local optimized Linux builds on Fedora 45, with an Intel Core
+i5-10300H, integrated Intel graphics and local XFS storage. The apps ran
+on a private Xwayland display at 1920 × 1200, scale 1 and 59.88 Hz.
+We varied which version ran first. The machine was
+shared, the operating system file cache was warm, and each test started
+with fresh application data unless it explicitly reopened a catalog.
+Window readback includes the time to sample the image and excludes physical
+display scan-out. A small difference can come from which side of a display
+refresh an input lands on.
+
+- **Catalog** opens 96 synthetic 5,184 × 3,888 JPEGs. An embedded 160 × 120
+  preview has a different blue channel. This lets the probe tell when each
+  of the 12 fully visible tiles first shows the right scene and when it
+  switches to the regular decode. A separate run omits the embedded image.
+  The 12,000-file test uses smaller JPEGs in 120 folders and times first
+  color in the first row. Reopening starts a new process with the same
+  catalog and disk cache.
+- **Review, Compare and Survey** use 40 files made from eight textured
+  20 MP JPEGs and a 512 MiB preview budget. The driver samples the image
+  area, checks the final selection and zoom and compares repeated crops.
+  An initial change in the image area can precede the requested detail.
+  Held keys and drags have a second measurement from the last input. For
+  the selected pair and the eight-photo Survey, the driver sets up the
+  selection through the local API before pressing the view shortcut. Those
+  clocks exclude the time it takes to choose the photos.
+- **Import** measures a local JPEG after seven arrow presses and an 800 ms
+  pause. The Enter clock excludes the pause. The process CPU samples
+  include it so preparation remains visible. The History probe clicks the
+  first of 100 jobs and waits for four bands of failure text. It verifies
+  all 2,500 errors and paths for retry. On 12,000 JPEGs, the wait after a
+  job code change fell from 110 to 39 ms. Unchecking one photo went from
+  87 to 50 ms. The initial scan and plan took 283 ms, up from 271 ms.
+  These are medians of three trials through plan readiness, including
+  local polling.
+- **Export** starts with Ctrl+Enter in the destination chooser. Each build
+  ran two exports per launch across two launches for each selection size.
+  Every synthetic 64 × 40 BMP has an existing XMP sidecar. The final manifest is the file
+  completion endpoint. The footer can take longer, including time for a
+  previous message to clear. The driver checks output bytes, hashes, group
+  membership and original file timestamps. Local results for many small
+  files cannot predict the throughput of a card, network share or large RAW
+  export.
+
+See the [paired samples and binary hashes](benchmarks/interactions-0.2.23.json)
+and the [interaction map and reproduction steps](INTERACTION-PERFORMANCE.md#how-to-compare-builds).
+The map also covers actions for which these runs establish behavior only.
+There are no macOS, physical card, network or hardware-controller timing
+claims for this comparison.
+
+## Shadowroom 0.2.21 to 0.2.22
+
+On Fedora 45, editing a batch of 1,000 filenames when 1,024 proposed names
+were already taken went from **4.76 seconds to 93 ms**. The test used the
+signed RPMs on the same private Intel Xwayland display and waited until
+Rename was enabled. Both builds produced the same names. Opening Rename
+for a single photo was slower in this run.
+
+| Action | 0.2.21 | 0.2.22 | Observations per version |
+| --- | ---: | ---: | ---: |
+| Open Rename for 1,000 photos | 4,670 ms | 173 ms | 8 |
+| Edit the prefix with names taken | 4,763 ms | 93 ms | 8 |
+| Edit the prefix with names free | 150 ms | 74 ms | 8 |
+| Open Rename for one photo | 135 ms | 153 ms | 8 |
+
+The [rename test](../scripts/native-rename-benchmark.py) used
+`--selection 1000 --total 5120 --occupied 1024 --samples 4` and fresh profiles in
+old, new, new, old order. The figures are medians. Two separate local
+build tests measured other parts of a shoot. With 12,000 JPEGs in 120
+folders, Open Folder to the first thumbnail went from 310 to 101 ms.
+Reopening that catalog with a warm cache took 208 ms, up from 160 ms.
+There were only two launches per build. On a separate software-rendered
+display, showing the first 20 History rows with 99,990 receipts went
+from 528 to 137 ms over three trials per build.
+
 ## Local release builds, 17 December 2026
 
 Editing the filename template for 2,048 photos from the same day took

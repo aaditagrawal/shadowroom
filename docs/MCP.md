@@ -143,6 +143,8 @@ while let Ok(request) = server.requests.try_recv() {
 
 The desktop must check `request.is_expired()` immediately before dispatch. `request.request_id` identifies the command in diagnostics and acknowledgments. `run_mcp_stdio()` implements the subprocess side. The bridge module itself does not mutate photographs, spawn tools, or implement a second catalog. Backend handlers remain responsible for app-state validation, export destination restrictions, original-read-only guarantees, and save/quit acknowledgment semantics.
 
+In 0.2.23 the Rust field `AutomationRequest::reply` is an `AutomationReply` wrapper. Callers using `send` or `try_send` with a JSON value can continue to do so. Code naming the concrete channel type must use the wrapper. For library pages the desktop calls `request.respond_serialized(&page)` once, encoding borrowed rows directly. The response size limit, deadlines and wire format still apply.
+
 ```bash
 cargo test --locked --no-default-features automation::tests
 ```

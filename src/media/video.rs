@@ -665,9 +665,14 @@ mod linux {
             let fit = wait_for(&pipeline, &p, PreviewKind::Fit);
             assert_eq!((fit.width, fit.height), (640, 360));
             assert!(pipeline.get_photo(&p, PreviewKind::Full).is_none());
-            assert!(pipeline.shared.state.lock().unwrap().sources.is_empty());
-            assert_eq!(pipeline.stats().source_reads, 2);
-            assert!(pipeline.stats().peak_estimated_bytes <= 384 * MIB);
+            // The UI's nonblocking stats() returns zeros under contention.
+            // Check one consistent snapshot even if a worker is finishing.
+            {
+                let state = pipeline.shared.state.lock().unwrap();
+                assert!(state.sources.is_empty());
+                assert_eq!(state.stats.source_reads, 2);
+                assert!(state.stats.peak_estimated_bytes <= 384 * MIB);
+            }
             assert!(pipeline.shutdown(Duration::from_secs(3)));
             let warm = MediaPipeline::new(cache, 384 * MIB);
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -677,8 +682,9 @@ mod linux {
             }
             let cached = wait_for(&warm, &p, PreviewKind::Fit);
             assert_eq!(cached.rgba, fit.rgba);
-            assert_eq!(warm.stats().disk_hits, 1);
-            assert_eq!(warm.stats().source_reads, 0);
+            let stats = warm.shared.state.lock().unwrap().stats;
+            assert_eq!(stats.disk_hits, 1);
+            assert_eq!(stats.source_reads, 0);
             assert_eq!(photo(&path).modified_at, p.modified_at);
         }
     }

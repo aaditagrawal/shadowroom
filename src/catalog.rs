@@ -63,6 +63,9 @@ pub struct RemotePublish<'a> {
     pub staged_rows: Option<usize>,
 }
 
+mod changes;
+pub(crate) use changes::PhotoCursor;
+mod export;
 mod library;
 pub use library::{ScanCleanup, SidecarSync};
 
@@ -86,6 +89,8 @@ pub struct PhotoRevision {
 #[derive(Clone)]
 pub struct Catalog {
     pub(crate) connection: Arc<Mutex<Connection>>,
+    // Guarded by the connection lock. Clones share one temporary change set.
+    photo_epoch: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) ingest_lock: Arc<Mutex<()>>,
     pub(crate) library: Arc<library::LibraryState>,
     path: PathBuf,
@@ -168,6 +173,7 @@ impl Catalog {
             ingest_lock: Arc::new(Mutex::new(())),
             library: Arc::default(),
             connection: Arc::new(Mutex::new(db)),
+            photo_epoch: Arc::default(),
             path: path.to_path_buf(),
         })
     }
@@ -377,39 +383,13 @@ impl Catalog {
     /// Parsed rows equal the corresponding [`Catalog::photos`] rows.
     pub fn photo_revisions(
         &self,
-        mut reparse: impl FnMut(i64, i64) -> bool,
+        reparse: impl FnMut(i64, i64) -> bool,
     ) -> Result<Vec<PhotoRevision>> {
         let conn = self
             .connection
             .lock()
             .map_err(|_| anyhow::anyhow!("Catalog lock poisoned"))?;
-        let mut stmt = conn.prepare_cached(
-            "SELECT id,data,rating,flag,label,trashed,data_rev FROM photos WHERE offline=0 ORDER BY id",
-        )?;
-        let mut rows = stmt.query([])?;
-        let mut result = Vec::new();
-        while let Some(row) = rows.next()? {
-            let id = row.get(0)?;
-            let revision = row.get(6)?;
-            let decision = PhotoDecision {
-                id,
-                rating: row.get(2)?,
-                flag: Flag::from(row.get_ref(3)?.as_str()?),
-                label: ColorLabel::from(row.get_ref(4)?.as_str()?),
-                trashed: row.get(5)?,
-            };
-            let photo = if reparse(id, revision) {
-                Some(photo_from_row(row)?)
-            } else {
-                None
-            };
-            result.push(PhotoRevision {
-                revision,
-                decision,
-                photo,
-            });
-        }
-        Ok(result)
+        changes::read_revisions(&conn, None, reparse)
     }
     pub fn set_rating(&self, id: i64, rating: u8) -> Result<()> {
         if rating > 5 {
@@ -531,6 +511,11 @@ impl Catalog {
     }
     /// Metadata batches preserve all user decisions when a source changes.
     pub fn upsert_photos(&self, photos: &[Photo]) -> Result<usize> {
+        self.index_batch(photos, None)
+    }
+    /// An interactive scan can register its canonical source atomically
+    /// with its first photos, using a single FULL-synchronous commit.
+    pub(crate) fn index_batch(&self, photos: &[Photo], source: Option<&Path>) -> Result<usize> {
         for photo in photos {
             photo.require_local("Local indexing")?;
         }
@@ -539,6 +524,12 @@ impl Catalog {
             .lock()
             .map_err(|_| anyhow::anyhow!("Catalog lock poisoned"))?;
         let tx = conn.transaction()?;
+        if let Some(root) = source {
+            tx.execute(
+                "INSERT OR IGNORE INTO sources(path) VALUES(?1)",
+                [root.to_string_lossy()],
+            )?;
+        }
         {
             let mut existing = tx.prepare_cached("SELECT id FROM photos WHERE path=?1")?;
             let mut owner=tx.prepare_cached("SELECT id FROM photos WHERE source_device IS NULL AND json_extract(data,'$.companion_path')=?1 AND path<>?2 LIMIT 1")?;
@@ -1019,6 +1010,9 @@ impl ExportPlan {
         })
     }
     pub fn execute(self) -> Result<usize> {
+        self.execute_with_sync(&|_, file| Ok(file.sync_all()?))
+    }
+    fn execute_with_sync(self, sync: &export::SyncFile<'_>) -> Result<usize> {
         for photo in &self.photos {
             photo.require_local("Export and XMP writing")?;
         }
@@ -1034,63 +1028,43 @@ impl ExportPlan {
             }
         }
         if self.kind.copies_originals() {
-            self.copy_originals()
+            self.copy_originals(sync)
         } else {
-            self.write_xmp()
+            self.write_xmp(sync)
         }
     }
-    fn write_xmp(&self) -> Result<usize> {
+    fn write_xmp(&self, sync: &export::SyncFile<'_>) -> Result<usize> {
         let destination = &self.destination;
         fs::create_dir_all(destination)?;
-        let manifest_path = reserve_manifest(destination, "shadowroom-xmp-manifest.json", "xmp")?;
+        let running = reserve_manifest(destination, "shadowroom-xmp-manifest.json", "xmp")?;
+        let manifest_path = running.path.clone();
         let mut count = 0;
-        let mut manifest = Vec::new();
-        let mut failures = 0;
-        let mut names = HashMap::new();
-        for p in &self.photos {
-            let stem = p.path.file_stem().unwrap_or_default();
-            let path = destination.join(format!("{}.xmp", stem.to_string_lossy()));
-            let rating = if p.flag == Flag::Reject {
-                -1
-            } else {
-                i32::from(p.rating)
-            };
-            let xml = format!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description rdf:about=\"\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmlns:shadowroom=\"https://shadowroom.app/ns/1.0/\" xmp:Rating=\"{rating}\" xmp:Label=\"{}\" shadowroom:Flag=\"{}\" shadowroom:PriorRating=\"{}\"/></rdf:RDF></x:xmpmeta>\n",
-                p.label.as_str(),
-                p.flag.as_str(),
-                p.rating,
-            );
-            match write_unique(&path, xml.as_bytes(), names.entry(stem).or_default()) {
-                Ok(written) => {
-                    manifest.push(XmpEntry {
-                        photo_id: p.id,
-                        source: p.path.clone(),
-                        sidecar: written
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned()),
-                        status: XmpStatus::Written,
-                        bytes: Some(xml.len()),
-                        blake3: Some(blake3::hash(xml.as_bytes()).to_hex().to_string()),
-                        error: None,
-                    });
-                    count += 1;
-                }
-                Err(error) => {
-                    failures += 1;
-                    manifest.push(XmpEntry {
-                        photo_id: p.id,
-                        source: p.path.clone(),
-                        sidecar: None,
-                        status: XmpStatus::Failed,
-                        bytes: None,
-                        blake3: None,
-                        error: Some(format!("{error:#}")),
-                    });
-                }
-            }
-        }
-        persist_manifest(&manifest_path, &manifest).with_context(|| ExportFailure {
+        let mut manifest = Vec::with_capacity(self.photos.len());
+        export::deliver(self, sync, |mut group| {
+            let written = group.status == GroupStatus::Verified;
+            count += usize::from(written);
+            let file = group.files.pop().expect("one generated sidecar");
+            manifest.push(XmpEntry {
+                photo_id: group.photo_id,
+                source: group.original,
+                sidecar: file
+                    .destination
+                    .as_deref()
+                    .filter(|_| written)
+                    .and_then(Path::file_name)
+                    .map(|name| name.to_string_lossy().into_owned()),
+                status: if written {
+                    XmpStatus::Written
+                } else {
+                    XmpStatus::Failed
+                },
+                bytes: written.then_some(file.bytes as usize),
+                blake3: if written { file.blake3 } else { None },
+                error: group.error,
+            });
+        });
+        let failures = manifest.len() - count;
+        persist_manifest(&running, &manifest).with_context(|| ExportFailure {
             completed: count,
             manifest_path: manifest_path.clone(),
             message: format!("{count} sidecars completed; manifest could not be finalized"),
@@ -1105,7 +1079,7 @@ impl ExportPlan {
         }
         Ok(count)
     }
-    fn copy_originals(&self) -> Result<usize> {
+    fn copy_originals(&self, sync: &export::SyncFile<'_>) -> Result<usize> {
         let destination = &self.destination;
         fs::create_dir_all(destination)?;
         let (name, mode, label) = if self.kind == ExportKind::Selection {
@@ -1117,31 +1091,21 @@ impl ExportPlan {
         } else {
             ("shadowroom-picks-manifest.json", "picks", "Picks")
         };
-        let manifest_path = reserve_manifest(destination, name, mode)?;
+        let videos = self.videos_to();
+        if let Some(videos) = videos {
+            fs::create_dir_all(videos)?;
+        }
+        let running = reserve_manifest(destination, name, mode)?;
+        let manifest_path = running.path.clone();
         let mut report = PicksReport {
             schema_version: 1,
             state: ManifestState::Completed,
             completed_files: 0,
             completed_groups: 0,
             failed_groups: 0,
-            groups: Vec::new(),
+            groups: Vec::with_capacity(self.photos.len()),
         };
-        let mut sidecars = SidecarCache::default();
-        let mut names = HashMap::new();
-        let videos = self.videos_to();
-        if let Some(videos) = videos {
-            fs::create_dir_all(videos)?;
-        }
-        for p in &self.photos {
-            // The same reservation, verification and no-overwrite rules apply
-            // in the video folder; the one manifest lists every destination.
-            let target = videos
-                .filter(|_| crate::videos::is_video(&p.path))
-                .unwrap_or(destination);
-            // A retained original alone blocks that number for every future
-            // group with the very same filename, regardless of its sidecars.
-            let key = (target, p.path.file_name().unwrap_or_default());
-            let group = copy_group(p, target, &mut sidecars, names.entry(key).or_default());
+        export::deliver(self, sync, |group| {
             if group.status == GroupStatus::Verified {
                 report.completed_groups += 1;
                 report.completed_files += group.files.len();
@@ -1149,18 +1113,24 @@ impl ExportPlan {
                 report.failed_groups += 1;
             }
             report.groups.push(group);
-        }
+        });
         if report.failed_groups > 0 {
             report.state = ManifestState::PartialFailure;
         }
-        persist_manifest(&manifest_path, &report).with_context(|| ExportFailure {
-            completed: report.completed_files,
-            manifest_path: manifest_path.clone(),
-            message: format!(
-                "{} files completed; manifest could not be finalized",
-                report.completed_files
-            ),
-        })?;
+        // The manifest may live on a different volume from the videos.
+        // Persist both directories before acknowledging the export.
+        videos
+            .map(sync_export_directory)
+            .transpose()
+            .and_then(|_| persist_manifest(&running, &report))
+            .with_context(|| ExportFailure {
+                completed: report.completed_files,
+                manifest_path: manifest_path.clone(),
+                message: format!(
+                    "{} files completed; manifest could not be finalized",
+                    report.completed_files
+                ),
+            })?;
         if report.failed_groups > 0 {
             return Err(ExportFailure {
                 completed: report.completed_files,
@@ -1278,7 +1248,7 @@ struct GroupMember {
 }
 struct ReservedOutput {
     path: PathBuf,
-    file: Option<fs::File>,
+    file: Option<Arc<fs::File>>,
 }
 
 /// Numbers verified in this export for one exact destination and primary
@@ -1295,8 +1265,12 @@ struct ExportNumbers {
 
 impl ExportNumbers {
     fn candidates(&self) -> impl Iterator<Item = usize> + '_ {
+        self.candidates_from(0)
+    }
+
+    fn candidates_from(&self, start: usize) -> impl Iterator<Item = usize> + '_ {
         const LIMIT: usize = 100_000;
-        let mut next = self.first_free;
+        let mut next = self.first_free.max(start);
         let candidates = self
             .runs
             .iter()
@@ -1304,7 +1278,7 @@ impl ExportNumbers {
             .chain(std::iter::once(LIMIT..LIMIT))
             .flat_map(move |taken| {
                 let available = next..taken.start;
-                next = taken.end;
+                next = next.max(taken.end);
                 available
             });
         #[cfg(test)]
@@ -1404,18 +1378,30 @@ impl SidecarCache {
     }
 }
 
-/// Sidecars (.xmp/.aae) an export copies beside these photos' originals
-/// and companions: the same discovery the export uses, so the picker's file
-/// count matches the manifest. Unreadable folders count none.
+/// Unique sidecars (.xmp/.aae) for one group of originals and companions.
 pub fn export_sidecar_count<'a>(media: impl IntoIterator<Item = &'a Path>) -> usize {
+    export_sidecar_count_by_group([media])
+}
+
+/// Count output files, matching the exporter's per-photo deduplication. A
+/// RAW and its companion share one sidecar, but separate photos with the
+/// same stem each receive a copy. Unreadable folders contribute none.
+pub fn export_sidecar_count_by_group<'a>(
+    groups: impl IntoIterator<Item = impl IntoIterator<Item = &'a Path>>,
+) -> usize {
     let mut cache = SidecarCache::default();
     let mut seen = HashSet::new();
-    for path in media {
-        for (sidecar, _) in cache.related(path).unwrap_or_default() {
-            seen.insert(sidecar);
+    let mut count = 0;
+    for media in groups {
+        seen.clear();
+        for path in media {
+            for (sidecar, _) in cache.related(path).unwrap_or_default() {
+                seen.insert(sidecar);
+            }
         }
+        count += seen.len();
     }
-    seen.len()
+    count
 }
 
 fn group_members(photo: &Photo, cache: &mut SidecarCache) -> Result<Vec<GroupMember>> {
@@ -1471,129 +1457,20 @@ fn group_members(photo: &Photo, cache: &mut SidecarCache) -> Result<Vec<GroupMem
     Ok(members)
 }
 
-fn copy_group(
-    photo: &Photo,
-    destination: &Path,
-    cache: &mut SidecarCache,
-    numbers: &mut ExportNumbers,
-) -> GroupReport {
-    let mut report = GroupReport {
-        photo_id: photo.id,
-        original: photo.path.clone(),
-        basename: None,
-        status: GroupStatus::Failed,
-        error: None,
-        files: Vec::new(),
-    };
-    let members = match group_members(photo, cache) {
-        Ok(members) => members,
-        Err(error) => {
-            report.error = Some(format!("{error:#}"));
-            report.files = std::iter::once(&photo.path)
-                .chain(photo.companion_path.iter())
-                .map(|source| FileReport {
-                    source: source.clone(),
-                    destination: None,
-                    kind: FileKind::Media,
-                    status: FileStatus::NotAttempted,
-                    bytes: 0,
-                    blake3: None,
-                    output_retained: false,
-                    error: None,
-                })
-                .collect();
-            return report;
-        }
-    };
-    report.files = members
-        .iter()
-        .map(|m| FileReport {
-            source: m.source.clone(),
-            destination: None,
-            kind: m.kind,
-            status: FileStatus::NotAttempted,
-            bytes: 0,
-            blake3: None,
-            output_retained: false,
-            error: None,
-        })
-        .collect();
-    let stem = photo
-        .path
-        .file_stem()
-        .unwrap_or_else(|| OsStr::new("photo"));
-    let (number, basename, mut outputs) = match reserve_group(destination, stem, &members, numbers)
-    {
-        Ok(reserved) => reserved,
-        Err(error) => {
-            report.error = Some(format!("{error:#}"));
-            return report;
-        }
-    };
-    report.basename = Some(basename.to_string_lossy().into_owned());
-    for (file, output) in report.files.iter_mut().zip(&outputs) {
-        file.destination = Some(output.path.clone());
-    }
-    let mut failure = None;
-    for (index, (member, output)) in members.iter().zip(&mut outputs).enumerate() {
-        match copy_verified(&member.source, &output.path, output.file.as_mut().unwrap()) {
-            Ok((bytes, hash)) => {
-                let file = &mut report.files[index];
-                file.status = FileStatus::Verified;
-                file.bytes = bytes;
-                file.blake3 = Some(hash);
-                file.output_retained = true;
-            }
-            Err(error) => {
-                let message = format!("{}: {error:#}", member.source.display());
-                report.files[index].status = FileStatus::Failed;
-                report.files[index].error = Some(message.clone());
-                failure = Some(message);
-                break;
-            }
-        }
-    }
-    if let Some(error) = failure {
-        let cleanup = rollback_outputs(&mut outputs);
-        for file in &mut report.files {
-            file.output_retained = false;
-            if file.status == FileStatus::Verified {
-                file.status = FileStatus::RolledBack;
-            }
-            if let Some(path) = &file.destination {
-                if let Some(message) = cleanup
-                    .iter()
-                    .find(|(failed, _)| failed == path)
-                    .map(|(_, message)| message)
-                {
-                    file.status = FileStatus::CleanupFailed;
-                    file.output_retained = true;
-                    file.error = Some(message.clone());
-                }
-            }
-        }
-        report.error = Some(if cleanup.is_empty() {
-            error
-        } else {
-            format!(
-                "{error}; {} output cleanup operations failed",
-                cleanup.len()
-            )
-        });
-    } else {
-        numbers.verified(number);
-        report.status = GroupStatus::Verified;
-    }
-    report
+struct Reservation {
+    number: usize,
+    basename: OsString,
+    outputs: Vec<ReservedOutput>,
 }
 
 fn reserve_group(
     destination: &Path,
     stem: &OsStr,
     members: &[GroupMember],
-    numbers: &ExportNumbers,
-) -> Result<(usize, OsString, Vec<ReservedOutput>)> {
-    for number in numbers.candidates() {
+    generated: bool,
+    candidates: impl Iterator<Item = usize>,
+) -> Result<Option<Reservation>> {
+    for number in candidates {
         let mut basename = stem.to_os_string();
         if number > 0 {
             basename.push(format!("-{number}"));
@@ -1605,14 +1482,14 @@ fn reserve_group(
             filename.push(&member.suffix);
             let path = destination.join(filename);
             match OpenOptions::new()
-                .read(true)
+                .read(!generated)
                 .write(true)
                 .create_new(true)
                 .open(&path)
             {
                 Ok(file) => outputs.push(ReservedOutput {
                     path,
-                    file: Some(file),
+                    file: Some(Arc::new(file)),
                 }),
                 Err(error) => {
                     let cleanup = rollback_outputs(&mut outputs);
@@ -1631,10 +1508,14 @@ fn reserve_group(
             }
         }
         if !collision {
-            return Ok((number, basename, outputs));
+            return Ok(Some(Reservation {
+                number,
+                basename,
+                outputs,
+            }));
         }
     }
-    bail!("Too many filename collisions for export group")
+    Ok(None)
 }
 
 fn rollback_outputs(outputs: &mut [ReservedOutput]) -> Vec<(PathBuf, String)> {
@@ -1680,10 +1561,6 @@ fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
         && a.modified().ok() == b.modified().ok()
 }
 
-fn copy_verified(source: &Path, target: &Path, output: &mut fs::File) -> Result<(u64, String)> {
-    copy_verified_observed(source, target, output, || Ok(()))
-}
-
 fn same_snapshot(before: &fs::Metadata, after: &fs::Metadata) -> bool {
     let unchanged = same_file(before, after)
         && before.len() == after.len()
@@ -1699,12 +1576,11 @@ fn same_snapshot(before: &fs::Metadata, after: &fs::Metadata) -> bool {
     }
 }
 
-fn copy_verified_observed(
+fn copy_source(
     source: &Path,
-    target: &Path,
-    output: &mut fs::File,
+    output: &mut impl Write,
     mut after_chunk: impl FnMut() -> Result<()>,
-) -> Result<(u64, String)> {
+) -> Result<(fs::Metadata, blake3::Hash)> {
     let mut input = crate::fsutil::open_regular(source)?;
     let before = input.metadata()?;
     if !before.is_file() {
@@ -1735,10 +1611,7 @@ fn copy_verified_observed(
     {
         bail!("Source changed while copying");
     }
-    output.sync_all()?;
-    let hash = hasher.finalize();
-    verify_file(target, bytes, &hash)?;
-    Ok((bytes, hash.to_hex().to_string()))
+    Ok((before, hasher.finalize()))
 }
 pub(crate) fn verify_file(
     path: &Path,
@@ -1746,6 +1619,14 @@ pub(crate) fn verify_file(
     expected_hash: &blake3::Hash,
 ) -> Result<()> {
     let file = crate::fsutil::open_regular(path)?;
+    verify_contents(file, path, expected_bytes, expected_hash)
+}
+fn verify_contents(
+    file: fs::File,
+    path: &Path,
+    expected_bytes: u64,
+    expected_hash: &blake3::Hash,
+) -> Result<()> {
     if file.metadata()?.len() != expected_bytes {
         bail!("Export verification size mismatch for {}", path.display());
     }
@@ -1767,8 +1648,25 @@ pub(crate) fn verify_file(
     Ok(())
 }
 
-fn reserve_manifest(destination: &Path, name: &str, mode: &str) -> Result<PathBuf> {
-    let (_, path, mut file) = unique_file(&destination.join(name), &ExportNumbers::default())?;
+struct RunningFile {
+    path: PathBuf,
+    file: fs::File,
+    stamp: fs::Metadata,
+}
+
+fn cleanup_single(path: PathBuf, file: fs::File, error: anyhow::Error) -> anyhow::Error {
+    let cleanup = rollback_outputs(&mut [ReservedOutput {
+        path,
+        file: Some(Arc::new(file)),
+    }]);
+    if cleanup.is_empty() {
+        error
+    } else {
+        error.context(format!("Could not clean export reservation: {cleanup:?}"))
+    }
+}
+
+fn reserve_manifest(destination: &Path, name: &str, mode: &str) -> Result<RunningFile> {
     let initial = serde_json::to_vec_pretty(&RunningManifest {
         schema_version: 1,
         state: ManifestState::Running,
@@ -1776,17 +1674,91 @@ fn reserve_manifest(destination: &Path, name: &str, mode: &str) -> Result<PathBu
         note: "Export in progress; final per-file results replace this record on completion."
             .into(),
     })?;
-    if let Err(error) = file.write_all(&initial).and_then(|_| file.sync_all()) {
-        drop(file);
-        let _ = fs::remove_file(&path);
-        return Err(error).context("Initialize export manifest");
+    let (_, path, mut file) = unique_file(&destination.join(name), &ExportNumbers::default())?;
+    // Make the running record discoverable after a crash before allowing
+    // any member of the first window to appear in the destination.
+    let stamp = (|| -> Result<_> {
+        file.write_all(&initial)?;
+        file.sync_all()?;
+        sync_export_directory(destination)?;
+        Ok(file.metadata()?)
+    })();
+    match stamp {
+        Ok(stamp) => Ok(RunningFile { path, file, stamp }),
+        Err(error) => Err(cleanup_single(path, file, error)).context("Initialize export manifest"),
     }
-    Ok(path)
 }
-fn persist_manifest(path: &Path, value: &impl Serialize) -> Result<()> {
+
+fn sync_export_directory(directory: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let mut current = Some(directory);
+        while let Some(path) = current {
+            fs::File::open(path)
+                .and_then(|file| file.sync_all())
+                .with_context(|| format!("Sync output directory {}", path.display()))?;
+            current = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .or_else(|| {
+                    (!path.is_absolute() && path != Path::new(".")).then_some(Path::new("."))
+                });
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = directory;
+    Ok(())
+}
+
+// As with settings::atomic_write, sync a private sibling before atomic
+// publication and sync the entire directory chain afterwards. An export
+// may replace only its own still-running manifest, never a new occupant.
+fn persist_manifest(running: &RunningFile, value: &impl Serialize) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut bytes = serde_json::to_vec_pretty(value)?;
     bytes.push(b'\n');
-    crate::settings::atomic_write(path, &bytes)
+    let parent = running
+        .path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    for _ in 0..32 {
+        let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
+        let temporary = parent.join(format!(
+            ".shadowroom-export.{}.{nonce}.tmp",
+            std::process::id()
+        ));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = match options.open(&temporary) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let publish = (|| -> Result<()> {
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            anyhow::ensure!(
+                same_snapshot(&file.metadata()?, &fs::symlink_metadata(&temporary)?)
+                    && same_snapshot(&running.stamp, &running.file.metadata()?)
+                    && same_snapshot(&running.stamp, &fs::symlink_metadata(&running.path)?),
+                "Export manifest changed before publication"
+            );
+            fs::rename(&temporary, &running.path)?;
+            Ok(())
+        })();
+        if let Err(error) = publish {
+            return Err(cleanup_single(temporary, file, error));
+        }
+        return sync_export_directory(parent);
+    }
+    bail!("Could not create a unique temporary export manifest")
 }
 
 fn validate_destination(photos: &[Photo], destination: &Path) -> Result<()> {
@@ -1881,24 +1853,46 @@ fn unique_file(path: &Path, numbers: &ExportNumbers) -> Result<(usize, PathBuf, 
     }
     bail!("Too many filename collisions")
 }
-fn write_unique(path: &Path, bytes: &[u8], numbers: &mut ExportNumbers) -> Result<PathBuf> {
-    let (number, path, mut file) = unique_file(path, numbers)?;
-    if let Err(err) = file.write_all(bytes).and_then(|_| file.sync_all()) {
-        drop(file);
-        let _ = fs::remove_file(path);
-        return Err(err.into());
-    }
-    if let Err(error) = verify_file(&path, bytes.len() as u64, &blake3::hash(bytes)) {
-        drop(file);
-        let _ = fs::remove_file(&path);
-        return Err(error);
-    }
-    numbers.verified(number);
-    Ok(path)
-}
-
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn first_page_failure_rolls_back_source_and_rows_together() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let catalog = Catalog::open(&root.join("catalog.sqlite3")).unwrap();
+        let page = ["a.jpg", "b.jpg"].map(|name| Photo {
+            path: root.join(name),
+            ..Default::default()
+        });
+        catalog
+            .connection
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_second BEFORE INSERT ON main.photos
+             WHEN (SELECT count(*) FROM photos) = 1 BEGIN
+               SELECT RAISE(ABORT, 'second photo failed');
+             END;",
+            )
+            .unwrap();
+        let error = catalog.index_batch(&page, Some(&root)).unwrap_err();
+        assert!(
+            error.to_string().contains("second photo failed"),
+            "{error:#}"
+        );
+        assert!(catalog.sources().unwrap().is_empty());
+        assert!(catalog.photos().unwrap().is_empty());
+        catalog
+            .connection
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_second")
+            .unwrap();
+        assert_eq!(catalog.index_batch(&page, Some(&root)).unwrap(), 2);
+        assert_eq!(catalog.sources().unwrap(), [root]);
+        assert_eq!(catalog.photos().unwrap().len(), 2);
+    }
+
     #[test]
     fn file_deletion_reconciliation_preserves_surviving_decisions_and_retires_missing_companions() {
         let directory = tempfile::tempdir().unwrap();
@@ -2278,12 +2272,27 @@ mod tests {
         let path = dir.path().join("same.xmp");
         fs::write(&path, b"external").unwrap();
         let mut numbers = ExportNumbers::default();
-        let one = write_unique(&path, b"first", &mut numbers).unwrap();
+        let photo = Photo {
+            path: "same.nef".into(),
+            ..Default::default()
+        };
+        let write = |bytes: &[u8], numbers: &mut ExportNumbers| {
+            let group = export::single(
+                &photo,
+                dir.path(),
+                &mut SidecarCache::default(),
+                numbers,
+                Some(bytes),
+            );
+            assert_eq!(group.status, GroupStatus::Verified);
+            group.files[0].destination.clone().unwrap()
+        };
+        let one = write(b"first", &mut numbers);
         assert_eq!(one, dir.path().join("same-1.xmp"));
         assert_eq!(fs::read(&path).unwrap(), b"external");
         fs::remove_file(&path).unwrap();
-        assert_eq!(write_unique(&path, b"second", &mut numbers).unwrap(), path);
-        let two = write_unique(&path, b"third", &mut numbers).unwrap();
+        assert_eq!(write(b"second", &mut numbers), path);
+        let two = write(b"third", &mut numbers);
         assert_eq!(two, dir.path().join("same-2.xmp"));
         assert_eq!(numbers.attempts.get(), 4);
         assert_eq!(fs::read(one).unwrap(), b"first");
@@ -2318,13 +2327,15 @@ mod tests {
                     if !reuse {
                         numbers = ExportNumbers::default();
                     }
-                    if xmp {
-                        write_unique(&out.join("frame.xmp"), &i.to_le_bytes(), &mut numbers)
-                            .unwrap();
-                    } else {
-                        let group = copy_group(photo, &out, &mut sidecars, &mut numbers);
-                        assert_eq!(group.status, GroupStatus::Verified);
-                    }
+                    let bytes = i.to_le_bytes();
+                    let group = export::single(
+                        photo,
+                        &out,
+                        &mut sidecars,
+                        &mut numbers,
+                        xmp.then_some(&bytes),
+                    );
+                    assert_eq!(group.status, GroupStatus::Verified);
                     attempts += numbers.attempts.take();
                 }
                 eprintln!(
@@ -2600,7 +2611,7 @@ mod tests {
         fs::write(&source, vec![7; 64 * 1024]).unwrap();
         let mut output = fs::File::create(&target).unwrap();
         let mut chunks = 0;
-        let result = copy_verified_observed(&source, &target, &mut output, || {
+        let result = copy_source(&source, &mut output, || {
             chunks += 1;
             OpenOptions::new()
                 .append(true)
@@ -2620,7 +2631,7 @@ mod tests {
         fs::write(&source, b"old").unwrap();
         let old_time = fs::metadata(&source).unwrap().modified().unwrap();
         let mut output = fs::File::create(&target).unwrap();
-        let result = copy_verified_observed(&source, &target, &mut output, || {
+        let result = copy_source(&source, &mut output, || {
             fs::rename(&source, dir.path().join("previous"))?;
             fs::write(&source, b"new")?;
             fs::File::options()

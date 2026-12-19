@@ -2,6 +2,50 @@
 //! focus, filters and checks. Only the view transform belongs to this page.
 use super::*;
 
+fn neighbour_budget(stats: &MediaStats, texture_bytes: usize, pressure: usize) -> Option<usize> {
+    if pressure != 0 || stats.active != 0 || stats.queued != 0 || stats.memory_budget_bytes == 0 {
+        return None;
+    }
+    let spare = stats
+        .memory_budget_bytes
+        .saturating_sub(stats.memory_bytes.saturating_add(stats.inflight_bytes));
+    Some(spare.min((stats.memory_budget_bytes / 3).saturating_sub(texture_bytes)))
+}
+
+/// One prospective open. Never put a speculative Full request in the grid.
+#[derive(Clone, Copy)]
+pub(super) enum GridFit {
+    Waiting(Instant),
+    Requested,
+}
+
+fn grid_fit_source(photo: &Photo, drives: &[Drive]) -> bool {
+    let path = photo.preview_path();
+    let bytes = if photo.companion_path.is_some() {
+        photo.companion_size_bytes
+    } else {
+        photo.size_bytes
+    };
+    !photo.is_remote()
+        && (1..=32 * 1024 * 1024).contains(&bytes)
+        && path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg"))
+        && !drives
+            .iter()
+            .any(|d| d.removable && path.starts_with(&d.path))
+}
+
+fn grid_fit_budget(stats: &MediaStats, texture_bytes: usize, pressure: usize) -> bool {
+    // Leave room both for a maximum-size Fit and for the decoder. The
+    // pipeline still applies exact admission after reading the JPEG header.
+    neighbour_budget(stats, texture_bytes, pressure).is_some_and(|spare| spare >= 2560 * 2560 * 4)
+        && stats
+            .memory_budget_bytes
+            .saturating_sub(stats.memory_bytes.saturating_add(stats.inflight_bytes))
+            >= 128 * 1024 * 1024
+}
+
 pub(super) struct ImportLoupe {
     zoom: Option<f32>,
     pan: [f32; 2],
@@ -78,6 +122,16 @@ impl ImportLoupe {
 }
 
 impl ImportUi {
+    /// Only immediate neighbours in the active filter can be prefetched.
+    /// Camera movie thumbnails and clips retain their explicit play path.
+    fn still_neighbours(&self, position: usize) -> [Option<usize>; 2] {
+        [-1, 1].map(|offset| {
+            let neighbour = position.checked_add_signed(offset)?;
+            let &index = self.visible.get(neighbour)?;
+            (self.cells[index].source == IngestPreview::Photo).then_some(index)
+        })
+    }
+
     pub(super) fn preview_focused(&mut self, first_visible: usize) {
         if self.visible.is_empty() || self.show_history || self.confirm.is_some() {
             return;
@@ -88,6 +142,7 @@ impl ImportUi {
         self.active_field = None;
         self.panel = ImportPanel::Photos;
         self.select_position(position, GridPick::Focus);
+        self.grid_fit = None;
         self.loupe = Some(ImportLoupe::default());
     }
 
@@ -101,6 +156,111 @@ impl ImportUi {
 }
 
 impl Workspace {
+    /// Reuse the Import poll. No timer task, no work for an untouched grid,
+    /// and at most one background Fit for a stable focus on a local JPEG.
+    pub(super) fn prepare_focused_import_fit(&mut self) -> bool {
+        let Some(GridFit::Waiting(start)) = self.import_ui.grid_fit else {
+            return false;
+        };
+        if start.elapsed() < Duration::from_millis(200) {
+            return false;
+        }
+        self.import_ui.grid_fit = None;
+        let page = &self.import_ui;
+        if self.quit != QuitState::Open
+            || !self.window_active
+            || self.top_overlay().is_some()
+            || !self.ingest_grid_active()
+            || page.active_field.is_some()
+            || page.active()
+            || page.deep.running()
+            || page.scanning()
+            || page.scan.as_ref().is_none_or(|scan| scan.card)
+            || !self.texture_inflight.is_empty()
+        {
+            return false;
+        }
+        let Some(position) = page.focused_position() else {
+            return false;
+        };
+        let index = page.visible[position];
+        let photo = &page.previews[index];
+        if page.cells[index].source != IngestPreview::Photo
+            || !grid_fit_source(photo, &self.drives)
+            || !self.has_texture(photo, PreviewKind::Thumbnail)
+            || self.has_texture(photo, PreviewKind::Fit)
+            || !grid_fit_budget(
+                &self.media.stats(),
+                self.texture_bytes,
+                self.texture_pressure,
+            )
+        {
+            return false;
+        }
+        if self.media.request_navigation(
+            std::iter::empty(),
+            std::iter::once((photo, PreviewKind::Fit)),
+            false,
+            true,
+        ) {
+            self.import_ui.grid_fit = Some(GridFit::Requested);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn focused_import_texture(
+        &mut self,
+        previews: &[Photo],
+        cx: &mut gpui::Context<Self>,
+    ) -> Option<AnyElement> {
+        if !matches!(self.import_ui.grid_fit, Some(GridFit::Requested)) {
+            return None;
+        }
+        let index = self.import_ui.visible[self.import_ui.focused_position()?];
+        let photo = &previews[index];
+        let image = self.ingest_fit_textures(std::iter::once(photo), cx);
+        if image.is_some() || self.media.photo_error(photo, PreviewKind::Fit).is_some() {
+            self.import_ui.grid_fit = None;
+        }
+        image
+    }
+
+    /// Admit a still on the input event itself. A busy lock or a pending
+    /// Catalog handoff leaves the normal render-time request responsible.
+    fn preload_ingest_loupe(&mut self) {
+        let page = &self.import_ui;
+        if !page.open
+            || page.show_history
+            || page.deep.viewing
+            || self.preview_foreground.get().is_some()
+        {
+            return;
+        }
+        let Some(view) = &page.loupe else { return };
+        // Zoom is the user's explicit request for detail. The same admission
+        // path handles returning to Fit, without speculative Full decodes.
+        let kind = view.kind();
+        if view.requested == Some(kind) {
+            return;
+        }
+        let Some(position) = page.focused_position() else {
+            return;
+        };
+        let index = page.visible[position];
+        if page.cells[index].source != IngestPreview::Photo {
+            return;
+        }
+        let photo = &page.previews[index];
+        let current = (!self.has_texture(photo, kind)).then_some((photo, kind));
+        if self
+            .media
+            .request_navigation(current.into_iter(), std::iter::empty(), true, false)
+        {
+            self.import_ui.loupe.as_mut().unwrap().requested = Some(kind);
+        }
+    }
+
     pub(in crate::desktop) fn close_ingest_loupe(&mut self) {
         if self.import_ui.loupe.take().is_none() {
             return;
@@ -121,6 +281,7 @@ impl Workspace {
                 .range
                 .map_or(0, |(row, _)| row * self.ingest_columns());
             self.import_ui.preview_focused(first);
+            self.preload_ingest_loupe();
             return;
         }
         let page = &mut self.import_ui;
@@ -130,7 +291,10 @@ impl Workspace {
         let Some(view) = &mut page.loupe else { return };
         match action {
             "close" => self.close_ingest_loupe(),
-            "left" | "right" | "up" | "down" | "home" | "end" => page.preview_navigate(action),
+            "left" | "right" | "up" | "down" | "home" | "end" => {
+                page.preview_navigate(action);
+                self.preload_ingest_loupe();
+            }
             "check" => {
                 page.toggle_focused();
             }
@@ -147,6 +311,7 @@ impl Workspace {
                     _ => 0,
                 };
                 view.zoom_at(step, None);
+                self.preload_ingest_loupe();
             }
             _ => {}
         }
@@ -233,16 +398,18 @@ impl Workspace {
         let original = self.import_ui.cells[index].source;
         self.use_video_if_thm_failed(index, &mut previews[index], PreviewKind::Fit);
         let photo = &previews[index];
-        let cell = self.import_ui.cells[index].clone();
-        let video = cell.source != IngestPreview::Photo;
+        let id = self.import_ui.cells[index].id;
+        let cell_source = self.import_ui.cells[index].source;
+        let cell = self.import_ui.tile_labels(index);
+        let video = cell_source != IngestPreview::Photo;
         // A display texture can outlive its CPU buffer. Returning to that
-        // clip should cancel stale grid work without launching FFmpeg again.
-        let resident = video && self.has_texture(photo, PreviewKind::Fit);
-        let decode_movie = cell.source == IngestPreview::Video && !resident;
+        // item should cancel stale grid work without another decode.
+        let kind = self.import_ui.loupe.as_ref().unwrap().kind();
+        let resident = self.has_texture(photo, kind);
+        let decode_movie = cell_source == IngestPreview::Video && !resident;
         let view = self.import_ui.loupe.as_mut().unwrap();
-        let kind = view.kind();
         let zoom = view.zoom;
-        let foreground = view.requested != Some(kind) || original != cell.source;
+        let foreground = view.requested != Some(kind) || original != cell_source;
         if foreground || decode_movie || view.retry_video {
             let admitted = if view.retry_video {
                 self.media.retry_import_video(photo)
@@ -267,8 +434,14 @@ impl Workspace {
             self.request_preview(photo, kind);
         }
         let texture = self.texture_photo(photo, kind, cx);
-        self.import_ui.previews = previews;
         let actual = texture.as_ref().map(|(.., k, _)| *k);
+        let neighbours = if !video && zoom.is_none() && actual == Some(PreviewKind::Fit) {
+            let neighbours = self.import_ui.still_neighbours(position);
+            self.ingest_fit_textures(neighbours.into_iter().flatten().map(|i| &previews[i]), cx)
+        } else {
+            None
+        };
+        self.import_ui.previews = previews;
         let loading = actual.is_none_or(|k| {
             k == PreviewKind::Thumbnail || (zoom.is_some() && k != PreviewKind::Full)
         });
@@ -290,17 +463,17 @@ impl Workspace {
             // After the foreground pixels arrive, warm just the two adjacent
             // filtered items. Never decode neighbouring full-size images.
             self.import_ui.loupe.as_mut().unwrap().prefetched = true;
-            for offset in [-1, 1] {
-                if let Some(other) = position.checked_add_signed(offset)
-                    && let Some(&i) = self.import_ui.visible.get(other)
-                    && self.import_ui.cells[i].source == IngestPreview::Photo
-                {
-                    self.request_preview(&self.import_ui.previews[i], PreviewKind::Fit);
-                }
+            for i in self
+                .import_ui
+                .still_neighbours(position)
+                .into_iter()
+                .flatten()
+            {
+                self.request_preview(&self.import_ui.previews[i], PreviewKind::Fit);
             }
         }
         let page = &self.import_ui;
-        let checked = page.selected.contains(&cell.id);
+        let checked = page.selected.contains(&id);
         let narrow = self.center_size.0 < ui::scaled(610.);
         let control = |id: &'static str, label: &str, glyph, action: &str, tip: &str, key: &str| {
             self.button(
@@ -357,7 +530,7 @@ impl Workspace {
                     .overflow_hidden()
                     .child(cell.name.clone()),
             )
-            .when(video, |s| s.child(self.player_button(cell.id, cx)))
+            .when(video, |s| s.child(self.player_button(id, cx)))
             .when(!video && (texture.is_some() || zoom.is_some()), |s| {
                 s.when(!narrow, |s| {
                     s.child(control(
@@ -420,7 +593,7 @@ impl Workspace {
         };
         if let Some((image, w, h, source, _, _)) = texture {
             if !loading {
-                let origin = if cell.source == IngestPreview::Thm {
+                let origin = if cell_source == IngestPreview::Thm {
                     " · camera thumbnail"
                 } else if video {
                     " · video frame"
@@ -505,7 +678,59 @@ impl Workspace {
             .child(header)
             .child(pane)
             .child(footer)
+            .children(neighbours)
             .into_any_element()
+    }
+
+    /// As in Review, prepare a decoded Fit's display copy and atlas upload
+    /// before the next key. Never request another decode here. Leave the
+    /// foreground and existing cache alone under pressure or during zoom.
+    fn ingest_fit_textures<'a>(
+        &mut self,
+        photos: impl Iterator<Item = &'a Photo>,
+        cx: &mut gpui::Context<Self>,
+    ) -> Option<AnyElement> {
+        let mut spare = neighbour_budget(
+            &self.media.stats(),
+            self.texture_bytes,
+            self.texture_pressure,
+        )?;
+        let mut images = Vec::new();
+        for photo in photos {
+            // A full-resolution CPU buffer may survive a recent zoom.
+            // Do not turn it into a speculative full-size GPU allocation.
+            if self.has_texture(photo, PreviewKind::Full) {
+                continue;
+            }
+            if !self.has_texture(photo, PreviewKind::Fit) {
+                let Some(fit) = self
+                    .media
+                    .inspect_photo(photo)
+                    .and_then(|entry| entry.preview)
+                    .filter(|p| p.kind == PreviewKind::Fit)
+                else {
+                    continue;
+                };
+                let Some(remaining) = spare.checked_sub(fit.rgba.len()) else {
+                    continue;
+                };
+                spare = remaining;
+            }
+            if let Some((image, ..)) = self
+                .texture_photo(photo, PreviewKind::Fit, cx)
+                .filter(|texture| texture.4 == PreviewKind::Fit)
+            {
+                images.push(img(image).size_full());
+            }
+        }
+        (!images.is_empty()).then(|| {
+            div()
+                .absolute()
+                .size(px(1.))
+                .opacity(0.)
+                .children(images)
+                .into_any_element()
+        })
     }
 
     fn ingest_image(
@@ -570,6 +795,7 @@ impl Workspace {
                 let delta = click.up.position - click.down.position;
                 if f32::from(delta.x).abs() < 4. && f32::from(delta.y).abs() < 4. {
                     view.zoom_at(0, Some(click.up.position));
+                    this.preload_ingest_loupe();
                     cx.notify();
                 }
             }
@@ -582,6 +808,7 @@ impl Workspace {
             if event.modifiers.control || event.modifiers.platform {
                 if delta.y != px(0.) {
                     view.zoom_at(if delta.y > px(0.) { 1 } else { -1 }, Some(event.position));
+                    this.preload_ingest_loupe();
                 }
             } else if view.zoom.is_some() {
                 view.pan_by(delta);
@@ -615,6 +842,109 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::{Bounds, ImportLoupe, PaneGeometry, PreviewKind, point, px, size};
+
+    #[test]
+    fn grid_preview_only_waits_for_explicit_visible_single_focus() {
+        use super::{super::responsive_tests::import_fixture, GridFit, GridPick};
+        let mut page = import_fixture();
+        page.thumbnail_columns = 3;
+        page.range = Some((0, 2));
+        assert!(page.grid_fit.is_none());
+        page.select_position(0, GridPick::Focus);
+        assert!(matches!(page.grid_fit, Some(GridFit::Waiting(_))));
+        page.select_position(1, GridPick::Range);
+        assert!(page.grid_fit.is_none());
+        page.select_position(3, GridPick::Focus);
+        page.toggle_focused();
+        assert!(page.grid_fit.is_none());
+        page.select_position(6, GridPick::Focus);
+        assert!(page.grid_fit.is_none());
+        page.select_position(2, GridPick::Focus);
+        page.preview_focused(0);
+        assert!(page.grid_fit.is_none());
+        page.preview_navigate("right");
+        assert!(page.grid_fit.is_none());
+    }
+
+    #[test]
+    fn grid_preview_skips_removable_giant_and_raw_sources_but_allows_jpeg_pairs() {
+        use super::{Drive, Photo, grid_fit_source};
+        let mut photo = Photo {
+            path: "/photos/image.ORF".into(),
+            size_bytes: 1024,
+            ..Photo::default()
+        };
+        assert!(!grid_fit_source(&photo, &[]));
+        photo.companion_path = Some("/photos/image.JpG".into());
+        photo.companion_size_bytes = 4 * 1024 * 1024;
+        assert!(grid_fit_source(&photo, &[]));
+        photo.companion_size_bytes = 64 * 1024 * 1024;
+        assert!(!grid_fit_source(&photo, &[]));
+        let card = Drive {
+            path: "/media/card".into(),
+            removable: true,
+            name: "Card".into(),
+            photo_folders: vec![],
+            volume: String::new(),
+        };
+        photo.companion_path = None;
+        photo.path = "/media/card/DCIM/IMG_001.jpeg".into();
+        assert!(!grid_fit_source(&photo, &[card]));
+    }
+
+    #[test]
+    fn grid_preview_yields_to_other_work_and_memory_pressure() {
+        use super::{MediaStats, grid_fit_budget};
+        let mb = 1024 * 1024;
+        let mut stats = MediaStats {
+            memory_budget_bytes: 512 * mb,
+            memory_bytes: 30 * mb,
+            ..Default::default()
+        };
+        assert!(grid_fit_budget(&stats, 10 * mb, 0));
+        assert!(!grid_fit_budget(&stats, 160 * mb, 0));
+        assert!(!grid_fit_budget(&stats, 0, 1));
+        stats.active = 1;
+        assert!(!grid_fit_budget(&stats, 0, 0));
+        stats.active = 0;
+        stats.inflight_bytes = 420 * mb;
+        assert!(!grid_fit_budget(&stats, 0, 0));
+    }
+
+    #[test]
+    fn import_loupe_only_warms_filtered_still_neighbours() {
+        use super::super::{IngestPreview, responsive_tests::import_fixture};
+        let mut page = import_fixture();
+        page.visible = vec![1, 3, 5, 7, 9];
+        assert_eq!(page.still_neighbours(0), [None, Some(3)]);
+        assert_eq!(page.still_neighbours(2), [Some(3), Some(7)]);
+        assert_eq!(page.still_neighbours(4), [Some(7), None]);
+        page.cells[3].source = IngestPreview::Video;
+        page.cells[7].source = IngestPreview::Thm;
+        assert_eq!(page.still_neighbours(2), [None, None]);
+        assert_eq!(page.still_neighbours(1), [Some(1), Some(5)]);
+    }
+
+    #[test]
+    fn import_loupe_respects_foreground_work_and_both_memory_limits() {
+        use super::{MediaStats, neighbour_budget};
+        let mut stats = MediaStats {
+            memory_budget_bytes: 900,
+            memory_bytes: 500,
+            inflight_bytes: 200,
+            ..Default::default()
+        };
+        assert_eq!(neighbour_budget(&stats, 0, 0), Some(200));
+        assert_eq!(neighbour_budget(&stats, 250, 0), Some(50));
+        assert_eq!(neighbour_budget(&stats, 310, 0), Some(0));
+        assert_eq!(neighbour_budget(&stats, 0, 1), None);
+        stats.active = 1;
+        assert_eq!(neighbour_budget(&stats, 0, 0), None);
+        stats.active = 0;
+        stats.queued = 1;
+        assert_eq!(neighbour_budget(&stats, 0, 0), None);
+        assert_eq!(neighbour_budget(&MediaStats::default(), 0, 0), None);
+    }
 
     #[test]
     fn import_loupe_centres_a_clicked_detail_and_pans_at_source_resolution() {

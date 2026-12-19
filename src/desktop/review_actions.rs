@@ -26,6 +26,32 @@ fn neighbour(current: usize, len: usize) -> Option<usize> {
     }
 }
 
+/// A filter can temporarily hide either or both members of an explicit pair.
+/// Remember the displayed order, including swaps, without pinning a hidden ID.
+#[derive(Clone, Copy)]
+pub(super) struct FilteredPair {
+    left: i64,
+    right: i64,
+    focus_left: bool,
+}
+
+impl FilteredPair {
+    fn capture(ids: &HashSet<i64>, left: i64, focus_left: bool) -> Option<Self> {
+        if ids.len() != 2 || !ids.contains(&left) {
+            return None;
+        }
+        Some(Self {
+            left,
+            right: ids.iter().copied().find(|&id| id != left)?,
+            focus_left,
+        })
+    }
+
+    fn matches(self, ids: &HashSet<i64>) -> bool {
+        ids.len() == 2 && ids.contains(&self.left) && ids.contains(&self.right)
+    }
+}
+
 pub(super) struct ImageContextMenu {
     photo_id: i64,
     /// Review and Survey focus the clicked photo when the menu opens.
@@ -38,8 +64,8 @@ pub(super) struct ImageContextMenu {
     selected: usize,
 }
 
-/// The Catalog selection survives Review. Its visible order is reusable
-/// only until a decision, filter or catalog update changes the epoch.
+/// The Catalog selection survives Review. A single visible edit can update
+/// its counts in place. Other changes invalidate its saved order by epoch.
 pub(super) struct SavedCatalog {
     selection: CatalogSelection,
     epoch: u64,
@@ -49,6 +75,43 @@ pub(super) struct SavedCatalog {
 impl SavedCatalog {
     fn reusable(&self, epoch: u64, membership_changed: bool) -> bool {
         self.epoch == epoch && !membership_changed
+    }
+
+    /// Swapping views changes the ledger epoch but preserves the decisions
+    /// in a saved selection. Never revive a previously invalid summary.
+    fn advance_epoch(&mut self, next: u64) {
+        if let Some((when, _)) = self.selection.summary.get_mut()
+            && *when == self.epoch
+        {
+            *when = next;
+        }
+        self.epoch = next;
+    }
+
+    pub(super) fn record_visible_edit(
+        &mut self,
+        epoch: u64,
+        before: Decision,
+        reviewed_before: bool,
+        photo: &Photo,
+    ) {
+        if self.epoch != epoch {
+            return;
+        }
+        if let Some(view) = &mut self.previous {
+            view.reviewed = view.reviewed - usize::from(reviewed_before)
+                + usize::from(!Filter::Unrated.accepts(photo));
+            view.picks = view.picks - usize::from(before.flag == Flag::Pick)
+                + usize::from(Filter::Picks.accepts(photo));
+        }
+        if let Some((when, summary)) = self.selection.summary.get_mut()
+            && *when == epoch
+            && self.selection.ids.contains(&photo.id)
+        {
+            summary.adjust(before, false);
+            summary.add(photo);
+        }
+        self.advance_epoch(epoch.wrapping_add(1));
     }
 }
 
@@ -63,12 +126,19 @@ impl CatalogView {
     /// selection can use the inverse index instead of visiting every row.
     fn subset(
         ids: &HashSet<i64>,
+        runs: Option<Vec<(usize, usize)>>,
         filtered: &[usize],
         positions: &[usize],
         photos: &[Photo],
         index: &HashMap<i64, usize>,
     ) -> Self {
-        let rows = if ids.len() < filtered.len() / 4 {
+        let rows = if let Some(runs) = runs {
+            let mut rows = Vec::with_capacity(ids.len());
+            for (start, end) in runs {
+                rows.extend_from_slice(&filtered[start..end]);
+            }
+            rows
+        } else if ids.len() < filtered.len() / 4 {
             let mut rows: Vec<_> = ids
                 .iter()
                 .filter_map(|id| index.get(id).copied())
@@ -313,11 +383,32 @@ impl Workspace {
 
     /// Recheck both panes after a filter, edit or refresh moves either one.
     pub(super) fn reconcile_comparison(&mut self) {
+        let subset = self
+            .review_subset
+            .as_ref()
+            .filter(|_| self.review_folder == self.scope);
+        let saved = self
+            .filtered_pair
+            .take()
+            .filter(|pair| self.reference.is_none() && subset.is_some_and(|ids| pair.matches(ids)));
         let Some(other) = neighbour(self.selected, self.filtered.len()) else {
+            self.filtered_pair = saved
+                .or_else(|| FilteredPair::capture(subset?, self.reference?, self.reference_focus));
             self.reference = None;
             self.reference_focus = false;
             return;
         };
+        // Undo selects the edited photo. Its position in the collection
+        // doesn't say which side it occupied before the edit.
+        if let Some(pair) = saved
+            && self.visible_position(pair.left).is_some()
+            && let Some(right) = self.visible_position(pair.right)
+        {
+            self.reference = Some(pair.left);
+            self.reference_focus = pair.focus_left;
+            self.selected = right;
+            return;
+        }
         if self
             .reference
             .is_some_and(|id| self.visible_position(id).is_none())
@@ -348,6 +439,9 @@ impl Workspace {
     fn enter_photo_view(&mut self, mode: ViewMode, selected_subset: bool, pair: Option<[i64; 2]>) {
         self.rating_filter_open = false;
         self.catalog_hover = None;
+        if self.mode != ViewMode::Compare || mode != ViewMode::Compare || pair.is_some() {
+            self.filtered_pair = None;
+        }
         if self.mode == ViewMode::Compare && mode != ViewMode::Compare {
             if self.reference_focused()
                 && let Some(pos) = self.reference.and_then(|id| self.visible_position(id))
@@ -380,11 +474,12 @@ impl Workspace {
             self.review_folder = self.scope.clone();
         } else if mode == ViewMode::Grid {
             if self.review_folder == self.scope {
-                if let Some(saved) = self.review_selection.take() {
+                if let Some(mut saved) = self.review_selection.take() {
                     restored_unchanged =
                         saved.reusable(self.decision_epoch, self.decision_membership_changed);
-                    if restored_unchanged && let Some(previous) = saved.previous {
+                    if restored_unchanged && let Some(previous) = saved.previous.take() {
                         self.replace_catalog_view(previous);
+                        saved.advance_epoch(self.decision_epoch);
                     }
                     self.multi = saved.selection;
                     restored_selection = true;
@@ -425,15 +520,16 @@ impl Workspace {
         let entering_subset = !self.decision_membership_changed && leaving_grid && is_subset;
         if entering_subset {
             let ids = self.review_subset.as_ref().expect("active review subset");
-            // The span proves Select All covers the current order. A pair
-            // from a context menu can override that selection.
-            let all = pair.is_none()
-                && self.review_selection.as_ref().is_some_and(|saved| {
-                    saved.selection.span.as_ref() == Some(&(0..self.filtered.len()))
-                });
-            if !all {
+            // A context menu pair can override the saved Catalog selection.
+            let runs = self
+                .review_selection
+                .as_ref()
+                .filter(|_| pair.is_none())
+                .and_then(|saved| saved.selection.known_runs(None));
+            if runs.as_deref() != Some(&[(0, self.filtered.len())]) {
                 let view = CatalogView::subset(
                     ids,
+                    runs,
                     &self.filtered,
                     &self.filtered_positions,
                     &self.photos,
@@ -442,7 +538,7 @@ impl Workspace {
                 let previous = self.replace_catalog_view(view);
                 let saved = self.review_selection.as_mut().expect("saved Catalog");
                 saved.previous = Some(previous);
-                saved.epoch = self.decision_epoch;
+                saved.advance_epoch(self.decision_epoch);
             }
         }
         if entering_subset || restored_unchanged {
@@ -1133,6 +1229,7 @@ mod tests {
         let subset = |ids: &[i64]| {
             CatalogView::subset(
                 &ids.iter().copied().collect(),
+                None,
                 &filtered,
                 &positions,
                 &photos,
@@ -1146,6 +1243,42 @@ mod tests {
         let batch = subset(&[2, 4, 7, 12, 14, 25, 99]);
         assert_eq!(batch.rows, [7, 4, 2, 12, 14]);
         assert_eq!((batch.reviewed, batch.picks), (2, 1));
+        let mut chosen = CatalogSelection::default();
+        chosen.select_range(0..filtered.len(), false, 1, |i| &photos[filtered[i]]);
+        for pos in [0, 3, 4, 9, 15] {
+            chosen.toggle(pos, 1, &photos[filtered[pos]]);
+            let fast = CatalogView::subset(
+                &chosen,
+                chosen.known_runs(None),
+                &filtered,
+                &positions,
+                &photos,
+                &index,
+            );
+            let expected = subset(&chosen.iter().copied().collect::<Vec<_>>());
+            assert_eq!(fast.rows, expected.rows);
+            assert_eq!(
+                (fast.reviewed, fast.picks),
+                (expected.reviewed, expected.picks)
+            );
+        }
+    }
+
+    #[test]
+    fn filtered_comparison_preserves_displayed_order_only_for_the_exact_pair() {
+        let ids = [5, 2].into_iter().collect();
+        for (left, right, focus_left) in [(5, 2, false), (2, 5, true)] {
+            let saved = super::FilteredPair::capture(&ids, left, focus_left).unwrap();
+            assert_eq!(
+                (saved.left, saved.right, saved.focus_left),
+                (left, right, focus_left)
+            );
+            assert!(saved.matches(&ids));
+            assert!(!saved.matches(&[left, 7].into_iter().collect()));
+            assert!(!saved.matches(&[left, right, 7].into_iter().collect()));
+        }
+        assert!(super::FilteredPair::capture(&ids, 7, false).is_none());
+        assert!(super::FilteredPair::capture(&[5, 2, 7].into_iter().collect(), 5, true).is_none());
     }
 
     #[test]
@@ -1158,6 +1291,56 @@ mod tests {
         assert!(saved.reusable(5, false));
         assert!(!saved.reusable(6, false));
         assert!(!saved.reusable(5, true));
+    }
+
+    #[test]
+    fn saved_catalog_tracks_visible_decisions_and_stops_after_a_view_change() {
+        let mut photos: Vec<_> = (1..=3)
+            .map(|id| Photo {
+                id,
+                ..Photo::default()
+            })
+            .collect();
+        let mut selection = CatalogSelection::default();
+        selection.select_range(0..2, false, 4, |i| &photos[i]);
+        let mut saved = SavedCatalog {
+            selection,
+            epoch: 4,
+            previous: Some(CatalogView {
+                rows: vec![0, 1, 2],
+                reviewed: 0,
+                picks: 0,
+            }),
+        };
+        saved.advance_epoch(5); // Enter the subset.
+        for (epoch, i, flag, rating, reviewed, picks) in [
+            (5, 0, Flag::Pick, 0, 1, 1),
+            (6, 1, Flag::Reject, 0, 2, 1),
+            (7, 0, Flag::None, 4, 2, 0),
+            (8, 1, Flag::None, 0, 1, 0),
+            (9, 0, Flag::None, 0, 0, 0),
+        ] {
+            let before = super::Decision::from(&photos[i]);
+            let was_reviewed = !super::Filter::Unrated.accepts(&photos[i]);
+            photos[i].rating = rating;
+            photos[i].flag = flag;
+            saved.record_visible_edit(epoch, before, was_reviewed, &photos[i]);
+            assert!(saved.reusable(epoch + 1, false));
+            let view = saved.previous.as_ref().unwrap();
+            assert_eq!((view.reviewed, view.picks), (reviewed, picks));
+            let actual = saved
+                .selection
+                .summary(epoch + 1, &photos, &Default::default());
+            let mut expected = super::SelectionSummary::default();
+            expected.add(&photos[0]);
+            expected.add(&photos[1]);
+            assert_eq!(actual, Some(expected));
+        }
+        let before = super::Decision::from(&photos[0]);
+        photos[0].flag = Flag::Pick;
+        saved.record_visible_edit(11, before, false, &photos[0]);
+        assert!(!saved.reusable(12, false));
+        assert_eq!(saved.previous.unwrap().picks, 0);
     }
 
     #[test]

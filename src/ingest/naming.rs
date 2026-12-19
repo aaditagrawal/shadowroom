@@ -161,9 +161,21 @@ pub struct Context<'a> {
 }
 
 impl IngestOptions {
+    /// Only the ordered counters and same-second letters depend on other checks.
+    pub(super) fn selection_affects_names(&self) -> bool {
+        [&self.folder_template, &self.file_template]
+            .into_iter()
+            .any(|template| template.contains("{seq_") || template.contains("{letter}"))
+    }
+
     /// The dispatcher rereads decisions and counters before checking this.
+    /// The caller compares explicit checkboxes separately.
     /// Account for every option here so new settings require an explicit choice.
-    pub(super) fn same_group_inputs(&self, next: &Self, route: &crate::videos::VideoRoute) -> bool {
+    pub(super) fn same_inputs_except_checks(
+        &self,
+        next: &Self,
+        route: &crate::videos::VideoRoute,
+    ) -> bool {
         let Self {
             // Roots, free space and existing-file collisions are checked
             // separately. A new library root can change the video route.
@@ -179,7 +191,7 @@ impl IngestOptions {
             video_folder,
             selection,
             min_rating,
-            selected_ids,
+            selected_ids: _,
             imported_at_ms,
         } = self;
         // The parser below passes the exact text between braces to token().
@@ -194,7 +206,6 @@ impl IngestOptions {
             && *include_videos == next.include_videos
             && selection == &next.selection
             && *min_rating == next.min_rating
-            && selected_ids == &next.selected_ids
             && video_folder == &next.video_folder
             // Home expansion can change outside the settings snapshot.
             && !video_folder.trim().starts_with('~')

@@ -296,6 +296,22 @@ def exercise(binary, root, capture):
                     "empty report",
                 )
                 screenshot("empty")
+                key("ctrl+k")
+                wait(lambda: run.state()["overlays"]["palette"], "command palette")
+                text("Import History")
+                key("Return")
+                wait(
+                    lambda: page()["history"] and not deep()["open"],
+                    "History takes over from Deep Check",
+                )
+                key("Escape")
+                wait(
+                    lambda: not page()["history"] and not deep()["open"]
+                    and deep()["complete"] and len(page()["selected_ids"]) == 1,
+                    "History returns to the grid with the report and checks intact",
+                )
+                key("d")
+                wait(lambda: deep()["open"] and deep()["complete"], "reopen Deep Check")
                 print(
                     "PASS renamed file, differing sidecar, skipped video, updated plan, Undo and new card"
                 )

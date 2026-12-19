@@ -178,11 +178,13 @@ class Window:
                 self.drop(line)
         return total
 
-    def key(self, key):
+    def key(self, *keys, delay=1):
         smoke.require(
             int(self.command("getwindowfocus")) == self.id, "Private window lost focus"
         )
-        self.command("key", "--delay", 1, key)
+        start = time.perf_counter()
+        self.command("key", "--delay", delay, *keys)
+        return start
 
 
 def phase(run, window, card, name):
@@ -255,7 +257,19 @@ def phase(run, window, card, name):
     return report
 
 
-def measure(root, binary, card):
+def measure_grid(run, window, card):
+    return {name: phase(run, window, card, name) for name in ("scan", "end", "home")}
+
+
+def measure(
+    root,
+    binary,
+    card,
+    probe=measure_grid,
+    *,
+    folder_template="",
+    file_template="{job}-{original}",
+):
     root.mkdir(mode=0o700)
     for name in ("home", "runtime", "library", "config/shadowroom"):
         (root / name).mkdir(mode=0o700, parents=True)
@@ -265,8 +279,8 @@ def measure(root, binary, card):
         "show_getting_started": False,
         "grouping_mode": "off",
         "ingest_library_root": str(root / "library"),
-        "ingest_folder_template": "",
-        "ingest_file_template": "{job}-{original}",
+        "ingest_folder_template": folder_template,
+        "ingest_file_template": file_template,
         "memory_budget_mb": 512,
         "cache_budget_mb": 256,
     }
@@ -288,9 +302,7 @@ def measure(root, binary, card):
     try:
         ext.Run.__init__(run, binary, env, root, 1)
         window = Window(run.process, env)
-        trial = {
-            name: phase(run, window, card, name) for name in ("scan", "end", "home")
-        }
+        trial = probe(run, window, card)
         window.key("ctrl+q")
         run.finish()
         smoke.require(not any((root / "library").iterdir()), "Unexpected copy")

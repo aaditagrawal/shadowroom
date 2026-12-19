@@ -57,6 +57,7 @@ def main():
             {
                 "auto_discover_drives": False,
                 "auto_advance": False,
+                "show_getting_started": False,
                 "grouping_mode": "off",
                 "theme_mode": "manual",
                 "interface_font": "Geist Mono",
@@ -87,7 +88,7 @@ def main():
     }
     run = extended.Run.__new__(extended.Run)
     try:
-        extended.Run.__init__(run, binary, env, session, 1)
+        extended.Run.__init__(run, binary, env, session, 1, dismiss_guide=False)
         client = run.client
         client.call("import", {"path": str(photos)})
         smoke.wait_for(
@@ -100,17 +101,8 @@ def main():
             key=lambda p: p["filename"],
         )
         ids = [photo["id"] for photo in library]
-        window = smoke.wait_for(
-            lambda: xd(
-                "search", "--all", "--pid", run.process.pid, "--name", "^Shadowroom$"
-            ).splitlines()[0],
-            8,
-            "owned window",
-        )
-        smoke.require(
-            xd("getwindowpid", window) == str(run.process.pid),
-            "Screenshot window must belong to this session",
-        )
+
+        window = smoke.owned_window(tool, run.process, env)
         xd("windowsize", window, 1440, 900)
         client.call("flag", {"ids": [ids[1], ids[3]], "flag": "pick"})
         client.call("flag", {"ids": [ids[4 % len(ids)]], "flag": "reject"})

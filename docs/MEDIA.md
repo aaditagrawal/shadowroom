@@ -44,8 +44,10 @@ full views second, and thumbnails third. New foreground work can displace an old
 thumbnail when the queue fills; an equal-priority request replaces the oldest queued
 request. Within a priority, the newest request wins. The
 384-pixel thumbnail, 2560-pixel fit view, and original-resolution full view form the
-progressive levels. A fit decode also creates a thumbnail; a full decode also
-creates fit and thumbnail views. A retained Full also satisfies subsequent Fit or
+progressive levels. Fit and Full decodes produce any missing lower tiers
+and reuse those cached for the same source revision. A fresh sensor
+rendering regenerates every lower tier.
+A retained Full also satisfies subsequent Fit or
 Thumbnail requests, avoiding repeated decoding when lower levels were evicted.
 The returned `Preview.kind` describes its actual tier. A newly published requested
 preview is protected until its first consumer or 300 ms, so another worker cannot
@@ -57,19 +59,46 @@ JPEG fit/thumbnail decoding uses reduced DCT dimensions at 1/2, 1/4, or 1/8 scal
 when possible, then resizes to the requested edge. PNG, TIFF, and WebP need a normal
 decode before resampling.
 
-Import can show an EXIF thumbnail from the first 128 KiB of a local JPEG
-before its regular thumbnail is ready. The temporary image has a separate
-cache key and stays in memory. It never supplies catalog hashes, exported
-pixels or a persistent preview. Import prioritizes visible cells over
-neighbours and replaces the temporary image as the regular preview arrives.
-To display small, decoded camera thumbnails in the current frame, GPUI can
-swap the red and blue channels directly for up to 256 KiB per image. It
-stops taking this work after 4 MiB or 600 µs in a frame. Remaining channel
-swaps, all resizing and display effects run on background workers.
+Import and Catalog can display the EXIF thumbnail from the first 128 KiB
+of a local JPEG. Catalog tries this on visible files of at least 512 KiB
+after a disk preview miss, when the source is absent from memory. The
+inspector can start a Fit decode for the selected photo before grid layout.
+That worker can also publish a temporary tile while the histogram waits
+for Fit. The worker checks the camera thumbnail's dimensions, orientation
+and aspect ratio. A missing or invalid thumbnail falls back to normal decoding.
+
+The temporary tile stays in memory under a separate key. It never supplies
+a catalog hash, histogram, export or persistent preview. It gives way to
+the regular preview and cannot stand in for a failed original. Visible
+cells have priority over neighbours and refinements.
+
+GPUI can swap the red and blue channels of a decoded thumbnail in the
+current frame. The limit per image is 256 KiB for camera thumbnails and
+384 × 384 RGBA pixels for regular catalog thumbnails. The two share a
+4 MiB frame budget. After 600 µs of this work in a frame, GPUI sends the
+rest to background workers. Resizing and display effects always run there.
+
+The 8-bit triangle resizer skips zero-weight samples and uses the original
+vertical-first accumulation order and rounding. The tests compare the
+output byte for byte with the reference resize across edge dimensions,
+pixel formats and scales.
+
 Grid scrolling and Review navigation drop obsolete queued requests while
 allowing running decodes and disk writes to finish. Moving the selection
 in Catalog only requests Fit for an active histogram. Survey chooses the
 resolution for each cell independently of the zoom retained in Review.
+For groups of up to nine, a thumbnail can serve an inactive cell when it
+covers both dimensions of the fitted image at the screen's current scale.
+The active image, larger cells and cells with inspection overlays keep Fit.
+Larger groups keep the existing limit of one Fit image for the active frame.
+
+At 100% zoom, Review and Compare estimate how many full-size frames the
+display cache can hold. The estimate uses the size of the displayed image
+as soon as it is available. A JPEG companion can take much less space than
+the RAW sensor dimensions suggest. Visible panes have priority over nearby photos.
+When the budget allows, the previous full-size texture stays available
+for a reverse step. All texture lookups include the source revision and
+active display effect. The decoder still checks actual memory use separately.
 
 One byte counter charges retained RGBA/histogram/source buffers, evicted buffers
 still held by external `Arc`s and source-read allocations. It also reserves
@@ -160,11 +189,16 @@ stats read returns an empty snapshot; smooth counters in the UI if desired.
 ## Image and color behavior
 
 On Linux with native codecs, Shadowroom uses the TurboJPEG 3.1 API for
-eligible downscaled 8-bit JPEG previews. Rust still reads metadata, chooses
-the scale and checks memory limits. The Rust JPEG decoder handles Full,
-unsupported inputs and installations without a compatible TurboJPEG.
-Rendering cache keys distinguish the two configurations. Small differences
-in chroma interpolation can change preview pixels. Exports are unaffected.
+eligible downscaled 8-bit JPEG previews and full-resolution views of larger
+images. Full requires the original JPEG dimensions. When the longer side
+is at most 2,560 pixels, Fit and Full use the same Rust decoder to keep
+equal-size previews and their similarity hashes consistent. Rust reads
+metadata, chooses the scale and checks memory limits. Unsupported inputs,
+including late ICC profiles, and installations without a compatible
+TurboJPEG use the Rust JPEG decoder.
+Rendering cache keys distinguish the two configurations and the earlier
+scaled-only path. Small differences in IDCT rounding and chroma interpolation
+can change preview pixels. Exports are unaffected.
 
 PNG, WebP and BMP use Rust image decoders. TIFF and JPEG XL have dedicated
 Rust paths; RAW sensor rendering uses dynamically loaded LibRaw. HEIC, HEIF and
@@ -341,8 +375,9 @@ are analyzed again on load, so this change needs no cache migration.
 `difference_hash(&DynamicImage)` provide a 64-bit horizontal difference hash.
 Hamming distance is `(left ^ right).count_ones()`. Compute it on oriented display
 pixels, and persist hashes from decoded previews instead of rereading originals
-during indexing. Hashes from different decode levels can differ slightly near
-the grouping threshold.
+during indexing. The local desktop saves the first available hash for a
+photo that lacks one. Different preview scales can still yield slightly
+different hashes near the grouping threshold.
 
 ## Verification
 

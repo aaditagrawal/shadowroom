@@ -1,30 +1,30 @@
 {
-  "binary_sha256": "83112ffdee3333e44a74303a4f8174cbab30b469e47bee6a70733b0b22b8ac03",
+  "binary_sha256": "f813aae4b8aacefd5a8bfe4d4f74c031eeb992da4a5dfaaf0b220ca93a968407",
   "backend": "native GPUI, Linux X11, scale 1",
   "captures": [
     {
       "file": "review.png",
-      "sha256": "5cc26923ab9fdeb315014a161208727baa1ddb287102a2c1f7fc11954c4d3ff0",
+      "sha256": "9d0c45a513c2be78a786974d20b2ae9b99c1154a0ffcf12c4176728f02e96a84",
       "view": "loupe"
     },
     {
       "file": "compare.png",
-      "sha256": "4e3690c122b945b1f306349b5d34889f7f4a1c54d70f0ae5816b6c24c99033b9",
+      "sha256": "5c1ba28fbe8bd9499bbd627c4ee5a30dc571e97f709c166f37e7d31329411347",
       "view": "compare"
     },
     {
       "file": "catalog.png",
-      "sha256": "f4ccce508c3e24a472003ef12f4b087d4e17197327127e0a8b3b1074517e4256",
+      "sha256": "5b7f3ea7a8e712814cc2e9643235fd932efec448d4fe482f25a442dc044b5de7",
       "view": "grid"
     },
     {
       "file": "light.png",
-      "sha256": "5dcd6c2943fb5f4f91f5d23ecbac42c6c8bc4c22abf66be85cd65b3520649b41",
+      "sha256": "9b4da9d0f454b8b6f6bb1d0cbedb12bd5495720e25ee0085031cf4e5d0e9de00",
       "view": "loupe"
     },
     {
       "file": "preferences.png",
-      "sha256": "7973162c83d074a1db8f939e3a536bfb66561884a3f28511fcea0fee146038f2",
+      "sha256": "4c0705332b4fd45a7d74e2fb83c9e23d8f5cc97b876f81de2f2a3374b53a4568",
       "view": "loupe"
     }
   ],

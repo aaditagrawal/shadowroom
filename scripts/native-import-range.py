@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 from pathlib import Path
@@ -274,6 +275,68 @@ def exercise(binary, root):
         plan(all_photos)
         print(
             "PASS filters keep hidden checks and the plan matches visible checked items"
+        )
+
+        # Exercise a job large enough to need its own scrolling error list.
+        # Seed only this test's private catalog, without copying any media.
+        with sqlite3.connect(root / "data/shadowroom/catalog.sqlite3") as db:
+            db.executemany(
+                """INSERT INTO ingest_jobs
+                   (id, started, finished, source, options, counts, errors, verification)
+                   VALUES (?, ?, ?, ?, '{}', '{}', ?, ?)""",
+                [
+                    (
+                        f"job-{n}",
+                        1000 - n,
+                        1001 - n,
+                        f"/card-{n}",
+                        json.dumps([f"IMG_{i:04}.JPG failed" for i in range(2500)])
+                        if n == 0
+                        else "[]",
+                        "failed" if n == 0 else "completed",
+                    )
+                    for n in range(200)
+                ],
+            )
+        click(1216, 66)  # History
+        s.wait_for(
+            lambda: page()["history"] and page()["history_rows"] == 100, 10, "History"
+        )
+        click(313, 114)
+        s.wait_for(
+            lambda: page()["history_expanded"] == {"job-0": 0}, 5, "expanded History"
+        )
+        xd("mousemove", "--window", window, 330, 225)
+        xd("click", 5)
+        s.wait_for(
+            lambda: page()["history_expanded"]["job-0"] > 0, 5, "scrolled error list"
+        )
+        s.require(page()["history_top"] == 0, "Scrolling errors also moved History")
+        capture("expanded-history")
+        click(313, 114)
+        s.wait_for(lambda: not page()["history_expanded"], 5, "collapsed History")
+        key("End")
+        s.wait_for(lambda: 75 < page()["history_top"] < 100, 5, "History end")
+        last_page = page()["history_top"]
+        key("Page_Up")
+        s.wait_for(
+            lambda: last_page - 20 < page()["history_top"] < last_page - 10,
+            5,
+            "previous History page",
+        )
+        key("Home", "space", "ctrl+a", "ctrl+Return")
+        s.wait_for(lambda: page()["history_top"] == 0, 5, "History home")
+        expect("History protects the selection", all_photos, 8, photos=True)
+        s.require(
+            not run.client.call("ingest_status")["progress"]["job_id"],
+            "Hidden import started",
+        )
+        key("Escape")
+        s.wait_for(lambda: not page()["history"], 5, "History closed")
+        expect("return from History", all_photos, 8, photos=True)
+        plan(all_photos)
+        print(
+            "PASS History navigation and large error details preserve grid checks and plan"
         )
         s.require(run.state()["total"] == 0, "Range selection indexed the source")
         key("ctrl+q")

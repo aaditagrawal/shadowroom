@@ -194,7 +194,9 @@ fn scan(
     if catalog.path().canonicalize()?.starts_with(&root) {
         bail!("Catalog must be on internal application storage, outside the source being indexed");
     }
-    catalog.register_source(&root)?;
+    if !interactive {
+        catalog.register_source(&root)?;
+    }
     let existing = catalog.fingerprints(&root)?;
     let mut progress = IndexProgress::default();
     let start = Instant::now();
@@ -202,7 +204,7 @@ fn scan(
     let mut batch = IndexBatch {
         photos: Vec::with_capacity(options.batch_size.clamp(1, 1024)),
         last_flush: start,
-        first_page: interactive,
+        first_page: interactive.then_some(&root),
     };
     let mut directories = vec![root.clone()];
     // What this scan saw on disk, so records of vanished files can be retired.
@@ -298,8 +300,10 @@ fn scan(
         )?;
         send_progress(sender, &mut progress, start, &mut last);
     }
-    if !batch.photos.is_empty() {
-        progress.indexed += catalog.upsert_photos(&batch.photos)? as u64;
+    if !batch.photos.is_empty() || batch.first_page.is_some() {
+        // Keep empty folders registered too, so the watcher can notice
+        // photos added to them later.
+        progress.indexed += catalog.index_batch(&batch.photos, batch.first_page)? as u64;
     }
     // A completely empty folder that used to hold photos is far more likely an
     // unmounted mount point than a deliberate deletion: keep its records.
@@ -377,11 +381,17 @@ pub(crate) fn allowed_name(name: &std::ffi::OsStr) -> bool {
         .iter()
         .any(|skip| name.eq_ignore_ascii_case(skip))
 }
-struct IndexBatch {
+struct IndexBatch<'a> {
     photos: Vec<Photo>,
     last_flush: Instant,
-    first_page: bool,
+    first_page: Option<&'a Path>,
 }
+// Keep a fast scan to one commit per page, but publish the first usable
+// photos on a slow card even if reading 32 headers would take seconds.
+fn first_page_ready(count: usize, elapsed: Duration) -> bool {
+    count >= 32 || (count > 0 && elapsed >= Duration::from_millis(50))
+}
+
 struct FolderEntry {
     path: PathBuf,
     // Pair by name first. A large flat folder can show its first page
@@ -400,7 +410,7 @@ fn process_folder(
     stop: Cancel<'_>,
     sender: &Sender<IndexEvent>,
     progress: &mut IndexProgress,
-    batch: &mut IndexBatch,
+    batch: &mut IndexBatch<'_>,
     start: Instant,
     last: &mut Instant,
 ) -> Result<()> {
@@ -537,15 +547,16 @@ fn process_folder(
         batch.photos.push(photo);
         // Amortize FULL-synchronized commits on fast media. Slow sources keep
         // the earlier 64-photo latency rather than waiting for a larger batch.
-        if (batch.first_page && batch.photos.len() >= 32)
+        if (batch.first_page.is_some()
+            && first_page_ready(batch.photos.len(), batch.last_flush.elapsed()))
             || batch.photos.len() >= options.batch_size.clamp(1, 1024)
             || (batch.photos.len() >= 64
                 && batch.last_flush.elapsed() >= Duration::from_millis(150))
         {
-            progress.indexed += catalog.upsert_photos(&batch.photos)? as u64;
+            progress.indexed += catalog.index_batch(&batch.photos, batch.first_page)? as u64;
             batch.photos.clear();
             batch.last_flush = Instant::now();
-            if std::mem::take(&mut batch.first_page) {
+            if batch.first_page.take().is_some() {
                 progress.elapsed_ms = start.elapsed().as_millis() as u64;
                 let _ = sender.send(IndexEvent::Progress(progress.clone()));
                 *last = Instant::now();
@@ -2549,6 +2560,13 @@ mod tests {
         assert_eq!(base, Some(1704067200000));
     }
     #[test]
+    fn initial_scan_flushes_on_either_page_size_or_header_latency() {
+        assert!(!first_page_ready(0, Duration::from_secs(5)));
+        assert!(!first_page_ready(31, Duration::from_millis(49)));
+        assert!(first_page_ready(32, Duration::ZERO));
+        assert!(first_page_ready(1, Duration::from_millis(50)));
+    }
+    #[test]
     fn opening_a_folder_announces_committed_first_page_before_completion() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("pictures");
@@ -2578,7 +2596,28 @@ mod tests {
             }
         }
         job.join().unwrap();
-        assert_eq!((first, last), (Some(32), Some(80)));
+        assert!(matches!(first, Some(1..=32)));
+        assert_eq!(last, Some(80));
+        assert_eq!(
+            catalog.sources().unwrap(),
+            [dir.path().join("pictures").canonicalize().unwrap()]
+        );
+    }
+    #[test]
+    fn opening_an_empty_folder_registers_it_for_later_scans() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("pictures");
+        fs::create_dir(&root).unwrap();
+        let catalog = Catalog::open(&dir.path().join("db")).unwrap();
+        let job = Indexer::open_folder(catalog.clone(), root.clone(), IndexOptions::default());
+        assert!(
+            job.events
+                .iter()
+                .any(|e| matches!(e, IndexEvent::Finished(_)))
+        );
+        job.join().unwrap();
+        assert_eq!(catalog.sources().unwrap(), [root.canonicalize().unwrap()]);
+        assert!(catalog.photos().unwrap().is_empty());
     }
     #[test]
     fn cancellation_emits_terminal_event() {

@@ -1,4 +1,4 @@
-//! Optional TurboJPEG 3.1+ acceleration for downsampled Linux JPEG previews.
+//! Optional TurboJPEG 3.1+ acceleration for Linux JPEG previews.
 //! Rust still selects the IDCT scale, admits memory and handles all metadata.
 
 use super::{PreviewKind, SOURCE_LIMIT, inspect_metadata, jpeg_coefficient_bytes};
@@ -136,7 +136,13 @@ impl Source<'_> {
     pub(super) fn decode(self, kind: PreviewKind, width: u32, height: u32) -> Option<Vec<u8>> {
         let Self { bytes, info } = self;
         let (w, h) = (u32::from(info.width), u32::from(info.height));
-        if kind.edge()? >= w.max(h) || bytes.len() as u64 > SOURCE_LIMIT {
+        // Use the same decoder when Fit and Full have identical dimensions.
+        // Otherwise a zoom before the grid can change a photo's saved dHash.
+        let edge = kind.edge().or_else(|| PreviewKind::Fit.edge());
+        if bytes.len() as u64 > SOURCE_LIMIT
+            || edge.is_some_and(|edge| edge >= w.max(h))
+            || (kind == PreviewKind::Full && (width, height) != (w, h))
+        {
             return None;
         }
         super::validate_dimensions(w, h).ok()?;
@@ -271,7 +277,7 @@ mod tests {
                 .unwrap();
             let info = header(&bytes);
             let source = || inspect(&bytes, info).1.unwrap();
-            assert!(source().decode(PreviewKind::Full, 5185, 1667).is_none());
+            assert!(source().decode(PreviewKind::Full, 2593, 834).is_none());
             assert!(source().decode(PreviewKind::Thumbnail, 648, 209).is_none());
             // The rounded dimensions still agree, but the original must match.
             let mut wrong = source();
@@ -280,6 +286,7 @@ mod tests {
             for (kind, w, h) in [
                 (PreviewKind::Thumbnail, 649, 209),
                 (PreviewKind::Fit, 2593, 834),
+                (PreviewKind::Full, 5185, 1667),
             ] {
                 let native = source().decode(kind, w, h).expect("native decode");
                 assert_eq!(native.len(), w as usize * h as usize * pixel.len());

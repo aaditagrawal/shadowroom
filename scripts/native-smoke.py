@@ -246,15 +246,16 @@ def xdotool_path(explicit):
     return local if local.is_file() else None
 
 
-def close_owned_window(tool, process, environment):
+def owned_window(tool, process, environment):
+    """Wait for this app's visible X11 window, including titles with a photo or folder."""
     local = environment.copy()
     libraries = tool.parent.parent / "lib64"
     if libraries.is_dir():
         local["LD_LIBRARY_PATH"] = str(libraries) + (":" + local["LD_LIBRARY_PATH"] if local.get("LD_LIBRARY_PATH") else "")
 
     def windows():
-        require(process.poll() is None, "Own native process exited before WM close")
-        result = subprocess.run([str(tool), "search", "--all", "--pid", str(process.pid), "--name", "^Shadowroom$"],
+        require(process.poll() is None, "Own native process exited before window discovery")
+        result = subprocess.run([str(tool), "search", "--all", "--onlyvisible", "--pid", str(process.pid), "--name", "Shadowroom$"],
                                 env=local, capture_output=True, text=True, timeout=3)
         return [line for line in result.stdout.splitlines() if line.isdigit()]
 
@@ -262,7 +263,13 @@ def close_owned_window(tool, process, environment):
     window = candidates[0]
     owner = subprocess.run([str(tool), "getwindowpid", window], env=local, capture_output=True,
                            text=True, timeout=3, check=True)
-    require(owner.stdout.strip() == str(process.pid), "Refusing to close another process's window")
+    require(process.poll() is None and owner.stdout.strip() == str(process.pid),
+            "Refusing to control another process's window")
+    return window
+
+
+def close_owned_window(tool, process, environment):
+    window = owned_window(tool, process, environment)
     # xdotool windowquit sends _NET_CLOSE_WINDOW to a window manager. Send the
     # application protocol directly so this also works on a private bare Xvfb.
     class Data(ctypes.Union):

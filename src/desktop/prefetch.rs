@@ -24,8 +24,18 @@ impl Workspace {
         if self.zoom {
             // Peaking and clipping copies take a full-resolution pass each, so
             // without this the overlay pops in after every step (REV-29).
-            // Prepare the next frame's copy only, without painting it.
+            // A Full preview may still be resident after switching to
+            // Compare or lowering the budget. Do not pin an extra overlay
+            // when read-ahead reserved that space for the visible panes.
             if self.display_effect(PreviewKind::Full) != 0
+                && self.preview_foreground.get().is_some_and(|target| {
+                    target.ahead_limit > 0
+                        && target.kind == Some(PreviewKind::Full)
+                        && target.mode == self.mode
+                        && target.photo == self.selected_id()
+                        && target.budget == self.settings.memory_budget_bytes()
+                        && (self.mode != ViewMode::Compare || target.reference == self.reference)
+                })
                 && let Some(&index) = self
                     .selected
                     .checked_add_signed(self.navigation_direction)

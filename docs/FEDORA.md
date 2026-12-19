@@ -6,8 +6,9 @@ prepare a self-contained source RPM from one committed source revision, then
 compile that source RPM without networking in Fedora. The RPM contains both
 `shadowroom` and `shadowroom-remote`, desktop integration, controls, fonts, and
 dependency/asset license notices. It uses Fedora's native shared libraries.
-DNF installs `turbojpeg` 3.1 or later for accelerated JPEG thumbnails and
-fit-to-window previews. Full resolution and export keep their original paths.
+DNF installs `turbojpeg` 3.1 or later for accelerated JPEG thumbnails,
+fit-to-window previews and full-resolution inspection of JPEGs over 2,560
+pixels on the longer side. Export is unchanged.
 
 Starting with v0.1.7, COPR release builds target Fedora 44 and 45 on x86_64, plus Fedora 43 while COPR accepts new builds for it. These are native
 Fedora RPMs, separate from the portable glibc 2.28 AppImage and tarball.
@@ -113,7 +114,7 @@ release. This recipe disables debuginfo and debugsource packages.
 For a downloaded, verified GitHub release RPM:
 
 ```sh
-sudo dnf install ./shadowroom-0.2.22-1.fc44.x86_64.rpm
+sudo dnf install ./shadowroom-0.2.23-1.fc44.x86_64.rpm
 ```
 
 A directly downloaded RPM is installed locally; it does not configure a package

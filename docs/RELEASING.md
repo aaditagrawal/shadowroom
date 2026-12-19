@@ -117,6 +117,15 @@ the actual platform support, changes and known limitations. Push the reviewed
 source and check the branch run before tagging that revision. The tag must exactly
 match `v` plus the Cargo package version; mismatches fail before packaging.
 
+Include a short **Performance** section in every release. Describe what the
+photographer did, what changed, and what they will see. For each measured
+improvement give the previous and current times, the workload, the comparison
+builds, the number of trials and whether the cache was warm. Distinguish
+first visible feedback from the finished photo or saved files. Label worker
+and handler timings separately. Call out regressions, mixed results and
+untested platforms. Link to the measurements and reproduction steps in
+[Performance](PERFORMANCE.md). If no speed change was measured, say so.
+
 A tag first looks for a completed, successful `main` push run of this exact
 commit, in this repository and the Native checks workflow. Every native job must
 have succeeded and all four artifact bundles must be present, unexpired and

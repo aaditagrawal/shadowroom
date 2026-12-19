@@ -168,11 +168,11 @@ def main():
         and (not args.occupied or args.selection <= 1000),
         "Need at least 2 selected, enough total photos, and at most 1000 IDs for occupied tests",
     )
-    binary, root = args.binary.resolve(), args.output.resolve()
-    require(
-        os.access(binary, os.X_OK) and binary.is_file() and args.samples > 0,
-        "Need an executable and a positive sample count",
-    )
+    run_private(args, lambda app, ids: measure(app, args.samples, args.selection, ids, args.check_paging))
+
+
+def private_environment(root, display):
+    """Use a fresh profile, an explicit X11 display and no session portal."""
     root.mkdir(mode=0o700, parents=True)
     env = os.environ.copy()
     for key in ("WAYLAND_DISPLAY", "WAYLAND_SOCKET"):
@@ -184,13 +184,24 @@ def main():
         (root / subdir).mkdir(mode=0o700, parents=True)
     env.update(
         HOME=str(root / "home"),
-        DISPLAY=args.private_display,
+        DISPLAY=display,
         TZ="UTC",
         XDG_RUNTIME_DIR=str(root / "runtime"),
         DBUS_SESSION_BUS_ADDRESS="unix:path=/nonexistent",
         GPUI_X11_SCALE_FACTOR="1",
         SHADOWROOM_REDUCE_MOTION="0",
     )
+    return env
+
+
+def run_private(args, probe):
+    """Open the generated shoot on an isolated display, run a probe and save its result."""
+    binary, root = args.binary.resolve(), args.output.resolve()
+    require(
+        os.access(binary, os.X_OK) and binary.is_file() and args.samples > 0,
+        "Need an executable and a positive sample count",
+    )
+    env = private_environment(root, args.private_display)
     settings = {
         "auto_discover_drives": False,
         "auto_advance": False,
@@ -226,7 +237,7 @@ def main():
             batch_ids = [p["id"] for p in first]
         app.client.call("select", {"index": 0})
         time.sleep(0.5)
-        result = measure(app, args.samples, args.selection, batch_ids, args.check_paging)
+        result = probe(app, batch_ids)
         result.update(selection=args.selection, occupied=args.occupied, total=args.total)
         app.finish()
     except BaseException:

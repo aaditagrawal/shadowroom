@@ -28,6 +28,9 @@ pub fn list(path: &Path, json_files: bool) -> Result<Listing> {
     let directory =
         fs::canonicalize(path).with_context(|| format!("Cannot open {}", path.display()))?;
     ensure!(directory.is_dir(), "Choose a directory to browse");
+    // Unix can permit reading the names without permission to look up any
+    // children. Check traversal once so those entries still count as unreadable.
+    let searchable = directory.join(".").is_dir();
     let mut listing = Listing {
         directory: directory.clone(),
         entries: Vec::new(),
@@ -46,18 +49,23 @@ pub fn list(path: &Path, json_files: bool) -> Result<Listing> {
                 continue;
             }
         };
-        let path = entry.path();
-        let metadata = match fs::metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(_) => {
-                listing.unreadable += 1;
-                continue;
-            }
+        // Most filesystems report the type with the directory entry. Avoid a
+        // path allocation and metadata lookup for every photo in a shoot.
+        // Follow links and fall back to metadata if the type was unavailable.
+        let kind = match entry.file_type() {
+            Ok(kind) if searchable && !kind.is_symlink() => kind,
+            _ => match fs::metadata(entry.path()) {
+                Ok(metadata) => metadata.file_type(),
+                Err(_) => {
+                    listing.unreadable += 1;
+                    continue;
+                }
+            },
         };
-        if !metadata.is_dir()
+        if !kind.is_dir()
             && !(json_files
-                && metadata.is_file()
-                && path
+                && kind.is_file()
+                && Path::new(&entry.file_name())
                     .extension()
                     .and_then(|e| e.to_str())
                     .is_some_and(|e| e.eq_ignore_ascii_case("json")))
@@ -69,8 +77,8 @@ pub fn list(path: &Path, json_files: bool) -> Result<Listing> {
             break;
         }
         listing.entries.push(Entry {
-            path,
-            directory: metadata.is_dir(),
+            path: entry.path(),
+            directory: kind.is_dir(),
         });
     }
     listing.entries.sort_by(|a, b| {
@@ -111,6 +119,39 @@ mod tests {
         assert!(all.entries[0].directory);
         assert!(!all.entries[1].directory);
     }
+    #[cfg(unix)]
+    #[test]
+    fn links_follow_the_target_type_but_keep_the_displayed_name() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        fs::create_dir(dir.join("shoot")).unwrap();
+        fs::write(dir.join("theme.txt"), "{}").unwrap();
+        symlink("shoot", dir.join("alias.JSON")).unwrap();
+        symlink("theme.txt", dir.join("theme.Json")).unwrap();
+        symlink("theme.Json", dir.join("hidden.txt")).unwrap();
+        symlink("missing", dir.join("broken")).unwrap();
+        for json_files in [false, true] {
+            let listing = list(dir, json_files).unwrap();
+            assert_eq!(listing.unreadable, 1);
+            assert!(!listing.truncated);
+            let entries: Vec<_> = listing
+                .entries
+                .iter()
+                .map(|entry| {
+                    (
+                        entry.path.file_name().unwrap().to_str().unwrap(),
+                        entry.directory,
+                    )
+                })
+                .collect();
+            let mut expected = vec![("alias.JSON", true), ("shoot", true)];
+            if json_files {
+                expected.push(("theme.Json", false));
+            }
+            assert_eq!(entries, expected);
+        }
+    }
     #[test]
     fn relative_paths_use_the_displayed_directory() {
         assert_eq!(
@@ -119,6 +160,30 @@ mod tests {
         );
         assert!(address("", Path::new("/")).is_err());
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn listing_names_without_search_permission_keeps_the_unreadable_count() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("folder");
+        fs::create_dir(&folder).unwrap();
+        fs::write(root.path().join("theme.json"), "{}").unwrap();
+        let permissions = root.path().metadata().unwrap().permissions();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o400)).unwrap();
+        let searchable = folder.metadata().is_ok(); // Root can bypass the permission bits.
+        let result = list(root.path(), true);
+        fs::set_permissions(root.path(), permissions).unwrap();
+        let listing = result.unwrap();
+        if searchable {
+            assert_eq!(listing.entries.len(), 2);
+            assert_eq!(listing.unreadable, 0);
+        } else {
+            assert!(listing.entries.is_empty());
+            assert_eq!(listing.unreadable, 2);
+        }
+    }
+
     #[test]
     fn very_large_directories_are_explicitly_truncated() {
         let root = tempfile::tempdir().unwrap();
@@ -129,6 +194,39 @@ mod tests {
         assert_eq!(listing.entries.len(), MAX_ENTRIES);
         assert!(listing.truncated);
     }
+
+    #[test]
+    #[ignore = "time the built-in picker in a dense shoot with --release --ignored --nocapture"]
+    fn benchmark_picker_in_large_shoot() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("shoot");
+        fs::create_dir(&folder).unwrap();
+        let seed = root.path().join("seed.bmp");
+        fs::write(&seed, b"pixels").unwrap();
+        for i in 0..16_000 {
+            fs::hard_link(&seed, folder.join(format!("IMG_{i:06}.bmp"))).unwrap();
+        }
+        for i in 0..32 {
+            fs::create_dir(folder.join(format!("DCIM-{i:02}"))).unwrap();
+        }
+        for json_files in [false, true] {
+            let mut times = Vec::new();
+            for i in 0..13 {
+                let start = std::time::Instant::now();
+                let listing = list(&folder, json_files).unwrap();
+                let elapsed = start.elapsed();
+                assert_eq!(listing.entries.len(), 32);
+                assert!(listing.entries.iter().all(|entry| entry.directory));
+                assert!(!listing.truncated);
+                assert_eq!(listing.unreadable, 0);
+                if i > 0 {
+                    times.push(elapsed);
+                }
+            }
+            eprintln!("Picker with 16,000 files and 32 folders, JSON {json_files}, warm {times:?}");
+        }
+    }
+
     #[test]
     fn unicode_directory_paths_are_preserved() {
         let root = tempfile::tempdir().unwrap();

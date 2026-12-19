@@ -1,4 +1,4 @@
-//! Fast first paint for Import. A camera JPEG's EXIF thumbnail is a temporary,
+//! Fast first paint for the grids. A camera JPEG's EXIF thumbnail is a temporary,
 //! memory-only image. Keep the normal pipeline responsible for final pixels.
 use super::*;
 
@@ -10,7 +10,7 @@ pub(super) fn is_jpeg(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg"))
 }
 
-pub(super) fn try_import_camera_thumbnail(shared: &Arc<Shared>, task: &Task) -> bool {
+pub(super) fn try_camera_thumbnail(shared: &Arc<Shared>, task: &Task) -> bool {
     let source = &task.key.source;
     if !(PREFIX_BYTES as u64..=SOURCE_LIMIT).contains(&source.size) || !is_jpeg(&source.path) {
         return false;
@@ -147,15 +147,140 @@ mod tests {
     }
 
     fn request_and_wait(pipeline: &MediaPipeline, photo: &Photo) {
+        request_grid_and_wait(pipeline, photo, false);
+    }
+
+    fn request_grid_and_wait(pipeline: &MediaPipeline, photo: &Photo, catalog: bool) {
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !pipeline.request_import_thumbnails(std::iter::once(photo), std::iter::empty(), true)
-        {
+        let submit = || {
+            if catalog {
+                pipeline.request_catalog_thumbnails(std::iter::once(photo), true)
+            } else {
+                pipeline.request_import_thumbnails(std::iter::once(photo), std::iter::empty(), true)
+            }
+        };
+        while !submit() {
             assert!(Instant::now() < deadline);
             thread::yield_now();
         }
         while !pipeline.shared.state.lock().unwrap().pending.is_empty() {
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn catalog_camera_tile_only_serves_the_grid_and_never_masks_a_failed_original() {
+        let temp = tempfile::tempdir().unwrap();
+        let pipeline = MediaPipeline::new(temp.path().join("cache"), 32 * 1024 * 1024);
+        let mut bytes = tagged_jpeg(&jpeg(160, 120), 6, true);
+        bytes.resize(512 * 1024, 0);
+        for (id, remove) in [(1, false), (2, true)] {
+            let photo = Photo {
+                id,
+                path: temp.path().join(format!("frame{id}.jpg")),
+                size_bytes: bytes.len() as u64,
+                modified_at: 1,
+                ..Default::default()
+            };
+            fs::write(&photo.path, &bytes).unwrap();
+            request_grid_and_wait(&pipeline, &photo, true);
+            assert!(matches!(lookup(&pipeline, &photo, true),
+                PreviewLookup::Ready { preview, camera_thumbnail: true } if (preview.width, preview.height) == (120,160)));
+            assert!(matches!(
+                lookup(&pipeline, &photo, false),
+                PreviewLookup::Missing
+            ));
+            assert!(pipeline.get_photo(&photo, PreviewKind::Thumbnail).is_none());
+            assert!(pipeline.best_photo(&photo).is_none());
+            if remove {
+                fs::remove_file(&photo.path).unwrap();
+            } else {
+                let state = pipeline.shared.state.lock().unwrap();
+                assert_eq!(state.stats.source_reads, 0);
+                assert_eq!(state.stats.disk_writes, 0);
+                assert!(state.persist.is_empty());
+            }
+            request_grid_and_wait(&pipeline, &photo, true);
+            if remove {
+                // Both a new cell and a cell already displaying the EXIF
+                // thumbnail need a definitive failure from a single lookup.
+                for allow_camera in [false, true] {
+                    assert!(matches!(
+                        lookup(&pipeline, &photo, allow_camera),
+                        PreviewLookup::Failed
+                    ));
+                }
+                let state = pipeline.shared.state.lock().unwrap();
+                assert!(matches!(
+                    pipeline.grid_thumbnail(&photo, false),
+                    PreviewLookup::Busy
+                ));
+                assert!(
+                    state
+                        .errors
+                        .contains_key(&photo_key(&photo, PreviewKind::Thumbnail))
+                );
+            } else {
+                assert!(matches!(lookup(&pipeline, &photo, true),
+                    PreviewLookup::Ready { preview, camera_thumbnail: false } if (preview.width, preview.height) == (288,384)));
+                let state = pipeline.shared.state.lock().unwrap();
+                assert_eq!(state.stats.source_reads, 1);
+                assert_eq!(state.stats.camera_thumbnails, 1);
+                assert!(state.previews.keys().all(|key| !key.camera_thumbnail));
+                assert!(state.stats.peak_estimated_bytes <= state.budget);
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_visible_catalog_inspector_probes_before_fit_and_keeps_the_real_histogram() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut bytes = tagged_jpeg(&jpeg(160, 120), 6, true);
+        bytes.resize(512 * 1024, 0);
+        let photo = Photo {
+            id: 1,
+            path: temp.path().join("selected.jpg"),
+            size_bytes: bytes.len() as u64,
+            modified_at: 1,
+            ..Default::default()
+        };
+        fs::write(&photo.path, &bytes).unwrap();
+        let mut reference = None;
+        for (i, (grid, visible)) in [(false, true), (true, false), (true, true)]
+            .into_iter()
+            .enumerate()
+        {
+            let pipeline =
+                MediaPipeline::new(temp.path().join(format!("cache{i}")), 32 * 1024 * 1024);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let request = (&photo, PreviewKind::Fit);
+            while !pipeline.request_navigation(
+                visible.then_some(request).into_iter(),
+                (!visible).then_some(request).into_iter(),
+                true,
+                grid,
+            ) {
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            }
+            while !pipeline.shared.state.lock().unwrap().pending.is_empty() {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(1));
+            }
+            let state = pipeline.shared.state.lock().unwrap();
+            assert_eq!(state.stats.camera_thumbnails, u64::from(grid && visible));
+            assert_eq!(state.stats.source_reads, 1);
+            assert!(state.previews.keys().all(|key| !key.camera_thumbnail));
+            let fit = &state.previews[&photo_key(&photo, PreviewKind::Fit)].value;
+            assert_eq!((fit.width, fit.height), (480, 640));
+            let expected = reference.get_or_insert_with(|| fit.clone());
+            assert_eq!(
+                serde_json::to_value(&fit.histogram).unwrap(),
+                serde_json::to_value(&expected.histogram).unwrap()
+            );
+            assert_eq!(fit.dhash, expected.dhash);
+            assert!(fit.rgba == expected.rgba);
         }
     }
 

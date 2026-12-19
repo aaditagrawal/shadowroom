@@ -332,14 +332,25 @@ fn plan_with_previous(
     if options.restart_day_sequence {
         sequences.days.clear();
     }
-    if let Some(mut previous) = previous
-        && previous.sequences == sequences
-        && previous.options.same_group_inputs(&options, &route)
-    {
-        previous.options = options;
-        previous.update_examples(&route);
-        return Ok(previous);
-    }
+    let mut previous_groups = Vec::new();
+    let timeline = match previous {
+        Some(mut old) => {
+            if old.sequences == sequences && old.options.same_inputs_except_checks(&options, &route)
+            {
+                if old.options.selected_ids == options.selected_ids {
+                    old.options = options;
+                    old.update_examples(&route);
+                    return Ok(old);
+                }
+                if !options.selection_affects_names() {
+                    previous_groups = old.groups;
+                }
+            }
+            old.timeline
+        }
+        None => timeline(scan, 60),
+    };
+    let mut previous_groups = previous_groups.into_iter().peekable();
     let initial = sequences.clone();
     let selected: Option<HashSet<_>> = options
         .selected_ids
@@ -360,6 +371,8 @@ fn plan_with_previous(
     let mut bytes = 0u64;
     let mut files = 0;
     for group in &scan.groups {
+        // Both arrays follow scan order. Advance even when this group is now unchecked.
+        let previous = previous_groups.next_if(|old| old.group.id == group.id);
         if !selected
             .as_ref()
             .map_or(group.selected, |ids| ids.contains(&group.id))
@@ -381,7 +394,15 @@ fn plan_with_previous(
         let letter = seconds
             .entry(group.capture_ms.div_euclid(1000))
             .or_default();
-        let mut planned = name_group(group, &options, &sequences, groups.len() as u64, *letter)?;
+        let session = groups.len() as u64;
+        let mut planned = match previous.filter(|p| !p.may_have_collision_suffix()) {
+            Some(mut old) => {
+                old.session = session;
+                old.letter = *letter;
+                old
+            }
+            None => name_group(group, &options, &sequences, session, *letter)?,
+        };
         // Videos in a folder of their own share no names with the library.
         if group.kind == "video" && route.separate_root().is_some() {
             video_paths.reserve(&mut planned);
@@ -414,7 +435,7 @@ fn plan_with_previous(
         files,
         example: None,
         video_example: None,
-        timeline: timeline(scan, 60),
+        timeline,
     };
     plan.update_examples(&route);
     Ok(plan)
@@ -581,6 +602,20 @@ impl PlanPaths {
     }
 }
 
+impl PlannedGroup {
+    /// A collision adds "-<number>" to *every* member (see suffixed).
+    /// Re-expand any possible match, including literal names like A-1,
+    /// since an unchecked earlier group may have freed the unsuffixed name.
+    /// Reused names still go through PlanPaths for newly checked conflicts.
+    fn may_have_collision_suffix(&self) -> bool {
+        self.files[0].relative.file_name().is_none_or(|name| {
+            name.as_encoded_bytes()
+                .windows(2)
+                .any(|pair| pair[0] == b'-' && pair[1].is_ascii_digit())
+        })
+    }
+}
+
 fn suffixed(files: &[PlannedFile], group: &IngestGroup, number: usize) -> Vec<PlannedFile> {
     files
         .iter()
@@ -733,7 +768,7 @@ fn scan_internal<'a>(
         control.checkpoint()?;
         let card_root = card && selected.contains(&directory);
         let first_child = directories.len();
-        let mut by_stem = BTreeMap::<String, Vec<ScanMember>>::new();
+        let mut by_stem = BTreeMap::<String, Vec<ScanCandidate>>::new();
         let mut sidecars = HashMap::<String, Vec<SourceFile>>::new();
         let mut proxies = Vec::new();
         let mut warnings = Vec::new();
@@ -789,24 +824,30 @@ fn scan_internal<'a>(
             }
             let path = entry.into_path();
             let known = scan_kind(&path, &mut extensions);
-            let metadata = match fs::symlink_metadata(&path) {
-                Ok(metadata) if metadata.is_file() => metadata,
-                Ok(_) => continue,
-                Err(error) => {
-                    if known.is_some() {
-                        warnings.push((position, format!("{}: {error}", path.display())));
-                    }
-                    continue;
-                }
+            // Pairing needs every name, but the first screen need not wait
+            // for a stat of every still on the card. Clips and sidecars must
+            // be resolved now so LRV and extension-style attachments work.
+            if let Some(
+                kind @ (ScanKind::Raw | ScanKind::Jpeg | ScanKind::Heif | ScanKind::Photo),
+            ) = known
+            {
+                by_stem
+                    .entry(scan_stem(&path))
+                    .or_default()
+                    .push(ScanCandidate::Still {
+                        kind,
+                        position,
+                        path,
+                    });
+                continue;
+            }
+            let Some(file) = scan_file(path, position, known.is_some(), &mut warnings) else {
+                continue;
             };
             let kind = if let Some(kind) = known {
-                if metadata.len() == 0 {
-                    warnings.push((position, format!("Zero-length file: {}", path.display())));
-                    continue;
-                }
                 kind
-            } else if metadata.len() >= 64 * 1024
-                && crate::videos::sniff_path(&path).is_some_and(crate::videos::is_video_mime)
+            } else if file.size >= 64 * 1024
+                && crate::videos::sniff_path(&file.path).is_some_and(crate::videos::is_video_mime)
             {
                 // The bounded MIME read already checked readability. Never cache
                 // a sniffed result for other files with the same extension.
@@ -814,19 +855,11 @@ fn scan_internal<'a>(
             } else {
                 continue;
             };
-            let stem = path
-                .file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_lowercase();
+            let stem = scan_stem(&file.path);
             let member = ScanMember {
                 kind,
                 position,
-                file: SourceFile {
-                    path,
-                    size: metadata.len(),
-                    mtime_ns: modified_ns(&metadata),
-                },
+                file,
             };
             if matches!(
                 known,
@@ -837,7 +870,10 @@ fn scan_internal<'a>(
             match kind {
                 ScanKind::Sidecar => sidecars.entry(stem).or_default().push(member.file),
                 ScanKind::Proxy => proxies.push((stem, member)),
-                _ => by_stem.entry(stem).or_default().push(member),
+                _ => by_stem
+                    .entry(stem)
+                    .or_default()
+                    .push(ScanCandidate::Clip(member)),
             }
         }
         directories[first_child..].reverse();
@@ -845,13 +881,17 @@ fn scan_internal<'a>(
         // sidecars by name, including those named after a file's full basename.
         for (stem, proxy) in proxies {
             control.checkpoint()?;
-            if by_stem
-                .get(&stem)
-                .is_some_and(|files| files.iter().any(|f| f.kind == ScanKind::Video))
-            {
+            if by_stem.get(&stem).is_some_and(|files| {
+                files.iter().any(
+                    |f| matches!(f, ScanCandidate::Clip(member) if member.kind == ScanKind::Video),
+                )
+            }) {
                 sidecars.entry(stem).or_default().push(proxy.file);
             } else {
-                by_stem.entry(stem).or_default().push(proxy);
+                by_stem
+                    .entry(stem)
+                    .or_default()
+                    .push(ScanCandidate::Clip(proxy));
             }
         }
         for files in sidecars.values_mut() {
@@ -859,7 +899,30 @@ fn scan_internal<'a>(
             files.sort_by(|a, b| a.path.cmp(&b.path));
         }
         let mut claimed = HashSet::new();
-        for (stem, mut media) in by_stem {
+        let mut media = Vec::new();
+        for (stem, candidates) in by_stem {
+            // Resolve the entire stem before choosing a RAW or companion. A
+            // missing, empty or replaced member cannot claim its sidecars.
+            for candidate in candidates {
+                control.checkpoint()?;
+                media.push(match candidate {
+                    ScanCandidate::Still {
+                        kind,
+                        position,
+                        path,
+                    } => {
+                        let Some(file) = scan_file(path, position, true, &mut warnings) else {
+                            continue;
+                        };
+                        ScanMember {
+                            kind,
+                            position,
+                            file,
+                        }
+                    }
+                    ScanCandidate::Clip(member) => member,
+                });
+            }
             // RAW first, then JPEG, then all other media in path order.
             media.sort_by(|a, b| {
                 a.kind
@@ -1114,6 +1177,49 @@ struct ScanMember {
     file: SourceFile,
 }
 
+enum ScanCandidate {
+    Still {
+        kind: ScanKind,
+        position: usize,
+        path: PathBuf,
+    },
+    Clip(ScanMember),
+}
+
+fn scan_stem(path: &Path) -> String {
+    path.file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_lowercase()
+}
+
+fn scan_file(
+    path: PathBuf,
+    position: usize,
+    known: bool,
+    warnings: &mut Vec<(usize, String)>,
+) -> Option<SourceFile> {
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_file() => metadata,
+        Ok(_) => return None,
+        Err(error) => {
+            if known {
+                warnings.push((position, format!("{}: {error}", path.display())));
+            }
+            return None;
+        }
+    };
+    if known && metadata.len() == 0 {
+        warnings.push((position, format!("Zero-length file: {}", path.display())));
+        return None;
+    }
+    Some(SourceFile {
+        path,
+        size: metadata.len(),
+        mtime_ns: modified_ns(&metadata),
+    })
+}
+
 impl ScanMember {
     fn check_readable(&self, warnings: &mut Vec<(usize, String)>) {
         if let Err(error) = fs::File::open(&self.file.path) {
@@ -1217,6 +1323,58 @@ mod scan_tests {
                 group("video", &["solo.LRV"]),
                 group("video", &["unnamed"]),
             ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_checks_later_stills_when_their_stem_is_reached_before_pairing() {
+        let (temp, root, catalog) = fixture();
+        let outside = temp.path().join("outside.jpg");
+        fs::write(&outside, b"outside").unwrap();
+        for n in 0..19 {
+            for ext in ["ORF", "JPG", "XMP"] {
+                fs::write(root.join(format!("p{n:02}.{ext}")), b"initial").unwrap();
+            }
+        }
+        let mut batches = Vec::new();
+        let scan = scan(
+            &root,
+            &catalog,
+            |batch| {
+                if batches.is_empty() {
+                    assert_eq!(batch.len(), 16);
+                    assert!(batch.iter().all(|g| g.files().count() == 3));
+                    // A camera can still be writing to the end of a large
+                    // directory when its first complete groups are published.
+                    fs::write(root.join("p16.JPG"), b"finished jpeg").unwrap();
+                    fs::write(root.join("p17.ORF"), b"").unwrap();
+                    fs::remove_file(root.join("p18.JPG")).unwrap();
+                    std::os::unix::fs::symlink(&outside, root.join("p18.JPG")).unwrap();
+                }
+                batches.push(batch.len());
+            },
+            &Control::default(),
+        )
+        .unwrap();
+        assert_eq!(batches, [16, 3]);
+        let by_id = |id| scan.groups.iter().find(|g| g.id == id).unwrap();
+        let paired = by_id(16);
+        assert_eq!(paired.companion.as_ref().unwrap().size, 13);
+        assert_eq!(paired.photo.companion_size_bytes, 13);
+        for (id, stem, ext) in [(17, "p17", "JPG"), (18, "p18", "ORF")] {
+            let single = by_id(id);
+            assert_eq!(single.primary.path, root.join(format!("{stem}.{ext}")));
+            assert!(single.companion.is_none());
+            assert_eq!(single.sidecars.len(), 1);
+            assert_eq!(single.sidecars[0].path, root.join(format!("{stem}.XMP")));
+        }
+        assert_eq!(
+            scan.warnings,
+            [format!(
+                "Zero-length file: {}",
+                root.join("p17.ORF").display()
+            )]
         );
     }
 
