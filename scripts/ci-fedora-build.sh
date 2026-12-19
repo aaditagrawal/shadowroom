@@ -38,6 +38,12 @@ done
 # build dependencies cannot mask missing Requires. This does not use COPR.
 "$engine" run --rm --security-opt label=disable -v "$work/rpm/RPMS/x86_64:/artifacts:ro" \
     "$runtime_image" bash -euo pipefail -c '
+        # A slow mirror can spend minutes trickling the updates index.
+        # Let DNF try another after 15 s below 64 KiB/s. Only prefetch
+        # metadata this way so slower networks can still install normally.
+        if ! dnf --setopt=minrate=65536 --setopt=timeout=15 makecache; then
+            echo "Metadata prefetch failed. Retrying with normal DNF settings." >&2
+        fi
         dnf -y --setopt=install_weak_deps=False --setopt=max_parallel_downloads=12 install /artifacts/shadowroom-[0-9]*.x86_64.rpm
         rpm -q turbojpeg
         rpm -V turbojpeg
