@@ -30,6 +30,7 @@ def guide_digest(root):
     """Check the same inputs as build-guide.ts without installing Bun in CI."""
     inputs = [
         root / "scripts" / "build-guide.ts",
+        root / "scripts" / "guide.ts",
         root / "scripts" / "guide-template.html",
         root / "scripts" / "guide-exercises.html",
         root / "packaging" / "shadowroom.svg",

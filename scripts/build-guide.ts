@@ -3,41 +3,13 @@
 // No JavaScript runtime or network is required to read the generated pages.
 import { readFileSync, writeFileSync, readdirSync } from "node:fs"
 import { resolve } from "node:path"
+import { chapters, destination, exercises, id, installTab, key, renderTemplate, scanLine, slug } from "./guide.ts"
 
 const root = resolve(import.meta.dir, "..")
 const directory = resolve(root, "docs/guide")
 const read = (file: string) => readFileSync(resolve(directory, file), "utf8")
 const escape = Bun.escapeHTML
-const chapters = [
-  ["README", "First shoot"],
-  ["install", "Installation"],
-  ["import", "Import"],
-  ["review", "Review and export"],
-  ["duplicates", "Duplicates and Trash"],
-  ["troubleshooting", "Troubleshooting"],
-  ["updates", "What’s new"],
-] as const
-const filenames = chapters.map(([name]) => name + ".md")
-const slug = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}_ -]/gu, "").replaceAll(" ", "-")
-const key = (name: string) => name === "README" ? "start" : name
-const id = (name: string, fragment = "") => key(name) + (fragment ? "--" + fragment : "")
-
-function destination(name: string, href: string): string {
-  if (href === "index.html") return "#practice"
-  if (href.startsWith("#")) return "#" + id(name, href.slice(1))
-  const [file, hash] = href.split("#")
-  if (filenames.includes(file)) return "#" + id(file.slice(0, -3), hash)
-  return href
-}
-
-const naming = read("../../scripts/guide-exercises.html").trim()
-const extras: Record<string, string> = Object.fromEntries(
-  naming.split("<!-- exercise -->").map((part) => {
-    const k = part.match(/data-exercise="([\w-]+)"/)?.[1]
-    if (!k) throw new Error("Exercise must name its topic")
-    return [k, part.trim()]
-  })
-)
+const extras = exercises(read("../../scripts/guide-exercises.html").trim())
 
 function body(name: string, lines: string[]) {
   let text = lines.join("\n").trim()
@@ -54,32 +26,27 @@ function body(name: string, lines: string[]) {
 type Topic = { name: string; title: string; anchor: string; level: number; lines: string[] }
 const topics: Topic[] = []
 const content: Record<string, string> = {}
-const platform: Record<string, string> = {
-  "fedora": "fedora",
-  "other-linux-distributions": "linux",
-  "macos": "mac",
-}
 const menus: string[] = []
 for (const [name, title] of chapters) {
   const sections: Topic[] = []
-  let code = false
+  let fence = ""
   for (const line of read(name + ".md").split("\n")) {
-    if (line.startsWith("\x60\x60\x60")) code = !code
-    const h = !code && line.match(/^(#{1,3}) (.*)$/)
+    const { fence: next, heading: h, navigation } = scanLine(line, fence)
+    fence = next
     if (h) {
       const anchor = id(name, slug(h[2]))
       if (topics.some((t) => t.anchor === anchor)) throw new Error("Duplicate " + anchor)
       const section = { name: title, title: h[2], anchor, level: h[1].length, lines: [] }
       topics.push(section)
       sections.push(section)
-    } else if (line.startsWith("[") && (line.includes(" · ") || line.endsWith("→](review.md)"))) {
+    } else if (navigation) {
       // The chapter navigator already links these pages.
       continue
     } else if (sections.length > 0) {
       sections.at(-1)!.lines.push(line)
     }
   }
-  if (code) throw new Error("Unclosed code in " + name)
+  if (fence) throw new Error("Unclosed code in " + name)
   let os = ""
   const faq = name === "troubleshooting"
   const installation = name === "install"
@@ -92,7 +59,7 @@ for (const [name, title] of chapters) {
       if (s.level === 1) return ""
       return `<details class="question" id="${s.anchor}" data-topic="${heading}"><summary>${heading}</summary><div class="answer">${copy}</div></details>`
     }
-    if (installation && s.level <= 2) os = platform[fragment] || ""
+    if (installation) os = installTab(os, s.level, fragment)
     const rootTitle = s.level === 1 && name !== "updates"
     const tag = s.level === 3 ? "h4" : "h3"
     const head = rootTitle ? "" : `<${tag}>${heading}</${tag}>`
@@ -144,7 +111,7 @@ const gallery = shots.map(([file, title, desc, link, rect]) => `<li>
 </li>`).join("\n")
 
 const inputs = [
-  "../../scripts/build-guide.ts", "../../scripts/guide-template.html",
+  "../../scripts/build-guide.ts", "../../scripts/guide.ts", "../../scripts/guide-template.html",
   "../../scripts/guide-exercises.html", "../../packaging/shadowroom.svg",
   ...readdirSync(directory).filter((n) => n.endsWith(".md")).sort(),
 ]
@@ -156,13 +123,7 @@ const partials: Record<string, string> = {
   mark: read("../../packaging/shadowroom.svg").trim().replace("<svg ", '<svg aria-hidden="true" '),
   version: read("updates.md").split("\n")[0].replace("# Shadowroom ", ""),
 }
-const html = read("../../scripts/guide-template.html").replace(/\{\{(\w+)\}\}/g, (_, key) => {
-  if (!(key in partials)) throw new Error("Missing " + key)
-  return partials[key]
-})
-for (const [, anchor] of html.matchAll(/href="#([^"]+)"/g)) {
-  if (!html.includes(`id="${anchor}"`)) throw new Error("Unknown link #" + anchor)
-}
+const html = renderTemplate(read("../../scripts/guide-template.html"), partials, extras)
 if (process.argv.includes("--check")) {
   if (read("index.html") !== html) throw new Error("Rebuild with bun scripts/build-guide.ts")
 } else {
