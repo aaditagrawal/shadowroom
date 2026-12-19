@@ -195,43 +195,61 @@ pub fn plan_auto_reject(
     groups: &[Vec<i64>],
     options: AutoRejectOptions,
 ) -> Vec<i64> {
-    use crate::model::Flag;
-    let verdicts: HashMap<i64, Verdict> = frames
-        .iter()
-        .filter_map(|f| Some((f.id, f.report?.verdict(options.sensitivity))))
-        .collect();
-    let frame: HashMap<i64, &Frame> = frames.iter().map(|f| (f.id, f)).collect();
-    let mut group_of: HashMap<i64, usize> = HashMap::new();
-    for (g, ids) in groups.iter().enumerate() {
-        for id in ids {
-            group_of.insert(*id, g);
+    let mut group_of = HashMap::new();
+    if options.require_better_frame {
+        for (g, ids) in groups.iter().enumerate() {
+            group_of.extend(ids.iter().map(|&id| (id, g)));
         }
     }
-    let mut out = Vec::new();
-    for f in frames {
-        if f.flag != Flag::None || f.trashed {
-            continue;
+    plan_auto_reject_indexed(frames, &group_of, options)
+}
+
+/// Reuse the catalog's burst index. Both candidates and better frames come
+/// exclusively from `frames`, even when a burst extends past the selection.
+pub fn plan_auto_reject_indexed(
+    frames: &[Frame],
+    group_of: &HashMap<i64, usize>,
+    options: AutoRejectOptions,
+) -> Vec<i64> {
+    use crate::model::Flag;
+
+    let eligible = frames.iter().filter_map(|f| {
+        if f.flag == Flag::Reject || f.trashed {
+            return None;
         }
-        let Some(verdict) = verdicts.get(&f.id).filter(|v| v.has_closed()) else {
+        Some((f, f.report?.verdict(options.sensitivity)))
+    });
+    if !options.require_better_frame {
+        return eligible
+            .filter(|(f, verdict)| f.flag == Flag::None && verdict.has_closed())
+            .map(|(f, _)| f.id)
+            .collect();
+    }
+    let mut candidates = Vec::new();
+    let mut best: HashMap<usize, Vec<Verdict>> = HashMap::new();
+    for (f, verdict) in eligible {
+        let Some(&group) = group_of.get(&f.id) else {
             continue;
         };
-        if options.require_better_frame {
-            let better = group_of.get(&f.id).is_some_and(|&g| {
-                groups[g].iter().any(|other| {
-                    *other != f.id
-                        && frame
-                            .get(other)
-                            .is_some_and(|o| o.flag != Flag::Reject && !o.trashed)
-                        && verdicts.get(other).is_some_and(|v| v.better_than(verdict))
-                })
-            });
-            if !better {
-                continue;
+        // One comparison per distinct face count suffices even in a
+        // long burst. A pick can be a better frame, never a candidate.
+        let keepers = best.entry(group).or_default();
+        if let Some(previous) = keepers.iter_mut().find(|v| v.faces == verdict.faces) {
+            if verdict.closed < previous.closed {
+                *previous = verdict;
             }
+        } else {
+            keepers.push(verdict);
         }
-        out.push(f.id);
+        if f.flag == Flag::None && verdict.has_closed() {
+            candidates.push((f.id, group, verdict));
+        }
     }
-    out
+    candidates
+        .into_iter()
+        .filter(|(_, group, verdict)| best[group].iter().any(|v| v.better_than(verdict)))
+        .map(|(id, _, _)| id)
+        .collect()
 }
 
 struct Models {

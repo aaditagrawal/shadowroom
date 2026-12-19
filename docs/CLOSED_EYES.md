@@ -15,26 +15,41 @@ no upload. Nothing is ever deleted, and every automatic reject is one Undo step.
   Hover over it for the number checked. Hiding the badges keeps the results.
   The checkbox works with one or several photos selected.
 - Select one photo to see the confidence for each face, such as
-  `Face 1 · Closed · 87%`. Use **L**, **M** or **H** to change sensitivity.
+  `Face 1 · Closed · 87%`. Hover over a numbered row to outline that face
+  on the photo. Move off the row to clear it. In Compare the outline follows
+  the focused photo. Use **L**, **M** or **H** to change sensitivity.
   **Check eyes** checks the view. Use **Cancel** to stop a running check.
 - Press **Ctrl+K** (**Cmd+K** on a Mac) for **Toggle Closed-Eye Badges**,
-  **Check Eyes in View** and **Auto-Reject Closed Eyes**.
+  **Check Eyes in View** and the auto-reject action for your current scope.
 - **Preferences → Culling**:
   - *Closed eyes*: sensitivity. Low counts only clearly shut eyes; High also
     counts heavy squints and half blinks.
   - *Auto-reject*: **Better frame** (default) rejects a closed-eye frame only
     when its burst holds another frame that is not rejected, shows at least as
     many judged faces, and has fewer closed eyes. **Always** rejects every
-    undecided closed-eye frame in view.
+    undecided closed-eye frame in the selection or view.
   - *Eye detection*: **On request** (default) or **Automatic**, which checks new
     photos in the background without being asked.
 
-Auto-reject only changes undecided photos (no pick, no reject). It never
-changes a pick, an existing reject or a trashed photo, and it ignores photos
-without faces and photos not yet checked (it checks those first, then rejects
-when the check finishes). With Better frame, the best frames of every burst
-always survive. Bursts come from [Grouping](GROUPING.md); with grouping off
-there are no bursts to compare and Better frame rejects nothing.
+## Reject blinks in just one batch
+
+1. Select photos in Catalog or the Review filmstrip. **Shift+click** selects
+   a range. **Ctrl+click** (**Cmd+click** on a Mac) toggles individual photos.
+   **Enter** on a Catalog batch opens it in Review. Selecting a smaller range
+   in the filmstrip narrows the action to that range.
+2. Check the count on **Culling → Eyes → Auto-reject closed eyes** before
+   clicking. With a batch selected you can also use **Ctrl+K → Auto-Reject
+   Closed Eyes in Selection**. With no selected count the action covers the
+   whole filtered view.
+3. Keep browsing or use **Cancel** to stop a running check. Shadowroom keeps
+   the original batch and sensitivity while it checks for missing results.
+   **Ctrl+Z** undoes the resulting flags in one step.
+
+Only undecided local photos with a judged blink can be rejected. Picks,
+existing rejects and trashed photos stay as they are. **Better frame** looks
+for an alternative inside the same batch. With [Grouping](GROUPING.md) off
+there are no bursts to compare. Choose **Preferences → Culling → Auto-reject
+→ Always** to include isolated blinks, then run the action again.
 
 ## How it works
 

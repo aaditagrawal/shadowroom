@@ -1,4 +1,10 @@
-# Shadowroom 0.2.18
+# Shadowroom 0.2.19
+
+**Find the person who blinked.** Hover over a numbered face in [Culling → Eyes](review.md#spot-blinks-without-hiding-photos) to outline that person on the photo.
+
+**Check just the shots you chose.** Select photos in Catalog or the Review filmstrip and check the count on [Auto-reject closed eyes](review.md#auto-reject-blinks-in-a-selection). Picks stay safe. **Ctrl+Z** undoes the whole batch.
+
+## Shadowroom 0.2.18
 
 **Find blink badges with the other eye controls.** Open [Culling → Eyes](review.md#spot-blinks-without-hiding-photos) in the right panel. **Closed-eye badges** and the count now sit beside the eye check and sensitivity controls. Press **Ctrl+K** and choose **Toggle Closed-Eye Badges** to keep the panel closed.
 

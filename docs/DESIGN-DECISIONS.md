@@ -9,6 +9,17 @@ screenshots of personal libraries or identifying information.
 For the earlier review of the whole application, including keyboard access,
 layout, contrast, and quit behavior, see [Human interface review](HUMAN_INTERFACE.md).
 
+## Finding faces and rejecting a batch · 19 December 2026
+
+- **Connect a face result to the person in the photo.** Hovering a numbered
+  row outlines that detection in the focused photo. Keep the face visible
+  inside the outline and clear the outline when the pointer leaves the row.
+- **Honor the selected batch.** Show its size on the auto-reject action and
+  keep its photo IDs while checks finish. Limit burst comparisons to those
+  photos, protect picks and allow one Undo. The
+  [Catalog test](../scripts/native-catalog-filters.py) checks the outlines,
+  selection changes during a scan and the Review command with the panel hidden.
+
 ## Eye controls · 17 December 2026
 
 - **Keep closed-eye badges in Culling → Eyes.** Smart filters narrow the

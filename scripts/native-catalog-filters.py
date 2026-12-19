@@ -51,7 +51,15 @@ def seed_eye_cache(root, files):
                 "yaw": 0,
                 "eye_distance": 60,
             }
-            report = {"version": 1, "width": 160, "height": 100, "faces": [face]}
+            # Interleave ignored faces to catch mismatches between row
+            # numbers and the original detector output.
+            faces = [
+                dict(face, bbox=[0.25, 0.13, 0.11, 0.15], eye_distance=8),
+                dict(face, bbox=[0.08, 0.25, 0.21, 0.25]),
+                dict(face, bbox=[0.44, 0.13, 0.09, 0.15], eye_distance=10),
+                dict(face, bbox=[0.64, 0.42, 0.14, 0.28], ear=[0.32, 0.32]),
+            ]
+            report = {"version": 1, "width": 160, "height": 100, "faces": faces}
             db.execute(
                 "INSERT INTO eye_reports VALUES (?,1,?)", (kind, json.dumps(report))
             )
@@ -65,6 +73,39 @@ def seed_eye_cache(root, files):
                 "INSERT INTO eye_sources VALUES (?,?,?)",
                 (str(photo), stamp, "blink" if i % 5 == 0 else "open"),
             )
+
+
+def check_outlines(root):
+    # Two horizontal lines through the fitted gradient. Only the two
+    # vertical edges of the hovered box should change, never the interior.
+    def pixels(name, y):
+        data = subprocess.check_output(
+            [
+                "magick",
+                root / f"{name}.png",
+                "-crop",
+                f"1000x1+270+{y}",
+                "-depth",
+                "8",
+                "rgb:-",
+            ]
+        )
+        s.require(len(data) == 3000, "Unexpected Review screenshot size")
+        return [data[i : i + 3] for i in range(0, len(data), 3)]
+
+    for y, active, edges in [(350, "face-1", (324, 546)), (520, "face-2", (916, 1064))]:
+        before = pixels("review", y)
+        for name in ("face-1", "face-2", "face-exit"):
+            line = pixels(name, y)
+            changed = [i + 270 for i, p in enumerate(line) if p != before[i]]
+            if name == active:
+                s.require(
+                    all(any(abs(x - edge) <= 5 for x in changed) for edge in edges)
+                    and all(min(abs(x - edge) for edge in edges) <= 5 for x in changed),
+                    f"Wrong outline on {name} at y={y}, {changed[:20]}",
+                )
+            else:
+                s.require(not changed, f"Stale outline on {name} at y={y}")
 
 
 def exercise(binary, root):
@@ -248,6 +289,62 @@ def exercise(binary, root):
         first = c.call("library_list", {"limit": 1})["photos"][0]["id"]
         c.call("select", {"id": first})
         key("Escape")
+        key(*["shift+Right"] * 10)
+        s.wait_for(lambda: len(run.state()["selection"]) == 11, 5, "11 selected")
+        capture("batch")
+        expected = initial.copy()
+        for i in (5, 10):
+            expected[files[i].name] = "Reject"
+        # Hold one cache miss while navigating away. No partial edits may
+        # appear, and changing selection must never retarget the operation.
+        with sqlite3.connect(root / "cache/shadowroom/eyes.sqlite3") as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("DELETE FROM eye_sources WHERE path=?", (str(files[2]),))
+            db.commit()
+            db.execute("BEGIN IMMEDIATE")
+            xd("mousemove", "--window", window, 1420, 499)
+            xd("click", 1)
+            s.wait_for(lambda: run.state()["eyes"]["scanning"], 2, "start batch")
+            key("Right")
+            s.wait_for(lambda: len(run.state()["selection"]) == 1, 2, "move away")
+            s.require(flags() == initial, "Partial batch changed decisions")
+        s.wait_for(lambda: flags() == expected, 12, "original batch only")
+        s.require(run.state()["eyes"]["checked"] == 11, "Checked outside selection")
+        run.durable()
+        key("ctrl+z")
+        s.wait_for(lambda: flags() == initial, 8, "undo entire batch")
+        print(
+            "PASS Catalog batch stays scoped during a scan, protects picks and undoes once"
+        )
+
+        c.call("select", {"id": first})
+        key(*["shift+Right"] * 10)
+        s.wait_for(lambda: len(run.state()["selection"]) == 11, 5, "reselect batch")
+        key("Return")
+        s.wait_for(lambda: run.state()["view"] == "loupe", 5, "Review selection")
+        visible(11)
+        key("i")
+        s.wait_for(
+            lambda: not run.state()["layout"]["inspector_visible"], 5, "hide panel"
+        )
+        key("ctrl+k")
+        s.wait_for(lambda: run.state()["overlays"]["palette"], 5, "batch command")
+        xd(
+            "type",
+            "--clearmodifiers",
+            "--delay",
+            18,
+            "auto-reject closed eyes in selection",
+        )
+        key("Return")
+        s.wait_for(lambda: flags() == expected, 8, "Review batch only")
+        key("ctrl+z")
+        s.wait_for(lambda: flags() == initial, 8, "undo Review batch")
+        key("i", "g")
+        s.wait_for(lambda: run.state()["view"] == "grid", 5, "Catalog")
+        visible(905)
+        c.call("select", {"id": first})
+        print("PASS Review selection uses the cached batch with the inspector closed")
         capture("before-badges")
 
         def toggle_badges():
@@ -304,7 +401,7 @@ def exercise(binary, root):
         for i, photo in enumerate(files[:905]):
             if i % 3 == 0 and i % 5 == 0 and initial[photo.name] == "None":
                 expected[photo.name] = "Reject"
-        xd("mousemove", "--window", window, 1449, 577)
+        xd("mousemove", "--window", window, 1449, 641)
         xd("click", 1)
         s.wait_for(lambda: flags() == expected, 8, "camera-scoped blink rejections")
         run.durable()
@@ -384,6 +481,18 @@ def exercise(binary, root):
         key("Return")
         s.wait_for(lambda: run.state()["view"] == "loupe", 5, "Review")
         capture("review")
+        for name, x, y in [
+            ("face-1", 1350, 550),
+            ("face-2", 1350, 574),
+            ("face-exit", 1200, 550),
+        ]:
+            xd("mousemove", "--window", window, x, y)
+            capture(name)
+        check_outlines(root)
+        s.require(flags() == initial, "Hover changed decisions")
+        print(
+            "PASS Face outlines skip ignored detections, switch rows and clear on exit"
+        )
         key("ctrl+q")
         run.finish()
         s.require(

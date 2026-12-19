@@ -400,7 +400,7 @@ struct PaletteCache {
     matches: Vec<usize>,
     query: Option<String>,
     grouping: String,
-    availability: ([bool; 12], u64),
+    availability: ([bool; 13], u64),
     revision: u64,
 }
 
@@ -5804,10 +5804,17 @@ impl Workspace {
             ),
             item(
                 "Auto-Reject Closed Eyes",
-                "Culling · undecided frames in view; never deletes · undoable",
+                "Culling · undecided frames in view · undoable",
                 "",
                 "reject",
                 Cmd::Eyes(eyes_ui::EyeCmd::AutoReject),
+            ),
+            item(
+                "Auto-Reject Closed Eyes in Selection",
+                "Culling · selected undecided photos only · undoable",
+                "",
+                "reject",
+                Cmd::Eyes(eyes_ui::EyeCmd::AutoRejectSelection),
             ),
             item("Next Burst", "Bursts", "]", "group", Cmd::NextGroup),
             item("Previous Burst", "Bursts", "[", "group", Cmd::PreviousGroup),
@@ -6014,6 +6021,8 @@ impl Workspace {
         let (import_open, importing) = (self.import_ui.open, self.import_ui.active());
         let importing_here = self.import_ui.job_here();
         items.retain(|i| match &i.command {
+            Cmd::Eyes(eyes_ui::EyeCmd::AutoReject) => self.eye_batch_count().is_none(),
+            Cmd::Eyes(eyes_ui::EyeCmd::AutoRejectSelection) => self.eye_batch_count().is_some(),
             Cmd::ClearReviewSubset => self.review_subset.is_some(),
             // Import controls appear only where they act: Start and Refresh on
             // the open panel, Pause and Cancel while an import runs.
@@ -6116,6 +6125,7 @@ impl Workspace {
             self.import_ui.job_here(),
             self.review_subset.is_some(),
             self.can_clean_duplicates(),
+            self.eye_batch_count().is_some(),
         ];
         // Catalog rebuilds and trash/restore decisions can change search
         // results under the same query, even when the photo count is unchanged.
@@ -9488,6 +9498,7 @@ impl Workspace {
             let fit_scales = self.fit_scales.clone();
             let geometry = self.pane_geometry.clone();
             let navigator_image = image.clone();
+            let face = self.face_outline(photo.id);
             pane = pane.child(
                 gpui::canvas(
                     move |bounds, window, _| {
@@ -9509,13 +9520,12 @@ impl Workspace {
                         pane
                     },
                     move |_, pane, window, _cx| {
-                        let _ = window.paint_image(
-                            pane.image_bounds(inspect.then_some(zoom_factor), pan),
-                            Corners::default(),
-                            image.clone(),
-                            0,
-                            false,
-                        );
+                        let bounds = pane.image_bounds(inspect.then_some(zoom_factor), pan);
+                        let _ =
+                            window.paint_image(bounds, Corners::default(), image.clone(), 0, false);
+                        if let Some(face) = face {
+                            face.paint(bounds, window);
+                        }
                     },
                 )
                 .absolute()
@@ -9890,6 +9900,11 @@ impl Workspace {
                                             img(texture).size_full().object_fit(ObjectFit::Contain),
                                         ),
                                     );
+                                    if position == this.selected
+                                        && let Some(face) = this.face_outline(photo.id)
+                                    {
+                                        frame = frame.child(face.layer());
+                                    }
                                 } else {
                                     frame = frame
                                         .size_full()
@@ -10288,6 +10303,9 @@ impl Workspace {
                         .object_fit(ObjectFit::Contain)
                         .opacity(self.reject_opacity(p.flag, active)),
                 );
+                if active && let Some(face) = self.face_outline(p.id) {
+                    photo_box = photo_box.child(face.layer());
+                }
             } else {
                 photo_box = photo_box.child(
                     div()
@@ -14375,6 +14393,7 @@ impl Workspace {
         self.apply_theme_mode(window);
         self.apply_ui_scale();
         self.dialog_focus.borrow_mut().begin_frame();
+        self.eyes.begin_frame();
         for texture in self.retired.drain(..) {
             let _ = window.drop_image(texture.image);
         }

@@ -27,9 +27,19 @@ When you select several photos, the bar shows how many you selected. The bracket
 
 With the panel closed, press **Ctrl+K**, type **Toggle Closed-Eye Badges** and press **Enter**.
 
-Select a marked shot and look under **Culling → Eyes** for the result for each face. **L** marks only the clearest blinks. **H** also catches squints. Turn on **Preferences → Culling → Eye detection → Automatic** to check new photos in the background.
+Open a group photo in **Review**. Under **Culling → Eyes**, hover over **Face 1**, **Face 2** or another result to outline that person on the photo. Move the pointer off the row to clear the outline. If you are zoomed in, return to Fit to see everyone.
 
-**Auto-reject closed eyes** is a separate action that can change undecided photos. Check the results and press **Ctrl+Z** to undo the batch. [How detection works](../CLOSED_EYES.md)
+**L** marks only the clearest blinks. **H** also catches squints. Turn on **Preferences → Culling → Eye detection → Automatic** to check new photos in the background.
+
+## Auto-reject blinks in a selection
+
+1. In **Catalog** or the **Review** filmstrip, click the first photo and **Shift+click** the last. Use **Ctrl+click** to add or remove individual photos. You can also press **Enter** on a Catalog selection to review just those frames.
+2. In **Culling → Eyes**, check the number beside **Auto-reject closed eyes**. For example, **11 selected** limits the action to those 11 photos. With the panel hidden, press **Ctrl+K** and choose **Auto-Reject Closed Eyes in Selection**.
+3. Shadowroom checks any missing results. You can keep browsing while it works. A pick stays a pick, even if someone blinked. Press **Ctrl+Z** once to undo the batch. No files are deleted.
+
+**Nothing rejected?** The default **Better frame** rule needs a better shot from the same burst in your selection. It does nothing with grouping off. To flag every undecided blink, choose **Preferences → Culling → Auto-reject → Always** and run the action again.
+
+If the button has no selected count, it applies to the current view. Check your folder and filters before using it. [How detection works](../CLOSED_EYES.md)
 
 ## Choose the frames to review
 

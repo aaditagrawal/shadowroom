@@ -127,6 +127,31 @@ fn burst_aware_plan_rejects_only_when_a_better_frame_survives() {
 }
 
 #[test]
+fn only_selected_keepers_from_the_same_burst_can_justify_a_rejection() {
+    let (open, blink, fewer) = (
+        report(&[OPEN, OPEN]),
+        report(&[SHUT, OPEN]),
+        report(&[OPEN]),
+    );
+    let index = HashMap::from([(1, 7), (2, 7), (3, 7), (4, 13)]);
+    let frames = [
+        frame(1, Flag::None, Some(&blink)),
+        frame(3, Flag::None, Some(&fewer)),
+        frame(4, Flag::None, Some(&open)),
+        frame(2, Flag::Pick, Some(&open)),
+    ];
+    assert!(plan_auto_reject_indexed(&frames[..3], &index, options(true)).is_empty());
+    assert_eq!(
+        plan_auto_reject_indexed(&frames, &index, options(true)),
+        [1]
+    );
+    assert_eq!(
+        plan_auto_reject_indexed(&frames[..1], &HashMap::new(), options(false)),
+        [1]
+    );
+}
+
+#[test]
 fn plan_never_overrides_decisions_or_trusts_a_rejected_better_frame() {
     let (open, blink) = (report(&[OPEN]), report(&[SHUT]));
     let mut trashed = frame(4, Flag::None, Some(&blink));
@@ -171,6 +196,16 @@ fn plan_keeps_the_best_frame_of_every_burst() {
             .collect();
         let group = vec![(0..len as i64).collect::<Vec<_>>()];
         let rejected = plan_auto_reject(&frames, &group, options(true));
+        for (i, report) in reports.iter().enumerate() {
+            let verdict = report.verdict(Sensitivity::Medium);
+            let better = reports
+                .iter()
+                .any(|r| r.verdict(Sensitivity::Medium).better_than(&verdict));
+            assert_eq!(
+                rejected.contains(&(i as i64)),
+                verdict.has_closed() && better
+            );
+        }
         assert!(rejected.len() < len, "a whole burst was rejected");
         for id in &rejected {
             let mine = reports[*id as usize].verdict(Sensitivity::Medium);
