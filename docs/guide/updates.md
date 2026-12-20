@@ -1,4 +1,10 @@
-# Shadowroom 0.2.23
+# Shadowroom 0.2.24
+
+**Keep a late shoot together.** In Import, press **Ctrl+,** and choose **Shoot day** under **Folder and timeline dates**. If your day begins at 03:00, a 00:15 photo goes into the previous day’s folder and appears with that day in the timeline. Filename dates and camera metadata stay as shot. **Capture date** remains the default. [Set up an overnight shoot](import.md#keep-an-overnight-shoot-together).
+
+**Open settings without losing your place.** **Ctrl+,** (**Cmd+,** on Mac) now opens Import settings from the grid, a preview or the Job code field. Press it again to close. Your checks, zoom and cursor position stay in place.
+
+## Shadowroom 0.2.23
 
 **Find the right frame sooner.** When you open a folder of large JPEGs in [Catalog](review.md#find-your-place-while-scrolling), the camera's small preview can appear first. The sharper thumbnail replaces it as it loads. Grouping and the histogram use the decoded photo.
 

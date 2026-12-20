@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Time Import keyboard actions on a dedicated 1920 × 1200 X11 display.
+"""Time Import keyboard and pointer actions on a dedicated 1920 × 1200 X11 display.
 
 Use a new --output directory. Pass --compare-with OLD --repeat 2 for ABBA.
---scenario loupe and --scenario history read target pixels. --scenario checks
+The loupe, history and filters scenarios read target pixels. --scenario checks
 times exact approved IDs, including polling. All include xdotool startup. Profile and
 app caches are fresh per launch, OS file pages warm. Never use a personal
-display. No import is started.
+display. No import is started. Filters uses 50,000 groups and discards one
+calibration cycle per launch before timing five cycles.
 """
 
 import argparse
@@ -111,6 +112,75 @@ def checks(run, w, source):
     measure("five_checks_ms", ["space"] * 5, ids[1:])
     measure("five_different_checks_ms", ["Right", "space"] * 5, ids[6:])
     return events
+
+
+def mixed_card(source):
+    # Every twentieth group is a clip with a camera thumbnail. Keep each
+    # 100-item session together, with a 90-minute break between sessions.
+    for i, path in enumerate(sorted(source.rglob("*.JPG"))):
+        stamp = 1780790400 + i * 18 + (i // 100) * 5400
+        os.utime(path, (stamp, stamp))
+        if i % 20 == 0:
+            path.rename(path.with_suffix(".THM"))
+            clip = path.with_suffix(".MOV")
+            clip.write_bytes(f"Video fixture {i}".encode())
+            os.utime(clip, (stamp, stamp))
+
+
+def filters(run, w, source):
+    """Click to updated count in the first session. Check the full plan separately."""
+    w.command("windowsize", "--sync", w.id, 1280, 880)
+    run.client.call("ingest_scan", {"path": str(source)})
+
+    def verify(media, photos, videos):
+        def ready():
+            p = run.client.call("ingest_status", {"limit": 1})["plan"]
+            return p and p["ready"] and (p["photos"], p["videos"]) == (photos, videos)
+
+        grid.smoke.wait_for(ready, 60, f"{media} plan")
+        page = run.state()["layout"]["import"]
+        require(page["media"] == media and page["shown"] == photos + videos, media)
+        require(len(page["selected_ids"]) == 50_000, "Filter lost hidden checks")
+        require(page["time_groups"][0]["total"] == (photos + videos) // 500, media)
+        time.sleep(0.25)
+
+    def first_count():
+        # The session count changes between 100, 5 and 95. Compare the
+        # native glyphs from this launch, independent of the font or theme.
+        img = w.frame(w.display, w.id, 368, 220, 30, 9, 0xFFFFFF, 2)
+        require(img, "Window readback failed")
+        try:
+            return tuple(w.pixel(img, x, y) for y in (1, 4, 7) for x in range(30))
+        finally:
+            w.drop(img)
+
+    verify("all", 47_500, 2_500)
+    expected = {"all": first_count()}
+    actions = [
+        ("videos", 615, 0, 2_500),
+        ("photos", 538, 47_500, 0),
+        ("all", 470, 47_500, 2_500),
+    ]
+    samples = {media: [] for media, *_ in actions}
+    for cycle in range(6):
+        for media, x, photos, videos in actions:
+            require(int(w.command("getwindowfocus")) == w.id, "Window lost focus")
+            w.command("mousemove", "--window", w.id, x, 111)
+            time.sleep(0.1)
+            if cycle:
+                require(first_count() != expected[media], "Stale session count")
+            start = now()
+            w.command("mousedown", 1, "mouseup", 1)
+            if cycle:
+                while first_count() != expected[media]:
+                    require(ms(start) < 5000, f"No visible {media} count")
+                    time.sleep(0.001)
+                samples[media].append(ms(start))
+            verify(media, photos, videos)
+            if not cycle:
+                expected[media] = first_count()
+        require(len(set(expected.values())) == 3, "Indistinguishable session counts")
+    return samples
 
 
 def history(run, w, source, *, root):
@@ -328,7 +398,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument(
-        "--scenario", choices=["loupe", "checks", "history"], required=True
+        "--scenario", choices=["loupe", "checks", "filters", "history"], required=True
     )
     parser.add_argument(
         "--dimensions", choices=["5184x3888", "6000x4000"], default="5184x3888"
@@ -349,7 +419,9 @@ def main():
     if args.compare_with:
         bins["baseline"] = args.compare_with.resolve()
     size = args.dimensions if args.scenario == "loupe" else None
-    count = {"loupe": 22, "checks": args.photos, "history": 1}[args.scenario]
+    count = {"loupe": 22, "checks": args.photos, "filters": 50_000, "history": 1}[
+        args.scenario
+    ]
     report = {
         "scenario": args.scenario,
         "photos": count,
@@ -358,8 +430,13 @@ def main():
         "sha256": {k: grid.smoke.digest(p) for k, p in bins.items()},
         "trials": [],
     }
+    if args.scenario == "filters":
+        report.update(photos=47_500, videos=2_500)
     with tempfile.TemporaryDirectory(dir=root) as tmp:
         source = fixtures(Path(tmp), count, size)
+        if args.scenario == "filters":
+            os.environ["TZ"] = "UTC"
+            mixed_card(source)
 
         def originals():
             return {
@@ -375,6 +452,7 @@ def main():
                 probe = {
                     "loupe": loupe,
                     "checks": checks,
+                    "filters": filters,
                     "history": partial(history, root=profile),
                 }[args.scenario]
                 events = grid.measure(

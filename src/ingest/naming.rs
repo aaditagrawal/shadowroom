@@ -1,7 +1,7 @@
 //! Pure template expansion. Dates are camera wall time, never the host timezone.
 use super::{IngestGroup, IngestOptions, SequenceState};
 use anyhow::{Result, bail, ensure};
-use chrono::{DateTime, Duration, NaiveDateTime, Utc};
+use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, Timelike, Utc};
 use std::{
     cell::OnceCell,
     fmt::Write,
@@ -26,12 +26,16 @@ pub const PRESETS: &[(&str, &str, &str)] = &[
 /// Template reference shown beside the naming fields: (group, token, meaning).
 /// `every_reference_token_expands` keeps this list in step with `Context::token`.
 pub const TOKENS: &[(&str, &str, &str)] = &[
-    ("Date", "{YYYY}", "Capture year, 2026"),
+    ("Date", "{YYYY}", "Year, 2026"),
     ("Date", "{YY}", "Two-digit year, 26"),
     ("Date", "{MM}", "Month, 01–12"),
     ("Date", "{MMM}", "Month name, Oct"),
     ("Date", "{DD}", "Day of month, 01–31"),
-    ("Date", "{date}", "Capture date, 2026-10-27"),
+    (
+        "Date",
+        "{date}",
+        "Capture date, or the shoot day in folders if selected",
+    ),
     ("Time", "{hh}", "Hour, 00–23"),
     ("Time", "{mm}", "Minute"),
     ("Time", "{ss}", "Second"),
@@ -93,10 +97,17 @@ pub fn wall_time(group: &IngestGroup) -> NaiveDateTime {
     time.naive_utc() + Duration::seconds(offset)
 }
 pub fn day_key(group: &IngestGroup, hour: u8) -> String {
-    day_at(wall_time(group), hour)
+    shoot_date(wall_time(group), hour).to_string()
 }
-fn day_at(time: NaiveDateTime, hour: u8) -> String {
-    (time - Duration::hours(i64::from(hour))).date().to_string()
+/// A capture before the boundary belongs to the preceding day.
+/// Only the date changes. A 00:15 exposure still reads 00:15.
+pub(super) fn shoot_date(time: NaiveDateTime, hour: u8) -> NaiveDate {
+    let date = time.date();
+    if time.hour() < u32::from(hour) {
+        date.pred_opt().unwrap_or(date)
+    } else {
+        date
+    }
 }
 pub fn letter(mut index: u64) -> String {
     let mut bytes = Vec::new();
@@ -186,6 +197,7 @@ impl IngestOptions {
             file_template,
             job_code,
             day_start_hour,
+            group_by_shoot_day,
             restart_day_sequence,
             include_videos,
             video_folder,
@@ -202,6 +214,7 @@ impl IngestOptions {
             && (job_code == &next.job_code || (!contains("{job}") && !contains("{_job}")))
             && (*imported_at_ms == next.imported_at_ms || !contains("{import:"))
             && *day_start_hour == next.day_start_hour
+            && *group_by_shoot_day == next.group_by_shoot_day
             && *restart_day_sequence == next.restart_day_sequence
             && *include_videos == next.include_videos
             && selection == &next.selection
@@ -213,8 +226,8 @@ impl IngestOptions {
     }
 }
 
-// A plan expands two templates for the same capture. The counter day can differ
-// from the calendar date shown in the name when the day starts after midnight.
+// A plan expands two templates for the same capture. Filenames retain the
+// calendar date even when the photo belongs in the previous day's folder.
 #[derive(Default)]
 struct Capture {
     wall: OnceCell<NaiveDateTime>,
@@ -224,28 +237,48 @@ impl Capture {
     fn time(&self, ctx: &Context<'_>) -> NaiveDateTime {
         *self.wall.get_or_init(|| wall_time(ctx.group))
     }
+    fn date(&self, ctx: &Context<'_>, folder: bool) -> NaiveDate {
+        if folder && ctx.options.group_by_shoot_day {
+            self.shoot_date(ctx)
+        } else {
+            self.time(ctx).date()
+        }
+    }
+    fn shoot_date(&self, ctx: &Context<'_>) -> NaiveDate {
+        shoot_date(self.time(ctx), ctx.options.day_start_hour)
+    }
     fn day(&self, ctx: &Context<'_>) -> &str {
-        self.day
-            .get_or_init(|| day_at(self.time(ctx), ctx.options.day_start_hour))
+        self.day.get_or_init(|| self.shoot_date(ctx).to_string())
     }
 }
 
 impl Context<'_> {
-    fn token(&self, token: &str, capture: &Capture, out: &mut String) -> Result<()> {
-        let format = match token {
+    fn token(&self, token: &str, folder: bool, capture: &Capture, out: &mut String) -> Result<()> {
+        let date_format = match token {
             "YYYY" => Some("%Y"),
             "YY" => Some("%y"),
             "MM" => Some("%m"),
             "MMM" => Some("%b"),
             "DD" => Some("%d"),
-            "hh" => Some("%H"),
-            "mm" => Some("%M"),
-            "ss" => Some("%S"),
-            "subsec" => Some("%3f"),
+            "date" if folder && self.options.group_by_shoot_day => {
+                out.push_str(capture.day(self));
+                return Ok(());
+            }
             "date" => {
                 write!(out, "{}", capture.time(self).date())?;
                 return Ok(());
             }
+            _ => None,
+        };
+        if let Some(format) = date_format {
+            capture.date(self, folder).format(format).write_to(out)?;
+            return Ok(());
+        }
+        let format = match token {
+            "hh" => Some("%H"),
+            "mm" => Some("%M"),
+            "ss" => Some("%S"),
+            "subsec" => Some("%3f"),
             "time" => Some("%H%M%S"),
             _ => None,
         };
@@ -338,7 +371,7 @@ impl Context<'_> {
         let day = capture
             .day
             .take()
-            .unwrap_or_else(|| day_at(capture.time(self), self.options.day_start_hour));
+            .unwrap_or_else(|| capture.shoot_date(self).to_string());
         Ok((folder, stem, day))
     }
     fn expand_with(&self, template: &str, folder: bool, capture: &Capture) -> Result<PathBuf> {
@@ -357,7 +390,7 @@ impl Context<'_> {
                 .ok_or_else(|| anyhow::anyhow!("Unclosed naming token"))?
                 + open
                 + 1;
-            self.token(&remaining[open + 1..close], capture, &mut result)?;
+            self.token(&remaining[open + 1..close], folder, capture, &mut result)?;
             remaining = &remaining[close + 1..];
         }
         ensure!(!remaining.contains(['{', '}']), "Unmatched naming brace");

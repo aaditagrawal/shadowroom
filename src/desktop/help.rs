@@ -129,7 +129,7 @@ fn guide_sections() -> Vec<(&'static str, String)> {
         (
             "Daily numbering",
             format!(
-                "Use {{seq_day:4}} in a filename or folder template in {settings} → Import. Continue counts photos and videos from earlier imports, even if you deleted their files. Start at 1 numbers each capture day from 1 on every new import. Day begins sets the rollover time. Dates in names and the timeline still follow the calendar."
+                "Use {{seq_day:4}} in a filename or folder template in {settings} → Import. Continue counts photos and videos from earlier imports, even if you deleted their files. Choose Start at 1 to number each day from 1 for this import. Day begins sets the cutoff for numbering. Choose Shoot day under Folder and timeline dates to use the same cutoff for both. Filenames keep the capture date."
             ),
         ),
         (

@@ -68,13 +68,14 @@ pub(super) struct Dialog {
 }
 
 impl Dialog {
-    fn options(&self, day_start_hour: u8) -> RenameOptions {
+    fn options(&self, settings: &Settings) -> RenameOptions {
         RenameOptions {
             file_template: self.fields[FILE].clone(),
             folder_template: self.fields[FOLDER].clone(),
             move_folders: self.move_folders,
             job_code: self.fields[JOB].clone(),
-            day_start_hour,
+            day_start_hour: settings.ingest_day_start_hour,
+            group_by_shoot_day: settings.ingest_group_by_shoot_day,
             now_ms: self.now_ms,
         }
     }
@@ -392,7 +393,6 @@ impl Workspace {
     /// Plans the fields as typed off the UI thread (it checks names on disk);
     /// only the latest edit's plan is installed.
     fn replan(&mut self, cx: &mut Context<Self>) {
-        let day_start = self.settings.ingest_day_start_hour;
         let Some(dialog) = self.renaming.dialog.as_mut() else {
             return;
         };
@@ -403,7 +403,7 @@ impl Workspace {
             return;
         }
         let token = dialog.token;
-        let mut next = Some((dialog.revision, dialog.options(day_start)));
+        let mut next = Some((dialog.revision, dialog.options(&self.settings)));
         cx.spawn(async move |this, cx| {
             while let Some((revision, options)) = next {
                 let snapshot = Arc::clone(&sources);
@@ -418,10 +418,7 @@ impl Workspace {
                             cx.notify();
                             None
                         } else {
-                            Some((
-                                dialog.revision,
-                                dialog.options(this.settings.ingest_day_start_hour),
-                            ))
+                            Some((dialog.revision, dialog.options(&this.settings)))
                         }
                     })
                     .ok()
@@ -1021,7 +1018,7 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::{
-        Arc, Dialog, FILE, FOLDER, JOB, MOVE, RenamePlan, State, preview_page, text_input,
+        Arc, Dialog, FILE, FOLDER, JOB, MOVE, RenamePlan, Settings, State, preview_page, text_input,
     };
 
     fn dialog(ids: Vec<i64>) -> Dialog {
@@ -1060,8 +1057,12 @@ mod tests {
         assert_eq!(d.stops(), [FILE, JOB, MOVE]);
         d.move_folders = true;
         assert_eq!(d.stops(), [FILE, JOB, MOVE, FOLDER]);
-        assert_eq!(d.options(3).folder_template, "{YYYY}");
-        assert!(d.options(3).move_folders);
+        let options = d.options(&Settings {
+            ingest_group_by_shoot_day: true,
+            ..Default::default()
+        });
+        assert_eq!(options.folder_template, "{YYYY}");
+        assert!(options.move_folders && options.group_by_shoot_day);
     }
 
     #[test]

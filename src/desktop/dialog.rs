@@ -524,7 +524,7 @@ impl Workspace {
         cx: &App,
     ) -> Stateful<Div> {
         let handle = self.dialog_handle(key, tab_index, cx).tab_stop(tab_stop);
-        {
+        let scope = {
             let mut focus = self.dialog_focus.borrow_mut();
             let key = SharedString::from(key.to_owned());
             let scope = focus.scope;
@@ -535,12 +535,20 @@ impl Workspace {
                 scope,
             });
             focus.targets.insert(key, target);
-        }
+            scope
+        };
         let ring = self.focus_visible && handle.is_focused(window);
-        // Tab into a scrolled-away Preferences control brings it into view.
-        let reveal = (ring && self.dialog_focus.borrow().scope == FocusScope::Preferences)
-            .then(|| self.reveal_once(key, &self.prefs_scroll));
+        // Only the body (tab index 2) scrolls. Focusing a fixed tab, close
+        // button or discard prompt must not move the form behind it.
+        let in_body = scope == FocusScope::Preferences && tab_index == 2;
+        if ring && scope == FocusScope::Preferences && !in_body {
+            self.focus_revealed.borrow_mut().take();
+        }
+        let reveal = (ring && in_body).then(|| self.reveal_once(key, &self.prefs_scroll));
         element
+            // Buttons own clicks, but the wheel must keep scrolling the form
+            // when a button or choice moves under the pointer.
+            .when(in_body, |s| s.block_mouse_except_scroll())
             .track_focus(&handle)
             .relative()
             .when(ring, |s| s.child(self.focus_ring_overlay()))

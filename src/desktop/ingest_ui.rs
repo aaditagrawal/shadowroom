@@ -196,6 +196,8 @@ enum IngestPreview {
 /// into view needs no formatted size, date, tooltip or shared text.
 struct IngestCell {
     id: usize,
+    /// Resolved once, then shared by session grouping and filtered time ranges.
+    wall_time: chrono::NaiveDateTime,
     source: IngestPreview,
     labels: std::cell::OnceCell<IngestLabels>,
 }
@@ -204,6 +206,7 @@ impl IngestCell {
     fn new(group: &IngestGroup, preview: &Photo) -> Self {
         Self {
             id: group.id,
+            wall_time: ingest::naming::wall_time(group),
             source: if group.kind != "video" {
                 IngestPreview::Photo
             } else if preview.path != group.primary.path {
@@ -308,11 +311,9 @@ pub(super) struct ImportUi {
     /// seen state changes, so the grid never clones a group or formats per frame.
     cells: Vec<IngestCell>,
     pub visible: Vec<usize>,
-    /// Sessions with at least one group matching both page filters.
-    pub timeline: Vec<ingest::TimeGroup>,
     /// Every session of the scan, whatever is shown.
     timeline_full: Vec<ingest::TimeGroup>,
-    /// `timeline` folded into days of sessions.
+    /// The visible members of those sessions, grouped under their day.
     pub timeline_days: Vec<ingest::TimelineDay>,
     /// Listed id → (day, session) in `timeline_days`.
     pub timeline_lookup: HashMap<usize, (usize, usize)>,
@@ -559,7 +560,6 @@ impl ImportUi {
             previews: Vec::new(),
             cells: Vec::new(),
             visible: Vec::new(),
-            timeline: Vec::new(),
             timeline_full: Vec::new(),
             timeline_days: Vec::new(),
             timeline_lookup: HashMap::new(),
@@ -695,7 +695,6 @@ impl ImportUi {
         self.previews.clear();
         self.cells.clear();
         self.visible.clear();
-        self.timeline.clear();
         self.timeline_full.clear();
         self.timeline_days.clear();
         self.timeline_lookup.clear();
@@ -767,7 +766,16 @@ impl ImportUi {
             .as_ref()
             .map_or(&[], |scan| scan.additional_sources.as_slice())
     }
-    /// A new scan or session gap: every session, then what is shown of it.
+    /// Recluster only when the gap or effective day boundary changes.
+    fn refresh_timeline(&mut self, gap_minutes: u32) {
+        if self.scan.is_some() {
+            self.set_timeline(ingest::timeline_from_times(
+                self.cells.iter().map(|cell| (cell.id, cell.wall_time)),
+                gap_minutes,
+                self.options.grouping_hour(),
+            ));
+        }
+    }
     pub fn set_timeline(&mut self, timeline: Vec<ingest::TimeGroup>) {
         self.timeline_full = timeline;
         self.reshow();
@@ -783,24 +791,6 @@ impl ImportUi {
         if self.loupe.is_some() && self.focused_position().is_none() {
             self.loupe = None;
         }
-        // New on a fresh card (or Photos on an all-stills shoot) already
-        // includes every group. Avoid a second lookup per item in that case.
-        self.timeline = if self.visible.len() != self.items.len() {
-            self.timeline_full
-                .iter()
-                .filter_map(|session| {
-                    let mut session = session.clone();
-                    session.ids.retain(|id| {
-                        self.lookup
-                            .get(id)
-                            .is_some_and(|&index| self.shown(&self.items[index]))
-                    });
-                    (!session.ids.is_empty()).then_some(session)
-                })
-                .collect()
-        } else {
-            self.timeline_full.clone()
-        };
         self.timeline_counts();
     }
     /// The two independent filters apply to the grid, timeline and import plan.
@@ -846,14 +836,19 @@ impl ImportUi {
         self.clear_highlight_range();
         self.checks_changed();
     }
-    /// Rebuilds the day → session list and its counts from `timeline` (the
-    /// sessions as shown), so a filter narrows the days, totals and ranges.
+    /// Sessions and the visible indices both follow scan order. Walk them
+    /// together so filters never clone sessions, reparse times or split a
+    /// session when a photo in the middle is hidden. IDs need not be sorted.
     fn timeline_counts(&mut self) {
         let (items, lookup) = (&self.items, &self.lookup);
-        self.timeline_days = ingest::timeline_days(&self.timeline, |id| {
-            lookup
-                .get(&id)
-                .map(|&index| ingest::naming::wall_time(&items[index]))
+        let mut visible = self.visible.iter().copied().peekable();
+        self.timeline_days = ingest::timeline_days(&self.timeline_full, |id| {
+            let cell = &self.cells[*visible.peek()?];
+            if cell.id != id {
+                return None;
+            }
+            visible.next();
+            Some(cell.wall_time)
         });
         self.timeline_lookup.clear();
         self.timeline_selected.clear();
@@ -965,6 +960,7 @@ impl ImportUi {
     /// to the worker owns an immutable plan.
     pub(super) fn update_defaults(&mut self, before: &Settings, after: &Settings) {
         let mut changed = false;
+        let previous_hour = self.options.grouping_hour();
         for (index, old, new) in [
             (
                 0,
@@ -1013,14 +1009,18 @@ impl ImportUi {
             self.options.day_start_hour = after.ingest_day_start_hour;
             changed = true;
         }
+        if before.ingest_group_by_shoot_day != after.ingest_group_by_shoot_day {
+            self.options.group_by_shoot_day = after.ingest_group_by_shoot_day;
+            changed = true;
+        }
         if before.ingest_restart_day_sequence != after.ingest_restart_day_sequence {
             self.options.restart_day_sequence = after.ingest_restart_day_sequence;
             changed = true;
         }
         if before.ingest_time_group_minutes != after.ingest_time_group_minutes
-            && let Some(scan) = &self.scan
+            || previous_hour != self.options.grouping_hour()
         {
-            self.set_timeline(ingest::timeline(scan, after.ingest_time_group_minutes));
+            self.refresh_timeline(after.ingest_time_group_minutes);
         }
         if changed {
             self.changed();
@@ -1363,14 +1363,17 @@ impl ImportUi {
                     self.photo_lookup.insert(self.previews[i].id, i);
                 }
             }
-            self.items[index].capture_ms = group.capture_ms;
+            if self.items[index].capture_ms != group.capture_ms {
+                self.items[index].capture_ms = group.capture_ms;
+                self.cells[index].wall_time = ingest::naming::wall_time(group);
+            }
             self.items[index].selected = self.selected.contains(&group.id);
         }
         self.range = None;
         self.clear_highlight_range();
-        self.set_timeline(ingest::timeline(&scan, time_group_minutes));
         self.source = scan.source.clone();
         self.scan = Some(scan);
+        self.refresh_timeline(time_group_minutes);
         self.scan_state = ScanState::Ready;
         self.changed();
     }
@@ -2659,7 +2662,12 @@ impl Workspace {
                 }
                 let options: IngestOptions =
                     serde_json::from_value(value).map_err(|e| e.to_string())?;
+                let previous_hour = self.import_ui.options.grouping_hour();
                 self.import_ui.options = options.clone();
+                if previous_hour != options.grouping_hour() {
+                    self.import_ui
+                        .refresh_timeline(self.settings.ingest_time_group_minutes);
+                }
                 self.import_ui.fields = [
                     options.library_root.to_string_lossy().into_owned(),
                     options.folder_template.clone(),
@@ -2793,6 +2801,16 @@ impl Workspace {
             _ => return Err("Unknown ingest method".into()),
         }
         Ok(json!({"accepted":true,"poll":"ingest_status"}))
+    }
+    fn set_import_day_start(&mut self, hour: u8) {
+        self.settings.ingest_day_start_hour = hour;
+        let ui = &mut self.import_ui;
+        ui.options.day_start_hour = hour;
+        if ui.options.group_by_shoot_day {
+            ui.refresh_timeline(self.settings.ingest_time_group_minutes);
+        }
+        ui.changed();
+        self.save_settings();
     }
     pub(super) fn ingest_action(&mut self, action: &str, cx: &mut gpui::Context<Self>) {
         if let Some(action) = action.strip_prefix("deep:") {
@@ -2995,10 +3013,8 @@ impl Workspace {
                         60 => 120,
                         _ => 15,
                     };
-                if let Some(scan) = &self.import_ui.scan {
-                    let timeline = ingest::timeline(scan, self.settings.ingest_time_group_minutes);
-                    self.import_ui.set_timeline(timeline);
-                }
+                self.import_ui
+                    .refresh_timeline(self.settings.ingest_time_group_minutes);
                 self.save_settings();
             }
             "cull" => {
@@ -3085,10 +3101,7 @@ impl Workspace {
                 self.import_ui.menu = None;
                 if let Ok(minutes) = action[4..].parse::<u32>() {
                     self.settings.ingest_time_group_minutes = minutes;
-                    if let Some(scan) = &self.import_ui.scan {
-                        let timeline = ingest::timeline(scan, minutes);
-                        self.import_ui.set_timeline(timeline);
-                    }
+                    self.import_ui.refresh_timeline(minutes);
                     self.save_settings();
                 }
             }
@@ -3104,10 +3117,7 @@ impl Workspace {
             }
             action if action.starts_with("day:") => {
                 if let Ok(hour) = action[4..].parse::<u8>() {
-                    self.settings.ingest_day_start_hour = hour % 24;
-                    self.import_ui.options.day_start_hour = self.settings.ingest_day_start_hour;
-                    self.import_ui.changed();
-                    self.save_settings();
+                    self.set_import_day_start(hour % 24);
                 }
             }
             "auto_eject:on" | "auto_eject:off" => {
@@ -3185,11 +3195,7 @@ impl Workspace {
                 self.save_settings();
             }
             "day" => {
-                self.settings.ingest_day_start_hour =
-                    (self.settings.ingest_day_start_hour + 1) % 24;
-                self.import_ui.options.day_start_hour = self.settings.ingest_day_start_hour;
-                self.import_ui.changed();
-                self.save_settings();
+                self.set_import_day_start((self.settings.ingest_day_start_hour + 1) % 24);
             }
             "auto_eject" => {
                 self.settings.eject_after_ingest = !self.settings.eject_after_ingest;
@@ -3506,12 +3512,8 @@ impl Workspace {
                 let date = chrono::NaiveDate::parse_from_str(&day.day, "%Y-%m-%d").map_or_else(
                     |_| day.day.clone(),
                     |date| {
-                        date.format(if one_year {
-                            "%a %-d %b"
-                        } else {
-                            "%a %-d %b %Y"
-                        })
-                        .to_string()
+                        date.format(if one_year { "%a %-d %b" } else { "%-d %b %Y" })
+                            .to_string()
                     },
                 );
                 let collapsed = self.import_ui.collapsed_days.contains(&day.day);
@@ -3549,7 +3551,8 @@ impl Workspace {
                     .child(count(self.text()))
                     .tooltip(self.tip(
                         &format!(
-                            "{} in {} · check or uncheck the whole day",
+                            "{} · {} in {} · check or uncheck the whole day",
+                            day.day,
                             self.import_ui.timeline_media_count(row, total),
                             plural(sessions, "session", "sessions")
                         ),
@@ -3559,7 +3562,19 @@ impl Workspace {
                     .into_any_element()
             }
             TimelineRow::Session(d, s) => {
-                let range = days[d].sessions[s].range_label();
+                let session = &days[d].sessions[s];
+                let range = session.range_label();
+                let clock = if self.import_ui.options.grouping_hour() == 0 {
+                    range.clone()
+                } else if session.start.date() == session.end.date() {
+                    format!("{} · {range}", session.start.date())
+                } else {
+                    format!(
+                        "{} – {}",
+                        session.start.format("%Y-%m-%d %H:%M"),
+                        session.end.format("%Y-%m-%d %H:%M")
+                    )
+                };
                 base.id(("ingest-session", index))
                     .relative()
                     // Indented past the fold toggle, under the day's checkbox,
@@ -3577,11 +3592,11 @@ impl Workspace {
                             .bg(self.border()),
                     )
                     .child(icon(selection_icon(selected, total), self.icon_muted()))
-                    .child(label(range.clone()))
+                    .child(label(range))
                     .child(count(self.muted()))
                     .tooltip(self.tip(
                         &format!(
-                            "{} · {range} · check or uncheck this session",
+                            "{} · {clock} · check or uncheck this session",
                             self.import_ui.timeline_media_count(row, total)
                         ),
                         "",
@@ -6583,6 +6598,50 @@ impl Workspace {
         let settings = self.preference_settings();
         // Register tab stops in the same order as the visible controls.
         let defaults = self.import_defaults_view(window, cx);
+        // Any hour in one click: two rows of twelve.
+        let hours = |id: &str, range: std::ops::Range<u8>| {
+            self.pref_choices(
+                id,
+                range.map(|hour| {
+                    (
+                        format!("{hour:02}"),
+                        Cmd::Ingest(format!("day:{hour}")),
+                        settings.ingest_day_start_hour == hour,
+                    )
+                }),
+                false,
+                window,
+                cx,
+            )
+        };
+        let day = div()
+            .flex()
+            .flex_col()
+            .items_end()
+            .gap(px(space::XS))
+            .child(hours("pref-ingest-day-am", 0..12))
+            .child(hours("pref-ingest-day-pm", 12..24));
+        let dates = self.pref_choices(
+            "pref-ingest-dates",
+            [("Capture date", false), ("Shoot day", true)].map(|(label, enabled)| {
+                (
+                    label.to_owned(),
+                    Cmd::ImportPreference(import_preferences::Action::GroupByShootDay(enabled)),
+                    settings.ingest_group_by_shoot_day == enabled,
+                )
+            }),
+            false,
+            window,
+            cx,
+        );
+        let date_hint = if settings.ingest_day_start_hour == 0 {
+            "At midnight both choices use the capture date. Filenames always keep it.".to_owned()
+        } else {
+            format!(
+                "Shoot day groups photos before {:02}:00 with the previous day. Filenames keep the capture date.",
+                settings.ingest_day_start_hour
+            )
+        };
         let drives = {
             self.pref_choices(
                 "pref-drives",
@@ -6645,47 +6704,29 @@ impl Workspace {
                     .text_color(self.muted())
                     .child(mode.2),
             );
-        // Any hour in one click: two rows of twelve.
-        let hours = |id: &str, range: std::ops::Range<u8>| {
-            self.pref_choices(
-                id,
-                range.map(|hour| {
-                    (
-                        format!("{hour:02}"),
-                        Cmd::Ingest(format!("day:{hour}")),
-                        settings.ingest_day_start_hour == hour,
-                    )
-                }),
-                false,
-                window,
-                cx,
-            )
-        };
-        let day = div()
-            .flex()
-            .flex_col()
-            .items_end()
-            .gap(px(space::XS))
-            .child(hours("pref-ingest-day-am", 0..12))
-            .child(hours("pref-ingest-day-pm", 12..24));
         let mut body = div()
             .flex()
             .flex_col()
             .child(defaults)
+            .child(self.section_header("Overnight shoots".to_owned()).mt(px(space::MD)))
+            .child(self.preference_row(
+                "Day begins",
+                &format!(
+                    "Daily numbering resets at {:02}:00 on the camera clock.",
+                    settings.ingest_day_start_hour
+                ),
+                day.into_any_element(),
+            ))
+            .child(self.highlight_preference(
+                "ingest_group_by_shoot_day",
+                self.preference_row("Folder and timeline dates", &date_hint, dates),
+            ))
             .child(self.section_header("Card handling".to_owned()).mt(px(space::MD)))
             .child(self.preference_row("Drives", "Discover mounted cards and photo drives", drives))
             .child(self.preference_row(
                 "On card insertion",
                 "What happens when a memory card or camera is connected",
                 insert.into_any_element(),
-            ))
-            .child(self.preference_row(
-                "Day begins",
-                &format!(
-                    "Daily numbering rolls over at {:02}:00. Dates in filenames, folders and the timeline follow the calendar.",
-                    settings.ingest_day_start_hour
-                ),
-                day.into_any_element(),
             ))
             .child(self.preference_row(
                 "Eject after import",
@@ -7291,6 +7332,65 @@ mod responsive_tests {
         assert_eq!(outcome.error_groups, [Some(second)]);
     }
 
+    /// Time the actual filter and session-gap handlers, excluding disk and paint.
+    #[test]
+    #[ignore]
+    fn benchmark_import_timeline_filters() {
+        use super::ImportMedia::{All, Photos, Videos};
+        use shadowroom::settings::Settings;
+        use std::{hint::black_box, sync::Arc, time::Instant};
+
+        let base = import_fixture();
+        let start = chrono::DateTime::parse_from_rfc3339("2026-01-01T23:45:00+05:30")
+            .unwrap()
+            .timestamp_millis();
+        for count in [5_000usize, 50_000] {
+            let mut scan = ingest::Scan::default();
+            for i in 0..count {
+                let mut g = base.items[i % base.items.len()].clone();
+                g.id = count - i - 1;
+                g.capture_ms = start + (i as i64 * 18 + (i / 100) as i64 * 5_400) * 1_000;
+                g.photo.captured_offset = Some("+05:30".into());
+                if i % 20 == 0 {
+                    g.kind = "video".into();
+                }
+                scan.groups.push(g);
+            }
+            let short = Settings::default();
+            let long = Settings {
+                ingest_time_group_minutes: 120,
+                ..short.clone()
+            };
+            let mut page = ImportUi::new(&short);
+            page.scanned(Arc::new(scan), 60);
+            let sessions = page.timeline_rows.len();
+            for trial in 0..12 {
+                let mut micros = Vec::new();
+                for (media, size) in [
+                    (Videos, count / 20),
+                    (Photos, count * 19 / 20),
+                    (All, count),
+                ] {
+                    let now = Instant::now();
+                    page.set_filters(false, media);
+                    micros.push(now.elapsed().as_micros());
+                    assert_eq!(black_box(page.timeline_lookup.len()), size);
+                    assert_eq!(page.import_len(), size);
+                }
+                for (from, to) in [(&short, &long), (&long, &short)] {
+                    let now = Instant::now();
+                    page.update_defaults(from, to);
+                    micros.push(now.elapsed().as_micros());
+                    assert_eq!(black_box(page.timeline_lookup.len()), count);
+                }
+                assert_eq!(page.timeline_rows.len(), sessions);
+                if trial >= 2 {
+                    println!("timeline_us {count} {micros:?}");
+                }
+            }
+        }
+    }
+
     /// Run with `cargo test --release --bin shadowroom benchmark_import
     /// -- --ignored --nocapture`. Only times the data used by the Import UI.
     #[test]
@@ -7626,6 +7726,71 @@ mod responsive_tests {
         state.visible.clear();
         assert_eq!(state.navigate("end", 3, true), None);
         assert_eq!(state.toggle_focused(), None);
+    }
+
+    #[test]
+    fn overnight_filter_keeps_the_session_checks_and_clocks_when_the_cutoff_moves() {
+        use super::{ImportMedia, TimelineRow};
+        use shadowroom::settings::Settings;
+        let before = Settings::default();
+        let mut page = ImportUi::new(&before);
+        let mut groups = import_fixture().items;
+        groups.truncate(4);
+        for (g, (id, stamp)) in groups.iter_mut().zip([
+            (17, "2026-12-31T23:25:00+05:30"),
+            (2, "2027-01-01T00:15:00+05:30"),
+            (91, "2027-01-01T01:05:00+05:30"),
+            (9, "2027-01-01T03:00:00+05:30"),
+        ]) {
+            g.id = id;
+            g.capture_ms = chrono::DateTime::parse_from_rfc3339(stamp)
+                .unwrap()
+                .timestamp_millis();
+            g.photo.captured_offset = Some("+05:30".into());
+            if id == 2 {
+                g.kind = "video".into();
+            }
+        }
+        // A partial scan sends tiles out of order. Its provisional time is
+        // corrected before the scanner hands off the sorted groups.
+        let mut early = groups[2].clone();
+        early.capture_ms += 86_400_000;
+        page.append(early);
+        page.scanned(
+            std::sync::Arc::new(ingest::Scan {
+                groups,
+                ..Default::default()
+            }),
+            60,
+        );
+        page.fields[3] = "Party".into();
+        page.toggle(91);
+        let approved = page.options();
+        let checks = page.selected.clone();
+        assert_eq!(page.timeline_days[0].total(), 1);
+        page.set_filters(false, ImportMedia::Photos);
+        let mut shoot = before.clone();
+        shoot.ingest_group_by_shoot_day = true;
+        page.update_defaults(&before, &shoot);
+        assert_eq!(page.timeline_days[0].day, "2026-12-31");
+        assert_eq!(page.timeline_days[0].sessions.len(), 1);
+        let session = &page.timeline_days[0].sessions[0];
+        assert_eq!(session.ids, [17, 91]);
+        assert_eq!(session.range_label(), "23:25–01:05");
+        assert_eq!(page.timeline_row_counts(TimelineRow::Day(0)), (1, 2));
+        assert_eq!(page.timeline_days[1].sessions[0].range_label(), "03:00");
+        assert_eq!(page.options().job_code, "Party");
+        assert!(!approved.group_by_shoot_day && page.options().group_by_shoot_day);
+        let mut earlier = shoot.clone();
+        earlier.ingest_day_start_hour = 1;
+        page.update_defaults(&shoot, &earlier);
+        assert_eq!(page.timeline_days[0].total(), 1);
+        page.set_filters(false, ImportMedia::All);
+        assert_eq!(page.timeline_days[0].total(), 2);
+        page.update_defaults(&earlier, &before);
+        assert_eq!(page.timeline_days[0].total(), 1);
+        assert_eq!(page.selected, checks);
+        assert_eq!(page.options().selected_ids, approved.selected_ids);
     }
 
     #[test]
@@ -8169,7 +8334,7 @@ mod responsive_tests {
         page.set_filters(true, Videos);
         assert_eq!(page.options().selected_ids, Some(vec![clip]));
         page.seen_changed(vec![(clip, Some(seen.clone()))]);
-        assert!(page.visible.is_empty() && page.timeline.is_empty());
+        assert!(page.visible.is_empty() && page.timeline_days.is_empty());
         assert_eq!((page.new_count, page.new_videos), (2, 0));
         page.set_filters(true, All);
         assert_eq!(page.import_ids(), [pair]);
@@ -8215,11 +8380,11 @@ mod responsive_tests {
         state.set_new_only(true);
         // The session with nothing new is gone; the others count new only.
         let sessions: Vec<_> = state
-            .timeline
+            .timeline_days
             .iter()
-            .map(|g| (g.label.as_str(), g.ids.len()))
+            .flat_map(|day| day.sessions.iter().map(|s| s.ids.as_slice()))
             .collect();
-        assert_eq!(sessions, [("12:30", 3), ("08:00", 4)]);
+        assert_eq!(sessions, [&ids[5..8], &ids[8..12]]);
         let days: Vec<_> = state.timeline_days.iter().map(|d| d.day.as_str()).collect();
         assert_eq!(days, ["2026-11-27", "2026-11-28"]);
         assert_eq!(state.timeline_row_counts(Day(0)), (3, 3));
@@ -8254,7 +8419,8 @@ mod responsive_tests {
 
         // All again: every session, and the hidden checks are back.
         state.set_new_only(false);
-        assert_eq!(state.timeline.len(), 3);
+        assert_eq!(state.timeline_days[0].sessions.len(), 2);
+        assert_eq!(state.timeline_days[1].sessions.len(), 1);
         assert_eq!(state.timeline_selected, [(5, vec![2, 3]), (4, vec![4])]);
         assert_eq!(state.timeline_row_counts(Day(0)), (5, 8));
         assert_eq!(state.timeline_row_counts(Session(0, 0)), (2, 4));
@@ -8291,10 +8457,9 @@ mod responsive_tests {
             matched_by: String::new(),
         };
         state.committed(ids[..6].iter().map(|&id| (id, seen.clone())).collect());
-        assert_eq!(state.timeline.len(), 1);
-        assert_eq!(state.timeline[0].label, "12:30");
         assert_eq!(state.timeline_days.len(), 1);
         assert_eq!(state.timeline_days[0].sessions.len(), 1);
+        assert_eq!(state.timeline_days[0].sessions[0].ids, ids[6..]);
         assert_eq!(
             state.timeline_row_counts(super::TimelineRow::Day(0)),
             (6, 6)

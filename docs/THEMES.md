@@ -8,10 +8,10 @@ The half-filled circle in the status bar switches to the current theme's light o
 dark variant (Shadowroom Dark ↔ Shadowroom Light, any "… Dark" ↔ "… Light" pair,
 else the System light and dark choices) and sets the theme source to Manual; its
 tooltip names the active theme and the one it switches to (**Switch Light / Dark
-Theme** in the palette does the same). For everything else open **Preferences →
-Appearance** with **Cmd/Ctrl+,** (the status bar's gear), or search **Appearance &
-Themes** in **Cmd/Ctrl+K**. Appearance
-is the first preferences section. Culling, Performance, Controller and Help have their
+Theme** in the palette does the same). For everything else press **Cmd/Ctrl+,**
+or click the gear in the status bar, then choose **Appearance**. From the
+Import view, Preferences opens on **Import**. You can also search for
+**Appearance & Themes** in **Cmd/Ctrl+K**. Culling, Performance, Controller and Help have their
 own sections so a large theme collection does not bury other settings.
 
 Preferences use a separate draft. Choices do not change the running app or write

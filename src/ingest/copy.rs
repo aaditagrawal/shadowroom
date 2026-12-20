@@ -1979,6 +1979,7 @@ impl RestartNaming {
         // each prior job would turn a large card into quadratic work.
         let previous = self.previous.get_or_insert_with(|| IngestOptions {
             day_start_hour: options.day_start_hour,
+            group_by_shoot_day: options.group_by_shoot_day,
             imported_at_ms: options.imported_at_ms,
             ..Default::default()
         });

@@ -116,6 +116,7 @@ fn selection_timing() {
                 move_folders: false,
                 job_code: String::new(),
                 day_start_hour: 0,
+                group_by_shoot_day: false,
                 now_ms: 0,
             };
             let start = Instant::now();

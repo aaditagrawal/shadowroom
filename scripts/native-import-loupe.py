@@ -132,6 +132,16 @@ def main():
         preview(ready=True, zoom=1)
         capture("detail")
         previous = page()["preview"]["pan"]
+        key("ctrl+comma")
+        s.wait_for(
+            lambda: run.state()["overlays"]["preferences"], 5, "settings over preview"
+        )
+        key("Escape")
+        s.wait_for(
+            lambda: not run.state()["overlays"]["preferences"], 5, "dismiss settings"
+        )
+        preview(filename="A.ORF", ready=True, zoom=1, pan=previous)
+        s.require(set(page()["selected_ids"]) == selected, "settings changed checks")
         xd("mousedown", 1)
         xd("mousemove", "--window", window, 890, 490)
         xd("mouseup", 1)

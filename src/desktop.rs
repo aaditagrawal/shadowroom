@@ -1696,6 +1696,7 @@ pub struct Workspace {
     palette_revision: u64,
     text_paint_pending: bool,
     preferences: bool,
+    settings_key: SettingsKey,
     preferences_draft: Option<preferences::Draft>,
     preferences_section: PreferencesSection,
     /// The settings key a "see Preferences" link pointed at: its row stays
@@ -2533,6 +2534,7 @@ impl Workspace {
             palette_revision: 0,
             text_paint_pending: false,
             preferences: false,
+            settings_key: SettingsKey::Up,
             preferences_draft: None,
             preferences_section: PreferencesSection::default(),
             preferences_highlight: None,
@@ -5159,7 +5161,15 @@ impl Workspace {
                 if self.preferences {
                     self.dismiss_preferences(window, cx);
                 } else {
+                    self.import_ui.menu = None;
                     self.open_preferences();
+                    if self.import_ui.open {
+                        self.execute(
+                            Cmd::PreferencesSection(PreferencesSection::Import),
+                            window,
+                            cx,
+                        );
+                    }
                 }
                 self.palette = false;
             }
@@ -6428,6 +6438,13 @@ impl Workspace {
                 Cmd::RevealPreference("ingest_file_template"),
             ),
             item(
+                "Folder and Timeline Dates…",
+                "Import · Capture date, Shoot day and Day begins",
+                "",
+                "settings",
+                Cmd::RevealPreference("ingest_group_by_shoot_day"),
+            ),
+            item(
                 "Preview Memory Budget…",
                 &format!("{} · Performance", settings_noun()),
                 "",
@@ -6880,6 +6897,19 @@ impl Workspace {
             cx.notify();
             return;
         }
+        // Import and its fields consume all remaining keys. Route Settings
+        // first, including the second press to dismiss a draft safely.
+        if is_settings_chord(&event.keystroke)
+            && matches!(self.top_overlay(), None | Some(Overlay::Preferences))
+            && self.pending_bulk.is_none()
+        {
+            if !event.is_held
+                && (cx.compositor_name() != "X11" || self.settings_key.press(Instant::now()))
+            {
+                self.execute(Cmd::Preferences, window, cx);
+            }
+            return;
+        }
         if self.preferences && !self.palette {
             // Quit, F1, the palette and Esc were routed above.
             self.preferences_key(event, window, cx);
@@ -7114,7 +7144,6 @@ impl Workspace {
                 } else {
                     Cmd::Sidebar
                 }),
-                "," => Some(Cmd::Preferences),
                 "z" => Some(if modifiers.shift {
                     Cmd::Redo
                 } else {
@@ -7200,11 +7229,34 @@ fn is_quit_chord(keystroke: &Keystroke) -> bool {
     let m = keystroke.modifiers;
     (m.control || m.platform) && !m.shift && !m.alt && keystroke.key == "q"
 }
+fn is_settings_chord(keystroke: &Keystroke) -> bool {
+    let m = keystroke.modifiers;
+    (m.control || m.platform) && !m.shift && !m.alt && keystroke.key == ","
+}
+
+/// GPUI 0.2.2 on X11 reports repeats as fresh presses. Its 20 ms check for
+/// a synthetic release/press pair only catches pairs in the same event batch.
+/// Bridge that gap until the modifier is released or focus leaves the window.
+enum SettingsKey {
+    Up,
+    Down,
+    Released(Instant),
+}
+impl SettingsKey {
+    fn press(&mut self, now: Instant) -> bool {
+        match std::mem::replace(self, Self::Down) {
+            Self::Up => true,
+            Self::Down => false,
+            Self::Released(at) => now.duration_since(at) > Duration::from_millis(20),
+        }
+    }
+}
+
 /// Whether the focused dock grip handles (and stops) this key itself.
 fn grip_owns_key(keystroke: &Keystroke, overlay_open: bool) -> bool {
     let m = keystroke.modifiers;
     let palette = (m.control || m.platform) && keystroke.key == "k";
-    !overlay_open && !palette && !is_quit_chord(keystroke)
+    !overlay_open && !palette && !is_quit_chord(keystroke) && !is_settings_chord(keystroke)
 }
 /// Star rating text without a per-cell, per-frame allocation.
 fn stars(rating: u8) -> &'static str {
@@ -15548,6 +15600,22 @@ impl Workspace {
             }
             root = root.child(view);
         }
+        if !matches!(self.settings_key, SettingsKey::Up) {
+            // A quick release of both keys can coalesce the comma's KeyUp
+            // with the modifier change on X11. Either ends the chord.
+            root = root
+                .capture_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| {
+                    if event.keystroke.key == "," && matches!(this.settings_key, SettingsKey::Down)
+                    {
+                        this.settings_key = SettingsKey::Released(Instant::now());
+                    }
+                }))
+                .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, _| {
+                    if !event.control && !event.platform {
+                        this.settings_key = SettingsKey::Up;
+                    }
+                }));
+        }
         if self.trace.enabled() {
             // GPUI can redraw a dirty window to dispatch KeyUp or modifier
             // changes without calling the keystroke interceptor or presenting.
@@ -15754,6 +15822,7 @@ pub fn run() -> Result<()> {
                         cx.observe_window_activation(window, |this: &mut Workspace, window, _| {
                             this.window_active = window.is_window_active();
                             if !window.is_window_active() {
+                                this.settings_key = SettingsKey::Up;
                                 this.flush_navigation();
                                 this.drain_settings();
                             } else {
@@ -16804,6 +16873,37 @@ mod ui_tests {
         // Quit and blur flush a pending write before it is due.
         save.touch(start);
         assert!(save.pending() && save.take() && !save.pending() && !save.take());
+    }
+
+    #[test]
+    fn settings_key_ignores_x11_repeats_across_event_batches() {
+        use super::{Duration, Instant, SettingsKey};
+        let start = Instant::now();
+        let mut key = SettingsKey::Up;
+        assert!(key.press(start));
+        assert!(!key.press(start + Duration::from_millis(500)));
+        let release = start + Duration::from_millis(531);
+        key = SettingsKey::Released(release);
+        assert!(!key.press(release + Duration::from_micros(220)));
+        assert!(!key.press(release + Duration::from_millis(31)));
+        // Tapping comma again while keeping Ctrl down is a fresh press.
+        key = SettingsKey::Released(release + Duration::from_millis(62));
+        assert!(key.press(release + Duration::from_millis(112)));
+    }
+
+    #[test]
+    fn settings_shortcut_leaves_plain_commas_and_other_modifiers_to_the_field() {
+        for chord in ["ctrl-,", "cmd-,"] {
+            let key = Keystroke::parse(chord).unwrap();
+            assert!(super::is_settings_chord(&key), "{chord}");
+            assert!(!grip_owns_key(&key, false), "{chord}");
+        }
+        for chord in [",", "shift-,", "ctrl-shift-,", "cmd-alt-,", "ctrl-alt-,"] {
+            assert!(
+                !super::is_settings_chord(&Keystroke::parse(chord).unwrap()),
+                "{chord}"
+            );
+        }
     }
 
     #[test]

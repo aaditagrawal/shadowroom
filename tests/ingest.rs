@@ -204,6 +204,59 @@ fn naming_all_tokens_sanitization_wall_clock_and_letter() {
     assert!(ctx.expand("{unknown}", false).is_err());
     assert!(ctx.expand("{seq_stored:99}", false).is_err());
 }
+
+#[test]
+fn overnight_folders_follow_the_shoot_day_but_filenames_use_the_camera_date() {
+    let f = Fixture::new();
+    f.jpeg("A.JPG");
+    let mut scan = f.scan();
+    let group = &mut scan.groups[0];
+    let mut options = f.options();
+    options.group_by_shoot_day = true;
+    let template = "{YYYY}-{YY}-{MM}-{MMM}-{DD}_{date}_{time}_{subsec}";
+    let sequences = SequenceState::default();
+    for (instant, hour, folder, file) in [
+        (
+            "2027-01-01T00:15:00.123-08:00",
+            3,
+            "2026-26-12-Dec-31_2026-12-31_001500_123",
+            "2027-27-01-Jan-01_2027-01-01_001500_123",
+        ),
+        (
+            "2028-03-01T02:59:59.999+05:30",
+            3,
+            "2028-28-02-Feb-29_2028-02-29_025959_999",
+            "2028-28-03-Mar-01_2028-03-01_025959_999",
+        ),
+        (
+            "2028-03-01T03:00:00.000+05:30",
+            3,
+            "2028-28-03-Mar-01_2028-03-01_030000_000",
+            "2028-28-03-Mar-01_2028-03-01_030000_000",
+        ),
+        (
+            "2027-01-01T00:15:00.123-08:00",
+            0,
+            "2027-27-01-Jan-01_2027-01-01_001500_123",
+            "2027-27-01-Jan-01_2027-01-01_001500_123",
+        ),
+    ] {
+        let time = chrono::DateTime::parse_from_rfc3339(instant).unwrap();
+        group.capture_ms = time.timestamp_millis();
+        group.photo.captured_offset = Some(time.offset().to_string());
+        options.day_start_hour = hour;
+        let ctx = naming::Context {
+            group,
+            options: &options,
+            sequences: &sequences,
+            session: 0,
+            letter: 0,
+        };
+        assert_eq!(ctx.expand(template, true).unwrap(), Path::new(folder));
+        assert_eq!(ctx.expand(template, false).unwrap(), Path::new(file));
+    }
+}
+
 #[test]
 fn pure_plan_live_example_shared_stem_and_sidecars() {
     let f = Fixture::new();
@@ -222,17 +275,28 @@ fn pure_plan_live_example_shared_stem_and_sidecars() {
     options.folder_template = "{YYYY}/{date}{_job}".into();
     options.file_template = "{date}_{time}_{seq_session:4}_{seq_day:3}_{seq_stored:5}".into();
     options.job_code = "shoot".into();
+    let calendar = ingest::plan(&scan, options.clone(), SequenceState::default()).unwrap();
+    assert_eq!(
+        calendar.groups[0].files[0].relative,
+        Path::new("2026/2026-10-12_shoot/2026-10-12_023004_0001_001_00001.ARW")
+    );
+    options.group_by_shoot_day = true;
     let plan = ingest::plan(&scan, options.clone(), SequenceState::default()).unwrap();
     assert_eq!(plan.photos, 1);
     assert_eq!(plan.files, 4);
     assert_eq!(plan.bytes, scan.groups[0].bytes());
     let first = &plan.groups[0].files[0].relative;
     assert_eq!(
+        first,
+        Path::new("2026/2026-10-11_shoot/2026-10-12_023004_0001_001_00001.ARW")
+    );
+    assert_eq!(
         plan.example.as_ref().unwrap(),
         &options.library_root.join(first)
     );
     let stem = first.file_stem().unwrap().to_string_lossy();
     for file in &plan.groups[0].files {
+        assert_eq!(file.relative.parent(), first.parent());
         assert!(
             file.relative
                 .file_name()
@@ -423,7 +487,8 @@ fn corrupt_backup_rolls_back_raw_jpeg_sidecar_and_counters() {
 fn backup_fanout_both_verified_mtime_preserved_manifest_and_persistent_sequence() {
     let f = Fixture::new();
     let source = f.jpeg("A.jpg");
-    let source_photo = &f.scan().groups[0].photo;
+    let scan = f.scan();
+    let source_photo = &scan.groups[0].photo;
     assert_eq!((source_photo.width, source_photo.height), (64, 48));
     assert_eq!(source_photo.orientation, 6);
     assert_eq!(source_photo.camera, "Test Camera");
@@ -439,8 +504,12 @@ fn backup_fanout_both_verified_mtime_preserved_manifest_and_persistent_sequence(
         )
     );
     let before = fs::metadata(&source).unwrap().modified().unwrap();
-    let mut plan = f.plan();
-    plan.options.backup_roots = vec![f.temp.path().join("backup")];
+    let mut options = f.options();
+    options.backup_roots = vec![f.temp.path().join("backup")];
+    options.group_by_shoot_day = true;
+    options.folder_template = Settings::default().ingest_folder_template;
+    options.file_template = "{date}_{time}_{seq_day:3}".into();
+    let plan = ingest::plan(&scan, options, SequenceState::default()).unwrap();
     let report = execute(&plan, &f.catalog, &Control::default(), |_| {}).unwrap();
     assert_eq!(report.progress.phase, Phase::Completed);
     assert_eq!(report.records[0].files[0].destinations.len(), 2);
@@ -448,6 +517,7 @@ fn backup_fanout_both_verified_mtime_preserved_manifest_and_persistent_sequence(
         .to_hex()
         .to_string();
     for path in &report.records[0].files[0].destinations {
+        assert!(path.ends_with("2026/2026-10-11/2026-10-12_023004_001.jpg"));
         assert_eq!(
             blake3::hash(&fs::read(path).unwrap()).to_hex().to_string(),
             expected

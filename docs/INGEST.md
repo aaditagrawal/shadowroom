@@ -71,8 +71,9 @@ act on visible groups only. Hidden groups keep their checks when you change
 filters. Options such as **Videos → Skip** still apply to the copy plan.
 A fresh scan starts with **All media**.
 
-The timeline groups captures by day and session, initially using a 60-minute
-gap. Hover over a day or session to see the breakdown, such as “243 photos
+The timeline beside the thumbnails groups captures by day and session,
+initially using a 60-minute gap. [Overnight shoots](#overnight-shoots)
+can span midnight. Hover over a day or session to see the breakdown, such as “243 photos
 and 1 video”. These counts include unchecked items that match the filters.
 Click a row to check or uncheck its visible groups and scroll to the first
 one. Empty sessions disappear while a filter is active.
@@ -84,10 +85,13 @@ count as one photo and share a checkbox, sequence number and destination stem.
 XMP, AAE, THM, WAV, MP3, LOG and LRV companions travel with their group.
 A standalone LRV counts as a video.
 
-**Split sessions after 60 min** (the dropdown above the timeline: 15, 30, 60 or
-120 minutes) means neighboring capture times within 60 minutes belong to the
-same session; a larger gap starts another. Day/session checkboxes show a dash
-when only some members are checked.
+Choose **Gap** above the timeline to split sessions after 15, 30, 60 or
+120 minutes. With a 60-minute gap, photos at 20:00, 20:50 and 21:40 form
+one session. Each is within an hour of its neighbor. Hiding the middle photo
+with a filter keeps the other two together. A gap of exactly 60 minutes
+still counts, but even a small step past it starts another session.
+The chosen day boundary always starts a new session. A dash in a day or
+session checkbox means only some of its visible items are checked.
 
 Click a photo, then Shift-click another or hold Shift and use the arrows to
 highlight a range. Only the checks determine what will be copied. Press
@@ -142,8 +146,10 @@ The check leaves files and import history alone. See the
 
 ### Set up naming once
 
-Open **Preferences → Import**, click **Naming & destinations…** in the right
-column or search for **Import Settings** with Ctrl/Cmd+K.
+In Import, press **Ctrl+,** (**Cmd+,** on macOS) to open **Preferences → Import**.
+It works from a preview or while typing a job code. Your checks and cursor
+position stay in place. You can also click **Naming & destinations…** in the
+right column or search for **Import Settings** with Ctrl/Cmd+K.
 
 1. Choose a preset or edit **Subfolder template** and **Filename template**.
    Leave the subfolder blank to use the library root. The filename is a stem.
@@ -249,9 +255,9 @@ Default folder: `{YYYY}/{YYYY}-{MM}-{DD}{_job}`. Default filename: `{original}`.
 
 | Tokens | Meaning |
 | --- | --- |
-| `{YYYY}`, `{YY}`, `{MM}`, `{MMM}`, `{DD}` | Capture year, short year, month number, English short month, day |
+| `{YYYY}`, `{YY}`, `{MM}`, `{MMM}`, `{DD}` | Year, short year, month number, English short month and day. Folder dates follow [Folder and timeline dates](#overnight-shoots). Filenames use the capture date. |
 | `{hh}`, `{mm}`, `{ss}`, `{subsec}` | Camera wall-clock hour, minute, second, three-digit milliseconds |
-| `{date}`, `{time}` | `YYYY-MM-DD`, `HHMMSS` |
+| `{date}`, `{time}` | `YYYY-MM-DD` using the same date rules, and camera time as `HHMMSS` |
 | `{import:YYYY-MM-DD}` | Import date in UTC; YYYY, YY, MM and DD can be combined with literal separators |
 | `{original}` | Original filename without its extension |
 | `{original_ext}`, `{ext}` | Original extension preserving case; lowercase extension |
@@ -285,9 +291,19 @@ that day starts at `0022` with **Continue** or `0001` with **Start at 1**.
 Choose **Apply & Close** and check the destination example. Existing files
 remain protected by the chosen suffix or skip policy.
 
-**Day begins** sets the rollover for the daily number. Set it to **00**
-for midnight. Dates in filenames, folders and the timeline always follow
-the capture calendar date.
+**Day begins** sets the rollover for the daily number in both date modes.
+Set it to **00** for midnight.
+
+### Overnight shoots
+
+In **Preferences → Import**, choose **Folder and timeline dates**.
+
+- **Capture date** is the default, including after an upgrade. Folder date tokens and timeline headings follow the camera’s calendar.
+- **Shoot day** uses **Day begins** for both. An exposure strictly before that hour belongs to the previous date. At the cutoff it starts a new day. A session can cross midnight when consecutive captures stay within **Gap**. A new shoot day always starts a new session.
+
+For example, with a 03:00 cutoff, the default folders and a `{date}_{time}` filename, a January 1 photo at 00:15 goes to `2026/2026-12-31/2027-01-01_001500.JPG` in **Shoot day** mode. Hover over a session to see its actual capture dates. A second card uses the same cutoff even if it contains only the after-midnight frames.
+
+The choice applies to date tokens in subfolders, including the folders used for videos, backups and **Rename Photos → Also move into subfolders**. It leaves filename dates, time tokens, `{import:…}`, metadata and existing files alone. Applying it refreshes the open scan and keeps your checks. Jobs already approved keep their destinations.
 
 ## Rename photos already in the catalog
 
@@ -324,9 +340,7 @@ Group atomicity is an application commit/rollback guarantee: filesystems do not 
 
 `ingest_log` stores one group record, source volume identity (Linux UUID/label when available; label fallback elsewhere), relative source path, original name, size, nanosecond mtime, capture time/provenance, full content BLAKE3, all outputs, job and import time. Matching never requires the old mount prefix. Lookup uses a known content hash first, then exact filename/size/capture time, then filename/size/mtime with a difference no greater than 24 hours and exactly a multiple of 15 minutes. A known mismatching hash does not fall back to a weaker match. Stat-only scans normally lack a hash, so metadata matches are best-effort; copy/collision verification always checks full content. Mark as imported records explicit selected groups without copying and without consuming sequence counters.
 
-Under **Preferences → Import**, **Card handling** controls what happens when
-a card is inserted, when a new shooting day begins, automatic ejection and
-background notifications. Set **Drives** to **Automatic** to discover newly mounted cards.
+Under **Preferences → Import**, **Overnight shoots** controls the day boundary and which dates the folders and timeline use. **Card handling** controls what happens when you insert a card, automatic ejection and background notifications. Set **Drives** to **Automatic** to discover newly mounted cards.
 When discovery and insertion handling are active, a scanned card has its own **Offer** or **Ignore** choice.
 Ignoring a card suppresses automatic discovery. You can still import manually.
 Shadowroom remembers the card by its filesystem ID when available, so the
@@ -334,7 +348,7 @@ setting survives a different mount point. Preferences shows the mounted name
 or the last four characters of an unnamed card's ID. Without an ID, the volume
 label identifies the card.
 
-Settings keys are `ingest_on_insert`, `ingest_notify`, `ingest_library_root`, `ingest_folder_template`, `ingest_file_template`, `ingest_backup_roots`, `ingest_job_codes`, `ingest_day_start_hour`, `ingest_collision`, `ingest_time_group_minutes`, `eject_after_ingest`, `ingest_include_videos`, `ingest_video_folder`, `export_video_folder`, `ingest_volumes`, and `ingest_presets` (preset name → `[folder_template,file_template]`). Existing settings gain serde defaults without losing unknown fields.
+Settings keys are `ingest_on_insert`, `ingest_notify`, `ingest_library_root`, `ingest_folder_template`, `ingest_file_template`, `ingest_backup_roots`, `ingest_job_codes`, `ingest_day_start_hour`, `ingest_group_by_shoot_day`, `ingest_restart_day_sequence`, `ingest_collision`, `ingest_time_group_minutes`, `eject_after_ingest`, `ingest_include_videos`, `ingest_video_folder`, `export_video_folder`, `ingest_volumes`, and `ingest_presets` (preset name → `[folder_template,file_template]`). Existing settings gain serde defaults without losing unknown fields.
 
 Eject is explicit unless `eject_after_ingest` was enabled. Linux uses `gio mount -e`; macOS uses `diskutil eject`. Only a discovered removable volume's mount root is eligible. A normal folder, including a test temp directory, returns unsupported without invoking either command. Busy/unavailable volume-manager failures are shown. No delete-from-card command exists.
 
@@ -342,12 +356,14 @@ Eject is explicit unless `eject_after_ingest` was enabled. Linux uses `gio mount
 
 All disk work is asynchronous. Scan, plan and history tools acknowledge queueing so GPUI never waits for filesystem or SQLite work; poll `ingest_status` for `scanning:false`, a non-null ready plan, progress and errors. `ingest_history` requests durable history; its result arrives in `ingest_status.history`. Scan item IDs are independent of catalog photo IDs. Status returns up to 100 scan items by default; `offset`/`limit` page them (limit ≤ 1000). Planning uses saved defaults plus the supplied options. Empty folder templates are supported.
 
+Set `options.group_by_shoot_day` to `true` on `ingest_plan` to use `day_start_hour` for both the folder dates and the on-screen timeline. A plan override leaves saved preferences unchanged. Setting it to `false` restores calendar dates for both. In either mode, `day_start_hour` controls `{seq_day}` and the filename date follows the camera.
+
 These are exact MCP `tools/call` payloads; use an existing **test-owned** source directory, and replace the example `/tmp/shadowroom-ingest-e2e` tree with one created under the checkout's `target/test-tmp` when /tmp capacity is limited. Do not start with default destinations during a test.
 
 ```json
 {"name":"ingest_scan","arguments":{"path":"/tmp/shadowroom-ingest-e2e/card"}}
 {"name":"ingest_status","arguments":{"offset":0,"limit":100}}
-{"name":"ingest_plan","arguments":{"options":{"library_root":"/tmp/shadowroom-ingest-e2e/library","folder_template":"{YYYY}/{date}{_job}","file_template":"{date}_{time}_{seq_stored:5}","backup_roots":["/tmp/shadowroom-ingest-e2e/backup"],"job_code":"verification","selection":"all","include_videos":true,"video_folder":"","collision":"suffix","day_start_hour":3}}}
+{"name":"ingest_plan","arguments":{"options":{"library_root":"/tmp/shadowroom-ingest-e2e/library","folder_template":"{YYYY}/{date}{_job}","file_template":"{date}_{time}_{seq_stored:5}","backup_roots":["/tmp/shadowroom-ingest-e2e/backup"],"job_code":"verification","selection":"all","include_videos":true,"video_folder":"","collision":"suffix","day_start_hour":3,"group_by_shoot_day":true}}}
 {"name":"ingest_status","arguments":{}}
 {"name":"ingest_start","arguments":{}}
 {"name":"ingest_status","arguments":{}}

@@ -95,6 +95,9 @@ pub struct IngestOptions {
     pub backup_roots: Vec<PathBuf>,
     pub job_code: String,
     pub day_start_hour: u8,
+    /// Group folder dates and timeline sessions by the daily counter's day.
+    /// Filename dates and time tokens always use the camera clock.
+    pub group_by_shoot_day: bool,
     /// Start each capture day's sequence at 1 in this job. Does not reset
     /// the catalog's counters, including those used for other imports.
     pub restart_day_sequence: bool,
@@ -126,6 +129,7 @@ impl IngestOptions {
             backup_roots: settings.ingest_backup_roots.clone(),
             job_code: String::new(),
             day_start_hour: settings.ingest_day_start_hour,
+            group_by_shoot_day: settings.ingest_group_by_shoot_day,
             restart_day_sequence: settings.ingest_restart_day_sequence,
             collision: settings.ingest_collision.clone(),
             include_videos: settings.ingest_include_videos,
@@ -134,6 +138,14 @@ impl IngestOptions {
             min_rating: 1,
             selected_ids: None,
             imported_at_ms: Utc::now().timestamp_millis(),
+        }
+    }
+    /// Folders and the timeline use midnight unless the photographer opts in.
+    pub fn grouping_hour(&self) -> u8 {
+        if self.group_by_shoot_day {
+            self.day_start_hour
+        } else {
+            0
         }
     }
     fn validate(&self) -> Result<()> {
@@ -209,24 +221,50 @@ pub struct TimeGroup {
     pub ids: Vec<usize>,
 }
 
+/// Calendar-day sessions for callers without a configured shoot day.
 pub fn timeline(scan: &Scan, gap_minutes: u32) -> Vec<TimeGroup> {
+    timeline_with_day_start(scan, gap_minutes, 0)
+}
+
+/// Session gaps and labels use the original camera clock. A session can cross
+/// midnight, but never the boundary used for folder dates.
+pub fn timeline_with_day_start(
+    scan: &Scan,
+    gap_minutes: u32,
+    day_start_hour: u8,
+) -> Vec<TimeGroup> {
+    timeline_from_times(
+        scan.groups.iter().map(|g| (g.id, naming::wall_time(g))),
+        gap_minutes,
+        day_start_hour,
+    )
+}
+
+/// The scanner already sorted the captures. Link adjacent shots within the
+/// gap, breaking the chain at every change of day. A whole session may be
+/// longer than the gap. The desktop can reuse its camera times across edits.
+pub fn timeline_from_times(
+    captures: impl IntoIterator<Item = (usize, chrono::NaiveDateTime)>,
+    gap_minutes: u32,
+    day_start_hour: u8,
+) -> Vec<TimeGroup> {
     let mut groups: Vec<TimeGroup> = Vec::new();
-    let mut last = None;
-    for item in &scan.groups {
-        let time = naming::wall_time(item);
-        if last.is_none_or(|previous: chrono::NaiveDateTime| {
-            time.signed_duration_since(previous).num_seconds() > i64::from(gap_minutes.max(1)) * 60
-                || previous.date() != time.date()
+    let gap = chrono::Duration::minutes(i64::from(gap_minutes.max(1)));
+    let mut last: Option<(chrono::NaiveDateTime, chrono::NaiveDate)> = None;
+    for (id, time) in captures {
+        let day = naming::shoot_date(time, day_start_hour);
+        if last.is_none_or(|(previous, previous_day)| {
+            previous_day != day || (time - previous).abs() > gap
         }) {
             groups.push(TimeGroup {
-                month: time.format("%Y-%m").to_string(),
-                day: time.format("%Y-%m-%d").to_string(),
+                month: day.format("%Y-%m").to_string(),
+                day: day.to_string(),
                 label: time.format("%H:%M").to_string(),
                 ids: Vec::new(),
             });
         }
-        groups.last_mut().expect("time group").ids.push(item.id);
-        last = Some(time);
+        groups.last_mut().expect("time group").ids.push(id);
+        last = Some((time, day));
     }
     groups
 }
@@ -334,7 +372,7 @@ fn plan_with_previous(
     }
     let mut previous_groups = Vec::new();
     let timeline = match previous {
-        Some(mut old) => {
+        Some(mut old) if old.options.grouping_hour() == options.grouping_hour() => {
             if old.sequences == sequences && old.options.same_inputs_except_checks(&options, &route)
             {
                 if old.options.selected_ids == options.selected_ids {
@@ -348,7 +386,7 @@ fn plan_with_previous(
             }
             old.timeline
         }
-        None => timeline(scan, 60),
+        _ => timeline_with_day_start(scan, 60, options.grouping_hour()),
     };
     let mut previous_groups = previous_groups.into_iter().peekable();
     let initial = sequences.clone();

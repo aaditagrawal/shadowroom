@@ -9,6 +9,21 @@ screenshots of personal libraries or identifying information.
 For the earlier review of the whole application, including keyboard access,
 layout, contrast, and quit behavior, see [Human interface review](HUMAN_INTERFACE.md).
 
+## Overnight imports · 20 December 2026
+
+- **Let the photographer choose how to file an overnight shoot.** Keep
+  **Capture date** as the default. With **Shoot day** selected, use **Day
+  begins** for both folder dates and Import day headings. A January 1
+  exposure at 00:15 belongs with December 31 at a 03:00 cutoff. A second
+  card must give the same result even with no photos from before midnight.
+  Keep the camera date in filenames and preserve all times and metadata.
+  Daily numbering uses the cutoff in either mode. The
+  [import tests](../tests/ingest.rs) check both dates and the verified copies.
+- **Keep Import settings reachable during a shoot.** Ctrl+, or Cmd+, opens
+  the Import section from the grid, a field or a preview. Check that the
+  [keyboard test](../scripts/native-import-preferences.py) preserves partial
+  checks, the text cursor and an unsaved draft.
+
 ## Exporting individual photos · 19 December 2026
 
 - **Copy a photo without changing its flag.** The right-click menu offers

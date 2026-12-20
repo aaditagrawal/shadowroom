@@ -38,6 +38,7 @@ def main():
     )
     env = os.environ.copy()
     env.pop("WAYLAND_DISPLAY", None)
+    env["TZ"] = "UTC"
     env["SHADOWROOM_FILE_CHOOSER"] = "builtin"
     for key in ("config", "cache", "data", "state"):
         env[f"XDG_{key.upper()}_HOME"] = str(root / key)
@@ -65,9 +66,10 @@ def main():
         s.bmp(card / f"P{i:04d}.bmp", 120, 90, i % 24)
     (card / "Video.MOV").write_bytes(b"Opaque video payload")
     (card / "Video.LRV").write_bytes(b"Proxy payload")
-    # Keep all fixtures in a single time group even across midnight.
+    # A new card can contain only the after-midnight part of a shoot.
+    # 2027-01-01 00:15 UTC, with no EXIF timestamp.
     for path in card.iterdir():
-        os.utime(path, (1_780_806_645, 1_780_806_645))
+        os.utime(path, (1_798_762_500, 1_798_762_500))
     files = {p: (s.digest(p), p.stat().st_mtime_ns) for p in card.iterdir()}
     tenv = env.copy()
     libraries = tool.parent.parent / "lib64"
@@ -122,6 +124,16 @@ def main():
 
     def layout():
         return run.state()["layout"]["import"]
+
+    def settings_shortcut(opened):
+        key("ctrl+comma")
+        s.wait_for(
+            lambda: run.state()["overlays"]["preferences"] == opened,
+            5,
+            "Ctrl+, opens Import preferences"
+            if opened
+            else "Ctrl+, closes preferences",
+        )
 
     def status():
         return run.client.call("ingest_status", {"limit": 1})
@@ -181,8 +193,48 @@ def main():
         click(416, 111)
         plan(243, 0)
         s.require(len(layout()["selected_ids"]) == 243, "hidden photo checks changed")
+        checked = set(layout()["selected_ids"])
+        # Hold through X11's auto-repeat delay. A single press should open
+        # the dialog once, even as keyboard focus moves into it.
+        xd("keydown", "ctrl", "comma")
+        try:
+            s.wait_for(
+                lambda: run.state()["overlays"]["preferences"], 5, "grid shortcut"
+            )
+            for _ in range(12):
+                time.sleep(0.1)
+                s.require(
+                    run.state()["overlays"]["preferences"], "held Ctrl+, toggled twice"
+                )
+        finally:
+            xd("keyup", "comma", "ctrl")
+        # Ctrl+, should land on Import. Edit its filename field and try to
+        # close with the same chord. Discard must still require confirmation.
+        click(620, 339)
+        key("ctrl+a")
+        type_text("Unsaved")
+        key("ctrl+comma")
+        s.require(run.state()["overlays"]["preferences"], "lost dirty draft")
+        key("shift+Tab", "Return")
+        s.wait_for(
+            lambda: not run.state()["overlays"]["preferences"], 5, "discard draft"
+        )
+        s.require(
+            run.client.call("settings_get")["ingest_file_template"] == "{original}",
+            "Ctrl+, applied the draft",
+        )
         key("j")
-        type_text("Old shoot 0123")
+        type_text("Ol shoot 0123")
+        key("Home", "Right", "Right")
+        settings_shortcut(True)
+        settings_shortcut(False)
+        key("d")
+        s.require(
+            layout()["active_text"] == "Old shoot 0123"
+            and set(layout()["selected_ids"]) == checked,
+            "Ctrl+, changed the job code, caret or checked photos",
+        )
+        print("PASS Import settings shortcut from grid, Job code and dirty template")
         replace_job("Trip")
         key("Return")
         s.wait_for(
@@ -363,6 +415,48 @@ def main():
             "Cancel changed daily numbering",
         )
         print("PASS Continue, Start at 1, active naming preview and Cancel")
+
+        def dates():
+            key("ctrl+k")
+            type_text("Folder and Timeline Dates")
+            key("Return")
+            s.wait_for(lambda: run.state()["overlays"]["preferences"], 5, "date choice")
+
+        def date_plan(shoot_day):
+            day = "2026-12-31" if shoot_day else "2027-01-01"
+
+            def ready():
+                p = status()["plan"]
+                if not p or p["options"]["group_by_shoot_day"] != shoot_day:
+                    return False
+                example = Path(p["example"])
+                return (
+                    example.parent.name == day
+                    and example.name.startswith("2027-01-01_001500_0001-")
+                    and layout()["time_groups"][0]["day"] == day
+                )
+
+            s.wait_for(ready, 10, f"folder and timeline on {day}")
+            s.require(layout()["selected_ids"] == checked, "date mode changed checks")
+
+        naming()
+        key("ctrl+a")
+        type_text("{date}_{time}_{seq_day:4}-{original}")
+        key("ctrl+s", "Escape")
+        date_plan(False)
+        dates()
+        key("Right")
+        capture("shoot-day")
+        date_plan(False)
+        key("ctrl+s", "Escape")
+        date_plan(True)
+        dates()
+        key("Left", "ctrl+comma", "shift+Tab", "Return")
+        s.wait_for(
+            lambda: not run.state()["overlays"]["preferences"], 5, "discard date edit"
+        )
+        date_plan(True)
+        print("PASS overnight folder, timeline, capture filename and preserved checks")
         # At 390px the status and footer actions need two
         # rows. Exercise the actual button and a fresh draft at that size.
         xd("windowsize", "--sync", window, 390, 570)
@@ -399,6 +493,10 @@ def main():
         )
         key("ctrl+q")
         run.finish()
+        s.require(
+            json.loads(settings.read_text())["ingest_group_by_shoot_day"],
+            "shoot day setting did not persist",
+        )
         print("PASS Ctrl+Q from the filename field")
         print(root)
     finally:

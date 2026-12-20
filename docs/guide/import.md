@@ -83,7 +83,7 @@ If there's no picture, you can still open the clip in the player or copy it. See
 
 For a first import, use the example on the right to confirm exactly where a picture will go. Set **Library folder** outside every source folder. For a second verified copy, choose **+ Add backup folder…** on another disk.
 
-To follow the Alps example, open **Naming & destinations…** in Import or go to **Preferences → Import**. Use these values, then choose **Apply & Close**.
+To follow the Alps example, press **Ctrl+,** in Import or click **Naming & destinations…**. Both open **Preferences → Import**. You can use the shortcut even while previewing a photo or typing a job code. Use these values, then choose **Apply & Close**.
 
 | Field | Example | Effect |
 | --- | --- | --- |
@@ -93,7 +93,15 @@ To follow the Alps example, open **Naming & destinations…** in Import or go to
 
 Press **J**, type `Alps` and press **Enter**. The example should end in `Pictures/Alps/IMG_2101.JPG` for a file named `IMG_2101.JPG`. Triple-click to replace the whole job code. The field clears when you start or queue a job.
 
-For numbered files, try `{job}-{seq_day:4}`. **Daily numbering → Continue** counts earlier imports that day, including videos. **Start at 1** begins each capture day at `0001` for this import. **Day begins** changes when the counter resets. Dates in names still use the calendar date. [See all naming options](../INGEST.md#daily-numbering).
+For numbered files, try `{job}-{seq_day:4}`. **Daily numbering → Continue** counts earlier imports that day, including videos. **Start at 1** begins each shoot day at `0001` for this import. **Day begins** changes when the counter resets. [See all naming options](../INGEST.md#daily-numbering).
+
+## Keep an overnight shoot together
+
+Press **Ctrl+,** in Import or search for **Folder and Timeline Dates** with **Ctrl+K**. Choose **Shoot day**, set **Day begins** to the hour you want and choose **Apply & Close**. Check the destination example and the day headings beside the thumbnails before you copy.
+
+With **03:00** selected, a photo taken at **00:15 on January 1** goes into the **December 31** folder and appears under December 31 in the timeline. At **03:00** the new day starts. The filename can still say January 1. For example, `{date}_{time}` gives `2027-01-01_001500.JPG` inside `2026/2026-12-31/` with the default folders.
+
+**Capture date** is the default. It keeps both the folder and the timeline on January 1. Both choices preserve the camera time, metadata and existing files. **Gap** splits sessions within each day. It never changes a destination.
 
 ## Copy and verify
 

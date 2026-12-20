@@ -1058,8 +1058,9 @@ mod tests {
         assert!(page.poll_deep_check());
         assert_eq!((page.new_count, page.shown_len()), (8, 8));
         assert_eq!(page.deep.badge(ids[4]), Some("Review"));
-        assert_eq!(page.timeline.len(), 1);
-        assert_eq!(page.timeline[0].ids, ids[4..]);
+        assert_eq!(page.timeline_days.len(), 1);
+        assert_eq!(page.timeline_days[0].sessions.len(), 1);
+        assert_eq!(page.timeline_days[0].sessions[0].ids, ids[4..]);
         assert_eq!(page.timeline_row_counts(TimelineRow::Day(0)), (7, 8));
         assert_eq!((page.photos, page.videos), (7, 0));
         let expected: Vec<_> = ids[4..]
@@ -1093,7 +1094,7 @@ mod tests {
         page.set_new_only(true);
         assert_eq!(page.import_ids(), [ids[11]]);
         page.committed(vec![(ids[11], seen())]);
-        assert!(page.visible.is_empty() && page.timeline.is_empty());
+        assert!(page.visible.is_empty() && page.timeline_days.is_empty());
         page.seen_changed(vec![(ids[0], Some(seen()))]);
         page.committed(vec![(ids[1], seen())]);
         assert_eq!((page.new_count, page.import_len(), page.bytes), (0, 0, 0));

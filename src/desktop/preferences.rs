@@ -50,6 +50,7 @@ pub(super) fn choice_group(key: &str) -> Option<&'static str> {
         "trash_mode" => "trash-mode",
         "ingest_file_template" => "import-file",
         "ingest_restart_day_sequence" => "pref-day-sequence",
+        "ingest_group_by_shoot_day" => "pref-ingest-dates",
         _ => return None,
     })
 }

@@ -61,6 +61,7 @@ pub(super) enum Action {
     RouteVideos(bool),
     ExportVideos(bool),
     IncludeVideos(bool),
+    GroupByShootDay(bool),
     RestartDaySequence(bool),
     SkipExisting(bool),
     Preset(String, String),
@@ -327,6 +328,7 @@ impl Workspace {
                 s.export_video_folder = if subfolder { "Videos/" } else { "" }.into()
             }
             Action::IncludeVideos(include) => s.ingest_include_videos = include,
+            Action::GroupByShootDay(enabled) => s.ingest_group_by_shoot_day = enabled,
             Action::RestartDaySequence(restart) => s.ingest_restart_day_sequence = restart,
             Action::SkipExisting(skip) => {
                 s.ingest_collision = if skip { "skip" } else { "suffix" }.into()

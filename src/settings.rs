@@ -46,6 +46,8 @@ pub struct Settings {
     pub ingest_backup_roots: Vec<PathBuf>,
     pub ingest_job_codes: Vec<String>,
     pub ingest_day_start_hour: u8,
+    /// Use the daily counter's boundary for folder dates and the Import timeline.
+    pub ingest_group_by_shoot_day: bool,
     /// Start {seq_day} at 1 for each capture day in each new import.
     pub ingest_restart_day_sequence: bool,
     pub ingest_collision: String,
@@ -115,6 +117,7 @@ impl Default for Settings {
             ingest_backup_roots: Vec::new(),
             ingest_job_codes: Vec::new(),
             ingest_day_start_hour: 3,
+            ingest_group_by_shoot_day: false,
             ingest_restart_day_sequence: false,
             ingest_collision: "suffix".into(),
             ingest_time_group_minutes: 60,
@@ -352,6 +355,20 @@ mod tests {
         settings.ingest_restart_day_sequence = true;
         settings.save(&path).unwrap();
         assert!(Settings::load(&path).unwrap().ingest_restart_day_sequence);
+    }
+
+    #[test]
+    fn existing_imports_keep_calendar_folders_until_shoot_day_is_selected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, br#"{"ingest_day_start_hour":5}"#).unwrap();
+        let mut settings = Settings::load(&path).unwrap();
+        assert!(!settings.ingest_group_by_shoot_day);
+        settings.ingest_group_by_shoot_day = true;
+        settings.save(&path).unwrap();
+        let saved = Settings::load(&path).unwrap();
+        assert!(saved.ingest_group_by_shoot_day);
+        assert_eq!(saved.ingest_day_start_hour, 5);
     }
 
     #[test]

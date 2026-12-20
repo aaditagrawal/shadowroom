@@ -6,6 +6,117 @@ event and stop when the expected pixels appear. The worker tests measure
 only the named part of an action. Each ratio compares the same endpoint
 before and after the change.
 
+## Shadowroom 0.2.23 to 0.2.24
+
+### Clicking an Import filter
+
+Each build opened the same 47,500 small JPEGs and 2,500 video fixtures
+with camera thumbnails. The times start at the click command and end when
+the **first session count** changes to 5, 95 or 100. They include input
+delivery, updating the grid and drawing the count. The copy plan and any
+remaining thumbnails can finish later.
+
+| Filter | 0.2.23 | 0.2.24 |
+| --- | ---: | ---: |
+| All media → Videos | 58.35 ms | 54.27 ms |
+| Videos → Photos | 74.60 ms | 63.34 ms |
+| Photos → All media | 74.90 ms | 56.46 ms |
+
+Each time is the median of 20 warm clicks per action and build. Four
+launches per build used separate profiles and a warm filesystem cache.
+Each launch discarded one calibration cycle and measured five cycles.
+Pairs alternated which version ran first. Both were local release builds
+on the same Fedora 45 laptop with an Intel Core i5-10300H. Results include
+xdotool startup and pixel polling on a private X11 software renderer.
+The samples overlap, particularly for Videos. For All media the median
+improved, while the 90th percentile went from 80.71 to 82.13 ms.
+Different graphics drivers or window systems can give different timings.
+
+### Time spent calculating the timeline
+
+These medians cover only the handlers that update the filtered grid and
+timeline or change the session gap. They exclude the initial scan, disk
+access, painting and the later copy plan. Each cell represents 40 warm
+observations from four processes per build on the same machine.
+
+| Items | Action | 0.2.23 | 0.2.24 | Speedup |
+| ---: | --- | ---: | ---: | ---: |
+| 5,000 | All media → Videos | 0.197 ms | 0.070 ms | 2.81× |
+| 5,000 | Videos → Photos | 0.859 ms | 0.491 ms | 1.75× |
+| 5,000 | Photos → All media | 0.717 ms | 0.455 ms | 1.58× |
+| 5,000 | Gap from 60 to 120 minutes | 1.046 ms | 0.388 ms | 2.69× |
+| 5,000 | Gap from 120 to 60 minutes | 1.092 ms | 0.424 ms | 2.58× |
+| 50,000 | All media → Videos | 6.00 ms | 2.10 ms | 2.85× |
+| 50,000 | Videos → Photos | 21.49 ms | 12.00 ms | 1.79× |
+| 50,000 | Photos → All media | 18.20 ms | 11.13 ms | 1.64× |
+| 50,000 | Gap from 60 to 120 minutes | 19.35 ms | 7.96 ms | 2.43× |
+| 50,000 | Gap from 120 to 60 minutes | 19.87 ms | 7.90 ms | 2.52× |
+
+### How the timeline groups an overnight shoot
+
+The destination for each capture depends on its camera date, the date
+preference and the cutoff. A second card can arrive later without changing
+that decision. **Gap** affects only which items you can check as a session.
+
+For the session calculation, think of a pair of neighbors on the same day
+as having a similarity of `gap / (gap + distance)`, where distance is the
+absolute difference between their camera times. Give pairs on different
+days a score of zero. A score of at least one half reduces to two checks,
+`same_day` and `distance <= gap`. The code compares timestamps directly
+and keeps millisecond precision.
+
+On an ordered clock, the closest earlier capture is the previous one.
+If it is too far away, all earlier ones are too far away. The app can
+therefore link a long chain of shots with a single pass over the sorted
+scan. When camera offsets differ or a clock goes backward, the scan keeps
+its original order and applies the same test to consecutive camera times.
+Building the sessions takes O(n) time after sorting, O(1) working state
+and O(n) storage for the result and cached camera times.
+
+Filtering walks the visible items and the stored sessions in scan order
+together. It keeps the original boundaries even when the only shot linking
+two parts of a session is hidden. It also avoids cloning the full timeline
+and parsing the same camera offsets again.
+
+### Repeat the Import timeline tests
+
+Run [the native event test](../scripts/native-import-events.py) on a
+dedicated X11 display at 1920 × 1200 with xdotool and ImageMagick. Use
+release binaries from the two tags and a new output directory. For these
+runs Xvfb used Mesa's software Vulkan driver with three rendering threads.
+The test resizes its own window to 1280 × 880. It checks the visible item
+count, the filter, the first session, the photo and video totals in the
+plan and all 50,000 checks separately from the pixel timing. It copies
+nothing and verifies the fixture hashes and modification times.
+
+```sh
+uv run --no-project python scripts/native-import-events.py \
+  --scenario filters --binary /path/to/0.2.24/shadowroom \
+  --compare-with /path/to/0.2.23/shadowroom --repeat 4 --output /path/to/new-results
+```
+
+For the calculation alone, copy just the ignored
+`benchmark_import_timeline_filters` test from
+[the Import UI](../src/desktop/ingest_ui.rs) into the same test module in
+0.2.23. Leave the implementation of each version unchanged. Run the
+following command from each tree. For the recorded comparison, the
+compiled test executables ran on one logical CPU, with the older version
+first in pairs one and four and the newer one first in pairs two and three.
+
+```sh
+scripts/dev.sh --profile release test-desktop benchmark_import_timeline_filters -- --ignored --nocapture
+```
+
+The fixture uses camera times at UTC+05:30, reverse scan IDs and one
+video per 20 items. It advances 18 seconds per item, with an extra
+90 minutes between batches of 100. Each cycle changes the three filters,
+then sets the gap to 120 minutes and back to 60. Both builds use the
+default calendar date grouping. The test omits two warm-up cycles per
+size and prints ten cycles in microseconds per process.
+
+[Click timings](benchmarks/import-filter-clicks-0.2.24.json) ·
+[Calculation timings](benchmarks/import-timeline-0.2.24.json)
+
 ## Shadowroom 0.2.22 to 0.2.23
 
 The largest change on opening a folder of camera JPEGs was the time to

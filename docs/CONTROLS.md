@@ -47,7 +47,7 @@ Shadowroom receives normal keyboard shortcuts from the focused application windo
 | P in a video preview in Import | Open the original clip in the default video player |
 | Ctrl+E or Cmd+E | Export the current photo or selection, regardless of flags |
 | Ctrl+Shift+E or Cmd+Shift+E | Export picks in the current view |
-| Ctrl+, or Cmd+, | Settings |
+| Ctrl+, or Cmd+, | Open Settings. In Import this opens the Import section, including while editing a field or previewing a photo. Press again to close. Unsaved edits prompt before discard. |
 | Ctrl+Q or Cmd+Q | Quit from any view, field, menu or dialog, Focus mode and lights out included; waits for pending saves, exports and imports, and says so (in Focus mode, in the bottom bar or above the lights-out ledger). Escape while it waits keeps Shadowroom open and lets the work continue. With unsaved decisions it asks first; a second press quits anyway from the recovery journal |
 | Escape | Keep Shadowroom open while a quit waits for writes, exports or an import; dismiss the error notice when one is showing (nothing else that press); in an Import field, leave the field; otherwise close the topmost menu or dialog (Import is a tab and stays), then cancel a held batch decision, collapse a Catalog multi-selection, return zoom to Fit, step back from lights out to Focus mode and leave Focus mode, one step per press |
 | Delete / Backspace | Open the confirmation for the configured Trash destination |

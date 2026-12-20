@@ -37,23 +37,23 @@ if a release appears on GitHub before DNF offers it.
 ### Other Linux distributions (x86_64)
 
 You'll need glibc 2.28 or newer, a graphical desktop and a Vulkan driver.
-Download the [AppImage](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.23/Shadowroom-0.2.23-x86_64.AppImage)
+Download the [AppImage](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.24/Shadowroom-0.2.24-x86_64.AppImage)
 and run these commands in the download folder.
 
 ```sh
-chmod +x Shadowroom-0.2.23-x86_64.AppImage
-./Shadowroom-0.2.23-x86_64.AppImage
+chmod +x Shadowroom-0.2.24-x86_64.AppImage
+./Shadowroom-0.2.24-x86_64.AppImage
 ```
 
 <details>
 <summary>Can't mount an AppImage? Install the Linux archive for your account.</summary>
 
-Download the [Linux archive](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.23/shadowroom-0.2.23-linux-x86_64.tar.gz).
+Download the [Linux archive](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.24/shadowroom-0.2.24-linux-x86_64.tar.gz).
 With Python 3 installed, run these commands from the download folder.
 
 ```sh
-tar -xzf shadowroom-0.2.23-linux-x86_64.tar.gz
-cd shadowroom-0.2.23-linux-x86_64
+tar -xzf shadowroom-0.2.24-linux-x86_64.tar.gz
+cd shadowroom-0.2.24-linux-x86_64
 ./install.sh
 ~/.local/bin/shadowroom
 ```
@@ -65,7 +65,7 @@ The [Fedora package](docs/FEDORA.md) uses system libraries.
 
 ### macOS (Apple silicon)
 
-On macOS 12 or later, download the [macOS archive](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.23/Shadowroom-0.2.23-macos-arm64.zip),
+On macOS 12 or later, download the [macOS archive](https://github.com/aaditagrawal/shadowroom/releases/download/v0.2.24/Shadowroom-0.2.24-macos-arm64.zip),
 unzip it and drag **Shadowroom.app** into **Applications**. Open it from there.
 The app is signed ad hoc and has no Apple notarization.
 

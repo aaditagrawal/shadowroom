@@ -3446,6 +3446,121 @@ fn timeline_labels_the_start_of_each_session_in_camera_time() {
 }
 
 #[test]
+fn overnight_plans_rebuild_folders_and_sessions_when_the_cutoff_changes() {
+    let f = Fixture::new();
+    for name in ["A.JPG", "B.JPG", "C.JPG", "D.JPG"] {
+        f.write(name, name.as_bytes());
+    }
+    let mut scan = f.scan();
+    for (g, stamp) in scan.groups.iter_mut().zip([
+        "2026-12-31T23:55:00-08:00",
+        "2027-01-01T00:15:00-08:00",
+        "2027-01-01T02:59:59-08:00",
+        "2027-01-01T03:00:00-08:00",
+    ]) {
+        g.capture_ms = chrono::DateTime::parse_from_rfc3339(stamp)
+            .unwrap()
+            .timestamp_millis();
+        g.photo.captured_offset = Some("-08:00".into());
+    }
+    let mut options = queue_options(&f);
+    options.folder_template = "{YYYY}/{date}".into();
+    options.file_template = "{date}_{time}_{seq_day:3}".into();
+    let mut previous = None;
+    for (shoot, hour) in [(false, 3), (true, 3), (true, 0), (true, 3), (false, 3)] {
+        options.day_start_hour = hour;
+        options.group_by_shoot_day = shoot;
+        let result =
+            plan_with_previous(&scan, options.clone(), Default::default(), previous).unwrap();
+        let fresh = plan(&scan, options.clone(), Default::default()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&result).unwrap(),
+            serde_json::to_value(&fresh).unwrap()
+        );
+        let sessions: Vec<_> = result
+            .timeline
+            .iter()
+            .map(|s| {
+                (
+                    s.month.as_str(),
+                    s.day.as_str(),
+                    s.label.as_str(),
+                    s.ids.len(),
+                )
+            })
+            .collect();
+        let path = &result.groups[1].files[0].relative;
+        if shoot && hour == 3 {
+            assert_eq!(
+                sessions,
+                [
+                    ("2026-12", "2026-12-31", "23:55", 2),
+                    ("2026-12", "2026-12-31", "02:59", 1),
+                    ("2027-01", "2027-01-01", "03:00", 1),
+                ]
+            );
+            assert_eq!(path, Path::new("2026/2026-12-31/2027-01-01_001500_002.JPG"));
+            assert_eq!(
+                result.groups[3].files[0].relative,
+                Path::new("2027/2027-01-01/2027-01-01_030000_001.JPG")
+            );
+        } else {
+            assert_eq!(
+                sessions,
+                [
+                    ("2026-12", "2026-12-31", "23:55", 1),
+                    ("2027-01", "2027-01-01", "00:15", 1),
+                    ("2027-01", "2027-01-01", "02:59", 2),
+                ]
+            );
+            assert_eq!(path.parent(), Some(Path::new("2027/2027-01-01")));
+            let seq = if hour == 0 { "001" } else { "002" };
+            assert!(path.ends_with(format!("2027-01-01_001500_{seq}.JPG")));
+        }
+        previous = Some(result);
+    }
+}
+
+#[test]
+fn adjacent_links_match_exhaustive_session_membership_for_every_cutoff() {
+    // Independent reference: compare each shot to every member of the open
+    // session. A close neighbor may be present long after the first photo.
+    let mut time = at("2028-02-29", "21:45");
+    let captures: Vec<_> = (0..180)
+        .map(|i| {
+            time += chrono::Duration::milliseconds(
+                [0, 1, 899_999, 900_000, 900_001, 3_600_000, 3_600_001][i % 7],
+            );
+            time
+        })
+        .collect();
+    for hour in 0..24 {
+        for gap in [1, 15, 30, 60, 120, 1440] {
+            let day =
+                |t: chrono::NaiveDateTime| (t - chrono::Duration::hours(i64::from(hour))).date();
+            let mut expected: Vec<Vec<usize>> = Vec::new();
+            for (i, &t) in captures.iter().enumerate() {
+                if !expected.last().is_some_and(|members| {
+                    members.iter().any(|&j| {
+                        day(captures[j]) == day(t)
+                            && (t - captures[j]).num_milliseconds() <= i64::from(gap) * 60_000
+                    })
+                }) {
+                    expected.push(Vec::new());
+                }
+                expected.last_mut().unwrap().push(i);
+            }
+            let actual = timeline_from_times(captures.iter().copied().enumerate(), gap, hour);
+            assert_eq!(actual.len(), expected.len());
+            for (session, ids) in actual.iter().zip(expected) {
+                assert_eq!(session.day, day(captures[ids[0]]).to_string());
+                assert_eq!(session.ids, ids, "hour {hour}, gap {gap}");
+            }
+        }
+    }
+}
+
+#[test]
 fn timeline_days_put_one_header_over_each_days_sessions() {
     // Sun 25 Oct: 00:52 (3 photos) and 09:33 (2); Fri 27 Nov: 09:45–10:30, 12:30.
     let groups = [

@@ -38,6 +38,7 @@ pub struct RenameOptions {
     pub move_folders: bool,
     pub job_code: String,
     pub day_start_hour: u8,
+    pub group_by_shoot_day: bool,
     /// `{import:…}` expands to this time (the rename's own date).
     pub now_ms: i64,
 }
@@ -642,6 +643,7 @@ fn plan_with(
         file_template: options.file_template.clone(),
         job_code: options.job_code.clone(),
         day_start_hour: options.day_start_hour,
+        group_by_shoot_day: options.group_by_shoot_day,
         imported_at_ms: options.now_ms,
         ..IngestOptions::default()
     };
@@ -1167,6 +1169,7 @@ mod tests {
             move_folders: false,
             job_code: String::new(),
             day_start_hour: 0,
+            group_by_shoot_day: false,
             now_ms: NOON,
         }
     }
@@ -1363,6 +1366,14 @@ mod tests {
             moved.groups[0].to.parent().unwrap(),
             root.join("2026/2026-05-28_Ice-land")
         );
+        opts.day_start_hour = 21;
+        opts.group_by_shoot_day = true;
+        let overnight = super::plan(&sources, &opts, occupied_on_disk).unwrap();
+        assert_eq!(
+            overnight.groups[0].to.parent().unwrap(),
+            root.join("2026/2026-05-27_Ice-land")
+        );
+        assert_eq!(names(&overnight), names(&moved));
         // Unknown tokens and folder separators in a filename are refused.
         assert!(super::plan(&sources, &options("{nope}"), occupied_on_disk).is_err());
         assert!(super::plan(&sources, &options("a/{original}"), occupied_on_disk).is_err());
