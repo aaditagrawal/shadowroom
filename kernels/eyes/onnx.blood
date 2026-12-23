@@ -1,0 +1,372 @@
+/// Reads an NCHW ONNX protobuf as a height x width x channel graph. A transpose to NHWC becomes
+/// a no-op, and only its result may be reshaped, which is how YuNet's heads end.
+/// Same acceptance rules as `load_onnx` in `src/eyes/formats.rs`.
+namespace shadowroom.eyes
+
+/// A run of bytes in the file.
+@derive(Copy) pub struct Span { at: u64 = 0, len: u64 = 0 }
+
+pub fn Span.end(s: Span) -> u64 { s.at + s.len }
+pub fn Span.is(s: Span, file: [u8], text: str) -> bool {
+    let t: [u8] = text
+    s.len == t.len() && std.slice.eq<u8>(file[s.at..s.at + s.len], t)
+}
+priv fn same_text(file: [u8], a: Span, b: Span) -> bool {
+    a.len == b.len && std.slice.eq<u8>(file[a.at..a.at + a.len], file[b.at..b.at + b.len])
+}
+
+@derive(Copy) priv enum Wire { Varint { v: u64 }, Fixed64, Bytes { s: Span }, Fixed32 { v: u32 } }
+@derive(Copy) priv struct Field { number: u64, wire: Wire }
+
+priv fn varint(file: [u8], end: u64, mut at: u64) -> u64 fails { Refused } {
+    let value: u64 = 0
+    let shift: u64 = 0
+    while shift < 64 {
+        if at >= end { fail Refused { why: 10 } }
+        let byte = file[at].to_u64()
+        at += 1
+        // The tenth byte has one useful bit. Rust drops the others too.
+        value = value | shifted(byte & 127, shift)
+        if byte < 128 { return value }
+        shift += 7
+    }
+    fail Refused { why: 11 }
+}
+
+@overflow(wrap)
+priv fn shifted(x: u64, n: u64) -> u64 { x << n }
+
+priv fn skip(end: u64, mut at: u64, n: u64) -> u64 fails { Refused } {
+    if n > end - at { fail Refused { why: 12 } }
+    let from = at
+    at += n
+    from
+}
+
+/// The field at `at`, which must be before `end`.
+priv fn field(file: [u8], end: u64, mut at: u64) -> Field fails { Refused } {
+    let key = varint(file, end, mut at)?
+    let wire: Wire = match key & 7 {
+        0 => .Varint { v: varint(file, end, mut at)? }
+        1 => { let _ = skip(end, mut at, 8)?; .Fixed64 }
+        2 => {
+            let len = varint(file, end, mut at)?
+            let from = skip(end, mut at, len)?
+            .Bytes { s: Span { at: from, len } }
+        }
+        5 => { let from = skip(end, mut at, 4)?; .Fixed32 { v: std.bytes.load_u32_le(file, from) } }
+        _ => fail Refused { why: 13 }
+    }
+    Field { number: key >> 3, wire }
+}
+
+/// Two's complement reading of a 64-bit word.
+priv fn signed(v: u64) -> i64 {
+    if v >> 63 == 0 { v.to_i64() } else { -((v ^ 0xffff_ffff_ffff_ffff).to_i64()) - 1 }
+}
+
+priv fn name(file: [u8], s: Span) -> Span fails { Refused } {
+    if !std.bytes.is_valid_utf8(file[s.at..s.at + s.len]) { fail Refused { why: 14 } }
+    s
+}
+
+priv fn push_ints(file: [u8], wire: Wire, mut out: Vec<i64>) fails { Refused } {
+    match wire {
+        .Varint { v } => out.push(signed(v))
+        .Bytes { s } => {
+            let at = s.at
+            while at < s.end() { out.push(signed(varint(file, s.end(), mut at)?)) }
+        }
+        _ => fail Refused { why: 15 }
+    }
+}
+
+priv struct OnnxTensor { name: Span, dims: Vec<i64>, floats: Floats, ints: Vec<i64> }
+
+priv fn onnx_tensor(file: [u8], body: Span) -> OnnxTensor fails { Refused } {
+    let t = OnnxTensor { name: Span {}, dims: [], floats: Floats {}, ints: [] }
+    let kind: u64 = 0
+    let raw = Span {}
+    let at = body.at
+    while at < body.end() {
+        let f = field(file, body.end(), mut at)?
+        match f.number {
+            1 => push_ints(file, f.wire, mut t.dims)?
+            2 => if f.wire is .Varint { v } { kind = v }
+            4 => {
+                // One packed list. Rust also joins split lists, which no bundled model has.
+                let .Bytes { s } = f.wire else { fail Refused { why: 16 } }
+                if s.len % 4 != 0 || t.floats.count > 0 { fail Refused { why: 16 } }
+                t.floats = Floats { at: s.at, count: s.len / 4 }
+            }
+            7 => push_ints(file, f.wire, mut t.ints)?
+            8 => if f.wire is .Bytes { s } { t.name = name(file, s)? }
+            9 => if f.wire is .Bytes { s } { raw = s }
+            _ => ()
+        }
+    }
+    if kind == 1 {
+        if t.floats.count == 0 {
+            if raw.len % 4 != 0 { fail Refused { why: 17 } }
+            t.floats = Floats { at: raw.at, count: raw.len / 4 }
+        }
+    } else if kind == 7 {
+        if t.ints.len() == 0 {
+            if raw.len % 8 != 0 { fail Refused { why: 17 } }
+            for i in 0..raw.len / 8 { t.ints.push(signed(std.bytes.load_u64_le(file, raw.at + i * 8))) }
+        }
+    } else { fail Refused { why: 18 } }
+    t
+}
+
+priv struct Attribute { name: Span, i: i64, s: Span, ints: Vec<i64> }
+priv struct Node { op: Span, inputs: Vec<Span>, outputs: Vec<Span>, attributes: Vec<Attribute> }
+
+priv fn onnx_node(file: [u8], body: Span) -> Node fails { Refused } {
+    let node = Node { op: Span {}, inputs: [], outputs: [], attributes: [] }
+    let at = body.at
+    while at < body.end() {
+        let f = field(file, body.end(), mut at)?
+        let .Bytes { s } = f.wire else { continue }
+        match f.number {
+            1 => node.inputs.push(name(file, s)?)
+            2 => node.outputs.push(name(file, s)?)
+            4 => { node.op = name(file, s)? }
+            5 => node.attributes.push(attribute(file, s)?)
+            _ => ()
+        }
+    }
+    node
+}
+
+priv fn attribute(file: [u8], body: Span) -> Attribute fails { Refused } {
+    let a = Attribute { name: Span {}, i: 0, s: Span {}, ints: [] }
+    let at = body.at
+    while at < body.end() {
+        let f = field(file, body.end(), mut at)?
+        match f.number {
+            1 => if f.wire is .Bytes { s } { a.name = name(file, s)? }
+            3 => if f.wire is .Varint { v } { a.i = signed(v) }
+            4 => if f.wire is .Bytes { s } { a.s = name(file, s)? }
+            8 => push_ints(file, f.wire, mut a.ints)?
+            _ => ()
+        }
+    }
+    a
+}
+
+/// The last attribute with this name, like a map that keeps the latest value.
+priv fn find(file: [u8], node: view Node, key: str) -> Option<u64> {
+    let i = node.attributes.len()
+    while i > 0 {
+        i -= 1
+        if node.attributes[i].name.is(file, key) { return .Some(i) }
+    }
+    .None
+}
+
+/// A dimension or attribute that has to be a sane count.
+priv fn count(v: i64) -> u64 fails { Refused } {
+    if v < 0 || v > LIMIT.to_i64() { fail Refused { why: 19 } }
+    v.to_u64()
+}
+
+/// Two values of a spatial attribute, or `other` when it is missing or empty.
+priv fn pair_of(file: [u8], node: view Node, key: str, other: u64) -> (u64, u64) fails { Refused } {
+    let .Some(i) = find(file, node, key) else { return (other, other) }
+    let v = node.attributes[i].ints.view_of()
+    if v.len() == 0 { return (other, other) }
+    if v.len() != 2 { fail Refused { why: 20 } }
+    (count(v[0])?, count(v[1])?)
+}
+
+priv fn onnx_window(file: [u8], node: view Node, kh: u64, kw: u64) -> Window fails { Refused } {
+    if find(file, node, "auto_pad") is .Some(i) {
+        let s = node.attributes[i].s
+        if s.len != 0 && !s.is(file, "NOTSET") { fail Refused { why: 21 } }
+    }
+    let (sh, sw) = pair_of(file, node, "strides", 1)?
+    let (dh, dw) = pair_of(file, node, "dilations", 1)?
+    let w = Window { kh, kw, sh, sw, dh, dw }
+    if find(file, node, "pads") is .Some(i) {
+        let v = node.attributes[i].ints.view_of()
+        if v.len() != 0 {
+            if v.len() != 4 { fail Refused { why: 22 } }
+            w = Window { top: count(v[0])?, left: count(v[1])?, bottom: count(v[2])?, right: count(v[3])?, ..w }
+        }
+    }
+    if kh == 0 || kw == 0 || sh == 0 || sw == 0 || dh == 0 || dw == 0 { fail Refused { why: 23 } }
+    w
+}
+
+/// Value numbers by name. A transposed value shares the number of its source.
+priv struct Names { names: Vec<Span>, ids: Vec<u64>, flat: Vec<bool> }
+
+priv fn Names.find(n: Names, file: [u8], key: Span) -> Option<u64> {
+    for i in 0..n.names.len() { if same_text(file, n.names[i], key) { return .Some(i) } }
+    .None
+}
+priv fn Names.index(mut n: Names, file: [u8], key: Span) -> u64 {
+    if n.find(file, key) is .Some(i) { return i }
+    let next = n.names.len()
+    n.names.push(key)
+    n.ids.push(next)
+    n.flat.push(false)
+    next
+}
+
+priv fn constant(file: [u8], constants: [OnnxTensor], key: Span) -> Option<u64> {
+    let i = constants.len()
+    while i > 0 {
+        i -= 1
+        if same_text(file, constants[i].name, key) { return .Some(i) }
+    }
+    .None
+}
+priv fn required(file: [u8], constants: [OnnxTensor], node: view Node, k: u64) -> u64 fails { Refused } {
+    if k >= node.inputs.len() { fail Refused { why: 24 } }
+    let .Some(i) = constant(file, constants, node.inputs[k]) else { fail Refused { why: 25 } }
+    i
+}
+
+/// `cls_8` to `kps_32` as 1 to 12.
+priv fn detector_role(file: [u8], s: Span) -> u64 {
+    let names = ["cls_8", "cls_16", "cls_32", "obj_8", "obj_16", "obj_32", "bbox_8", "bbox_16", "bbox_32", "kps_8", "kps_16", "kps_32"]
+    for i in 0..12 { if s.is(file, names[i]) { return i + 1 } }
+    0
+}
+
+priv fn load_onnx(file: [u8], mut weights: [f32], mut used: u64) -> Graph fails { Refused } {
+    let found = false
+    let body = Span {}
+    let at: u64 = 0
+    while at < file.len() {
+        let f = field(file, file.len(), mut at)?
+        if f.number == 7 { if f.wire is .Bytes { s } { found = true; body = s } }
+    }
+    if !found { fail Refused { why: 26 } }
+    let nodes: Vec<Node> = []
+    let constants: Vec<OnnxTensor> = []
+    let inputs: Vec<Span> = []
+    let outputs: Vec<Span> = []
+    at = body.at
+    while at < body.end() {
+        let f = field(file, body.end(), mut at)?
+        let .Bytes { s } = f.wire else { continue }
+        if f.number == 1 { nodes.push(onnx_node(file, s)?) }
+        if f.number == 5 { constants.push(onnx_tensor(file, s)?) }
+    }
+    // Only the names of graph inputs and outputs matter.
+    at = body.at
+    while at < body.end() {
+        let f = field(file, body.end(), mut at)?
+        let .Bytes { s } = f.wire else { continue }
+        if f.number != 11 && f.number != 12 { continue }
+        let inner = s.at
+        while inner < s.end() {
+            let g = field(file, s.end(), mut inner)?
+            let .Bytes { s: n } = g.wire else { continue }
+            if g.number != 1 { continue }
+            let key = name(file, n)?
+            if f.number == 12 { outputs.push(key) }
+            else if constant(file, constants.view_of(), key) is .None { inputs.push(key) }
+        }
+    }
+    if inputs.len() != 1 { fail Refused { why: 27 } }
+    let names = Names { names: [], ids: [], flat: [] }
+    let _ = names.index(file, inputs[0])
+    let steps: Vec<Step> = []
+    let consts = constants.view_of()
+    for node in nodes {
+        if node.inputs.len() == 0 || node.outputs.len() == 0 { fail Refused { why: 28 } }
+        let first = names.index(file, node.inputs[0])
+        let a = names.ids[first]
+        let op = node.op
+        let step = Step { kind: .Relu }
+        if op.is(file, "Conv") {
+            let w = consts[required(file, consts, node, 1)?]
+            if w.dims.len() != 4 { fail Refused { why: 29 } }
+            let out_c = count(w.dims[0])?; let group_in = count(w.dims[1])?
+            let kh = count(w.dims[2])?; let kw = count(w.dims[3])?
+            let groups = count(if find(file, node, "group") is .Some(i) { node.attributes[i].i } else { 1 })?
+            let depthwise = groups > 1
+            if depthwise && (groups != out_c || group_in != 1) { fail Refused { why: 30 } }
+            let in_c = group_in * groups
+            let taps = kh * kw
+            if in_c == 0 || out_c == 0 || in_c > LIMIT || taps > LIMIT { fail Refused { why: 31 } }
+            if w.floats.count != (out_c * group_in).saturating_mul(taps) { fail Refused { why: 32 } }
+            let bias: Option<Floats> = .None
+            if node.inputs.len() > 2 && node.inputs[2].len > 0 {
+                let b = consts[required(file, consts, node, 2)?].floats
+                if b.count != out_c { fail Refused { why: 32 } }
+                bias = .Some(b)
+            }
+            let window = onnx_window(file, node, kh, kw)?
+            let bias_at = pack_vector(file, bias, out_c, mut weights, mut used)
+            let at = if depthwise { pack_depthwise(file, w.floats, taps, 1, taps, out_c, mut weights, mut used) }
+                else { pack_dense(file, w.floats, Strides { output: in_c * taps, tap: 1, input: taps }, taps, in_c, out_c, mut weights, mut used) }
+            step = Step { kind: if depthwise { .Depthwise } else { .Dense }, window, in_c, out_c, weights: at, bias: bias_at }
+        } else if op.is(file, "MaxPool") {
+            let .Some(i) = find(file, node, "kernel_shape") else { fail Refused { why: 33 } }
+            let k = node.attributes[i].ints.view_of()
+            if k.len() != 2 { fail Refused { why: 33 } }
+            let window = onnx_window(file, node, count(k[0])?, count(k[1])?)?
+            let ceil = if find(file, node, "ceil_mode") is .Some(i) { node.attributes[i].i != 0 } else { false }
+            step = Step { kind: .MaxPool, window: Window { ceil, ..window } }
+        } else if op.is(file, "Relu") {
+            step = Step { kind: .Relu }
+        } else if op.is(file, "Sigmoid") {
+            step = Step { kind: .Sigmoid }
+        } else if op.is(file, "Add") {
+            step = Step { kind: .Add }
+        } else if op.is(file, "Resize") || op.is(file, "Upsample") {
+            if find(file, node, "mode") is .Some(i) { if !node.attributes[i].s.is(file, "nearest") { fail Refused { why: 34 } } }
+            let factor: u64 = 0
+            for k in 1..node.inputs.len() {
+                if factor != 0 || node.inputs[k].len == 0 { continue }
+                let .Some(i) = constant(file, consts, node.inputs[k]) else { continue }
+                let f = consts[i].floats
+                if f.count != 4 { continue }
+                let s = [float_at(file, f, 0), float_at(file, f, 1), float_at(file, f, 2), float_at(file, f, 3)]
+                let whole = s[2] >= 1.0f32 && s[2] <= 64.0f32 && s[2] == s[3] && s[2].floor() == s[2]
+                if !whole || s[0] != 1.0f32 || s[1] != 1.0f32 { fail Refused { why: 35 } }
+                factor = s[2].to_u64()
+            }
+            if factor == 0 { fail Refused { why: 35 } }
+            step = Step { kind: .Upsample, shape: [factor, 0, 0, 0, 0, 0] }
+        } else if op.is(file, "Transpose") {
+            let nhwc = false
+            if find(file, node, "perm") is .Some(i) {
+                let p = node.attributes[i].ints.view_of()
+                nhwc = p.len() == 4 && p[0] == 0 && p[1] == 2 && p[2] == 3 && p[3] == 1
+            }
+            if !nhwc { fail Refused { why: 36 } }
+            let o = names.index(file, node.outputs[0])
+            names.ids[o] = a
+            names.flat[o] = true
+            continue
+        } else if op.is(file, "Reshape") {
+            if !names.flat[first] { fail Refused { why: 37 } }
+            let shape = consts[required(file, consts, node, 1)?].ints.view_of()
+            if shape.len() != 3 || shape[0] != 1 { fail Refused { why: 38 } }
+            let h = if shape[1] > 0 { count(shape[1])? } else { FREE }
+            let w = if shape[2] > 0 { count(shape[2])? } else { FREE }
+            let o = names.index(file, node.outputs[0])
+            names.flat[o] = true
+            step = Step { kind: .Reshape, shape: [1, h, w, 0, 0, 0] }
+        } else { fail Refused { why: 39 } }
+        let out = names.ids[names.index(file, node.outputs[0])]
+        let b: u64 = 0
+        if step.kind == .Add {
+            if node.inputs.len() < 2 { fail Refused { why: 28 } }
+            b = names.ids[names.index(file, node.inputs[1])]
+        }
+        steps.push(Step { a, b, out, ..step })
+    }
+    let named: Vec<Output> = []
+    for s in outputs {
+        let .Some(i) = names.find(file, s) else { fail Refused { why: 40 } }
+        named.push(Output { value: names.ids[i], role: detector_role(file, s) })
+    }
+    Graph { values: names.names.len(), input: 0, size: [0, 0, 0], steps: move steps, outputs: move named }
+}

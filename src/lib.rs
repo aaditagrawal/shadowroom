@@ -6,6 +6,7 @@ pub mod folders;
 mod fsutil;
 pub mod grouping;
 pub mod indexer;
+pub mod kernels;
 pub mod media;
 pub mod model;
 pub mod path_picker;

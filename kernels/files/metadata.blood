@@ -1,0 +1,291 @@
+/// Rewrites the paths inside a photo's stored metadata when its files move. Every other byte of
+/// the text is kept.
+///
+/// Rust reads the text into a tree and writes it again. That gives the same bytes only for text
+/// in the form serde_json writes, so anything else is refused: white space, escapes it would not
+/// write, repeated names, and numbers that could come back with other digits.
+namespace shadowroom.files
+
+priv const FOLDER_MOVED: u32 = 0
+priv const FILE_MOVED: u32 = 1
+priv const COMPANION_MOVED: u32 = 2
+
+/// Where a value is in the text. `to` is 0 for a name that did not occur.
+@derive(Copy) priv struct Span { from: u64, to: u64 }
+
+/// `mode` 0: the folder `from` is now `to`, and the photo itself `path`. The fields `folder` and
+/// `companion_path` follow if they lie in `from`.
+/// `mode` 1: the photo is now `path`, which also gives `filename` and `folder`.
+/// `mode` 2: its companion is now `path`.
+///
+/// Writes the text to `out` and its length to `length`. Returns 2 for text to leave to Rust and 3
+/// when `out` is too small for the length in `length`.
+@export("sr_move_metadata")
+pub fn move_metadata(data: [u8], mode: u32, from: [u8], to: [u8], path: [u8], mut out: [u8], mut length: [u64]) -> i32 {
+    if length.len() != 1 || mode > 2 { return 0 }
+    if !is_plain(path) || path.len() == 1 { return 2 }
+    if mode == FOLDER_MOVED && (!is_plain(from) || !is_plain(to) || from.len() == 1 || to.len() == 1) { return 2 }
+    let n = data.len()
+    if n < 2 || data[0] != '{' { return 2 }
+    // The values of path, filename, folder and companion_path.
+    let spans = [Span { from: 0, to: 0 }; 4]
+    if !members(data, mut spans) { return 2 }
+
+    let slash = last_slash(path)
+    let pieces: Vec<Piece> = Vec.with_capacity(3)
+    if mode == COMPANION_MOVED {
+        if spans[3].to == 0 { return 2 }
+        pieces.push(Piece { at: spans[3], first: path, second: b"" })
+    } else {
+        if spans[0].to == 0 { return 2 }
+        pieces.push(Piece { at: spans[0], first: path, second: b"" })
+        if mode == FILE_MOVED {
+            if spans[1].to == 0 || spans[2].to == 0 { return 2 }
+            pieces.push(Piece { at: spans[1], first: path[slash + 1..path.len()], second: b"" })
+            pieces.push(Piece { at: spans[2], first: path[0..std.num.max<u64>(slash, 1)], second: b"" })
+        }
+    }
+    if mode == FOLDER_MOVED {
+        for k in 2..4 {
+            let span = spans[k]
+            if span.to == 0 || data[span.from] != '"' { continue }
+            let value = data[span.from + 1..span.to - 1]
+            if std.bytes.find_byte(value, 0, value.len(), '\\') < value.len() { return 2 }
+            if value.len() == 0 || value[0] != '/' { continue }
+            if !is_plain(value) { return 2 }
+            if is_within(value, from) {
+                pieces.push(Piece { at: span, first: to, second: value[from.len()..value.len()] })
+            }
+        }
+    }
+    // In the order they occur.
+    for i in 1..pieces.len() {
+        let j = i
+        while j > 0 && pieces[j].at.from < pieces[j - 1].at.from {
+            let swap = pieces[j]
+            pieces[j] = pieces[j - 1]
+            pieces[j - 1] = swap
+            j -= 1
+        }
+    }
+    let size = n
+    for i in 0..pieces.len() {
+        let p = pieces[i]
+        size = size - (p.at.to - p.at.from) + 2 + escaped_len(p.first) + escaped_len(p.second)
+    }
+    length[0] = size
+    if out.len() < size { return 3 }
+    let read: u64 = 0
+    let at: u64 = 0
+    for i in 0..pieces.len() {
+        let p = pieces[i]
+        at = put(mut out, at, data[read..p.at.from])
+        out[at] = '"'
+        at = put_escaped(mut out, at + 1, p.first)
+        at = put_escaped(mut out, at, p.second)
+        out[at] = '"'
+        at += 1
+        read = p.at.to
+    }
+    at = put(mut out, at, data[read..n])
+    if at == size { 1 } else { 0 }
+}
+
+/// Two texts to write in a row as one string in place of the value at `at`.
+@derive(Copy) priv struct Piece { at: Span, first: [u8], second: [u8] }
+
+priv fn put(mut out: [u8], at: u64, text: [u8]) -> u64 {
+    let _ = std.slice.copy_from<u8>(mut out[at..at + text.len()], text)
+    at + text.len()
+}
+
+/// Bytes serde_json needs for this text without the quotes.
+priv fn escaped_len(text: [u8]) -> u64 {
+    let size = text.len()
+    for i in 0..text.len() {
+        let b = text[i]
+        if b == '"' || b == '\\' { size += 1 }
+        else if b < 32 { size += if short_escape(b) != 0 { 1 } else { 5 } }
+    }
+    size
+}
+
+priv fn put_escaped(mut out: [u8], start: u64, text: [u8]) -> u64 {
+    let at = start
+    for i in 0..text.len() {
+        let b = text[i]
+        if b >= 32 && b != '"' && b != '\\' { out[at] = b; at += 1; continue }
+        out[at] = '\\'
+        let short = if b < 32 { short_escape(b) } else { b }
+        if short != 0 { out[at + 1] = short; at += 2; continue }
+        out[at + 1] = 'u'; out[at + 2] = '0'; out[at + 3] = '0'
+        out[at + 4] = small_hex(b >> 4)
+        out[at + 5] = small_hex(b & 15)
+        at += 6
+    }
+    at
+}
+
+@inline(always)
+priv fn small_hex(digit: u8) -> u8 { if digit < 10 { digit + 48 } else { digit + 87 } }
+
+/// The letter serde_json uses for a control character, or 0 when it writes `\u00..`.
+@inline(always)
+priv fn short_escape(b: u8) -> u8 {
+    if b == 8 { return 'b' }
+    if b == 9 { return 't' }
+    if b == 10 { return 'n' }
+    if b == 12 { return 'f' }
+    if b == 13 { return 'r' }
+    0
+}
+
+/// Checks the whole object and finds the four path fields at its top level.
+priv fn members(data: [u8], mut spans: [Span; 4]) -> bool {
+    let at: u64 = 0
+    if !object(data, mut at, 0, mut spans) { return false }
+    at == data.len()
+}
+
+/// Reads the object at `at`. `at` ends behind it.
+priv fn object(data: [u8], mut at: u64, depth: u64, mut spans: [Span; 4]) -> bool {
+    let n = data.len()
+    at += 1
+    if at < n && data[at] == '}' { at += 1; return true }
+    let names: Vec<Span> = Vec.with_capacity(32)
+    let seen: u64 = 0
+    loop {
+        let from = at
+        if at >= n || data[at] != '"' || !string(data, mut at) { return false }
+        let name = data[from + 1..at - 1]
+        // A bit for the length and ends of each name saves comparing it with all others.
+        let bit = 1 << ((name.len() * 11 + (if name.len() > 0 { name[0].to_u64() * 7 + name[name.len() - 1].to_u64() } else { 0 })) & 63)
+        if seen & bit != 0 {
+            for i in 0..names.len() { if std.bytes.eq(data[names[i].from..names[i].to], name) { return false } }
+        }
+        seen |= bit
+        if names.len() >= 256 { return false }
+        names.push(Span { from: from + 1, to: at - 1 })
+        if at >= n || data[at] != ':' { return false }
+        at += 1
+        let start = at
+        if !value(data, mut at, depth) { return false }
+        if depth == 0 {
+            let span = Span { from: start, to: at }
+            if std.bytes.eq(name, b"path") { spans[0] = span }
+            else if std.bytes.eq(name, b"filename") { spans[1] = span }
+            else if std.bytes.eq(name, b"folder") { spans[2] = span }
+            else if std.bytes.eq(name, b"companion_path") { spans[3] = span }
+        }
+        if at >= n { return false }
+        at += 1
+        if data[at - 1] == '}' { return true }
+        if data[at - 1] != ',' { return false }
+    }
+    false
+}
+
+priv fn value(data: [u8], mut at: u64, depth: u64) -> bool {
+    let n = data.len()
+    if at >= n { return false }
+    let b = data[at]
+    if b == '"' { return string(data, mut at) }
+    if b == '-' || (b >= '0' && b <= '9') { return number(data, mut at) }
+    if b == 'n' { return word(data, mut at, b"null") }
+    if b == 't' { return word(data, mut at, b"true") }
+    if b == 'f' { return word(data, mut at, b"false") }
+    if depth >= 8 { return false }
+    if b == '{' {
+        let inner = [Span { from: 0, to: 0 }; 4]
+        return object(data, mut at, depth + 1, mut inner)
+    }
+    if b != '[' { return false }
+    at += 1
+    if at < n && data[at] == ']' { at += 1; return true }
+    loop {
+        if !value(data, mut at, depth + 1) || at >= n { return false }
+        at += 1
+        if data[at - 1] == ']' { return true }
+        if data[at - 1] != ',' { return false }
+    }
+    false
+}
+
+priv fn word(data: [u8], mut at: u64, text: [u8]) -> bool {
+    let end = at + text.len()
+    if end > data.len() || !std.bytes.eq(data[at..end], text) { return false }
+    at = end
+    true
+}
+
+/// Reads a string whose escapes are the ones serde_json writes.
+priv fn string(data: [u8], mut at: u64) -> bool {
+    let n = data.len()
+    let i = at + 1
+    while i < n {
+        let b = data[i]
+        i += 1
+        if b == '"' { at = i; return true }
+        if b < 32 { return false }
+        if b != '\\' { continue }
+        if i >= n { return false }
+        let kind = data[i]
+        i += 1
+        if kind == '"' || kind == '\\' || kind == 'b' || kind == 't' || kind == 'n' || kind == 'f' || kind == 'r' { continue }
+        if kind != 'u' || i + 4 > n || data[i] != '0' || data[i + 1] != '0' { return false }
+        let high = data[i + 2]
+        let low = data[i + 3]
+        if high != '0' && high != '1' { return false }
+        let digit = if low >= '0' && low <= '9' { low - 48 } else if low >= 'a' && low <= 'f' { low - 87 } else { return false }
+        if short_escape((high - 48) * 16 + digit) != 0 { return false }
+        i += 4
+    }
+    false
+}
+
+/// Reads a number that serde_json writes back with the same digits: an integer of 64 bits, or a
+/// decimal fraction that survives its conversion, see `keeps_digits`.
+priv fn number(data: [u8], mut at: u64) -> bool {
+    let n = data.len()
+    let negative = data[at] == '-'
+    let from = if negative { at + 1 } else { at }
+    let i = from
+    while i < n && data[i] >= '0' && data[i] <= '9' { i += 1 }
+    let digits = i - from
+    if digits == 0 || (digits > 1 && data[from] == '0') { return false }
+    if i < n && (data[i] == 'e' || data[i] == 'E') { return false }
+    if i >= n || data[i] != '.' {
+        at = i
+        if negative {
+            return data[from] != '0' && (digits < 19 || (digits == 19 && std.bytes.cmp(data[from..i], b"9223372036854775808") != Ordering.Greater))
+        }
+        return digits < 20 || (digits == 20 && std.bytes.cmp(data[from..i], b"18446744073709551615") != Ordering.Greater)
+    }
+    let point = i
+    i += 1
+    let leading: u64 = 0
+    while i < n && data[i] >= '0' && data[i] <= '9' {
+        if data[i] == '0' && leading == i - point - 1 { leading += 1 }
+        i += 1
+    }
+    if i < n && (data[i] == 'e' || data[i] == 'E') { return false }
+    let places = i - point - 1
+    if places == 0 || digits > 15 || digits + places > 19 { return false }
+    at = i
+    if places == 1 && data[i - 1] == '0' { return !(negative && digits == 1 && data[from] == '0') }
+    // Very small numbers are written with an exponent.
+    data[i - 1] != '0' && (data[from] != '0' || leading < 4)
+        && (digits + places <= 15 || keeps_digits(data[from..i], places))
+}
+
+/// Whether a fraction of up to 19 digits comes back unchanged. serde_json divides the digits by a
+/// power of ten, which rounds twice, so a long fraction can end in another digit.
+priv fn keeps_digits(text: [u8], places: u64) -> bool {
+    let digits: u64 = 0
+    for i in 0..text.len() { if text[i] != '.' { digits = digits * 10 + (text[i] - 48).to_u64() } }
+    let power: f64 = 1.0
+    for _i in 0..places { power *= 10.0 }
+    let written = ""
+    std.text.push_f64_shortest(mut written, digits.to_f64() / power)
+    std.bytes.eq(written, text)
+}

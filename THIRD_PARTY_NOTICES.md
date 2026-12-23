@@ -59,6 +59,14 @@ Closed-eye detection embeds two unmodified upstream model files from
 both license texts to `licenses/models/`. No Google or OpenCV endorsement is
 implied.
 
+## Blood kernels
+
+Packages built with the `blood` feature link code compiled from `kernels/` by
+the [Blood](https://blood-lang.org/) compiler, including parts of Blood's
+standard library and runtime, Copyright (c) 2026 Anomaly, under the MIT License.
+Blood's license and its own third-party notices are in `kernels/licenses/`.
+Packages copy them to `licenses/blood/`.
+
 ## Vendored xattr compatibility patch
 
 `vendor/xattr` contains xattr 0.2.3, Copyright (c) 2015 Steven Allen, licensed
@@ -66,6 +74,38 @@ under MIT or Apache License 2.0. Shadowroom changes the missing-attribute errno
 alias on Linux and Android from ENOATTR to ENODATA, preserving the other platform
 implementations. Both original licenses and `SHADOWROOM-PATCH.md` accompany the
 vendored source and are copied to `licenses/xattr/` in packages.
+
+## JPEG decoder
+
+`kernels/jpeg/` is adapted from the JPEG decoder in the `image` package of
+[Blood](https://github.com/anomalyco/blood), under the MIT License below. Its
+transforms, chroma filters and colour conversion reproduce the arithmetic of
+[libjpeg-turbo](https://libjpeg-turbo.org/), whose decoder is based in part on
+the work of the Independent JPEG Group. No libjpeg-turbo code is included.
+
+```text
+MIT License
+
+Copyright (c) 2026 Anomaly
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
 
 ## Compiled dependencies
 

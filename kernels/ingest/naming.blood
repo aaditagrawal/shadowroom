@@ -1,0 +1,184 @@
+/// Naming templates, with the rules of `src/ingest/naming.rs`. Templates with an error are
+/// refused, so that its messages stay in one place.
+namespace shadowroom.ingest
+
+@derive(Copy, Eq)
+priv enum Part {
+    Literal, Year, ShortYear, Month, MonthName, Day, Date, Hour, Minute, Second, Milliseconds, Time,
+    Session, Stored, DayCount, Original, OriginalExtension, Extension, Camera, Make, Serial, Lens, Iso, Letter,
+}
+
+/// One token of a template, or the text `literals[from..to]` between tokens.
+@derive(Copy) priv struct Piece { part: Part, width: u64, from: u64, to: u64 }
+
+/// Splits `template` into pieces. The job code and the time of import are the same for every
+/// photo and become text here. Returns false for a template that does not work.
+priv fn compile(template: [u8], folder: bool, job: [u8], imported_ms: i64, mut literals: Vec<u8>, mut pieces: Vec<Piece>) -> bool {
+    let n = template.len()
+    if n > 4096 || (n > 0 && template[0] == '/') || std.bytes.find_byte(template, 0, n, '\\') < n { return false }
+    let at: u64 = 0
+    let from = literals.len()
+    while at < n {
+        let c = template[at]
+        if c == '}' { return false }
+        if c != '{' { literals.push(c); at += 1; continue }
+        let close = std.bytes.find_byte(template, at, n, '}')
+        if close >= n { return false }
+        let token = template[at + 1..close]
+        at = close + 1
+        if std.slice.eq(token, b"job") { sanitize(job, mut literals); continue }
+        if std.slice.eq(token, b"_job") {
+            let trimmed = trim(job, 0, job.len())
+            if trimmed.0 < trimmed.1 { literals.push('_'); sanitize(job, mut literals) }
+            continue
+        }
+        if token.len() > 7 && std.slice.eq(token[0..7], b"import:") {
+            if !import_date(token[7..token.len()], imported_ms, mut literals) { return false }
+            continue
+        }
+        let width: u64 = 0
+        let part = part_of(token, mut width)
+        if part == .Literal { return false }
+        if literals.len() > from { pieces.push(Piece { part: .Literal, width: 0, from, to: literals.len() }) }
+        from = literals.len()
+        pieces.push(Piece { part, width, from: 0, to: 0 })
+    }
+    if literals.len() > from { pieces.push(Piece { part: .Literal, width: 0, from, to: literals.len() }) }
+    // Only folder templates have levels.
+    folder || std.bytes.find_byte(template, 0, n, '/') >= n
+}
+
+priv const NAMES: [str; 20] = ["YYYY", "YY", "MM", "MMM", "DD", "date", "hh", "mm", "ss", "subsec", "time", "original", "original_ext", "ext", "camera", "make", "serial", "lens", "iso", "letter"]
+priv const PARTS: [Part; 20] = [.Year, .ShortYear, .Month, .MonthName, .Day, .Date, .Hour, .Minute, .Second, .Milliseconds, .Time, .Original, .OriginalExtension, .Extension, .Camera, .Make, .Serial, .Lens, .Iso, .Letter]
+
+priv fn is_name(token: [u8], name: str) -> bool {
+    if token.len() != name.len() { return false }
+    for i in 0..token.len() { if token[i] != name.byte(i) { return false } }
+    true
+}
+
+/// `.Literal` for an unknown token.
+priv fn part_of(token: [u8], mut width: u64) -> Part {
+    for i in 0..20 { if is_name(token, NAMES[i]) { return PARTS[i] } }
+    let colon = std.bytes.find_byte(token, 0, token.len(), ':')
+    let name = token[0..colon]
+    let part: Part = if std.slice.eq(name, b"seq_session") { .Session } else if std.slice.eq(name, b"seq_stored") { .Stored }
+        else if std.slice.eq(name, b"seq_day") { .DayCount } else { return .Literal }
+    if colon == token.len() { return part }
+    let size = token.len() - colon - 1
+    if size == 0 || size > 2 { return .Literal }
+    for i in colon + 1..token.len() {
+        if !is_digit(token[i]) { return .Literal }
+        width = width * 10 + (token[i] - '0').to_u64()
+    }
+    if width < 1 || width > 18 { .Literal } else { part }
+}
+
+/// Writes the day of import. Refuses unusual runs of letters, where the text one replacement
+/// leaves can match the next one.
+priv fn import_date(format: [u8], ms: i64, mut out: Vec<u8>) -> bool {
+    let days = floor_div(ms, DAY_MS)
+    if days < FIRST_DAY || days > LAST_DAY { return false }
+    let date = civil(days)
+    let at: u64 = 0
+    while at < format.len() {
+        let c = format[at]
+        if c == '%' || c == '{' { return false }
+        let run: u64 = 1
+        while at + run < format.len() && format[at + run] == c { run += 1 }
+        if c == 'Y' && run == 4 { padded(mut out, date.year.to_u64(), 4) }
+        else if c == 'Y' && run == 2 { padded(mut out, (date.year % 100).to_u64(), 2) }
+        else if c == 'M' && run == 2 { padded(mut out, date.month.to_u64(), 2) }
+        else if c == 'D' && run == 2 { padded(mut out, date.day.to_u64(), 2) }
+        else if (c == 'Y' || c == 'M' || c == 'D') && run > 1 { return false }
+        else { for _ in 0..run { out.push(c) } }
+        at += run
+    }
+    true
+}
+
+/// Appends `text` as one portable file or folder name: no control or reserved characters, single
+/// separators, at most 180 bytes, and no Windows device name.
+priv fn sanitize(text: [u8], mut out: Vec<u8>) {
+    let start = out.len()
+    let n = text.len()
+    let separator = false
+    let at: u64 = 0
+    while at < n {
+        let c = text[at]
+        let split = c == '_' || c == '-' || c <= ' ' || c == 0x7f || c == '<' || c == '>' || c == ':' || c == '"' || c == '/' || c == '\\' || c == '|' || c == '?' || c == '*'
+        let size: u64 = 1
+        if c >= 0x80 {
+            size = space_at(text, at, n)
+            if size == 0 && c == 0xc2 && at + 1 < n && text[at + 1] < 0xa0 { size = 2 }
+            split = size > 0
+            if !split { size = 1 }
+        }
+        if split {
+            if !separator && out.len() > start { out.push(if c == '_' { '_' } else { '-' }) }
+            separator = true
+        } else if c != '.' || out.len() > start {
+            out.push(c)
+            separator = false
+        }
+        at += size
+    }
+    end_name(mut out, start)
+    if out.len() - start > 180 {
+        let end = start + 180
+        while end > start && out[end] & 0xc0 == 0x80 { end -= 1 }
+        out.truncate(end)
+        end_name(mut out, start)
+    }
+    if device(out.view_of()[start..out.len()]) {
+        out.push(0u8)
+        let last = out.len() - 1
+        let i = last
+        while i > start { out[i] = out[i - 1]; i -= 1 }
+        out[start] = '_'
+    }
+}
+
+@inline(always)
+priv fn end_name(mut out: Vec<u8>, start: u64) {
+    let end = out.len()
+    while end > start && (out[end - 1] == '-' || out[end - 1] == '_' || out[end - 1] == '.') { end -= 1 }
+    out.truncate(end)
+}
+
+/// Whether Windows takes `name` for a device, with or without an extension.
+priv fn device(name: [u8]) -> bool {
+    let n = std.bytes.find_byte(name, 0, name.len(), '.')
+    if n != 3 && n != 4 { return false }
+    let word = (name[0] & 0xdf).to_u32() << 16 | (name[1] & 0xdf).to_u32() << 8 | (name[2] & 0xdf).to_u32()
+    // Clearing the bit for lower case also folds some digits and marks into letters of no device.
+    if !is_letter(name[0]) || !is_letter(name[1]) || !is_letter(name[2]) { return false }
+    if n == 3 { word == 0x434f4e || word == 0x50524e || word == 0x415558 || word == 0x4e554c }
+    else { (word == 0x434f4d || word == 0x4c5054) && name[3] >= '1' && name[3] <= '9' }
+}
+
+@inline(always)
+priv fn is_letter(c: u8) -> bool { (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') }
+
+/// a, b, ... z, aa for the photos of one second.
+priv fn letters(index: u64, mut out: Vec<u8>) {
+    let reversed = [0u8; 16]
+    let n: u64 = 0
+    let rest = index
+    loop {
+        reversed[n] = 'a' + (rest % 26).to_u8()
+        n += 1
+        if rest < 26 { break }
+        rest = rest / 26 - 1
+    }
+    while n > 0 { n -= 1; out.push(reversed[n]) }
+}
+
+/// Splits a file name at its last dot like `Path::file_stem` and `Path::extension`. Returns the
+/// length of the stem and the start of the extension, which is the length of `name` without one.
+priv fn split_name(name: [u8]) -> (u64, u64) {
+    let n = name.len()
+    let at = n
+    while at > 0 && name[at - 1] != '.' { at -= 1 }
+    if at <= 1 { (n, n) } else { (at - 1, at) }
+}

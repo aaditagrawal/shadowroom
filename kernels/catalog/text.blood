@@ -1,0 +1,82 @@
+/// Capture times. The rules are those of `Photo::capture_short` and `Photo::capture_display` in
+/// `src/model.rs`.
+namespace shadowroom.catalog
+
+/// Writes when a photo was taken, on the camera's clock, and returns the length. `zone` is 1 when
+/// `offset` applies, 2 for a camera clock without one, and 0 when the clock is unknown. `short`
+/// drops the zone and shows hundredths only when there are any. Returns 2 for times before
+/// March of year 0 or after year 9999, which are printed differently.
+@export("sr_capture_text")
+pub fn capture_text(millis: i64, offset: [u8], zone: u32, short: u32, mut out: [u8]) -> i32 {
+    if out.len() < 64 { return 0 }
+    if millis > LAST || millis < FIRST { return 2 }
+    let seconds: i64 = if zone == 1 { offset_seconds(offset) } else { NO_OFFSET }
+    let local = if seconds == NO_OFFSET { millis } else { millis + seconds * 1000 }
+    if local > LAST || local < FIRST { return 2 }
+    // Days since 0000-03-01, so that a leap day ends its year.
+    let all = (local - FIRST).to_u64()
+    let days = all / 86_400_000
+    let time = (all % 86_400_000).to_u32()
+    let era = days / 146_097
+    let day = (days % 146_097).to_u32()
+    let year = (day - day / 1460 + day / 36_524 - day / 146_096) / 365
+    let of_year = day - (365 * year + year / 4 - year / 100)
+    let month = (5 * of_year + 2) / 153
+    let date = of_year - (153 * month + 2) / 5 + 1
+    let civil = if month < 10 { month + 3 } else { month - 9 }
+    let full = era.to_u32() * 400 + year + (if civil <= 2 { 1 } else { 0 })
+    two(mut out, 0, full / 100)
+    two(mut out, 2, full % 100)
+    out[4] = '-'
+    two(mut out, 5, civil)
+    out[7] = '-'
+    two(mut out, 8, date)
+    out[10] = ' '
+    two(mut out, 11, time / 3_600_000)
+    out[13] = ':'
+    two(mut out, 14, time / 60_000 % 60)
+    out[16] = ':'
+    two(mut out, 17, time / 1000 % 60)
+    let part = time % 1000
+    if short != 0 {
+        if part < 10 { return 19 }
+        out[19] = '.'
+        two(mut out, 20, part / 10)
+        return 22
+    }
+    out[19] = '.'
+    out[20] = '0' + (part / 100).to_u8()
+    two(mut out, 21, part % 100)
+    let at = if seconds != NO_OFFSET { put(mut out, put(mut out, 23, b" "), offset) }
+        else if zone == 2 { put(mut out, 23, b" (camera local)") }
+        else { put(mut out, 23, b" (offset unavailable)") }
+    at.to_i32()
+}
+
+/// 0000-03-01 and the last millisecond of 9999.
+priv const FIRST: i64 = -62_162_035_200_000
+priv const LAST: i64 = 253_402_300_799_999
+priv const NO_OFFSET: i64 = -1_000_000
+
+@inline(always)
+priv fn two(mut out: [u8], at: u64, n: u32) {
+    out[at] = '0' + (n / 10).to_u8()
+    out[at + 1] = '0' + (n % 10).to_u8()
+}
+
+/// Seconds east for `+05:30`. Rust's integer parser also takes a sign in place of a leading zero.
+priv fn offset_seconds(text: [u8]) -> i64 {
+    if text.len() != 6 || (text[0] != '+' && text[0] != '-') || text[3] != ':' { return NO_OFFSET }
+    let hour = two_digits(text[1], text[2])
+    let minute = two_digits(text[4], text[5])
+    if hour > 23 || minute > 59 { return NO_OFFSET }
+    let total = hour * 3600 + minute * 60
+    if text[0] == '-' { -total } else { total }
+}
+
+/// 99 for anything that is not a number, which no limit above allows.
+priv fn two_digits(a: u8, b: u8) -> i64 {
+    if b < '0' || b > '9' { return 99 }
+    let low = (b - '0').to_i64()
+    if a == '+' { low } else if a == '-' { -low } else if a >= '0' && a <= '9' { (a - '0').to_i64() * 10 + low } else { 99 }
+}

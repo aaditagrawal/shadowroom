@@ -142,7 +142,8 @@ release them. New admissions respect the new limit. Increasing the limit clears
 cached memory failures and wakes waiting work.
 
 Thumbnail and fit previews are persisted losslessly on the local disk as versioned
-`.srp` files containing metadata and PNG pixels. Writes use a temporary file and
+`.srp` files containing metadata (including the histogram and difference hash), a
+BLAKE3 hash and pixels in the format of `src/media/packed.rs`. Writes use a temporary file and
 rename. The default disk budget is 2 GiB; `set_disk_budget` changes it. Quota is
 enforced after the next write, pruning to a 90% low-water mark. An incrementally
 maintained ordered index makes each eviction O(log N), with no full-map sort per
@@ -152,12 +153,13 @@ files are not re-encoded or rewritten.
 
 A separate low-priority persistence worker consumes a bounded queue of preview
 Arcs (at most 64 MiB or a quarter of the RAM budget). Those Arcs remain charged to
-the live allocation pool even after LRU eviction; PNG compression scratch also
+the live allocation pool even after LRU eviction; the packed copy also
 requires admission. Decoders publish and immediately resume foreground work.
 Persistence waits until foreground decode work is idle, drops superseded jobs, and
 skips unchanged cached levels. Foreground admission drops queued persistence Arcs
-when those pins would otherwise prevent a useful decode. Cache JSON dimensions are checked against the PNG
-IHDR before any pixel decode; forged dimensions cannot bypass admission. Full frames are memory-only to avoid filling local
+when those pins would otherwise prevent a useful decode. Only the dimensions in the
+cache metadata size the pixel allocation, and pixels that do not fill them exactly
+are rejected; forged dimensions cannot bypass admission. Full frames are memory-only to avoid filling local
 storage with hundreds of megabytes per original. A cached fit/thumbnail can be
 displayed with its external drive disconnected because cache lookup precedes
 original access and uses the catalog identity. An uncached full view still needs
@@ -168,7 +170,7 @@ advances the generation and clears queued/pending/persistence work under the sam
 state lock. If contended, the next worker or request applies that latch. Queued
 old work is dropped, and active old requests check the generation before decoding,
 publication, and persistence. A codec already executing cannot be interrupted
-safely; its result is discarded after it returns. An already started PNG write
+safely; its result is discarded after it returns. An already started cache write
 can finish its bounded operation; queued obsolete writes are dropped. Pipeline drop signals workers
 to stop and deliberately does not join a codec on the rendering thread.
 

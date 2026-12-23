@@ -158,6 +158,9 @@ pub(crate) fn convert_image(image: &mut DynamicImage, icc: &[u8]) -> Result<()> 
 #[cfg(feature = "native-color")]
 pub(crate) fn convert_image(image: &mut DynamicImage, icc: &[u8]) -> Result<()> {
     use lcms2::{ColorSpaceSignature, Intent, PixelFormat, Profile, Transform};
+    if convert_prepared(image, icc) {
+        return Ok(());
+    }
     let source = Profile::new_icc(icc).context("Cannot parse embedded ICC profile")?;
     let target = Profile::new_srgb();
     let grayscale = source.color_space() == ColorSpaceSignature::GrayData;
@@ -190,10 +193,19 @@ pub(crate) fn convert_image(image: &mut DynamicImage, icc: &[u8]) -> Result<()> 
         });
         let mut rgb =
             image::ImageBuffer::<image::Rgb<u16>, Vec<u16>>::new(image.width(), image.height());
-        transform.transform_pixels(
-            image.to_luma16().as_raw(),
-            rgb.as_mut().as_chunks_mut::<3>().0,
-        );
+        let gray = image.to_luma16();
+        let pixels = rgb.as_mut().as_chunks_mut::<3>().0;
+        if gray.len() > 1 << 16 {
+            // Cheaper to convert every value there is once.
+            let grays: Vec<u16> = (0..=u16::MAX).collect();
+            let mut table = vec![[0; 3]; 1 << 16];
+            transform.transform_pixels(&grays, &mut table);
+            for (pixel, &gray) in pixels.iter_mut().zip(gray.iter()) {
+                *pixel = table[usize::from(gray)];
+            }
+        } else {
+            transform.transform_pixels(gray.as_raw(), pixels);
+        }
         if let Some(alpha) = alpha {
             let mut rgba = DynamicImage::ImageRgb16(rgb).into_rgba16();
             for (pixel, alpha) in rgba.pixels_mut().zip(alpha) {
@@ -242,23 +254,23 @@ pub(crate) fn convert_image(image: &mut DynamicImage, icc: &[u8]) -> Result<()> 
             _ => None,
         };
         if let Some(format) = format {
-            let transform = Transform::<u8, u8>::new_flags(
-                &source,
-                format,
-                &target,
-                format,
-                Intent::RelativeColorimetric,
-                if format == PixelFormat::RGBA_8 {
-                    lcms2::Flags::COPY_ALPHA
-                } else {
-                    lcms2::Flags::default()
-                },
-            )
-            .context("Embedded profile is incompatible with decoded RGB pixels")?;
-            match image {
-                DynamicImage::ImageRgb8(rgb) => transform.transform_in_place(rgb.as_mut()),
-                DynamicImage::ImageRgba8(rgba) => transform.transform_in_place(rgba.as_mut()),
+            let transform = byte_transform(&source, &target, format)
+                .context("Embedded profile is incompatible with decoded RGB pixels")?;
+            let (pixels, channels): (&mut [u8], usize) = match image {
+                DynamicImage::ImageRgb8(rgb) => (rgb.as_mut(), 3),
+                DynamicImage::ImageRgba8(rgba) => (rgba.as_mut(), 4),
                 _ => unreachable!(),
+            };
+            let prepared = shaper::known(icc, channels).unwrap_or_else(|| {
+                let shaper = shaper::Shaper::matching(&source, &target, &transform, channels);
+                let prepared = shaper.map_or(shaper::Prepared::Other, shaper::Prepared::Shaper);
+                shaper::keep(icc, channels, prepared)
+            });
+            match &*prepared {
+                shaper::Prepared::Shaper(shaper) => {
+                    shaper.convert(pixels, channels, |i, o| transform.transform_pixels(i, o));
+                }
+                _ => transform.transform_in_place(pixels),
             }
             return Ok(());
         }
@@ -275,6 +287,22 @@ pub(crate) fn convert_image(image: &mut DynamicImage, icc: &[u8]) -> Result<()> 
         Intent::RelativeColorimetric,
     )
     .context("Embedded profile is incompatible with decoded RGB pixels")?;
+    if let Some(channels) = gray_channels(image) {
+        // One conversion of every grey value answers for all pixels.
+        let table = shaper::gray_colors(|grays, colors| {
+            if grayscale {
+                transform.transform_pixels(grays, colors);
+            } else {
+                let rgb: Vec<u8> = grays.iter().flat_map(|&v| [v; 3]).collect();
+                transform.transform_pixels(&rgb, colors);
+            }
+        });
+        if let shaper::Prepared::Gray(table) = &*shaper::keep(icc, channels, table)
+            && shaper::color_gray(image, table)
+        {
+            return Ok(());
+        }
+    }
     let alpha = image
         .color()
         .has_alpha()
@@ -297,11 +325,212 @@ pub(crate) fn convert_image(image: &mut DynamicImage, icc: &[u8]) -> Result<()> 
     Ok(())
 }
 
+/// Channels of grey byte images, the other layout [`shaper`] prepares.
+#[cfg(feature = "native-color")]
+fn gray_channels(image: &DynamicImage) -> Option<usize> {
+    match image {
+        DynamicImage::ImageLuma8(_) => Some(1),
+        DynamicImage::ImageLumaA8(_) => Some(2),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "native-color")]
+fn byte_transform(
+    source: &lcms2::Profile,
+    target: &lcms2::Profile,
+    format: lcms2::PixelFormat,
+) -> lcms2::LCMSResult<lcms2::Transform<u8, u8>> {
+    lcms2::Transform::new_flags(
+        source,
+        format,
+        target,
+        format,
+        lcms2::Intent::RelativeColorimetric,
+        if format == lcms2::PixelFormat::RGBA_8 {
+            lcms2::Flags::COPY_ALPHA
+        } else {
+            lcms2::Flags::default()
+        },
+    )
+}
+
+/// Converts without LittleCMS when an earlier photo had the same profile and
+/// pixel layout.
+#[cfg(feature = "native-color")]
+fn convert_prepared(image: &mut DynamicImage, icc: &[u8]) -> bool {
+    let (pixels, channels): (&mut [u8], usize) = match image {
+        DynamicImage::ImageRgb8(rgb) => (rgb.as_mut(), 3),
+        DynamicImage::ImageRgba8(rgba) => (rgba.as_mut(), 4),
+        _ => {
+            return gray_channels(image)
+                .and_then(|channels| shaper::known(icc, channels))
+                .is_some_and(|prepared| match &*prepared {
+                    shaper::Prepared::Gray(table) => shaper::color_gray(image, table),
+                    _ => false,
+                });
+        }
+    };
+    let Some(prepared) = shaper::known(icc, channels) else {
+        return false;
+    };
+    let shaper::Prepared::Shaper(shaper) = &*prepared else {
+        return false;
+    };
+    // Built again only if the kernel gives up on a block.
+    let transform = std::cell::OnceCell::new();
+    shaper.convert(pixels, channels, |input, output| {
+        transform
+            .get_or_init(|| {
+                let source = lcms2::Profile::new_icc(icc).expect("this profile was used before");
+                let format = if channels == 4 {
+                    lcms2::PixelFormat::RGBA_8
+                } else {
+                    lcms2::PixelFormat::RGB_8
+                };
+                byte_transform(&source, &lcms2::Profile::new_srgb(), format)
+                    .expect("this conversion was used before")
+            })
+            .transform_pixels(input, output);
+    });
+    true
+}
+
+#[cfg(feature = "native-color")]
+mod shaper;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use image::{ImageBuffer, LumaA};
     use lcms2::{Flags, Intent, PixelFormat, Profile, ToneCurve, Transform};
+
+    /// What LittleCMS alone makes of a byte image.
+    #[cfg(feature = "native-color")]
+    fn converted_by_littlecms(image: &DynamicImage, icc: &[u8], grayscale: bool) -> DynamicImage {
+        let transform = Transform::<u8, u8>::new(
+            &Profile::new_icc(icc).unwrap(),
+            if grayscale {
+                PixelFormat::GRAY_8
+            } else {
+                PixelFormat::RGB_8
+            },
+            &Profile::new_srgb(),
+            PixelFormat::RGB_8,
+            Intent::RelativeColorimetric,
+        )
+        .unwrap();
+        let mut rgb = image.to_rgb8();
+        if grayscale {
+            transform.transform_pixels(image.to_luma8().as_raw(), rgb.as_mut());
+        } else {
+            transform.transform_in_place(rgb.as_mut());
+        }
+        if !image.color().has_alpha() {
+            return DynamicImage::ImageRgb8(rgb);
+        }
+        let mut rgba = DynamicImage::ImageRgb8(rgb).into_rgba8();
+        for (pixel, source) in rgba.pixels_mut().zip(image.to_rgba8().pixels()) {
+            pixel[3] = source[3];
+        }
+        DynamicImage::ImageRgba8(rgba)
+    }
+
+    #[cfg(feature = "native-color")]
+    #[test]
+    fn remembered_profiles_convert_exactly_like_new_ones() {
+        let gray = |gamma| {
+            Profile::new_gray(lcms2::CIExyY::d50(), &ToneCurve::new(gamma))
+                .unwrap()
+                .icc()
+                .unwrap()
+        };
+        let white = lcms2::CIExyY {
+            x: 0.3127,
+            y: 0.3290,
+            Y: 1.,
+        };
+        let color = |gamma| {
+            let at = |x, y| lcms2::CIExyY { x, y, Y: 1. };
+            let primaries = lcms2::CIExyYTRIPLE {
+                Red: at(0.68, 0.32),
+                Green: at(0.265, 0.69),
+                Blue: at(0.15, 0.06),
+            };
+            Profile::new_rgb(&white, &primaries, &[&ToneCurve::new(gamma); 3])
+                .unwrap()
+                .icc()
+                .unwrap()
+        };
+        // More profiles than are remembered, each used again after the others.
+        let profiles: Vec<(Vec<u8>, bool)> = (0..6)
+            .flat_map(|i| {
+                let gamma = 1.4 + f64::from(i) * 0.2;
+                [(gray(gamma), true), (color(gamma), false)]
+            })
+            .chain([(Profile::new_srgb().icc().unwrap(), false)])
+            .collect();
+        let bytes: Vec<u8> = (0..64 * 64 * 4_u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+            .collect();
+        let images: [DynamicImage; 4] = [
+            image::GrayImage::from_raw(64, 64, bytes[..64 * 64].to_vec())
+                .unwrap()
+                .into(),
+            image::GrayAlphaImage::from_raw(64, 64, bytes[..64 * 64 * 2].to_vec())
+                .unwrap()
+                .into(),
+            image::RgbImage::from_raw(64, 64, bytes[..64 * 64 * 3].to_vec())
+                .unwrap()
+                .into(),
+            image::RgbaImage::from_raw(64, 64, bytes).unwrap().into(),
+        ];
+        for _ in 0..2 {
+            for (icc, grayscale) in &profiles {
+                for image in &images {
+                    let expected = converted_by_littlecms(image, icc, *grayscale);
+                    for use_number in 0..2 {
+                        let mut actual = image.clone();
+                        convert_image(&mut actual, icc).unwrap();
+                        assert_eq!(actual, expected, "{:?} use {use_number}", image.color());
+                        let mut rust = image.clone();
+                        crate::kernels::pixels::in_rust(|| convert_image(&mut rust, icc)).unwrap();
+                        assert_eq!(rust, expected, "{:?} in Rust", image.color());
+                    }
+                }
+            }
+        }
+        // A profile that cannot be used is refused every time.
+        for _ in 0..2 {
+            let mut image = images[2].clone();
+            let error = convert_image(&mut image, b"not a profile").unwrap_err();
+            assert_eq!(error.to_string(), "Cannot parse embedded ICC profile");
+            assert_eq!(image, images[2]);
+        }
+    }
+
+    #[test]
+    fn large_sixteen_bit_gray_images_convert_like_small_ones() {
+        let icc = Profile::new_gray(lcms2::CIExyY::d50(), &ToneCurve::new(1.8))
+            .unwrap()
+            .icc()
+            .unwrap();
+        // Every value, in rows small enough to be converted one by one.
+        let values: Vec<u16> = (0..=u16::MAX).chain([7]).collect();
+        let mut large = DynamicImage::ImageLuma16(
+            image::ImageBuffer::from_raw(values.len() as u32, 1, values.clone()).unwrap(),
+        );
+        convert_image(&mut large, &icc).unwrap();
+        let mut rows = Vec::new();
+        for row in values.chunks(4096) {
+            let mut small = DynamicImage::ImageLuma16(
+                image::ImageBuffer::from_raw(row.len() as u32, 1, row.to_vec()).unwrap(),
+            );
+            convert_image(&mut small, &icc).unwrap();
+            rows.extend(small.into_rgb16().into_raw());
+        }
+        assert!(large.into_rgb16().into_raw() == rows);
+    }
 
     #[test]
     fn gray_curves_keep_native_sixteen_bit_precision_and_straight_alpha() {

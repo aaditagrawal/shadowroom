@@ -3,11 +3,9 @@
 //! Temporary triggers share their writer's transaction, including rollbacks,
 //! without adding a persistent log or changing files opened by older builds.
 
-use super::{
-    Catalog, ColorLabel, Connection, Flag, PhotoDecision, PhotoRevision, Result, photo_from_row,
-};
+use super::{Catalog, Connection, PhotoReader, PhotoRevision, Result, decision_columns};
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     sync::{
         Arc, Weak,
         atomic::{AtomicU64, Ordering},
@@ -112,30 +110,26 @@ pub(super) fn read_revisions(
         Some(ids) => stmt.query([serde_json::to_string(ids)?])?,
         None => stmt.query([])?,
     };
-    let mut result = Vec::with_capacity(ids.map_or(0, HashSet::len));
+    let mut result: Vec<PhotoRevision> = Vec::with_capacity(ids.map_or(0, HashSet::len));
+    let mut reader = PhotoReader::default();
+    // Results whose photo is still in the reader, oldest first.
+    let mut waiting = VecDeque::new();
     while let Some(row) = rows.next()? {
-        let id = row.get(0)?;
+        let decision = decision_columns(row)?;
         let revision = row.get(6)?;
-        let (decision, photo) = if reparse(id, revision) {
-            let photo = photo_from_row(row)?;
-            (PhotoDecision::from(&photo), Some(photo))
-        } else {
-            (
-                PhotoDecision {
-                    id,
-                    rating: row.get(2)?,
-                    flag: Flag::from(row.get_ref(3)?.as_str()?),
-                    label: ColorLabel::from(row.get_ref(4)?.as_str()?),
-                    trashed: row.get(5)?,
-                },
-                None,
-            )
-        };
+        let parse = reparse(decision.id, revision);
         result.push(PhotoRevision {
             revision,
             decision,
-            photo,
+            photo: None,
         });
+        if parse {
+            waiting.push_back(result.len() - 1);
+            reader.push(row, |photo| {
+                result[waiting.pop_front().unwrap()].photo = Some(photo)
+            })?;
+        }
     }
+    reader.finish(|photo| result[waiting.pop_front().unwrap()].photo = Some(photo))?;
     Ok(result)
 }

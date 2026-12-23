@@ -1,0 +1,318 @@
+/// JPEG decoding to packed RGB or gray at 1/1, 1/2, 1/4 or 1/8 size, sample for sample what
+/// libjpeg-turbo gives. It works through the image in bands, one row of MCUs each, and refuses
+/// every file libjpeg would refuse or warn about.
+namespace shadowroom.jpeg
+
+priv const LEFT: u64 = 32
+
+/// How one component lies in the band buffer and maps to the output.
+@derive(Copy)
+priv struct Plane {
+    base: u64,
+    stride: u64,
+    // Samples per block edge, and rows this component adds per band.
+    size: u64,
+    rows: u64,
+    // Real size; samples past it are padding and never read.
+    width: u64,
+    height: u64,
+    across: u64,
+    down: u64,
+}
+
+@derive(Copy)
+priv struct Block {
+    component: u64,
+    // Place in the band for the first MCU, and the distance to the same block of the next.
+    at: u64,
+    step: u64,
+    stride: u64,
+    size: u64,
+}
+
+priv struct Layout {
+    planes: [Plane; 3],
+    components: u64,
+    // Output size, rows per band, and rows held back until the next band is there.
+    width: u64,
+    height: u64,
+    rows: u64,
+    lag: u64,
+    // Chroma is filtered rather than repeated.
+    triangle: bool,
+    // Spare rows for `stretch`.
+    spare: u64,
+    bytes: u64,
+}
+
+@overflow(wrap)
+priv fn layout(frame: view Frame, scale: u64) -> Layout fails { Fault } {
+    let none = Plane { base: 0, stride: 0, size: 0, rows: 0, width: 0, height: 0, across: 1, down: 1 }
+    let count = frame.components.len()
+    let l = Layout {
+        planes: [none; 3], components: count, lag: 0, triangle: false, spare: 0, bytes: 0,
+        width: up(frame.width * scale, 8), height: up(frame.height * scale, 8), rows: frame.max_v * scale,
+    }
+    let at: u64 = 0
+    for i in 0..count {
+        let c = frame.components[i]
+        // libjpeg moves scaling into the transform of a subsampled component where it can.
+        let size = scale
+        while size < 8 && frame.max_h * scale % (c.h * size * 2) == 0 && frame.max_v * scale % (c.v * size * 2) == 0 { size *= 2 }
+        let h = c.h * size; let v = c.v * size
+        if frame.max_h * scale % h != 0 || frame.max_v * scale % v != 0 { fail Fault.Unsupported }
+        let stride = (c.stored_x * size + LEFT * 2 + 31) & ~31u64
+        let p = Plane {
+            base: at + LEFT, stride, size, rows: v, across: frame.max_h * scale / h, down: frame.max_v * scale / v,
+            width: up(frame.width * h, frame.max_h * 8), height: up(frame.height * v, frame.max_v * 8),
+        }
+        if p.down == 2 && scale > 1 && p.across <= 2 { l.lag = 1 }
+        l.planes[i] = p
+        at += stride * (v + 1)
+    }
+    if l.planes[0].across != 1 || l.planes[0].down != 1 { fail Fault.Unsupported }
+    if count == 3 && (l.planes[1].across != l.planes[2].across || l.planes[1].down != l.planes[2].down) { fail Fault.Unsupported }
+    // At 1/8 size, or with fewer than three samples in a row, libjpeg repeats chroma.
+    l.triangle = scale > 1 && (l.planes[count - 1].across != 2 || l.planes[count - 1].width > 2)
+    l.spare = at + LEFT
+    l.bytes = at + l.planes[0].stride * 2
+    l
+}
+
+/// Copies the edge samples of `rows` rows outwards, for the filter across.
+@overflow(wrap)
+priv fn repeat_edges(mut band: [u8], p: Plane, from: u64, rows: u64) {
+    if p.across != 2 { return }
+    for y in from..from + rows {
+        let at = p.base + y * p.stride
+        band[at - 1] = band[at]
+        band[at + p.width] = band[at + p.width - 1]
+    }
+}
+
+/// Writes the output rows that band `m` completes. Row 0 of each plane is the last row of the
+/// band before.
+@overflow(wrap)
+priv fn emit(mut band: [u8], l: view Layout, m: u64, last: bool, mut out: [u8]) {
+    let y0 = l.planes[0]
+    let first = m * l.rows
+    if l.components == 1 {
+        for y in first..std.num.min<u64>(first + l.rows, l.height) {
+            let from = y0.base + (y - first + 1) * y0.stride
+            row_gray(band, from, l.width, mut out, y * l.width)
+        }
+        return
+    }
+    let cb = l.planes[1]; let cr = l.planes[2]
+    let end = if last { l.height } else { first + l.rows - l.lag }
+    let y = if m == 0 { 0 } else { first - l.lag }
+    let pitch = l.width * 3
+    // Chroma row `r` and the luma row belonging to output row `y`.
+    let chroma_first = m * cb.rows
+    if cb.across == 2 && cb.down == 2 && l.triangle {
+        while y < end {
+            let own = y / 2
+            let paired = y % 2 == 1 && y + 1 < end
+            let next = std.num.min<u64>(own + 1, cb.height - 1)
+            let near = if y % 2 == 0 { if own == 0 { 0 } else { own - 1 } } else { next }
+            let a = Row { y: y0.base + (y - first + 1) * y0.stride, cb: cb.base + (own - chroma_first + 1) * cb.stride, cr: cr.base + (own - chroma_first + 1) * cr.stride, out: y * pitch }
+            let b = Row { y: a.y + y0.stride, cb: cb.base + (near - chroma_first + 1) * cb.stride, cr: cr.base + (near - chroma_first + 1) * cr.stride, out: (y + 1) * pitch }
+            if paired { rows_quarter(band, a, b, l.width, mut out); y += 2 }
+            else { row_quarter(band, a, b, l.width, mut out); y += 1 }
+        }
+        return
+    }
+    while y < end {
+        let own = y / cb.down
+        let far = if cb.down != 2 { own } else if y % 2 == 1 { std.num.min<u64>(own + 1, cb.height - 1) } else if own > 0 { own - 1 } else { 0 }
+        let row = Row {
+            y: y0.base + (y - first + 1) * y0.stride,
+            cb: cb.base + (own - chroma_first + 1) * cb.stride,
+            cr: cr.base + (own - chroma_first + 1) * cr.stride, out: y * pitch,
+        }
+        if cb.across == 1 && cb.down == 1 { row_full(band, row, l.width, mut out) }
+        else if cb.across == 2 && cb.down == 1 && l.triangle { row_half(band, row, l.width, mut out) }
+        else {
+            let down = l.triangle && cb.across == 1 && cb.down == 2
+            let other = (far - chroma_first + 1)
+            stretch(mut band, row.cb, cb.base + other * cb.stride, y % 2 == 1, cb.across, down, l.width, l.spare)
+            stretch(mut band, row.cr, cr.base + other * cr.stride, y % 2 == 1, cb.across, down, l.width, l.spare + y0.stride)
+            row_full(band, Row { cb: l.spare, cr: l.spare + y0.stride, ..row }, l.width, mut out)
+        }
+        y += 1
+    }
+}
+
+/// Finishes a band after its blocks are in place: edges out, rows written, last rows kept.
+@overflow(wrap)
+priv fn finish_band(mut band: [u8], l: view Layout, m: u64, last: bool, mut out: [u8]) {
+    for i in 0..l.components {
+        let p = l.planes[i]
+        repeat_edges(mut band, p, 1, p.rows)
+        // There is nothing above the first row; the filter down repeats it.
+        if m == 0 { band.copy_within(p.base - LEFT, p.base - LEFT + p.stride, p.stride) }
+    }
+    emit(mut band, l, m, last, mut out)
+    for i in 0..l.components {
+        let p = l.planes[i]
+        band.copy_within(p.base - LEFT, p.base - LEFT + p.rows * p.stride, p.stride)
+    }
+}
+
+/// Transforms one block. `end` is the zigzag index after its last coefficient, or 64 if unknown.
+@inline(always)
+@overflow(wrap)
+priv fn transform(size: u64, coefs: [i16], base: u64, end: u32, quant: [i16], mut band: [u8], at: u64, stride: u64) {
+    if size == 1 { band[at] = idct1(coefs[base], quant[0]) }
+    else if end == 1 { flat(size, coefs[base], quant[0], mut band, at, stride) }
+    else if size == 8 { idct8(coefs, base, quant, mut band, at, stride) }
+    else if size == 4 { idct4(coefs, base, quant, mut band, at, stride) }
+    else { idct2(coefs, base, quant, mut band, at, stride) }
+}
+
+/// Sequential images have one scan and are decoded band by band without storing coefficients.
+@overflow(wrap)
+priv fn decode_sequential(data: [u8], mut frame: Frame, l: view Layout, scan: view Scan, mut out: [u8]) fails { Fault } {
+    let blocks: Vec<Block> = []
+    let quants = [[0i16; 96]; 3]
+    for i in 0..l.components {
+        let dc = scan.dc[i]; let ac = scan.ac[i]
+        if !frame.dc[dc].present || !frame.ac[ac].present { fail Fault.Unsupported }
+        if l.planes[i].size == 1 { frame.ac[ac].build_skips() } else { frame.ac[ac].build_pairs() }
+        quants[i] = frame.components[i].quant
+        let p = l.planes[i]
+        for v in 0..frame.components[i].v {
+            for h in 0..frame.components[i].h {
+                blocks.push(Block { component: i, at: p.base + (v * p.size + 1) * p.stride + h * p.size, step: frame.components[i].h * p.size, stride: p.stride, size: p.size })
+            }
+        }
+    }
+    let band_store = Vec.filled<u8>(l.bytes, 0u8)
+    let reader = Reader.new()
+    let bits = reader.start(data, scan.data)?
+    let block = [0i16; 256]
+    let unused = [0i16; 256]
+    let sums = [0i32; 3]
+    let left = frame.restart
+    let restarts: u64 = 0
+    let columns = frame.mcus_x()
+    let rows = frame.mcus_y()
+    let zero = std.simd.i16x16.splat(0i16)
+    for m in 0..rows {
+        let band = std.buf.slice_mut<u8>(mut band_store.items, 0, l.bytes)
+        for mx in 0..columns {
+            if frame.restart != 0 {
+                if left == 0 {
+                    let at = restart_marker(data, reader.finish(data, bits)?, restarts)?
+                    bits = reader.start(data, at)?
+                    restarts += 1
+                    sums = [0; 3]
+                    left = frame.restart
+                }
+                left -= 1
+            }
+            reader.ensure(data, mut bits)?
+            let win = reader.window.view_of()
+            for b in 0..blocks.len() {
+                let to = blocks[b]
+                let i = to.component
+                let at = to.at + mx * to.step
+                sums[i] += dc_difference(win, mut bits, frame.dc[scan.dc[i]])?
+                if to.size == 1 {
+                    ac_skip(win, mut bits, frame.ac[scan.ac[i]], mut unused)?
+                    band[at] = idct1(sums[i].to_i16(), quants[i][0])
+                    continue
+                }
+                block[0] = sums[i].to_i16()
+                let end = ac_store(win, mut bits, frame.ac[scan.ac[i]], mut block)?
+                transform(to.size, block[0..64], 0, end, quants[i][0..96], mut band, at, to.stride)
+                if end > 1 { for z in 0..4u64 { zero.store_slice(mut block, z * 16) } }
+            }
+        }
+        // More than any image holds, long before a sum can wrap.
+        for s in sums { if s > 1 << 28 || s < -(1 << 28) { fail Fault.Damaged } }
+        finish_band(mut band, l, m, m + 1 == rows, mut out)
+    }
+    frame.at = reader.finish(data, bits)?
+    if frame.next_scan(data)? is .Some(_) { fail Fault.Unsupported }
+}
+
+/// Progressive images need every scan before the first row.
+@overflow(wrap)
+priv fn decode_progressive(data: [u8], mut frame: Frame, l: view Layout, move first: Scan, mut out: [u8]) fails { Fault } {
+    // Even an empty block costs a bit in the first scan, so a short file cannot claim much memory.
+    let total: u64 = 0
+    for c in frame.components { total += c.stored_x * c.stored_y }
+    if total / 24 > data.len() { fail Fault.Damaged }
+    for c in mut frame.components { c.coefs = Vec.filled<i16>(c.stored_x * c.stored_y * 64, 0i16) }
+    let scan = move first
+    let scans: u64 = 1
+    loop {
+        progressive_scan(data, mut frame, scan)?
+        match frame.next_scan(data)? {
+            .None => { break },
+            .Some(next) => { scan = next },
+        }
+        scans += 1
+        if scans > MAX_SCANS { fail Fault.Unsupported }
+    }
+    if !frame.is_exact() { fail Fault.Unsupported }
+    let band_store = Vec.filled<u8>(l.bytes, 0u8)
+    let rows = frame.mcus_y()
+    for m in 0..rows {
+        let band = std.buf.slice_mut<u8>(mut band_store.items, 0, l.bytes)
+        for i in 0..l.components {
+            let p = l.planes[i]
+            let v = frame.components[i].v
+            let across = frame.components[i].stored_x
+            let coefs = frame.components[i].coefs.view_of()
+            let quant = frame.components[i].quant
+            for y in 0..v {
+                for x in 0..frame.components[i].real_x {
+                    let base = ((m * v + y) * across + x) * 64
+                    let end: u32 = if is_flat(coefs, base) { 1 } else { 64 }
+                    transform(p.size, coefs, base, end, quant[0..96], mut band, p.base + (y * p.size + 1) * p.stride + x * p.size, p.stride)
+                }
+            }
+        }
+        finish_band(mut band, l, m, m + 1 == rows, mut out)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn is_flat(coefs: [i16], base: u64) -> bool {
+    if coefs.len() < 64 || base > coefs.len() - 64 { return true }
+    let v = std.simd.i16x16.load_slice(coefs, base) & std.simd.i16x16.from_array([0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1])
+    none(v | std.simd.i16x16.load_slice(coefs, base + 16) | std.simd.i16x16.load_slice(coefs, base + 32) | std.simd.i16x16.load_slice(coefs, base + 48))
+}
+
+/// Decodes `bytes`, an image of `width` by `height` with `channels` components, at one over
+/// `reduction` its size into `out`, which holds exactly the packed samples. Each side rounds up.
+///
+/// 1: done. 2: a kind of JPEG this decoder leaves to others. 3: damaged. 0: bad arguments. The
+/// contents of `out` only mean something after 1.
+@export("sr_jpeg_decode")
+pub fn jpeg_decode(bytes: [u8], width: u32, height: u32, channels: u32, reduction: u32, mut out: [u8]) -> i32 {
+    if reduction != 1 && reduction != 2 && reduction != 4 && reduction != 8 { return 0 }
+    let size = up(width.to_u64(), reduction.to_u64()) * up(height.to_u64(), reduction.to_u64()) * channels.to_u64()
+    if (channels != 1 && channels != 3) || size == 0 || out.len() != size { return 0 }
+    try {
+        decode(bytes, width.to_u64(), height.to_u64(), channels.to_u64(), 8 / reduction.to_u64(), mut out)?
+        1
+    } catch {
+        Fault.Unsupported => 2,
+        Fault.Damaged => 3,
+    }
+}
+
+priv fn decode(data: [u8], width: u64, height: u64, channels: u64, scale: u64, mut out: [u8]) fails { Fault } {
+    let frame = Frame.open(data)?
+    if frame.width != width || frame.height != height || frame.components.len() != channels { fail Fault.Unsupported }
+    let .Some(scan) = frame.next_scan(data)? else { fail Fault.Damaged }
+    // RGB in a JPEG, and colour transforms libjpeg has to guess.
+    if channels == 3 && !frame.jfif && (frame.adobe ?? 1) != 1 { fail Fault.Unsupported }
+    let l = layout(frame, scale)?
+    if frame.progressive { decode_progressive(data, mut frame, l, move scan, mut out)? }
+    else { decode_sequential(data, mut frame, l, scan, mut out)? }
+}

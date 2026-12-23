@@ -3,11 +3,12 @@ use crate::{
     catalog::Catalog,
     indexer::{self, IndexEvent, IndexOptions, Indexer},
     media::MediaPipeline,
+    model::Photo,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
@@ -147,6 +148,11 @@ impl Control {
             *credit = credit.saturating_add(u64::from(frames));
             self.changed.notify_all();
         }
+    }
+    /// Whether [`Self::acquire`] would return without blocking.
+    fn ready(&self) -> bool {
+        let credit = self.credit.lock().unwrap_or_else(|e| e.into_inner());
+        credit.is_none_or(|available| available > 0)
     }
     /// Take one frame of credit, blocking while the window is exhausted, for
     /// at most `credit_wait` without any grant (each grant ends this wait).
@@ -307,7 +313,7 @@ impl Agent {
         let jpeg_cache = super::client::PreviewCache::new(
             state_dir.join(format!("jpeg-v{PREVIEW_CACHE_VERSION}")),
         )?;
-        jpeg_cache.set_budget(options.jpeg_cache_bytes)?;
+        jpeg_cache.defer_budget(options.jpeg_cache_bytes);
         let hostname = std::env::var("HOSTNAME")
             .ok()
             .or_else(|| {
@@ -592,6 +598,31 @@ fn send(
     )?;
     Ok(())
 }
+/// Streams small frames with one write per [`BATCH_BYTES`], and never holds
+/// finished frames back while it waits for credit.
+fn send_chunk(writer: &Mutex<impl Write>, work: &Work, chunk: Vec<Response>) -> Result<()> {
+    const BATCH_BYTES: usize = 64 * 1024;
+    let write = |batch: &mut Vec<u8>| -> Result<()> {
+        if !batch.is_empty() {
+            let mut writer = writer
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Writer poisoned"))?;
+            writer.write_all(batch)?;
+            writer.flush()?;
+            batch.clear();
+        }
+        Ok(())
+    };
+    let mut batch = Vec::new();
+    for message in chunk {
+        if batch.len() >= BATCH_BYTES || !work.control.ready() {
+            write(&mut batch)?;
+        }
+        work.control.acquire()?;
+        push_header(&mut batch, &Frame::new(work.id, false, message, vec![]))?;
+    }
+    write(&mut batch)
+}
 fn check(stop: &AtomicBool) -> Result<()> {
     ensure!(!stop.load(Ordering::Relaxed), "Request cancelled");
     Ok(())
@@ -662,31 +693,30 @@ impl State {
                 // client stores) has a higher revision, so the next incremental
                 // sync delivers it again.
                 let since = *since_revision;
+                let current = since == revision;
                 let mut after = None;
-                while let Some(chunk) = root.chunk_after(
-                    &mut after,
-                    |m| &m.records,
-                    |_, r| (r.revision > since).then(|| Response::Photo(r.clone())),
-                ) {
-                    for photo in chunk {
-                        work.control.acquire()?;
-                        send(writer, id, false, photo, vec![])?;
-                    }
+                while !current
+                    && let Some(chunk) = root.chunk_after(
+                        &mut after,
+                        |m| &m.records,
+                        |_, r| (r.revision > since).then(|| Response::Photo(r.clone())),
+                    )
+                {
+                    send_chunk(writer, work, chunk)?;
                 }
                 let mut after = None;
-                while let Some(chunk) = root.chunk_after(
-                    &mut after,
-                    |m| &m.deleted,
-                    |path, r| {
-                        (*r > since).then(|| Response::Deleted {
-                            relative_path: path.clone(),
-                        })
-                    },
-                ) {
-                    for tombstone in chunk {
-                        work.control.acquire()?;
-                        send(writer, id, false, tombstone, vec![])?;
-                    }
+                while !current
+                    && let Some(chunk) = root.chunk_after(
+                        &mut after,
+                        |m| &m.deleted,
+                        |path, r| {
+                            (*r > since).then(|| Response::Deleted {
+                                relative_path: path.clone(),
+                            })
+                        },
+                    )
+                {
+                    send_chunk(writer, work, chunk)?;
                 }
                 Response::Synced { revision, history }
             }
@@ -891,23 +921,21 @@ impl State {
                     key.volume_id == root.info.volume_id,
                     "Volume identity mismatch"
                 );
-                let record = root
-                    .manifest
-                    .lock()
-                    .unwrap()
-                    .records
-                    .get(&key.relative_path)
-                    .cloned()
-                    .context("Photo not indexed")?;
-                ensure!(record.key == *key, "Stale photo key; sync metadata again");
+                let (photo, dhash) = {
+                    let manifest = root.manifest.lock().unwrap();
+                    let record = manifest
+                        .records
+                        .get(&key.relative_path)
+                        .context("Photo not indexed")?;
+                    ensure!(record.key == *key, "Stale photo key; sync metadata again");
+                    (record.metadata.id, record.metadata.dhash)
+                };
                 let path = confined(&root.info.path, &key.relative_path)?;
                 let companion = key.companion_path.is_some();
-                let preview_relative = if companion {
-                    key.companion_path.as_deref().unwrap()
-                } else {
-                    &key.relative_path
+                let preview_path = match &key.companion_path {
+                    Some(companion) => confined(&root.info.path, companion)?,
+                    None => path.clone(),
                 };
-                let preview_path = confined(&root.info.path, preview_relative)?;
                 let meta = fs::metadata(&path)?;
                 ensure!(
                     meta.is_file()
@@ -993,10 +1021,12 @@ impl State {
                 };
                 // Convert borrowed RGBA directly: cloning the full RGBA buffer
                 // before conversion added another large sensor-sized allocation.
-                let mut rgb = image::RgbImage::from_fn(preview.width, preview.height, |x, y| {
-                    let at = (y as usize * preview.width as usize + x as usize) * 4;
-                    image::Rgb([preview.rgba[at], preview.rgba[at + 1], preview.rgba[at + 2]])
-                });
+                let mut rgb = image::RgbImage::from_raw(
+                    preview.width,
+                    preview.height,
+                    rgb_from_rgba(&preview.rgba),
+                )
+                .context("Invalid preview pixels")?;
                 let edge = match kind {
                     crate::media::PreviewKind::Thumbnail => Some(384),
                     crate::media::PreviewKind::Fit => Some(2560),
@@ -1013,8 +1043,8 @@ impl State {
                 // The next index revision exports it; no extra source read is needed.
                 // Skip the FULL-synchronous write when the indexed record already
                 // carries this hash (every repeat Fit/Full decode of a photo).
-                if record.metadata.dhash != Some(preview.dhash) {
-                    root.catalog.set_dhash(record.metadata.id, preview.dhash)?;
+                if dhash != Some(preview.dhash) {
+                    root.catalog.set_dhash(photo, preview.dhash)?;
                 }
                 let mut payload = JpegPayload::default();
                 image::codecs::jpeg::JpegEncoder::new_with_quality(&mut payload, 85)
@@ -1068,6 +1098,17 @@ impl State {
         send(writer, id, true, response, vec![])
     }
 }
+/// The colours of packed RGBA pixels.
+fn rgb_from_rgba(rgba: &[u8]) -> Vec<u8> {
+    if let Some(rgb) = crate::kernels::services::rgb_from_rgba(rgba) {
+        return rgb;
+    }
+    let mut rgb = Vec::with_capacity(rgba.len() / 4 * 3);
+    for pixel in rgba.chunks_exact(4) {
+        rgb.extend_from_slice(&pixel[..3]);
+    }
+    rgb
+}
 impl Root {
     /// Up to [`PHOTOS_CHUNK`] selected entries of one manifest map after
     /// `after`, copied under one short lock hold; advances `after`. None once
@@ -1101,22 +1142,31 @@ impl Root {
     }
     fn refresh_manifest(&self, allow_deletions: bool) -> Result<u64> {
         let photos = self.catalog.photos()?;
+        // A root that moved leaves no record confined to it.
+        let root = &self.info.path;
+        let mut folders = root
+            .canonicalize()
+            .is_ok_and(|path| path == *root)
+            .then(ConfinedFolders::default);
         let mut records = BTreeMap::new();
         for mut p in photos {
-            let Ok(relative) = p.path.strip_prefix(&self.info.path) else {
+            let Ok(relative) = p.path.strip_prefix(root) else {
                 continue;
             };
             let relative = relative.to_path_buf();
-            if confined(&self.info.path, &relative).is_err() || !p.path.is_file() {
+            if !folders
+                .as_mut()
+                .is_some_and(|folders| folders.file(root, &relative).is_ok_and(|file| file))
+            {
                 continue;
             }
             let companion = p
                 .companion_path
                 .as_deref()
-                .and_then(|p| p.strip_prefix(&self.info.path).ok())
+                .and_then(|p| p.strip_prefix(root).ok())
                 .map(Path::to_path_buf);
-            if let Some(path) = &companion {
-                confined(&self.info.path, path)?;
+            if let (Some(path), Some(folders)) = (&companion, &mut folders) {
+                folders.file(root, path)?;
             }
             let key = PhotoKey {
                 root_id: self.info.id.clone(),
@@ -1145,54 +1195,105 @@ impl Root {
             );
         }
         let mut manifest = self.manifest.lock().unwrap();
-        // An unreadable directory is not evidence that its files were deleted.
-        // Publish valid additions/changes, but retain unseen records until a
-        // complete error-free scan can confirm removals.
-        if !allow_deletions {
-            for (path, record) in &manifest.records {
-                records
-                    .entry(path.clone())
-                    .or_insert_with(|| record.clone());
-            }
-        }
-        let mut next = Manifest {
-            revision: manifest.revision,
-            records: BTreeMap::new(),
-            deleted: manifest.deleted.clone(),
-            history: manifest.history.clone(),
-        };
         let revision = manifest
             .revision
             .checked_add(1)
             .context("Revision overflow")?;
+        // Both maps are sorted by path, so one pass over each finds the
+        // changes. Unchanged records keep the revision clients already have.
         let mut changed = false;
-        for (path, mut record) in records {
-            let same = manifest.records.get(&path).filter(|old| {
-                old.key == record.key
-                    && serde_json::to_vec(&old.metadata).ok()
-                        == serde_json::to_vec(&record.metadata).ok()
-            });
-            record.revision = same.map_or(revision, |old| old.revision);
-            if same.is_none() {
-                changed = true;
+        let mut missing = Vec::new();
+        let mut old = manifest.records.iter().peekable();
+        for (path, record) in &mut records {
+            while let Some(gone) = old.next_if(|(before, _)| *before < path) {
+                missing.push(gone);
             }
-            next.deleted.remove(&path);
-            next.records.insert(path, record);
+            let same = old
+                .next_if(|(before, _)| *before == path)
+                .filter(|(_, old)| {
+                    old.key == record.key && same_json(&old.metadata, &record.metadata)
+                });
+            record.revision = same.map_or(revision, |(_, old)| old.revision);
+            changed |= same.is_none();
         }
-        for path in manifest
-            .records
-            .keys()
-            .filter(|p| !next.records.contains_key(*p))
-        {
-            changed = true;
-            next.deleted.insert(path.clone(), revision);
+        missing.extend(old);
+        // An unreadable directory is not evidence that its files were deleted.
+        // Publish valid additions/changes, but retain unseen records until a
+        // complete error-free scan can confirm removals.
+        changed |= allow_deletions && !missing.is_empty();
+        if !changed {
+            return Ok(manifest.revision);
         }
-        if changed {
-            next.revision = revision;
-            atomic_write(&self.manifest_path, &serde_json::to_vec(&next)?)?;
-            *manifest = next;
+        let mut deleted = manifest.deleted.clone();
+        if allow_deletions {
+            deleted.extend(
+                missing
+                    .into_iter()
+                    .map(|(path, _)| (path.clone(), revision)),
+            );
+        } else {
+            let missing: Vec<_> = missing
+                .into_iter()
+                .map(|(path, record)| (path.clone(), record.clone()))
+                .collect();
+            records.extend(missing);
         }
-        Ok(manifest.revision)
+        deleted.retain(|path, _| !records.contains_key(path));
+        let next = Manifest {
+            revision,
+            records,
+            deleted,
+            history: manifest.history.clone(),
+        };
+        atomic_write(&self.manifest_path, &serde_json::to_vec(&next)?)?;
+        *manifest = next;
+        Ok(revision)
+    }
+}
+/// Whether both serialize to the same JSON. Equal values nearly always do, and
+/// comparing those is much cheaper; the few exceptions are checked first.
+fn same_json(a: &Photo, b: &Photo) -> bool {
+    let bits = |p: &Photo| [p.aperture, p.focal_length].map(|value| value.map(f64::to_bits));
+    fn companion(p: &Photo) -> Option<&std::ffi::OsStr> {
+        p.companion_path.as_deref().map(Path::as_os_str)
+    }
+    (bits(a) == bits(b)
+        && a.path.as_os_str() == b.path.as_os_str()
+        && companion(a) == companion(b)
+        && !a.is_remote()
+        && a == b)
+        || serde_json::to_vec(a).ok() == serde_json::to_vec(b).ok()
+}
+/// [`confined`] for many files of one root whose own path was just checked.
+/// Folders are checked once.
+#[derive(Default)]
+struct ConfinedFolders(HashSet<PathBuf>);
+impl ConfinedFolders {
+    /// Whether the path is a regular file; an error if `confined` would refuse it.
+    fn file(&mut self, root: &Path, relative: &Path) -> Result<bool> {
+        ensure!(!relative.is_absolute(), "Absolute paths are forbidden");
+        let mut path = root.to_path_buf();
+        let mut names = relative.components().peekable();
+        let mut file = None;
+        while let Some(name) = names.next() {
+            match name {
+                Component::Normal(name) => path.push(name),
+                Component::CurDir => continue,
+                _ => bail!("Parent traversal is forbidden"),
+            }
+            let last = names.peek().is_none();
+            if !last && self.0.contains(&path) {
+                continue;
+            }
+            let kind = fs::symlink_metadata(&path)?.file_type();
+            ensure!(!kind.is_symlink(), "Symlinks are forbidden");
+            if last {
+                file = Some(kind.is_file());
+            } else {
+                self.0.insert(path.clone());
+            }
+        }
+        Ok(file.unwrap_or(false))
     }
 }
 /// Canonical prefix checking plus rejecting every symlink component prevents
@@ -1259,6 +1360,11 @@ fn mtime(meta: &fs::Metadata) -> i64 {
         .unwrap_or(0)
 }
 pub(super) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    replace(path, bytes, true)
+}
+/// `durable` also waits until the file survives a power loss. Skip that only
+/// for files that are checked when read and can be fetched or made again.
+pub(super) fn replace(path: &Path, bytes: &[u8], durable: bool) -> Result<()> {
     let temp = path.with_extension(format!("tmp-{}", rand::random::<u128>()));
     let result = (|| -> Result<()> {
         let mut file = OpenOptions::new()
@@ -1266,10 +1372,12 @@ pub(super) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
             .create_new(true)
             .open(&temp)?;
         file.write_all(bytes)?;
-        file.sync_all()?;
+        if durable {
+            file.sync_all()?;
+        }
         fs::rename(&temp, path)?;
         #[cfg(unix)]
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|_| durable) {
             File::open(parent)?.sync_all()?;
         }
         Ok(())
@@ -1521,6 +1629,79 @@ mod tests {
                 .jpeg,
             second.payload
         );
+    }
+
+    #[test]
+    fn folders_checked_once_refuse_what_single_checks_refuse() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().join("root");
+        fs::create_dir_all(root.join("a/b")).unwrap();
+        fs::create_dir(root.join("plain.jpg.d")).unwrap();
+        for file in ["top.jpg", "a/one.jpg", "a/b/two.jpg"] {
+            fs::write(root.join(file), "x").unwrap();
+        }
+        std::os::unix::fs::symlink(root.join("a"), root.join("link")).unwrap();
+        std::os::unix::fs::symlink(root.join("top.jpg"), root.join("a/link.jpg")).unwrap();
+        let mut folders = ConfinedFolders::default();
+        for _ in 0..2 {
+            for path in [
+                "top.jpg",
+                "a/one.jpg",
+                "./a/./one.jpg",
+                "a//b/two.jpg",
+                "a/b/missing.jpg",
+                "a/b",
+                "",
+                ".",
+                "link/one.jpg",
+                "a/link.jpg",
+                "../root/top.jpg",
+                "a/../top.jpg",
+                "/etc/passwd",
+                "top.jpg/x",
+                "plain.jpg.d",
+            ] {
+                let path = Path::new(path);
+                let expected = confined(&root, path);
+                let actual = folders.file(&root, path);
+                assert_eq!(actual.is_ok(), expected.is_ok(), "{path:?}");
+                if let (Ok(file), Ok(path)) = (actual, expected) {
+                    assert_eq!(file, path.is_file(), "{path:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn records_differ_exactly_when_their_json_does() {
+        let photo = Photo {
+            path: "a/b.jpg".into(),
+            aperture: Some(2.8),
+            ..Photo::default()
+        };
+        let with = |change: fn(&mut Photo)| {
+            let mut photo = photo.clone();
+            change(&mut photo);
+            photo
+        };
+        let cases = [
+            photo.clone(),
+            with(|p| p.path = "a//b.jpg".into()),
+            with(|p| p.companion_path = Some("a/c.jpg".into())),
+            with(|p| p.companion_path = Some("a/./c.jpg".into())),
+            with(|p| p.aperture = Some(f64::NAN)),
+            with(|p| p.aperture = None),
+            with(|p| p.aperture = Some(0.0)),
+            with(|p| p.aperture = Some(-0.0)),
+            with(|p| p.rating = 3),
+            with(|p| p.dhash = Some(0)),
+        ];
+        for a in &cases {
+            for b in &cases {
+                let json = serde_json::to_string(a).unwrap() == serde_json::to_string(b).unwrap();
+                assert_eq!(same_json(a, b), json, "{a:?} {b:?}");
+            }
+        }
     }
 
     #[test]

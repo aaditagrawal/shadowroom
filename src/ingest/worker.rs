@@ -442,7 +442,8 @@ fn run(
         ),
         _ => {}
     }
-    let mut scanned: Option<Scan> = None;
+    // Shared with the UI, which only reads it. The first change afterwards makes a copy.
+    let mut scanned: Option<Arc<Scan>> = None;
     // Previously imported groups whose primary was missing at the last
     // check. Truly new groups need no history lookup on a library refresh.
     let mut missing = HashSet::new();
@@ -550,7 +551,7 @@ fn run(
                 && jobs.sources[1..] == scan.additional_sources
             {
                 let mut committed: HashMap<_, _> = committed.into_iter().collect();
-                for group in &mut scan.groups {
+                for group in &mut Arc::make_mut(scan).groups {
                     if let Some(seen) = committed.remove(&group.id) {
                         scan_changed = true;
                         group.seen = Some(seen);
@@ -622,7 +623,8 @@ fn run(
                             missing.insert(id);
                         },
                     )?;
-                    emit(&events, Event::Scanned(Arc::new(result.clone())));
+                    let result = Arc::new(result);
+                    emit(&events, Event::Scanned(result.clone()));
                     scanned = Some(result);
                     if let Some(options) = auto {
                         let summary =
@@ -680,7 +682,8 @@ fn run(
                     // A deleted row may uncover a companion, or remove the
                     // last decision entirely. Both invalidate a previous plan.
                     let empty = crate::model::PhotoDecision::from(&Photo::default());
-                    for group in &mut scan.groups {
+                    let mut changed = Vec::new();
+                    for (index, group) in scan.groups.iter().enumerate() {
                         let decision = decisions
                             .get(&group.primary.path)
                             .or_else(|| {
@@ -692,12 +695,19 @@ fn run(
                             .copied()
                             .unwrap_or(empty);
                         if crate::model::PhotoDecision::from(&group.photo) != decision {
-                            scan_changed = true;
-                            group.photo.id = decision.id;
-                            group.photo.rating = decision.rating;
-                            group.photo.flag = decision.flag;
-                            group.photo.label = decision.label;
-                            group.photo.trashed = decision.trashed;
+                            changed.push((index, decision));
+                        }
+                    }
+                    if !changed.is_empty() {
+                        scan_changed = true;
+                        let groups = &mut Arc::make_mut(scan).groups;
+                        for (index, decision) in changed {
+                            let photo = &mut groups[index].photo;
+                            photo.id = decision.id;
+                            photo.rating = decision.rating;
+                            photo.flag = decision.flag;
+                            photo.label = decision.label;
+                            photo.trashed = decision.trashed;
                         }
                     }
                     let summary =
@@ -806,7 +816,7 @@ fn run(
                     let count = catalog.ingest_mark_imported(&selected)?;
                     scan_changed = true;
                     let mut marked = Vec::new();
-                    for group in &mut scan.groups {
+                    for group in &mut Arc::make_mut(scan).groups {
                         if ids.contains(&group.id) {
                             group.seen = catalog.ingest_seen(group)?;
                             missing.remove(&group.id);
@@ -863,7 +873,7 @@ fn run(
     }
 }
 fn refresh_seen(
-    scan: &mut Scan,
+    scan: &mut Arc<Scan>,
     catalog: &Catalog,
     missing: &mut HashSet<usize>,
     removed: Option<Vec<PathBuf>>,
@@ -903,6 +913,10 @@ fn refresh_seen(
     moves.save(catalog)?;
     // Apply only after every lookup succeeded. The worker and UI must see
     // the same set of updates, even if a query fails halfway through.
+    if changes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let scan = Arc::make_mut(scan);
     for (index, seen) in &mut changes {
         let group = &mut scan.groups[*index];
         *index = group.id;

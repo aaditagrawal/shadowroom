@@ -61,6 +61,9 @@ pub(crate) fn root_range(root: &Path) -> Result<(String, String)> {
 }
 
 fn encode(decision: &PhotoDecision) -> String {
+    if let Some(text) = crate::kernels::catalog::decision_text(decision) {
+        return text;
+    }
     format!(
         "{}|{}|{}|{}",
         decision.rating,
@@ -81,7 +84,7 @@ fn decision_from_row(row: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<
 }
 
 fn same_decision(a: &PhotoDecision, b: &PhotoDecision) -> bool {
-    encode(a) == encode(b)
+    a.rating == b.rating && a.flag == b.flag && a.label == b.label && a.trashed == b.trashed
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -259,6 +262,12 @@ impl Catalog {
             let mut decide = transaction.prepare_cached(
                 "UPDATE photos SET rating=?1,flag=?2,label=?3,trashed=?4 WHERE id=?5",
             )?;
+            let mut delete = transaction
+                .prepare_cached("DELETE FROM photos WHERE id=?1 AND source_device IS NULL")?;
+            let mut forget_state =
+                transaction.prepare_cached("DELETE FROM xmp_state WHERE path=?1")?;
+            let mut forget_hash =
+                transaction.prepare_cached("DELETE FROM exact_hashes WHERE path=?1")?;
             for (path, (size, modified, old)) in &gone {
                 let key = (*size, *modified);
                 if departures.get(&key) == Some(&1)
@@ -276,12 +285,9 @@ impl Catalog {
                     cleanup.moved += 1;
                 }
                 let path = path.to_string_lossy();
-                transaction.execute(
-                    "DELETE FROM photos WHERE id=?1 AND source_device IS NULL",
-                    [old.id],
-                )?;
-                transaction.execute("DELETE FROM xmp_state WHERE path=?1", [&path])?;
-                transaction.execute("DELETE FROM exact_hashes WHERE path=?1", [&path])?;
+                delete.execute([old.id])?;
+                forget_state.execute([&path])?;
+                forget_hash.execute([&path])?;
                 cleanup.removed += 1;
             }
         }
@@ -414,7 +420,8 @@ impl Catalog {
         let mut sync = SidecarSync::default();
         let mut outcomes = Vec::with_capacity(work.len());
         for folder in work.chunk_by(|a, b| a.path.parent() == b.path.parent()) {
-            if scan && pristine_without_sidecars(folder) {
+            let mut listing = scan.then(|| Sidecars::list(folder)).flatten();
+            if listing.as_ref().is_some_and(|l| l.0.is_empty()) && is_pristine(folder) {
                 // Keep the empty stamp as a durable sync marker. It distinguishes
                 // a later failed decision write from a pre-XMP catalog decision.
                 outcomes.extend(folder.iter().map(|item| {
@@ -431,8 +438,13 @@ impl Catalog {
                 continue;
             }
             for item in folder {
-                let outcome = self.sidecar_outcome(item, scan);
+                let outcome = self.sidecar_outcome(item, scan, listing.as_ref());
                 match &outcome {
+                    Outcome::Store { wrote: true, .. } => {
+                        if let (Some(listing), Some(path)) = (&mut listing, &item.sidecar) {
+                            listing.0.extend(Sidecars::key(path));
+                        }
+                    }
                     Outcome::Apply { .. } => sync.applied += 1,
                     Outcome::Failed => sync.failed += 1,
                     _ => {}
@@ -444,11 +456,15 @@ impl Catalog {
     }
 
     /// The sync rule for one photo; performs the sidecar read or write.
-    fn sidecar_outcome(&self, item: &Work, scan: bool) -> Outcome {
+    /// `listing` can prove without a lookup that the photo has no sidecar.
+    fn sidecar_outcome(&self, item: &Work, scan: bool, listing: Option<&Sidecars>) -> Outcome {
         let Some(candidate) = &item.sidecar else {
             return Outcome::Keep;
         };
-        let (path, metadata) = sidecar::locate_with_metadata(candidate);
+        let (path, metadata) = match listing {
+            Some(listing) if listing.lacks(candidate) => (candidate.into(), None),
+            _ => sidecar::locate_with_metadata(candidate),
+        };
         let path = path.as_ref();
         let stored = |stamp: String, decision: PhotoDecision| Outcome::Store {
             stamp,
@@ -526,43 +542,50 @@ impl Catalog {
     }
 }
 
-/// One fresh listing beats two negative metadata lookups per photo in a
-/// large, untouched shoot. Never infer absence from a partial directory,
-/// an error, or the presence of any XMP spelling. Bound the work for a
-/// small selection in a large folder and never cache across scans.
-fn pristine_without_sidecars(folder: &[Work]) -> bool {
-    if folder.len() < 32
-        || folder
-            .iter()
-            .any(|item| sidecar::has_decision(&item.decision))
-    {
-        return false;
-    }
+/// No decision here was made or synced yet, so without sidecars there is
+/// nothing to do.
+fn is_pristine(folder: &[Work]) -> bool {
     let empty = encode(&folder[0].decision);
-    if folder.iter().any(|item| {
-        item.state
-            .as_ref()
-            .is_some_and(|(stamp, prior)| !stamp.is_empty() || *prior != empty)
-    }) {
-        return false;
-    }
-    let Some(parent) = folder[0].path.parent() else {
-        return false;
-    };
-    let Ok(entries) = fs::read_dir(parent) else {
-        return false;
-    };
-    for (index, entry) in entries.enumerate() {
-        let Ok(entry) = entry else {
-            return false;
-        };
-        if index >= folder.len().saturating_mul(2)
-            || sidecar::is_sidecar_name(Path::new(&entry.file_name()))
-        {
-            return false;
+    folder.iter().all(|item| {
+        !sidecar::has_decision(&item.decision)
+            && item
+                .state
+                .as_ref()
+                .is_none_or(|(stamp, prior)| stamp.is_empty() && *prior == empty)
+    })
+}
+
+/// The sidecars in one folder, by lower-case name. One fresh listing beats two
+/// negative metadata lookups per photo. It is never cached across scans.
+struct Sidecars(HashSet<String>);
+impl Sidecars {
+    /// None unless the listing is complete and names compare reliably. Also
+    /// bounds the work for a small selection in a large folder.
+    fn list(folder: &[Work]) -> Option<Self> {
+        if folder.len() < 32 {
+            return None;
         }
+        let mut names = HashSet::new();
+        for (index, entry) in fs::read_dir(folder[0].path.parent()?).ok()?.enumerate() {
+            let name = entry.ok()?.file_name();
+            if index >= folder.len().saturating_mul(8) {
+                return None;
+            }
+            if sidecar::is_sidecar_name(Path::new(&name)) {
+                names.insert(Self::key(Path::new(&name))?);
+            }
+        }
+        Some(Self(names))
     }
-    true
+    /// Filesystems fold letter case, and some normalize Unicode in ways of
+    /// their own, so only ASCII names have a key.
+    fn key(path: &Path) -> Option<String> {
+        let name = path.file_name()?.to_str()?;
+        name.is_ascii().then(|| name.to_ascii_lowercase())
+    }
+    fn lacks(&self, sidecar: &Path) -> bool {
+        Self::key(sidecar).is_some_and(|name| !self.0.contains(&name))
+    }
 }
 
 /// The photos to mirror after a decision change, read in the caller's
@@ -674,6 +697,29 @@ fn store_outcomes(
 mod tests {
     use super::*;
     use crate::model::Photo;
+
+    /// Replaces the two lookups per photo; must not hide a sidecar of any spelling.
+    #[test]
+    fn folder_listing_finds_every_sidecar_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let (catalog, root, seen) = shoot(dir.path(), 40);
+        let folder = root.join("shoot-000");
+        fs::write(folder.join("frame-00003.XMP"), "<a xmp:Rating=\"3\"/>").unwrap();
+        fs::write(folder.join("frame-00005.xmp"), "<a xmp:Rating=\"5\"/>").unwrap();
+        let sync = catalog.sync_sidecars_under(&root, &seen).unwrap();
+        assert_eq!((sync.applied, sync.written, sync.failed), (2, 0, 0));
+        fs::write(folder.join("frame-00004.xmp"), "<a xmp:Rating=\"4\"/>").unwrap();
+        // A name outside ASCII turns the listing off, not the lookups.
+        fs::write(folder.join("été.xmp"), "").unwrap();
+        fs::remove_file(folder.join("frame-00005.xmp")).unwrap();
+        let sync = catalog.sync_sidecars_under(&root, &seen).unwrap();
+        assert_eq!((sync.applied, sync.written, sync.failed), (1, 0, 0));
+        let ratings: Vec<_> = catalog.photos().unwrap()[3..6]
+            .iter()
+            .map(|photo| photo.rating)
+            .collect();
+        assert_eq!(ratings, [3, 4, 5], "a deleted sidecar keeps its rating");
+    }
 
     fn shoot(dir: &Path, count: usize) -> (Catalog, PathBuf, HashSet<PathBuf>) {
         let catalog = Catalog::open(&dir.join("catalog.db")).unwrap();

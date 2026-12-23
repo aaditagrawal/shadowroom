@@ -1,0 +1,211 @@
+/// The catalog's filter pass, counts and indices, read from one narrow column per fact.
+/// `src/desktop/columns.rs` keeps the columns; positions are catalog positions.
+///
+/// A mark packs a photo's decision into nine bits: rating (at most 5) in bits 0-2, flag in 3-4
+/// (0 none, 1 pick, 2 reject), colour label in 5-7 and in-app Trash in bit 8.
+namespace shadowroom.desktop
+
+const MARKS: u64 = 512
+const ABSENT: u32 = 0xffff_ffff
+
+@inline(always) priv fn rating_of(mark: u64) -> u64 { mark & 7 }
+@inline(always) priv fn flag_of(mark: u64) -> u64 { (mark >> 3) & 3 }
+@inline(always) priv fn label_of(mark: u64) -> u64 { (mark >> 5) & 7 }
+@inline(always) priv fn trashed(mark: u64) -> bool { mark & 256 != 0 }
+@inline(always) priv fn undecided(mark: u64) -> bool { mark & 0b1_0001_1111 == 0 }
+
+/// Every legal mark: rating up to 5, a real flag, a real label.
+@inline(always)
+priv fn legal(mark: u64) -> bool { rating_of(mark) <= 5 && flag_of(mark) <= 2 && label_of(mark) <= 5 }
+
+/// Collection counts from how often each mark occurs: all, picks, unrated, rejects, trash, rated
+/// (three stars or more), six labels, six ratings. Photos in Trash count nowhere else.
+priv fn collection(tally: [u32], mut out: [u32], at: u64) {
+    for i in at..at + 18 { out[i] = 0 }
+    for mark in 0..MARKS {
+        let n = tally[mark]
+        if n == 0 || !legal(mark) { continue }
+        if trashed(mark) { out[at + 4] += n; continue }
+        out[at] += n
+        if flag_of(mark) == 1 { out[at + 1] += n }
+        if undecided(mark) { out[at + 2] += n }
+        if flag_of(mark) == 2 { out[at + 3] += n }
+        if rating_of(mark) >= 3 { out[at + 5] += n }
+        out[at + 6 + label_of(mark)] += n
+        out[at + 12 + rating_of(mark)] += n
+    }
+}
+
+/// Counts over `rows`, or over every photo with `whole`: the 18 collection counts, then a
+/// selection's total, picks, rejects, unflagged, six ratings and six labels, Trash included.
+@export("sr_mark_counts")
+pub fn mark_counts(marks: [u16], rows: [u32], whole: u32, mut out: [u32]) -> i32 {
+    if out.len() != 34 { return 0 }
+    let tally = [0u32; 512]
+    if whole != 0 {
+        for i in 0..marks.len() { tally[(marks[i] & 511).to_u64()] += 1 }
+    } else {
+        for i in 0..rows.len() { tally[(marks[rows[i].to_u64()] & 511).to_u64()] += 1 }
+    }
+    collection(tally, mut out, 0)
+    for i in 18..34 { out[i] = 0 }
+    for mark in 0..MARKS {
+        let n = tally[mark]
+        if n == 0 || !legal(mark) { continue }
+        let flag = flag_of(mark)
+        out[18] += n
+        out[if flag == 0 { 21 } else { 18 + flag }] += n
+        out[22 + rating_of(mark)] += n
+        out[28 + label_of(mark)] += n
+    }
+    1
+}
+
+/// Photos outside Trash per folder.
+@export("sr_folder_counts")
+pub fn folder_counts(marks: [u16], folder: [u32], mut counts: [u32]) -> i32 {
+    let n = marks.len()
+    if folder.len() != n { return 0 }
+    counts.fill(0)
+    for i in 0..n { counts[folder[i].to_u64()] += if marks[i] & 256 == 0 { 1 } else { 0 } }
+    1
+}
+
+/// Fills `visible` with the catalog positions the view shows and `position` with each photo's
+/// place among them (all ones when hidden). Both hold one entry per photo.
+///
+/// `scope` has a flag per folder and `member` membership bits per photo; either is empty when it
+/// does not restrict the view. `query` is the filter (All, Picks, Unrated, Rejects, Trash), least
+/// rating, label or 255, camera or all ones, the member bits a photo needs to be in the browsed
+/// scope, and those it needs to be listed. Bits 4 and 5 of `member` mark eye checks and closed eyes.
+///
+/// `counts` takes the collection counts of the scope, the same after the rating and camera
+/// filters, then reviewed, picks, eye-checked, closed and all listed photos. `cameras` counts
+/// the scope's photos per camera, on the filter's side of Trash; empty skips it.
+@export("sr_catalog_filter")
+pub fn catalog_filter(marks: [u16], folder: [u32], camera: [u32], scope: [u8], member: [u8], query: [u32],
+    mut visible: [u64], mut position: [u64], mut counts: [u32], mut cameras: [u32]) -> i32 {
+    let n = marks.len()
+    if folder.len() != n || camera.len() != n || visible.len() != n || position.len() != n { return 0 }
+    if query.len() != 6 || counts.len() != 41 || (member.len() != 0 && member.len() != n) { return 0 }
+    let filter = query[0]; let least = query[1].to_u64(); let label = query[2].to_u64(); let model = query[3]
+    if filter > 4 || least > 5 { return 0 }
+    let in_scope = query[4].to_u8(); let listed = query[5].to_u8()
+    let by_folder = scope.len() != 0; let by_member = member.len() != 0; let count_cameras = cameras.len() != 0
+    cameras.fill(0)
+
+    // The decision alone settles most of the filter, so work that out once per mark.
+    let rated = [false; 512]; let shown = [false; 512]
+    for mark in 0..MARKS {
+        rated[mark] = rating_of(mark) >= least
+        shown[mark] = rated[mark] && (label == 255 || label_of(mark) == label) &&
+            if filter == 4 { trashed(mark) }
+            else { !trashed(mark) && (filter == 0 || (filter == 1 && flag_of(mark) == 1) ||
+                (filter == 2 && undecided(mark)) || (filter == 3 && flag_of(mark) == 2)) }
+    }
+    let scoped_tally = [0u32; 512]; let rated_tally = [0u32; 512]; let shown_tally = [0u32; 512]
+    let checked: u32 = 0; let closed: u32 = 0
+    let found: u64 = 0
+    for i in 0..n {
+        let mark = (marks[i] & 511).to_u64()
+        let bits: u8 = if by_member { member[i] } else { 0xff }
+        let inside = (bits & in_scope) == in_scope && (!by_folder || scope[folder[i].to_u64()] != 0)
+        let take = false
+        if inside {
+            scoped_tally[mark] += 1
+            if count_cameras && trashed(mark) == (filter == 4) { cameras[camera[i].to_u64()] += 1 }
+            if model == ABSENT || camera[i] == model {
+                rated_tally[mark] += if rated[mark] { 1 } else { 0 }
+                take = shown[mark] && (bits & listed) == listed
+            }
+        }
+        visible[found] = i
+        position[i] = if take { found } else { std.u64.MAX }
+        if take {
+            shown_tally[mark] += 1
+            if by_member && bits & 16 != 0 {
+                checked += 1
+                closed += if bits & 32 != 0 { 1 } else { 0 }
+            }
+            found += 1
+        }
+    }
+    collection(scoped_tally, mut counts, 0)
+    collection(rated_tally, mut counts, 18)
+    let reviewed: u32 = 0; let picks: u32 = 0
+    for mark in 0..MARKS {
+        reviewed += if undecided(mark) { 0 } else { shown_tally[mark] }
+        picks += if flag_of(mark) == 1 && !trashed(mark) { shown_tally[mark] } else { 0 }
+    }
+    counts[36] = reviewed; counts[37] = picks; counts[38] = checked; counts[39] = closed
+    counts[40] = found.to_u32()
+    1
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn slot_of(id: u64, shift: u32) -> u64 { (id * 0x9e37_79b9_7f4a_7c15) >> shift }
+
+/// Joins photo groups to catalog positions. Group `g` is `members[ends[g - 1]..ends[g]]`, photo
+/// IDs in frame order; unknown IDs are skipped. Writes each photo's group and frame (all ones
+/// without a group), the picks per group and, last in `picks`, how many groups of two or more
+/// have none.
+@export("sr_burst_index")
+pub fn burst_index(ids: [u64], marks: [u16], ends: [u32], members: [u64], mut group: [u32], mut frame: [u32], mut picks: [u32]) -> i32 {
+    let n = ids.len()
+    if marks.len() != n || group.len() != n || frame.len() != n || picks.len() != ends.len() + 1 { return 0 }
+    if n > 0x4000_0000 { return 0 }
+    for i in 0..n { group[i] = ABSENT; frame[i] = ABSENT }
+    let size: u64 = 16; let shift: u32 = 60
+    while size < n * 2 { size *= 2; shift -= 1 }
+    // Entries are positions plus one, so zero means free.
+    let table: Vec<u32> = Vec.filled(size, 0)
+    let slots = table.view_of_mut()
+    for i in 0..n {
+        let at = slot_of(ids[i], shift)
+        while slots[at] != 0 { at = (at + 1) & (size - 1) }
+        slots[at] = i.to_u32() + 1
+    }
+    let start: u64 = 0; let unresolved: u32 = 0
+    for g in 0..ends.len() {
+        let end = ends[g].to_u64()
+        if end < start || end > members.len() { return 0 }
+        let picked: u32 = 0
+        for m in start..end {
+            let id = members[m]
+            let at = slot_of(id, shift)
+            while slots[at] != 0 {
+                let i = slots[at].to_u64() - 1
+                if ids[i] == id {
+                    group[i] = g.to_u32(); frame[i] = (m - start).to_u32()
+                    picked += if flag_of(marks[i].to_u64()) == 1 { 1 } else { 0 }
+                    break
+                }
+                at = (at + 1) & (size - 1)
+            }
+        }
+        picks[g] = picked
+        if end - start > 1 && picked == 0 { unresolved += 1 }
+        start = end
+    }
+    picks[ends.len()] = unresolved
+    1
+}
+
+/// Orders `rows` by their group, keeping their order inside each one. Rows without a group (all
+/// ones) come last.
+@export("sr_order_by_group")
+pub fn order_by_group(rows: [u64], group: [u32], groups: u32, mut out: [u64]) -> i32 {
+    let n = rows.len(); let count = groups.to_u64()
+    if group.len() != n || out.len() != n { return 0 }
+    let next: Vec<u64> = Vec.filled(count + 2, 0)
+    let slot = next.view_of_mut()
+    for i in 0..n { slot[std.num.min<u64>(group[i].to_u64(), count) + 1] += 1 }
+    for g in 0..count + 1 { slot[g + 1] += slot[g] }
+    for i in 0..n {
+        let g = std.num.min<u64>(group[i].to_u64(), count)
+        out[slot[g]] = rows[i]
+        slot[g] += 1
+    }
+    1
+}

@@ -96,7 +96,15 @@ fn main() -> Result<()> {
                 }
             }
             let agent = Agent::new(options)?;
-            agent.serve(std::io::stdin().lock(), std::io::stdout())
+            // Frames are written whole; standard output would split them at line breaks.
+            #[cfg(unix)]
+            let output = {
+                use std::os::fd::AsFd;
+                std::fs::File::from(std::io::stdout().as_fd().try_clone_to_owned()?)
+            };
+            #[cfg(not(unix))]
+            let output = std::io::stdout();
+            agent.serve(std::io::stdin().lock(), output)
         }
         Some("probe") => {
             validate_args(

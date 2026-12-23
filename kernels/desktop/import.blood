@@ -1,0 +1,66 @@
+/// The Import page's sessions, filters and counts. `src/desktop/ingest_ui.rs` holds the same rules.
+namespace shadowroom.desktop
+
+/// Numbers the sessions of a scan. A new one starts where the shoot day changes or where more
+/// than `gap` passed since the capture before it, in either direction. `count` takes their number.
+@export("sr_import_sessions")
+pub fn import_sessions(time: [i64], day: [i32], gap: i64, mut session: [u32], mut count: [u32]) -> i32 {
+    let n = time.len()
+    if day.len() != n || session.len() != n || count.len() != 1 || gap < 0 { return 0 }
+    let current: u32 = 0
+    for i in 1..n {
+        if day[i] != day[i - 1] || distance(time[i], time[i - 1]) > gap { current += 1 }
+        session[i] = current
+    }
+    if n > 0 { session[0] = 0 }
+    count[0] = if n > 0 { current + 1 } else { 0 }
+    1
+}
+
+@inline(always)
+priv fn distance(a: i64, b: i64) -> i64 { if a > b { a - b } else { b - a } }
+
+/// Applies the page's filters. `flags` has bit 0 for shown, bit 1 for checked and bit 2 for a
+/// video. `visible` takes the shown positions in scan order, and `counts` five numbers per
+/// session: shown, checked and video captures, then the positions of the earliest and latest.
+/// A capture whose session has no counts is not counted.
+/// `total` takes how many are visible.
+@export("sr_import_view")
+pub fn import_view(flags: [u8], time: [i64], session: [u32], mut visible: [u64], mut counts: [u32], mut total: [u32]) -> i32 {
+    let n = flags.len()
+    if time.len() != n || session.len() != n || visible.len() != n || counts.len() % 5 != 0 || total.len() != 1 { return 0 }
+    counts.fill(0)
+    let found: u64 = 0; let i: u64 = 0
+    let word = std.simd.u8x32.splat(1)
+    // Captures of one session mostly follow each other, so add up a run before storing it.
+    while i < n {
+        // A filter can hide long stretches.
+        while i + 32 <= n && !((std.simd.u8x32.load(flags, i) & word) == word).any() { i += 32 }
+        while i < n && flags[i] & 1 == 0 { i += 1 }
+        if i == n { break }
+        let here = session[i]
+        let shown: u64 = 0; let checked: u64 = 0; let videos: u64 = 0
+        let first = i; let last = i; let earliest = time[i]; let latest = earliest
+        while i < n && session[i] == here {
+            let bits = flags[i].to_u64()
+            if bits & 1 != 0 {
+                visible[found + shown] = i
+                shown += 1
+                checked += (bits >> 1) & 1; videos += (bits >> 2) & 1
+                let at = time[i]
+                if at < earliest { earliest = at; first = i }
+                if at > latest { latest = at; last = i }
+            }
+            i += 1
+        }
+        found += shown
+        let at = here.to_u64() * 5
+        if at >= counts.len() { continue }
+        let known = counts[at] != 0
+        if !known || earliest < time[counts[at + 3].to_u64()] { counts[at + 3] = first.to_u32() }
+        if !known || latest > time[counts[at + 4].to_u64()] { counts[at + 4] = last.to_u32() }
+        counts[at] += shown.to_u32(); counts[at + 1] += checked.to_u32(); counts[at + 2] += videos.to_u32()
+    }
+    total[0] = found.to_u32()
+    1
+}

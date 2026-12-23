@@ -1,0 +1,208 @@
+/// Chroma upsampling and conversion of sample rows to packed RGB, with the rounding of
+/// libjpeg-turbo. Every row in `band` has room for a full vector on both sides, and the caller
+/// has repeated its edge samples there, so rows are always read in steps of 16.
+namespace shadowroom.jpeg
+
+@inline(always)
+pub fn all16(x: i16) -> simd<i16, 16> { std.simd.i16x16.splat(x) }
+
+@inline(always)
+priv fn samples(band: [u8], at: u64) -> simd<i16, 16> { std.simd.i16x16.widen_u8(std.simd.u8x16.load(band, at)) }
+
+/// Interleaving of words within each half.
+@inline(always)
+priv fn low16(p: simd<i16, 16>, q: simd<i16, 16>) -> simd<i16, 16> {
+    let a = p.to_array(); let b = q.to_array()
+    std.simd.i16x16.from_array([
+        a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3], a[8], b[8], a[9], b[9], a[10], b[10], a[11], b[11],
+    ])
+}
+
+@inline(always)
+priv fn high16(p: simd<i16, 16>, q: simd<i16, 16>) -> simd<i16, 16> {
+    let a = p.to_array(); let b = q.to_array()
+    std.simd.i16x16.from_array([
+        a[4], b[4], a[5], b[5], a[6], b[6], a[7], b[7], a[12], b[12], a[13], b[13], a[14], b[14], a[15], b[15],
+    ])
+}
+
+/// The high half of each product.
+@inline(always)
+@overflow(wrap)
+priv fn high_product(v: simd<i16, 16>, k: i32) -> simd<i16, 16> {
+    let x = v.to_array()
+    std.simd.i16x16.from_array([
+        ((x[0].to_i32() * k) >> 16).to_i16(), ((x[1].to_i32() * k) >> 16).to_i16(),
+        ((x[2].to_i32() * k) >> 16).to_i16(), ((x[3].to_i32() * k) >> 16).to_i16(),
+        ((x[4].to_i32() * k) >> 16).to_i16(), ((x[5].to_i32() * k) >> 16).to_i16(),
+        ((x[6].to_i32() * k) >> 16).to_i16(), ((x[7].to_i32() * k) >> 16).to_i16(),
+        ((x[8].to_i32() * k) >> 16).to_i16(), ((x[9].to_i32() * k) >> 16).to_i16(),
+        ((x[10].to_i32() * k) >> 16).to_i16(), ((x[11].to_i32() * k) >> 16).to_i16(),
+        ((x[12].to_i32() * k) >> 16).to_i16(), ((x[13].to_i32() * k) >> 16).to_i16(),
+        ((x[14].to_i32() * k) >> 16).to_i16(), ((x[15].to_i32() * k) >> 16).to_i16(),
+    ])
+}
+
+@inline(always)
+priv fn byte_range(v: simd<i16, 16>) -> simd<i16, 16> {
+    std.simd.i16x16.min(std.simd.i16x16.max(v, all16(0)), all16(255))
+}
+
+/// Sixteen pixels from luma and chroma around zero. Writes 48 bytes, then four more that the
+/// next pixels replace. Red and blue add the integer part of their factor to the fraction, so a
+/// 16-bit product is enough; green keeps both terms together until it is rounded.
+@inline(always)
+@overflow(wrap)
+priv fn pixels16(y: simd<i16, 16>, cb: simd<i16, 16>, cr: simd<i16, 16>, mut out: [u8], at: u64) {
+    let one = all16(1)
+    let r = byte_range(y + cr + ((high_product(cr + cr, 26345) + one) >> one))
+    let b = byte_range(y + cb + cb + ((high_product(cb + cb, -14942) + one) >> one))
+    let kg = pairs(22554, -18734)
+    let half = all8(32768); let n = all8(16)
+    let green = pack((low16(cb, cr).madd(kg) + half) >> n, (high16(cb, cr).madd(kg) + half) >> n)
+    let g = byte_range(y - cr - green)
+    let rg = r | (g << all16(8))
+    let drop = std.simd.u8x32.from_array([
+        0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 16, 16, 16, 0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 16, 16, 16,
+    ])
+    let tmp = [0u8; 64]
+    low16(rg, b).store(mut tmp, 0)
+    high16(rg, b).store(mut tmp, 32)
+    std.simd.u8x32.load(tmp, 0).swizzle(drop).store(mut tmp, 0)
+    std.simd.u8x32.load(tmp, 32).swizzle(drop).store(mut tmp, 32)
+    if out.len() < 52 || at > out.len() - 52 { return }
+    std.simd.u8x16.load(tmp, 0).store(mut out, at)
+    std.simd.u8x16.load(tmp, 32).store(mut out, at + 12)
+    std.simd.u8x16.load(tmp, 16).store(mut out, at + 24)
+    std.simd.u8x16.load(tmp, 48).store(mut out, at + 36)
+}
+
+/// Where a row of pixels starts in `band` for each component, and in the output.
+@derive(Copy)
+pub struct Row { y: u64, cb: u64, cr: u64, out: u64 }
+
+/// One row whose chroma already has the width of the image.
+@overflow(wrap)
+pub fn row_full(band: [u8], row: Row, width: u64, mut out: [u8]) {
+    let c = all16(128)
+    let x: u64 = 0
+    while x + 18 <= width {
+        pixels16(samples(band, row.y + x), samples(band, row.cb + x) - c, samples(band, row.cr + x) - c, mut out, row.out + x * 3)
+        x += 16
+    }
+    while x < width {
+        let tmp = [0u8; 64]
+        pixels16(samples(band, row.y + x), samples(band, row.cb + x) - c, samples(band, row.cr + x) - c, mut tmp, 0)
+        copy_pixels(tmp, width - x, mut out, row.out + x * 3)
+        x += 16
+    }
+}
+
+/// A row of gray samples as it is.
+@overflow(wrap)
+pub fn row_gray(band: [u8], from: u64, width: u64, mut out: [u8], to: u64) {
+    let x: u64 = 0
+    while x + 32 <= width {
+        std.simd.u8x32.load(band, from + x).store(mut out, to + x)
+        x += 32
+    }
+    while x < width { out[to + x] = band[from + x]; x += 1 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn copy_pixels(from: view [u8; 64], pixels: u64, mut out: [u8], at: u64) {
+    for i in 0..std.num.min<u64>(pixels, 16) * 3 { out[at + i] = from[i] }
+}
+
+/// Triangle filter across: sixteen outputs from the eight samples at `at`, times four.
+@inline(always)
+@overflow(wrap)
+priv fn across16(band: [u8], at: u64) -> simd<i16, 16> {
+    let raw = std.simd.u8x16.load(band, at - 1)
+    let near = std.simd.u8x16.swizzle(raw, std.simd.u8x16.from_array([1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8]))
+    let far = std.simd.u8x16.swizzle(raw, std.simd.u8x16.from_array([0, 2, 1, 3, 2, 4, 3, 5, 4, 6, 5, 7, 6, 8, 7, 9]))
+    std.simd.i16x16.widen_u8(near) * all16(3) + std.simd.i16x16.widen_u8(far)
+}
+
+/// One row whose chroma has half the width (libjpeg's h2v1 fancy upsampling).
+@overflow(wrap)
+pub fn row_half(band: [u8], row: Row, width: u64, mut out: [u8]) {
+    // The rounding alternates; 128 leaves with it.
+    let bias = std.simd.i16x16.from_array([-511, -510, -511, -510, -511, -510, -511, -510, -511, -510, -511, -510, -511, -510, -511, -510])
+    let two = all16(2)
+    let x: u64 = 0
+    while x + 18 <= width {
+        let cb = (across16(band, row.cb + x / 2) + bias) >> two
+        let cr = (across16(band, row.cr + x / 2) + bias) >> two
+        pixels16(samples(band, row.y + x), cb, cr, mut out, row.out + x * 3)
+        x += 16
+    }
+    while x < width {
+        let tmp = [0u8; 64]
+        let cb = (across16(band, row.cb + x / 2) + bias) >> two
+        let cr = (across16(band, row.cr + x / 2) + bias) >> two
+        pixels16(samples(band, row.y + x), cb, cr, mut tmp, 0)
+        copy_pixels(tmp, width - x, mut out, row.out + x * 3)
+        x += 16
+    }
+}
+
+/// The same filter down: `sum` is both rows, the bias and the rounding, which alternates.
+@inline(always)
+@overflow(wrap)
+priv fn blend(near: simd<i16, 16>, sum: simd<i16, 16>) -> simd<i16, 16> { (near + near + sum) >> all16(4) }
+
+@inline(always)
+@overflow(wrap)
+priv fn blend_sum(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    a + b + std.simd.i16x16.from_array([-2040, -2041, -2040, -2041, -2040, -2041, -2040, -2041, -2040, -2041, -2040, -2041, -2040, -2041, -2040, -2041])
+}
+
+/// Two output rows between two chroma rows of half width and height (h2v2 fancy upsampling).
+/// `a` is nearer to its own chroma row, `b` to its own.
+@overflow(wrap)
+pub fn rows_quarter(band: [u8], a: Row, b: Row, width: u64, mut out: [u8]) { quarter(band, a, b, width, true, mut out) }
+
+/// Only the row `a` of such a pair, for the top and the bottom of the image.
+@overflow(wrap)
+pub fn row_quarter(band: [u8], a: Row, b: Row, width: u64, mut out: [u8]) { quarter(band, a, b, width, false, mut out) }
+
+@inline(always)
+@overflow(wrap)
+priv fn quarter(band: [u8], a: Row, b: Row, width: u64, both: bool, mut out: [u8]) {
+    let x: u64 = 0
+    while x + 18 <= width {
+        let cb0 = across16(band, a.cb + x / 2); let cb1 = across16(band, b.cb + x / 2)
+        let cr0 = across16(band, a.cr + x / 2); let cr1 = across16(band, b.cr + x / 2)
+        let cb = blend_sum(cb0, cb1); let cr = blend_sum(cr0, cr1)
+        pixels16(samples(band, a.y + x), blend(cb0, cb), blend(cr0, cr), mut out, a.out + x * 3)
+        if both { pixels16(samples(band, b.y + x), blend(cb1, cb), blend(cr1, cr), mut out, b.out + x * 3) }
+        x += 16
+    }
+    while x < width {
+        let tmp = [0u8; 64]
+        let cb0 = across16(band, a.cb + x / 2); let cb1 = across16(band, b.cb + x / 2)
+        let cr0 = across16(band, a.cr + x / 2); let cr1 = across16(band, b.cr + x / 2)
+        let cb = blend_sum(cb0, cb1); let cr = blend_sum(cr0, cr1)
+        pixels16(samples(band, a.y + x), blend(cb0, cb), blend(cr0, cr), mut tmp, 0)
+        copy_pixels(tmp, width - x, mut out, a.out + x * 3)
+        if both {
+            pixels16(samples(band, b.y + x), blend(cb1, cb), blend(cr1, cr), mut tmp, 0)
+            copy_pixels(tmp, width - x, mut out, b.out + x * 3)
+        }
+        x += 16
+    }
+}
+
+/// Any other sampling, one sample at a time into a row of full width at `to`: `across` and `down`
+/// say how many output samples a chroma sample covers, `far` is the row on the other side.
+@overflow(wrap)
+pub fn stretch(mut band: [u8], near: u64, far: u64, odd: bool, across: u64, triangle_down: bool, width: u64, to: u64) {
+    if triangle_down {
+        let bias: u32 = if odd { 2 } else { 1 }
+        for x in 0..width { band[to + x] = ((band[near + x].to_u32() * 3 + band[far + x].to_u32() + bias) >> 2).to_u8() }
+        return
+    }
+    for x in 0..width { band[to + x] = band[near + x / across] }
+}

@@ -1,0 +1,245 @@
+/// Focus peaking and clipping overlays, painted into a BGRA display copy of RGBA pixels.
+/// The rules are those of `highlight_with` and `clipping` in `src/peaking.rs`.
+namespace shadowroom.pixels
+
+@inline(always)
+priv fn halves(v: simd<u32, 8>) -> simd<i16, 16> {
+    let buf = [0u8; 32]
+    v.store(mut buf, 0)
+    std.simd.i16x16.load(buf, 0)
+}
+
+@inline(always)
+priv fn signed(v: simd<u32, 8>) -> simd<i32, 8> {
+    let buf = [0u8; 32]
+    v.store(mut buf, 0)
+    std.simd.i32x8.load(buf, 0)
+}
+
+/// Luma of each pixel, or -1 below half opacity. The weights sum to 256.
+priv fn luma_row(src: [u8], mut row: [i32]) {
+    let n = row.len()
+    if src.len() < n * 4 { return }
+    let even = std.simd.u32x8.splat(0x00ff_00ff)
+    let red_blue = std.simd.i16x16.from_array([54, 19, 54, 19, 54, 19, 54, 19, 54, 19, 54, 19, 54, 19, 54, 19])
+    let green = std.simd.i16x16.from_array([183, 0, 183, 0, 183, 0, 183, 0, 183, 0, 183, 0, 183, 0, 183, 0])
+    let sign = std.simd.i32x8.splat(31)
+    let eight = std.simd.i32x8.splat(8)
+    let x: u64 = 0
+    while x + 8 <= n {
+        let p = std.simd.u32x8.load(src, x * 4)
+        let rb = halves(p & even).madd(red_blue)
+        let g = halves((p >> std.simd.u32x8.splat(8)) & even).madd(green)
+        let hidden = signed(~p) >> sign
+        ((add8(rb, g) >> eight) | hidden).store_slice(mut row, x)
+        x += 8
+    }
+    while x < n {
+        let at = x * 4
+        let luma = (54 * src[at].to_i32() + 183 * src[at + 1].to_i32() + 19 * src[at + 2].to_i32()) >> 8
+        row[x] = if src[at + 3] < 128 { -1 } else { luma }
+        x += 1
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sub8(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> { a - b }
+
+@inline(always)
+priv fn magnitude(v: simd<i32, 8>) -> simd<i32, 8> {
+    std.simd.i32x8.max(v, sub8(std.simd.i32x8.splat(0), v))
+}
+
+/// Sobel response on three luma rows. Marked pixels take `ink` and keep their display alpha.
+priv fn mark_row(top: [i32], middle: [i32], bottom: [i32], ink: u32, threshold: i32, mut out: [u8], base: u64) {
+    let n = top.len()
+    if middle.len() != n || bottom.len() != n || n < 3 { return }
+    let limit = std.simd.i32x8.splat(threshold - 1)
+    let zero = std.simd.i32x8.splat(0)
+    let paint = std.simd.u32x8.splat(ink)
+    let alpha = std.simd.u32x8.splat(0xff00_0000)
+    let x: u64 = 1
+    while x + 9 <= n {
+        let tl = std.simd.i32x8.load_slice(top, x - 1); let tc = std.simd.i32x8.load_slice(top, x); let tr = std.simd.i32x8.load_slice(top, x + 1)
+        let ml = std.simd.i32x8.load_slice(middle, x - 1); let mc = std.simd.i32x8.load_slice(middle, x); let mr = std.simd.i32x8.load_slice(middle, x + 1)
+        let bl = std.simd.i32x8.load_slice(bottom, x - 1); let bc = std.simd.i32x8.load_slice(bottom, x); let br = std.simd.i32x8.load_slice(bottom, x + 1)
+        let falling = sub8(br, tl)
+        let rising = sub8(tr, bl)
+        let across = sub8(mr, ml)
+        let down = sub8(bc, tc)
+        let dx = add8(add8(falling, rising), add8(across, across))
+        let dy = add8(sub8(falling, rising), add8(down, down))
+        let strong = std.simd.i32x8.max(magnitude(dx), magnitude(dy)) > limit
+        let opaque = (tl | tc | tr | ml | mc | mr | bl | bc | br) >= zero
+        let at = base + x * 4
+        let old = std.simd.u32x8.load(out, at)
+        std.simd.u32x8.select(strong & opaque, (old & alpha) | paint, old).store(mut out, at)
+        x += 8
+    }
+    while x + 1 < n {
+        let tl = top[x - 1]; let tc = top[x]; let tr = top[x + 1]
+        let ml = middle[x - 1]; let mc = middle[x]; let mr = middle[x + 1]
+        let bl = bottom[x - 1]; let bc = bottom[x]; let br = bottom[x + 1]
+        let dx = tr + 2 * mr + br - tl - 2 * ml - bl
+        let dy = bl + 2 * bc + br - tl - 2 * tc - tr
+        let opaque = (tl | tc | tr | ml | mc | mr | bl | bc | br) >= 0
+        let peak = std.num.max<i32>(std.num.max<i32>(dx, -dx), std.num.max<i32>(dy, -dy))
+        if opaque && peak >= threshold {
+            let at = base + x * 4
+            std.bytes.store_u32_le_slice(mut out, at, (std.bytes.load_u32_le(out, at) & 0xff00_0000) | ink)
+        }
+        x += 1
+    }
+}
+
+/// `ink` is the BGR colour as a little-endian word with a zero top byte.
+@export("sr_peaking")
+pub fn peaking(src: [u8], width: u32, height: u32, ink: u32, threshold: i32, mut out: [u8]) -> i32 {
+    let w = width.to_u64(); let h = height.to_u64()
+    if src.len() != w * h * 4 || out.len() != src.len() || threshold < 1 || threshold > 4096 { return 0 }
+    if w < 3 || h < 3 { return 1 }
+    let stride = w * 4
+    let rows: [Vec<i32>; 3] = [Vec.filled(w, 0), Vec.filled(w, 0), Vec.filled(w, 0)]
+    for y in 0..2 {
+        let row = rows[y].slice_mut(0, w)
+        luma_row(src[y * stride..(y + 1) * stride], mut row)
+    }
+    for y in 2..h {
+        {
+            let row = rows[y % 3].slice_mut(0, w)
+            luma_row(src[y * stride..(y + 1) * stride], mut row)
+        }
+        mark_row(rows[(y - 2) % 3].view_of(), rows[(y - 1) % 3].view_of(), rows[y % 3].view_of(),
+            ink, threshold, mut out, (y - 1) * stride)
+    }
+    1
+}
+
+/// Inks and stripe widths of the clipping overlay.
+@derive(Copy)
+priv struct Clips { cycle: u64, thin: u64, wide: u64, shadow: u32, highlight: u32 }
+
+/// Paints pixels `start..end`, which are row `y`. A stripe's place depends on both.
+@inline(always)
+priv fn clip_row(src: [u8], start: u64, end: u64, y: u64, clips: Clips, mut out: [u8]) {
+    let colour = std.simd.u32x8.splat(0x00ff_ffff)
+    let high = std.simd.u8x32.splat(253)
+    let low = std.simd.u8x32.splat(2)
+    let none = std.simd.u32x8.splat(0)
+    let i = start
+    while i < end {
+        if i + 8 <= end {
+            // Most pixels are not clipped. Look at eight at once and move on.
+            let p = std.simd.u8x32.load(src, i * 4)
+            let hot = (words_of(p.sat_sub(high)) & colour) != none
+            let dark = (words_of(p.sat_sub(low)) & colour) == none
+            if !(hot | dark).any() { i += 8; continue }
+        }
+        let stop = std.num.min<u64>(i + 8, end)
+        while i < stop {
+            let at = i * 4
+            let r = src[at]; let g = src[at + 1]; let b = src[at + 2]
+            if src[at + 3] >= 128 {
+                let blown = (if r >= 254 { 1 } else { 0 }) + (if g >= 254 { 1 } else { 0 }) + (if b >= 254 { 1u32 } else { 0 })
+                let paint = if blown > 0 {
+                    let stripe = (i - start + y) % clips.cycle
+                    if stripe < (if blown == 3 { clips.wide } else { clips.thin }) { clips.highlight } else { std.u32.MAX }
+                } else if r <= 2 && g <= 2 && b <= 2 { clips.shadow } else { std.u32.MAX }
+                if paint != std.u32.MAX {
+                    std.bytes.store_u32_le_slice(mut out, at, (std.bytes.load_u32_le(out, at) & 0xff00_0000) | paint)
+                }
+            }
+            i += 1
+        }
+    }
+}
+
+/// Paint crushed pixels solid and clipped ones as 45-degree stripes: `wide` out of every
+/// `period` pixels where all channels are blown, `thin` where only one or two are.
+/// The inks are BGR words like `ink` above. Alpha stays as it is.
+@export("sr_clipping")
+pub fn clipping(src: [u8], width: u32, period: u32, shadow: u32, highlight: u32, mut out: [u8]) -> i32 {
+    let w = width.to_u64()
+    let cycle = period.to_u64()
+    if w == 0 || cycle < 4 || src.len() % 4 != 0 || out.len() != src.len() { return 0 }
+    let clips = Clips { cycle, thin: cycle / 4, wide: cycle / 2, shadow, highlight }
+    let total = src.len() / 4
+    let start: u64 = 0
+    let y: u64 = 0
+    while start < total {
+        let end = std.num.min<u64>(start + w, total)
+        clip_row(src, start, end, y, clips, mut out)
+        start = end
+        y += 1
+    }
+    1
+}
+
+/// Swaps red and blue in pixels `start..end`.
+@inline(always)
+priv fn swap_row(src: [u8], start: u64, end: u64, mut out: [u8]) {
+    let order = std.simd.u8x32.from_array([
+        2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
+        2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
+    ])
+    let i = start
+    while i + 32 <= end {
+        let at = i * 4
+        let block = src[at..at + 128]
+        let a = std.simd.u8x32.load(block, 0).swizzle(order); let b = std.simd.u8x32.load(block, 32).swizzle(order)
+        let c = std.simd.u8x32.load(block, 64).swizzle(order); let d = std.simd.u8x32.load(block, 96).swizzle(order)
+        d.store(mut out, at + 96); c.store(mut out, at + 64); b.store(mut out, at + 32); a.store(mut out, at)
+        i += 32
+    }
+    while i + 8 <= end { std.simd.u8x32.load(src, i * 4).swizzle(order).store(mut out, i * 4); i += 8 }
+    while i < end {
+        let at = i * 4
+        out[at] = src[at + 2]; out[at + 1] = src[at + 1]; out[at + 2] = src[at]; out[at + 3] = src[at + 3]
+        i += 1
+    }
+}
+
+/// The BGRA display copy with both overlays, a few rows at a time, so a large image is read from
+/// memory once. A zero `threshold` leaves out peaking and a zero `period` clipping. Clipping is
+/// painted over peaking.
+@export("sr_display")
+pub fn display(src: [u8], width: u32, height: u32, ink: u32, threshold: i32, period: u32, shadow: u32, highlight: u32, mut out: [u8]) -> i32 {
+    let w = width.to_u64(); let h = height.to_u64(); let cycle = period.to_u64()
+    if src.len() != w * h * 4 || out.len() != src.len() || threshold < 0 || threshold > 4096 { return 0 }
+    if period != 0 && cycle < 4 { return 0 }
+    let clips = Clips { cycle, thin: cycle / 4, wide: cycle / 2, shadow, highlight }
+    let stride = w * 4
+    let peaks = threshold > 0 && w >= 3 && h >= 3
+    let width_kept = if peaks { w } else { 0 }
+    let rows: [Vec<i32>; 3] = [Vec.filled(width_kept, 0), Vec.filled(width_kept, 0), Vec.filled(width_kept, 0)]
+    for y in 0..h {
+        swap_row(src, y * w, (y + 1) * w, mut out)
+        if !peaks {
+            if period != 0 { clip_row(src, y * w, (y + 1) * w, y, clips, mut out) }
+            continue
+        }
+        {
+            let row = rows[y % 3].slice_mut(0, w)
+            luma_row(src[y * stride..(y + 1) * stride], mut row)
+        }
+        // A row can be marked once the next one is known.
+        if y == 0 { continue }
+        if y >= 2 {
+            mark_row(rows[(y - 2) % 3].view_of(), rows[(y - 1) % 3].view_of(), rows[y % 3].view_of(),
+                ink, threshold, mut out, (y - 1) * stride)
+        }
+        if period != 0 {
+            clip_row(src, (y - 1) * w, y * w, y - 1, clips, mut out)
+            if y + 1 == h { clip_row(src, y * w, (y + 1) * w, y, clips, mut out) }
+        }
+    }
+    1
+}
+
+@inline(always)
+priv fn words_of(v: simd<u8, 32>) -> simd<u32, 8> {
+    let buf = [0u8; 32]
+    v.store(mut buf, 0)
+    std.simd.u32x8.load(buf, 0)
+}

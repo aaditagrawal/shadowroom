@@ -3,7 +3,7 @@
 //! OS Trash uses FreeDesktop storage on Linux and native services on macOS,
 //! and never falls back to permanent deletion. Plans capture identities before confirmation
 //! and revalidate them before making changes; directories are never removed.
-use crate::model::Photo;
+use crate::{kernels::files as kernel, model::Photo};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use std::{
@@ -584,6 +584,8 @@ fn add_file(
 /// Sidecars that belong to a media file, shared with batch renaming.
 #[derive(Default)]
 pub(crate) struct SidecarCache {
+    indexes: HashMap<PathBuf, kernel::SidecarIndex>,
+    // Folders the kernel did not take.
     directories: HashMap<PathBuf, DirectoryEntries>,
     pub(crate) preserved: BTreeSet<PathBuf>,
     inspect_unknown: bool,
@@ -596,6 +598,12 @@ struct DirectoryEntries {
 }
 impl SidecarCache {
     fn has_unknown_edits(&self, path: &Path) -> bool {
+        if let Some(index) = path.parent().and_then(|p| self.indexes.get(p))
+            && let Some(name) = path.file_name()
+            && let Some(found) = index.find(name)
+        {
+            return found.unknown;
+        }
         let Some(entries) = path.parent().and_then(|p| self.directories.get(p)) else {
             return true;
         };
@@ -608,12 +616,50 @@ impl SidecarCache {
                     .contains(&name.as_encoded_bytes().to_ascii_lowercase())
             })
     }
+    /// Reads a folder into an index. `None` leaves the folder to the Rust version.
+    fn index(&mut self, parent: &Path) -> Result<Option<&kernel::SidecarIndex>> {
+        if self.directories.contains_key(parent) || !kernel::available() {
+            return Ok(None);
+        }
+        if !self.indexes.contains_key(parent) {
+            let mut names = kernel::List::default();
+            let mut photos = Vec::new();
+            for entry in fs::read_dir(parent)
+                .with_context(|| format!("Read photo folder {}", parent.display()))?
+            {
+                let name = entry?.file_name();
+                photos.push(u8::from(crate::indexer::is_photo(Path::new(&name))));
+                names.push(&[name.as_encoded_bytes()]);
+            }
+            let Some(index) = kernel::SidecarIndex::new(names, photos, self.inspect_unknown) else {
+                return Ok(None);
+            };
+            self.indexes.insert(parent.into(), index);
+        }
+        Ok(self.indexes.get(parent))
+    }
     pub(crate) fn related(
         &mut self,
         media: &Path,
         included: &BTreeSet<PathBuf>,
     ) -> Result<Vec<PathBuf>> {
         let parent = media.parent().context("Photo has no parent directory")?;
+        if let Some(name) = media.file_name()
+            && let Some(index) = self.index(parent)?
+            && let Some(found) = index.find(name)
+        {
+            let path = |i: usize| parent.join(index.name(i));
+            let shared = found.sidecars.iter().any(|&(_, by_stem)| by_stem)
+                && found.siblings.iter().any(|&i| !included.contains(&path(i)));
+            let (kept, related): (Vec<_>, Vec<_>) = found
+                .sidecars
+                .into_iter()
+                .partition(|&(_, by_stem)| by_stem && shared);
+            let related = related.into_iter().map(|(i, _)| path(i)).collect();
+            let kept: Vec<_> = kept.into_iter().map(|(i, _)| path(i)).collect();
+            self.preserved.extend(kept);
+            return Ok(related);
+        }
         if !self.directories.contains_key(parent) {
             let mut entries = DirectoryEntries::default();
             for entry in fs::read_dir(parent)
@@ -839,6 +885,98 @@ fn system_trash(_path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernels::files::testing;
+
+    fn sidecar_answers(
+        media: &[PathBuf],
+        included: &BTreeSet<PathBuf>,
+        inspect_unknown: bool,
+    ) -> (Vec<(Vec<PathBuf>, bool)>, BTreeSet<PathBuf>) {
+        let mut cache = SidecarCache {
+            inspect_unknown,
+            ..Default::default()
+        };
+        let found = media
+            .iter()
+            .map(|path| {
+                let related = cache.related(path, included).unwrap();
+                (related, cache.has_unknown_edits(path))
+            })
+            .collect();
+        (found, cache.preserved)
+    }
+
+    #[test]
+    fn sidecar_index_matches_the_rust_rules() {
+        let mut rng = testing::random(5);
+        let parts = [
+            "a", "A", "b", "é", ".", ".", ".", "xmp", "XMP", "Aae", "thm", "log", "jpg", "CR3",
+            "cr3", "JPG", "pp3", "dop", " ", "mp4", "wav", "-1",
+        ];
+        for _ in 0..400 {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().canonicalize().unwrap();
+            let mut names = BTreeSet::new();
+            for _ in 0..rand::Rng::random_range(&mut rng, 1..50) {
+                let name = testing::join(&mut rng, &parts, 6);
+                if !name.is_empty() && name.trim_matches('.') != "" {
+                    names.insert(name);
+                }
+            }
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                for name in [&b"\xffa.jpg"[..], b"\xffA.xmp", b"\xffa.jpg.XMP", b"a.\xff"] {
+                    fs::write(dir.join(std::ffi::OsStr::from_bytes(name)), "").unwrap();
+                }
+            }
+            for name in &names {
+                fs::write(dir.join(name), "").unwrap();
+            }
+            let media: Vec<_> = fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect();
+            let included = media
+                .iter()
+                .filter(|_| rand::Rng::random_bool(&mut rng, 0.7))
+                .cloned()
+                .collect();
+            for inspect in [false, true] {
+                testing::same(|| sidecar_answers(&media, &included, inspect));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "compare the kernel with Rust using --release --ignored --nocapture"]
+    fn benchmark_sidecar_index() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().canonicalize().unwrap();
+        for (photos, xmp) in [(2_000, true), (16_000, false)] {
+            let dir = dir.join(photos.to_string());
+            fs::create_dir(&dir).unwrap();
+            let mut media = Vec::new();
+            for i in 0..photos {
+                let path = dir.join(format!("IMG_{i:05}.CR3"));
+                fs::write(&path, "").unwrap();
+                if xmp {
+                    fs::write(dir.join(format!("IMG_{i:05}.xmp")), "").unwrap();
+                }
+                media.push(path);
+            }
+            for selected in [1, photos] {
+                let media = &media[..selected];
+                let included = media.iter().cloned().collect();
+                testing::time(
+                    &format!("sidecars of {selected} in {photos} photos, XMP {xmp}"),
+                    15,
+                    || sidecar_answers(media, &included, false),
+                );
+            }
+        }
+    }
+
     fn photo(path: &Path) -> Photo {
         Photo {
             id: 1,

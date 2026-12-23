@@ -6,6 +6,58 @@ event and stop when the expected pixels appear. The worker tests measure
 only the named part of an action. Each ratio compares the same endpoint
 before and after the change.
 
+## Blood kernels
+
+These compare 0.2.25 with the same source plus the [Blood kernels](BLOOD.md).
+"Rust, same CPU level" is 0.2.25 compiled for x86-64-v3, the level Blood needs.
+It shows how much comes from newer instructions alone. Pixels are identical in
+all columns.
+
+| One photo, ms | 0.2.25 | Rust, same CPU level | Blood |
+| --- | ---: | ---: | ---: |
+| 20 MP JPEG, thumbnail | 53.3 | 48.6 | 23.4 |
+| 20 MP JPEG, fit | 137.9 | 118.2 | 98.9 |
+| 20 MP JPEG, full | 203.4 | 169.4 | 137.0 |
+| 2.7 MP JPEG with a color profile, fit | 83.9 | 72.4 | 51.5 |
+| Focus peaking, 24 MP | 57.8 | 43.8 | 25.7 |
+| Clipping stripes, 24 MP | 79.0 | 77.4 | 40.3 |
+| TIFF 8-bit, 24 MP | 526 | 314 | 33 |
+| TIFF 16-bit, 24 MP | 549 | 348 | 60 |
+| TIFF 16-bit with a color profile | 6,581 | 5,795 | 344 |
+| TIFF 16-bit, LZW | 1,139 | 900 | 339 |
+| HEIC | 80.2 | 81.7 | 78.5 |
+
+HEIC barely changes because libheif does most of that work. Peak memory for
+the TIFFs without compression fell from 115–366 to 92 MiB. The JPEG rows used
+TurboJPEG 3.1 in 0.2.25. Without it the thumbnail took 72.5 ms, and its pixels
+differed slightly.
+
+The app itself opened a folder of 96 JPEGs at 20 MP and jumped to its end and
+back twice, four times per build:
+
+| Real app | 0.2.25 | Blood |
+| --- | ---: | ---: |
+| App CPU, TurboJPEG installed | 4.14 s | 2.94 s |
+| App CPU, no TurboJPEG | 5.52 s | 2.79 s |
+| All 12 photos after a jump, TurboJPEG installed | 561 ms | 404 ms |
+| All 12 photos after a jump, no TurboJPEG | 744 ms | 458 ms |
+| Peak memory, TurboJPEG installed | 449 MB | 436 MB |
+| Idle CPU per minute | 197 ms | 119 ms |
+| Idle wakeups per second | 123 | 77 |
+
+App CPU excludes the software renderer's threads. The time to the **first**
+photo did not measurably change. The idle gain is not from Blood: background
+threads now wait for events instead of polling. Most remaining wakeups are
+GPUI's 60 Hz timer on X11.
+
+All runs used one laptop with an Intel Core i5-10300H and alternated builds.
+Another project was compiling at the time, so the jump timings overlap between
+runs. The photos are synthetic except the one with a color profile. Run
+[`pixel_benchmark`](../examples/pixel_benchmark.rs) and
+[`codec_benchmark`](../examples/codec_benchmark.rs) to repeat the first table.
+
+[All timings](benchmarks/blood.json)
+
 ## Shadowroom 0.2.23 to 0.2.24
 
 ### Clicking an Import filter

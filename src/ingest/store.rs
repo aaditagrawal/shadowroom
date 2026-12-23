@@ -535,6 +535,8 @@ fn insert_record(
             photo.companion_path = None;
             photo.companion_modified_at = 0;
             photo.companion_size_bytes = 0;
+            // It may have supplied some of the fields.
+            photo.metadata_version = 0;
         }
         // A verified pre-existing destination keeps its catalog identity on
         // conflict. Neither the source ID nor last_insert_rowid identifies it.

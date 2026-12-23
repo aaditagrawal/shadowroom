@@ -563,7 +563,11 @@ impl Workspace {
                 report: self.eyes.reports.get(&p.id),
             })
             .collect();
-        let plan = eyes::plan_auto_reject_indexed(&frames, &self.group_lookup, options);
+        let groups = frames
+            .iter()
+            .filter_map(|frame| Some((frame.id, self.group_of(frame.id)?)))
+            .collect();
+        let plan = eyes::plan_auto_reject_indexed(&frames, &groups, options);
         if plan.is_empty() {
             let text = if !options.require_better_frame {
                 "No undecided photos with closed eyes"

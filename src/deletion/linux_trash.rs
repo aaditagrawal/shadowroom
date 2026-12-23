@@ -4,6 +4,7 @@
 //! mutations use pinned directory descriptors; existing Trash links, unsafe
 //! permissions, cross-device moves, and unsupported operations fail closed.
 use super::{DeletionFile, Identity, open_parent, regular_metadata_at};
+use crate::kernels::files as kernel;
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::{HashMap, HashSet},
@@ -387,6 +388,9 @@ fn volume_trash(top: &Path, device: u64) -> Result<Trash> {
 }
 
 fn mount_point(path: &Path, mountinfo: &[u8]) -> Result<PathBuf> {
+    if let Some(length) = kernel::mount_point(path, mountinfo) {
+        return Ok(OsStr::from_bytes(&path.as_os_str().as_bytes()[..length]).into());
+    }
     let mut best: Option<PathBuf> = None;
     for line in mountinfo.split(|&b| b == b'\n') {
         if let Some(field) = line.split(|&b| b == b' ').nth(4) {
@@ -432,6 +436,9 @@ fn unescape_mount(bytes: &[u8]) -> Result<Vec<u8>> {
 }
 
 fn encoded_path(path: &Path) -> String {
+    if let Some(encoded) = kernel::encode_path(path) {
+        return encoded;
+    }
     let mut encoded = String::new();
     for &byte in path.as_os_str().as_bytes() {
         if byte.is_ascii_alphanumeric() || b"/-_.~".contains(&byte) {
@@ -660,6 +667,53 @@ fn rename_noreplace(from: &File, source: &CString, to: &File, target: &CString) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernels::files::testing;
+
+    #[test]
+    fn mount_points_and_encoded_paths_match_the_rust_rules() {
+        let mut rng = testing::random(3);
+        let parts = [
+            "/", "/", "a", "b", "ab", " ", "\\040", "\\057", "\\056", "\\134", "\\", "\\4",
+            "\\777", "\\08", ".", "\n",
+        ];
+        let paths = ["/", "/", "a", "b", "ab", " ", ".", "é"];
+        let mut found = 0;
+        for _ in 0..60_000 {
+            let path = PathBuf::from(format!("/{}", testing::join(&mut rng, &paths, 6)));
+            let table: String = (0..rand::Rng::random_range(&mut rng, 0..5))
+                .map(|i| {
+                    let mount = testing::join(&mut rng, &parts, 5);
+                    let slash = ["", "/", "/"][i % 3];
+                    let end = ["", " rw - ext4", "\n"][i % 3];
+                    format!("1 2 0:3 / {slash}{mount}{end}\n")
+                })
+                .collect();
+            let result =
+                testing::same(|| mount_point(&path, table.as_bytes()).map_err(|e| e.to_string()));
+            found += usize::from(result.is_ok());
+        }
+        assert!(found > 1000);
+        for _ in 0..2000 {
+            let length = rand::Rng::random_range(&mut rng, 0..80);
+            let bytes: Vec<u8> = (0..length).map(|_| rand::Rng::random(&mut rng)).collect();
+            testing::same(|| encoded_path(Path::new(OsStr::from_bytes(&bytes))));
+        }
+    }
+
+    #[test]
+    #[ignore = "compare the kernels with Rust using --release --ignored --nocapture"]
+    fn benchmark_trash_text() {
+        let table = fs::read("/proc/self/mountinfo").unwrap();
+        let path = Path::new("/home/me/Pictures/2026/2026-05-28 Harbour walk/IMG_1234.CR3");
+        eprintln!("{} bytes of mount table", table.len());
+        testing::time("mount point", 5000, || mount_point(path, &table).unwrap());
+        testing::time("encoded path x1000", 500, || {
+            for _ in 0..1000 {
+                std::hint::black_box(encoded_path(std::hint::black_box(path)));
+            }
+        });
+    }
+
     use crate::{
         deletion::{DeletionMode, DeletionPlan},
         model::Photo,

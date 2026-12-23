@@ -1,0 +1,94 @@
+/// JSON with comments and trailing commas, as Zed writes its themes and settings.
+namespace shadowroom.services
+
+/// Copies `src` to `out` with every comment and trailing comma blanked, so error positions stay
+/// right. Same rules as `normalize_jsonc` in `src/theme.rs`. `src` is UTF-8 without a byte order
+/// mark. Returns 2 when a block comment does not end.
+@export("sr_jsonc")
+pub fn jsonc(src: [u8], mut out: [u8]) -> i32 {
+    let n = src.len()
+    if out.len() != n { return 0 }
+    out.copy_from(src)
+    let i: u64 = 0
+    // The comma that is trailing if a closing bracket comes next, past any comments.
+    let comma = n
+    while true {
+        i = next_mark(src, i)
+        if i == n { return 1 }
+        let byte = src[i]
+        if byte == '"' {
+            i = after_string(src, i + 1)
+            continue
+        }
+        if byte == ',' {
+            comma = i
+            i += 1
+        } else {
+            let next: u8 = if i + 1 < n { src[i + 1] } else { 0 }
+            if next == '/' {
+                let end = std.bytes.find_byte(src, i, n, '\n')
+                for at in i..end { out[at] = ' ' }
+                i = end
+            } else if next == '*' {
+                out[i] = ' '
+                out[i + 1] = ' '
+                i += 2
+                while true {
+                    if i + 1 >= n { return 2 }
+                    if src[i] == '*' && src[i + 1] == '/' { break }
+                    if src[i] != '\n' && src[i] != '\r' { out[i] = ' ' }
+                    i += 1
+                }
+                out[i] = ' '
+                out[i + 1] = ' '
+                i += 2
+            } else {
+                // A stray slash is an error for the parser to report.
+                comma = n
+                i += 1
+                continue
+            }
+        }
+        if comma == n { continue }
+        while i < n && is_space(src[i]) { i += 1 }
+        if i < n && src[i] == '/' { continue }
+        if i < n && (src[i] == '}' || src[i] == ']') { out[comma] = ' ' }
+        comma = n
+    }
+    1
+}
+
+@inline(always)
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\n' || b == '\r' || b == '\t' || b == 12 }
+
+/// The next quote, comma or slash.
+@inline(always)
+priv fn next_mark(src: [u8], from: u64) -> u64 {
+    let n = src.len()
+    let i = from
+    let quote = std.simd.u8x32.splat('"'); let comma = std.simd.u8x32.splat(','); let slash = std.simd.u8x32.splat('/')
+    while i + 32 <= n {
+        let v = std.simd.u8x32.load(src, i)
+        let bits = (v == quote).bitmask() | (v == comma).bitmask() | (v == slash).bitmask()
+        if bits != 0 { return i + bits.trailing_zeros().to_u64() }
+        i += 32
+    }
+    while i < n {
+        if src[i] == '"' || src[i] == ',' || src[i] == '/' { return i }
+        i += 1
+    }
+    n
+}
+
+/// Past the closing quote of the string whose text starts at `from`, or the end of `src`.
+@inline(always)
+priv fn after_string(src: [u8], from: u64) -> u64 {
+    let n = src.len()
+    let i = from
+    while i < n {
+        if src[i] == '\\' { i += 2 }
+        else if src[i] == '"' { return i + 1 }
+        else { i += 1 }
+    }
+    n
+}

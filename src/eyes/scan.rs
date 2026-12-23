@@ -89,15 +89,20 @@ impl EyeCache {
     fn connection(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.connection.lock().unwrap_or_else(|p| p.into_inner())
     }
-    /// The content hash last seen at `path` with this fingerprint.
-    pub fn source(&self, path: &str, fingerprint: &str) -> Result<Option<String>> {
-        Ok(self
+    /// The current-version report of the content last seen at `path` with this fingerprint.
+    fn unchanged(&self, path: &str, fingerprint: &str) -> Result<Option<EyeReport>> {
+        let row: Option<String> = self
             .connection()
             .prepare_cached(
-                "SELECT content_hash FROM eye_sources WHERE path=?1 AND fingerprint=?2",
+                "SELECT report FROM eye_sources JOIN eye_reports USING(content_hash)
+                 WHERE path=?1 AND fingerprint=?2 AND version=?3",
             )?
-            .query_row(params![path, fingerprint], |row| row.get(0))
-            .optional()?)
+            .query_row(params![path, fingerprint, ANALYSIS_VERSION], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        // A malformed row is a cache miss, never an error.
+        Ok(row.and_then(|json| serde_json::from_str(&json).ok()))
     }
     /// A current-version report for this content.
     pub fn report(&self, content_hash: &str) -> Result<Option<EyeReport>> {
@@ -170,8 +175,7 @@ pub fn analyze_file(
     let key = path.to_string_lossy();
     let print = fingerprint(&metadata);
     if let Some(cache) = cache
-        && let Some(hash) = cache.source(&key, &print)?
-        && let Some(report) = cache.report(&hash)?
+        && let Some(report) = cache.unchanged(&key, &print)?
     {
         return Ok(Some((report, true)));
     }
@@ -430,7 +434,82 @@ fn lower_priority() {
 
 #[cfg(test)]
 mod tests {
-    use super::{EyeTarget, ScanQueue};
+    use super::*;
+
+    /// Time per cached photo. Run with `--ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = EyeCache::open(&dir.path().join("eyes.sqlite3")).unwrap();
+        let report = EyeReport {
+            version: ANALYSIS_VERSION,
+            ..Default::default()
+        };
+        let rows: Vec<_> = (0..2000)
+            .map(|i| {
+                (
+                    format!("/p/{i}.jpg"),
+                    format!("v1:{i}"),
+                    format!("{i:064x}"),
+                )
+            })
+            .collect();
+        for (path, print, hash) in &rows {
+            cache.store(hash, &report).unwrap();
+            cache.store_source(path, print, hash).unwrap();
+        }
+        for _ in 0..3 {
+            let started = Instant::now();
+            for (path, print, _) in &rows {
+                let hash: String = cache
+                    .connection()
+                    .prepare_cached(
+                        "SELECT content_hash FROM eye_sources WHERE path=?1 AND fingerprint=?2",
+                    )
+                    .unwrap()
+                    .query_row(params![path, print], |row| row.get(0))
+                    .unwrap();
+                assert!(cache.report(&hash).unwrap().is_some());
+            }
+            let two_queries = started.elapsed();
+            let started = Instant::now();
+            for (path, print, _) in &rows {
+                assert!(cache.unchanged(path, print).unwrap().is_some());
+            }
+            eprintln!("2000 hits: {two_queries:?} -> {:?}", started.elapsed());
+        }
+    }
+
+    #[test]
+    fn unchanged_needs_the_path_the_fingerprint_and_a_current_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = EyeCache::open(&dir.path().join("eyes.sqlite3")).unwrap();
+        let mut report = EyeReport {
+            version: ANALYSIS_VERSION,
+            width: 7,
+            ..Default::default()
+        };
+        cache.store("hash", &report).unwrap();
+        cache.store_source("a", "v1", "hash").unwrap();
+        assert_eq!(cache.unchanged("a", "v1").unwrap(), Some(report.clone()));
+        assert_eq!(cache.report("hash").unwrap(), Some(report.clone()));
+        assert_eq!(cache.unchanged("a", "v2").unwrap(), None);
+        assert_eq!(cache.unchanged("b", "v1").unwrap(), None);
+        cache.store_source("b", "v1", "other").unwrap();
+        assert_eq!(cache.unchanged("b", "v1").unwrap(), None);
+        report.version += 1;
+        cache.store("hash", &report).unwrap();
+        assert_eq!(cache.unchanged("a", "v1").unwrap(), None);
+        cache
+            .connection()
+            .execute(
+                "UPDATE eye_reports SET version=?1, report='{'",
+                [ANALYSIS_VERSION],
+            )
+            .unwrap();
+        assert_eq!(cache.unchanged("a", "v1").unwrap(), None);
+    }
 
     #[test]
     fn scrolling_prioritizes_new_rows_then_finishes_every_original_target_once() {

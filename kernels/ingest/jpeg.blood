@@ -1,0 +1,70 @@
+/// Finds the EXIF record of a JPEG. The caller reads the file.
+namespace shadowroom.ingest
+
+/// Looks for the first EXIF segment in `d`, which starts after the SOI marker. Returns 1 with the
+/// offset and length of its content in `out`, which can end beyond `d`, or 2 when `d` does not
+/// decide it: a scan starts, a segment is cut off, or the structure breaks.
+@export("sr_jpeg_exif_at")
+pub fn jpeg_exif_at(d: [u8], mut out: [u64]) -> i32 {
+    if out.len() != 2 { return 0 }
+    let n = d.len()
+    let at: u64 = 0
+    loop {
+        // Segments normally touch. Anything between them is skipped as compressed data would be.
+        if at + 4 > n { return 2 }
+        if d[at] != 255 || d[at + 1] == 0 { at = marker(d, at) }
+        while at + 1 < n && d[at + 1] == 255 { at += 1 }
+        if at + 4 > n { return 2 }
+        let code = d[at + 1]
+        if code <= 1 || (code >= 0xd0 && code <= 0xd7) { at += 2; continue }
+        let size = std.bytes.load_u16_be(d, at + 2).to_u64()
+        if code == 0xd8 || code == 0xd9 || code == 0xda || size < 2 { return 2 }
+        if code == 0xe1 && size >= 8 {
+            if at + 10 > n { return 2 }
+            if std.bytes.load_u32_le(d, at + 4) == 0x66697845 && d[at + 8] == 0 && d[at + 9] == 0 {
+                out[0] = at + 10
+                out[1] = size - 8
+                return 1
+            }
+        }
+        at += 2 + size
+    }
+    0
+}
+
+/// Offset of the first 255 that is not followed by a stuffed zero, for `jpeg_marker_offset` in
+/// `src/indexer.rs`. Returns 2 when there is none.
+@export("sr_jpeg_marker")
+pub fn jpeg_marker(d: [u8], mut out: [u64]) -> i32 {
+    if out.len() != 1 { return 0 }
+    let at = marker(d, 0)
+    if at == d.len() { return 2 }
+    out[0] = at
+    1
+}
+
+/// The end of `d` when there is no marker. A 255 in the last byte counts as one.
+priv fn marker(d: [u8], from: u64) -> u64 {
+    let n = d.len()
+    let at = from
+    let full = std.simd.u8x32.splat(255u8)
+    let zero = std.simd.u8x32.splat(0u8)
+    while at + 129 <= n {
+        let a = (std.simd.u8x32.load(d, at) == full) & (std.simd.u8x32.load(d, at + 1) != zero)
+        let b = (std.simd.u8x32.load(d, at + 32) == full) & (std.simd.u8x32.load(d, at + 33) != zero)
+        let c = (std.simd.u8x32.load(d, at + 64) == full) & (std.simd.u8x32.load(d, at + 65) != zero)
+        let e = (std.simd.u8x32.load(d, at + 96) == full) & (std.simd.u8x32.load(d, at + 97) != zero)
+        if (a | b | c | e).any() { break }
+        at += 128
+    }
+    while at + 33 <= n {
+        let found = ((std.simd.u8x32.load(d, at) == full) & (std.simd.u8x32.load(d, at + 1) != zero)).bitmask()
+        if found != 0 { return at + found.trailing_zeros().to_u64() }
+        at += 32
+    }
+    while at < n {
+        if d[at] == 255 && (at + 1 == n || d[at + 1] != 0) { return at }
+        at += 1
+    }
+    n
+}

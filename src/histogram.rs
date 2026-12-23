@@ -241,8 +241,7 @@ pub fn histogram_with(
     };
     let footer_right = data.clip_parts();
     let empty = data.is_empty();
-
-    let painted = data.clone();
+    let clipped = data.any_clipped();
     let empty_label = if options.light() {
         options.label
     } else {
@@ -251,7 +250,7 @@ pub fn histogram_with(
     let mut plot = div().relative().w(px(width)).h(px(plot_height)).child(
         canvas(
             |_, _, _| (),
-            move |bounds, (), window, cx| painted.paint(bounds, window, cx),
+            move |bounds, (), window, cx| data.paint(bounds, window, cx),
         )
         .size_full(),
     );
@@ -319,7 +318,7 @@ pub fn histogram_with(
                     div()
                         .flex_none()
                         .flex()
-                        .text_color(if data.any_clipped() {
+                        .text_color(if clipped {
                             options.label_strong
                         } else {
                             options.label
@@ -364,7 +363,6 @@ fn ink(rgb: [u8; 3]) -> Rgba {
 }
 
 /// Normalised display data, computed once per render and moved into the canvas.
-#[derive(Clone)]
 struct Prepared {
     red: Vec<f32>,
     green: Vec<f32>,
@@ -401,36 +399,16 @@ impl Prepared {
             ClipSource::Measuring => None,
         };
 
-        let smoothed: Vec<Vec<f64>> = channels
-            .iter()
-            .map(|c| display_counts(c, options.smooth))
-            .collect();
-        let luma = (options.luminance && hist.luminance.len() >= bins)
-            .then(|| display_counts(&hist.luminance[..bins], options.smooth));
-        // Reference = tallest interior bin across RGB, so end-bin clipping spikes
-        // don't compress everything else into a flat line.
-        let reference = smoothed
-            .iter()
-            .flat_map(|c| c[1..bins - 1].iter().copied())
-            .fold(0f64, f64::max)
-            .max(1.);
-        let normalise = |counts: &[f64]| -> Vec<f32> {
-            counts
-                .iter()
-                .map(|&c| {
-                    let h = match options.scale {
-                        HistogramScale::Linear => c / reference,
-                        HistogramScale::Log => (1. + c).ln() / (1. + reference).ln(),
-                    };
-                    h.clamp(0., 1.) as f32
-                })
-                .collect()
-        };
+        let luma =
+            (options.luminance && hist.luminance.len() >= bins).then(|| &hist.luminance[..bins]);
+        let mut heights = linear_heights(channels, luma, options)
+            .unwrap_or_else(|| curve_heights(channels, luma, options))
+            .into_iter();
         Self {
-            red: normalise(&smoothed[0]),
-            green: normalise(&smoothed[1]),
-            blue: normalise(&smoothed[2]),
-            luma: luma.map(|l| normalise(&l)),
+            red: heights.next().unwrap_or_default(),
+            green: heights.next().unwrap_or_default(),
+            blue: heights.next().unwrap_or_default(),
+            luma: heights.next(),
             clip,
             plot: options.plot,
             plot_border: options.plot_border,
@@ -634,6 +612,54 @@ impl Prepared {
     }
 }
 
+/// [`curve_heights`] on the linear scale.
+fn linear_heights(
+    channels: [&[u64]; 3],
+    luma: Option<&[u64]>,
+    options: HistogramOptions,
+) -> Option<Vec<Vec<f32>>> {
+    if options.scale != HistogramScale::Linear || channels[0].len() < 5 {
+        return None;
+    }
+    let mut bins = channels.concat();
+    bins.extend_from_slice(luma.unwrap_or_default());
+    let count = channels.len() + usize::from(luma.is_some());
+    let heights = shadowroom::kernels::desktop::histogram_heights(&bins, count, options.smooth)?;
+    let curves = heights.chunks_exact(channels[0].len());
+    Some(curves.map(<[f32]>::to_vec).collect())
+}
+
+/// Heights from 0 to 1 of the red, green, blue and any luminance curve.
+fn curve_heights(
+    channels: [&[u64]; 3],
+    luma: Option<&[u64]>,
+    options: HistogramOptions,
+) -> Vec<Vec<f32>> {
+    let smoothed: Vec<Vec<f64>> = channels
+        .into_iter()
+        .chain(luma)
+        .map(|c| display_counts(c, options.smooth))
+        .collect();
+    // Reference = tallest interior bin across RGB, so end-bin clipping spikes
+    // don't compress everything else into a flat line.
+    let reference = smoothed[..channels.len()]
+        .iter()
+        .flat_map(|c| c[1..c.len() - 1].iter().copied())
+        .fold(0f64, f64::max)
+        .max(1.);
+    let height = |c: f64| {
+        let h = match options.scale {
+            HistogramScale::Linear => c / reference,
+            HistogramScale::Log => (1. + c).ln() / (1. + reference).ln(),
+        };
+        h.clamp(0., 1.) as f32
+    };
+    smoothed
+        .iter()
+        .map(|counts| counts.iter().map(|&c| height(c)).collect())
+        .collect()
+}
+
 /// Integer counts → display counts. End bins are left untouched.
 fn display_counts(counts: &[u64], smooth: bool) -> Vec<f64> {
     let n = counts.len();
@@ -704,6 +730,34 @@ impl Plot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn joined_curves_have_the_heights_of_separate_ones() {
+        let mut seed = 9u64;
+        let mut random = move |shift: u32| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            seed.unbounded_shr(12 + shift)
+        };
+        for round in 0..400 {
+            let bins = [3, 5, 6, 9, 13, 64, 255, 256][round % 8];
+            // Past 2^52 a count is not exact as a float, and sums can overflow
+            // nothing: both must still agree.
+            let shift = [0, 1, 20, 40, 51, 52][round % 6];
+            let mut channel = || (0..bins).map(|_| random(shift)).collect::<Vec<u64>>();
+            let channels = [channel(), channel(), channel()];
+            let luma = channel();
+            for (smooth, luma) in [(true, None), (false, Some(&luma[..])), (true, Some(&luma))] {
+                let options = HistogramOptions {
+                    smooth,
+                    ..Default::default()
+                };
+                let channels = channels.each_ref().map(Vec::as_slice);
+                if let Some(heights) = linear_heights(channels, luma, options) {
+                    assert_eq!(heights, curve_heights(channels, luma, options), "{round}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn tick_and_readout_text_keep_the_floor_and_fit_their_boxes() {

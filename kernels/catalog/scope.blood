@@ -1,0 +1,29 @@
+/// Membership of recursive folder scopes. The rules are those of `in_folder_tree` in
+/// `src/model.rs`.
+namespace shadowroom.catalog
+
+/// Whether a photo in `folder` belongs to the tree named by a scope. `root` is the key of the
+/// photo's remote root, empty for a local photo. Returns 1 for no, 2 for yes and 3 when either
+/// folder is not a plain path, which only Rust's `Path` compares correctly.
+@export("sr_folder_in_tree")
+pub fn folder_in_tree(folder: [u8], root: [u8], tree: [u8]) -> i32 {
+    if root.len() == 0 {
+        if tree.len() == 0 || tree[0] != '/' { return 1 }
+        return below(folder, tree)
+    }
+    let slash = std.bytes.find_byte(tree, 0, tree.len(), '/')
+    if slash == tree.len() || tree[0..slash] != root { return 1 }
+    below(folder, tree[slash + 1..])
+}
+
+@inline(always)
+priv fn answer(yes: bool) -> i32 { if yes { 2 } else { 1 } }
+
+priv fn below(folder: [u8], parent: [u8]) -> i32 {
+    if !is_plain(parent) || !is_plain(folder) { return 3 }
+    let n = parent.len()
+    if n == 0 { return 2 }
+    if folder.len() < n || folder[0..n] != parent { return 1 }
+    // A parent that is just the root directory already ends in its separator.
+    answer(folder.len() == n || parent[n - 1] == '/' || folder[n] == '/')
+}

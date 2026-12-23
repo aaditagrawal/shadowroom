@@ -50,14 +50,17 @@ impl ColorLabel {
 }
 impl From<&str> for ColorLabel {
     fn from(s: &str) -> Self {
-        match s.to_ascii_lowercase().as_str() {
-            "red" => Self::Red,
-            "yellow" => Self::Yellow,
-            "green" => Self::Green,
-            "blue" => Self::Blue,
-            "purple" => Self::Purple,
-            _ => Self::None,
-        }
+        // Runs for every catalog row, mostly on an empty label.
+        [
+            Self::Red,
+            Self::Yellow,
+            Self::Green,
+            Self::Blue,
+            Self::Purple,
+        ]
+        .into_iter()
+        .find(|label| label.as_str().eq_ignore_ascii_case(s))
+        .unwrap_or_default()
     }
 }
 
@@ -100,7 +103,32 @@ impl RemoteSource {
         }
     }
     pub fn root_scope(&self) -> String {
-        remote_root_scope(&self.device_id, &self.root_id)
+        self.with_root_scope(str::to_owned)
+    }
+    /// Folder filters and counts ask for the key of every remote photo, and a
+    /// library has few roots. Each thread remembers the keys it computed.
+    fn with_root_scope<T>(&self, read: impl FnOnce(&str) -> T) -> T {
+        use std::cell::RefCell;
+        thread_local! {
+            static KEYS: RefCell<Vec<[String; 3]>> = const { RefCell::new(Vec::new()) };
+        }
+        KEYS.with_borrow_mut(|keys| {
+            let found = keys
+                .iter()
+                .position(|[device, root, _]| *root == self.root_id && *device == self.device_id);
+            let index = found.unwrap_or_else(|| {
+                if keys.len() == 64 {
+                    keys.clear();
+                }
+                keys.push([
+                    self.device_id.clone(),
+                    self.root_id.clone(),
+                    remote_root_scope(&self.device_id, &self.root_id),
+                ]);
+                keys.len() - 1
+            });
+            read(&keys[index][2])
+        })
     }
 }
 pub fn remote_root_scope(device: &str, root: &str) -> String {
@@ -112,6 +140,18 @@ pub fn remote_root_scope(device: &str, root: &str) -> String {
 }
 
 pub const FOLDER_TREE_SCOPE: &str = "folder-tree:";
+
+/// `root` is the key of the photo's remote root, empty for a local photo.
+fn in_folder_tree(folder: &str, root: &str, tree: &str) -> bool {
+    if let Some(inside) = crate::kernels::catalog::folder_in_tree(folder, root, tree) {
+        return inside;
+    }
+    if root.is_empty() {
+        return Path::new(tree).is_absolute() && Path::new(folder).starts_with(tree);
+    }
+    tree.split_once('/')
+        .is_some_and(|(key, parent)| key == root && Path::new(folder).starts_with(parent))
+}
 
 /// Local file identities used by duplicate scans and verified import scopes.
 /// A remote replacement can never validate an old result.
@@ -219,30 +259,27 @@ impl Photo {
     }
     pub fn folder_key(&self) -> String {
         match self.remote_source() {
-            Some(source) => format!("{}/{}", source.root_scope(), self.folder),
+            Some(source) => source.with_root_scope(|root| format!("{root}/{}", self.folder)),
             None => self.folder.clone(),
         }
     }
     pub fn matches_scope(&self, scope: &str) -> bool {
-        if let Some(folder) = scope.strip_prefix(FOLDER_TREE_SCOPE) {
+        if let Some(tree) = scope.strip_prefix(FOLDER_TREE_SCOPE) {
             return match self.remote_source() {
-                Some(source) => folder.split_once('/').is_some_and(|(root, parent)| {
-                    source.root_scope() == root && Path::new(&self.folder).starts_with(parent)
-                }),
-                None => {
-                    Path::new(folder).is_absolute() && Path::new(&self.folder).starts_with(folder)
+                Some(source) => {
+                    source.with_root_scope(|root| in_folder_tree(&self.folder, root, tree))
                 }
+                None => in_folder_tree(&self.folder, "", tree),
             };
         }
         match self.remote_source() {
             None => self.folder == scope,
-            Some(source) => {
-                let root = source.root_scope();
+            Some(source) => source.with_root_scope(|root| {
                 scope == root
                     || scope
                         .split_once('/')
                         .is_some_and(|(key, folder)| key == root && folder == self.folder)
-            }
+            }),
         }
     }
     pub fn grouping_key(&self) -> (&str, &str, &str, &str) {
@@ -257,6 +294,12 @@ impl Photo {
     /// burst frames). The offset and its qualifier stay in
     /// [`Photo::capture_display`].
     pub fn capture_short(&self) -> Option<String> {
+        if let Some(text) = self
+            .captured_at
+            .and_then(|millis| crate::kernels::catalog::capture_text(self, millis, true))
+        {
+            return Some(text);
+        }
         let timestamp = self
             .captured_at
             .and_then(chrono::DateTime::from_timestamp_millis)?;
@@ -278,6 +321,12 @@ impl Photo {
     }
 
     pub fn capture_display(&self) -> String {
+        if let Some(text) = self
+            .captured_at
+            .and_then(|millis| crate::kernels::catalog::capture_text(self, millis, false))
+        {
+            return text;
+        }
         let Some(timestamp) = self
             .captured_at
             .and_then(chrono::DateTime::from_timestamp_millis)
@@ -339,6 +388,15 @@ pub struct PhotoDecision {
     /// Restorable app-only Trash; originals remain at their source paths.
     #[serde(default)]
     pub trashed: bool,
+}
+impl PhotoDecision {
+    pub(crate) fn apply_to(self, photo: &mut Photo) {
+        photo.id = self.id;
+        photo.rating = self.rating;
+        photo.flag = self.flag;
+        photo.label = self.label;
+        photo.trashed = self.trashed;
+    }
 }
 impl From<&Photo> for PhotoDecision {
     fn from(p: &Photo) -> Self {

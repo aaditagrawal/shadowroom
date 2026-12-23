@@ -18,6 +18,9 @@ native-codecs = ["dep:libloading"]
 native-color = ["dep:lcms2", "jxl-oxide/lcms2"]
 # Select with --no-default-features; native-color takes precedence if both are enabled.
 rust-color = []
+# Pixel kernels written in Blood (kernels/). Run scripts/build-kernels.sh first;
+# Rust remains the fallback for older CPUs.
+blood = []
 # Experimental self-contained HEIC decoder; native fallback retains full coverage.
 rust-heif = ["dep:heifer"]
 # macOS: use Metal's runtime compiler when only Command Line Tools are installed.

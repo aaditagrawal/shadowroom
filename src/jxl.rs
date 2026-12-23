@@ -26,6 +26,8 @@ const MAX_BOXES: usize = 4096;
 const FIXED_ALLOWANCE: usize = 32 * 1024 * 1024;
 const MIN_GRID_BUDGET: usize = 16 * 1024 * 1024;
 const CHUNK: usize = 4096;
+/// Rendered rows converted to bytes at a time.
+const ROWS: usize = 16;
 
 #[derive(Clone, Debug)]
 pub struct JxlInfo {
@@ -523,24 +525,17 @@ pub fn decode(bytes: &[u8], max_edge: u32, admitted: usize) -> Result<DecodedJxl
         "JPEG XL sRGB conversion returned an unsupported pixel format"
     );
     let mut rgba = vec![0u8; pixels * 4];
-    // A single float row preserves precision until sRGB conversion and avoids
+    // A few float rows preserve precision until sRGB conversion and avoid
     // the upstream untracked full-image floating-point FrameBuffer allocation.
-    let mut row = vec![0f32; info.width as usize * channels];
-    for target in rgba.chunks_exact_mut(info.width as usize * 4) {
+    let width = info.width as usize;
+    let mut rows = vec![0f32; width * channels * ROWS.min(info.height as usize)];
+    for target in rgba.chunks_mut(width * 4 * ROWS) {
+        let rows = &mut rows[..target.len() / 4 * channels];
         ensure!(
-            stream.write_to_buffer(&mut row) == row.len(),
+            stream.write_to_buffer(rows) == rows.len(),
             "Truncated JPEG XL rendered pixels"
         );
-        for (src, dst) in row.chunks_exact(channels).zip(target.chunks_exact_mut(4)) {
-            ensure!(
-                src.iter().all(|s| s.is_finite()),
-                "Non-finite JPEG XL pixels"
-            );
-            for c in 0..3 {
-                dst[c] = quantize(src[c]);
-            }
-            dst[3] = if channels == 4 { quantize(src[3]) } else { 255 };
-        }
+        quantize_rows(rows, channels, target)?;
     }
     let rgba = RgbaImage::from_raw(info.width, info.height, rgba)
         .context("Invalid JPEG XL output length")?;
@@ -559,6 +554,31 @@ pub fn decode(bytes: &[u8], max_edge: u32, admitted: usize) -> Result<DecodedJxl
         source_width: info.width,
         source_height: info.height,
     })
+}
+
+/// Display bytes from finished sRGB floats, with 3 or 4 channels.
+fn quantize_rows(rows: &[f32], channels: usize, target: &mut [u8]) -> Result<()> {
+    match crate::kernels::codecs::unit_rgba(rows, channels, target) {
+        Some(finite) => {
+            ensure!(finite, "Non-finite JPEG XL pixels");
+            Ok(())
+        }
+        None => quantize_rows_rust(rows, channels, target),
+    }
+}
+
+pub(crate) fn quantize_rows_rust(rows: &[f32], channels: usize, target: &mut [u8]) -> Result<()> {
+    for (src, dst) in rows.chunks_exact(channels).zip(target.chunks_exact_mut(4)) {
+        ensure!(
+            src.iter().all(|s| s.is_finite()),
+            "Non-finite JPEG XL pixels"
+        );
+        for c in 0..3 {
+            dst[c] = quantize(src[c]);
+        }
+        dst[3] = if channels == 4 { quantize(src[3]) } else { 255 };
+    }
+    Ok(())
 }
 
 fn quantize(sample: f32) -> u8 {

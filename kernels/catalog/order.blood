@@ -1,0 +1,126 @@
+/// Snapshot order: capture time, then path by component, then ID. The rules are those of
+/// `snapshot_order` in `src/snapshot.rs`.
+namespace shadowroom.catalog
+
+/// Fills `order` with the input positions sorted by time. Equal times keep their input order.
+/// Returns 2 when some times are equal and the caller must still order those photos by path.
+@export("sr_snapshot_order")
+pub fn snapshot_order(times: [i64], mut order: [u32]) -> i32 {
+    let n = times.len()
+    if order.len() != n || n > 0xffff_ffff { return 0 }
+    if n == 0 { return 1 }
+    let low = times[0]; let high = times[0]
+    for i in 1..n {
+        low = std.num.min<i64>(low, times[i])
+        high = std.num.max<i64>(high, times[i])
+    }
+    let bits = 64 - (n - 1).leading_zeros()
+    let span = distance(high, low)
+    if bits > 0 && span >> (64 - bits) != 0 { return by_comparison(times, mut order) }
+    // Time and position fit one integer, so a radix sort never touches the times again.
+    let keys: Vec<u64> = Vec.filled(n, 0)
+    let slots = keys.slice_mut(0, n)
+    for i in 0..n { slots[i] = distance(times[i], low) << (bits & 63) | i }
+    slots.sort_u64()
+    let mask = (1 << (bits & 63)) - 1
+    let tied = false
+    let previous = std.u64.MAX
+    for i in 0..n {
+        let key = slots[i]
+        order[i] = (key & mask).to_u32()
+        let time = key >> (bits & 63)
+        if i > 0 && time == previous { tied = true }
+        previous = time
+    }
+    if tied { 2 } else { 1 }
+}
+
+/// Times too far apart to pack beside a position, such as a corrupt date.
+priv fn by_comparison(times: [i64], mut order: [u32]) -> i32 {
+    let n = times.len()
+    for i in 0..n { order[i] = i.to_u32() }
+    order.sort_by { (a: u32, b: u32) -> Ordering =>
+        if times[a.to_u64()] != times[b.to_u64()] { times[a.to_u64()].cmp(times[b.to_u64()]) } else { a.cmp(b) } }
+    for i in 1..n { if times[order[i].to_u64()] == times[order[i - 1].to_u64()] { return 2 } }
+    1
+}
+
+/// `a - b` for `a >= b`, which can exceed the signed range.
+@inline(always)
+@overflow(wrap)
+priv fn distance(a: i64, b: i64) -> u64 { a.to_u64() - b.to_u64() }
+
+/// Orders photos taken at the same time. Path `i` is `text[ends[i - 1]..ends[i]]`. `runs` holds
+/// the end of each group of equal times, and `order` receives positions sorted within each group.
+/// Returns 2 without a result when a path is not in plain form, see `is_plain`.
+@export("sr_path_order")
+pub fn path_order(text: [u8], ends: [u64], ids: [i64], runs: [u32], mut order: [u32]) -> i32 {
+    let n = ends.len()
+    if ids.len() != n || order.len() != n || n > 0xffff_ffff { return 0 }
+    let from: u64 = 0
+    for i in 0..n {
+        let to = ends[i]
+        if to < from || to > text.len() { return 0 }
+        if !is_plain(text[from..to]) { return 2 }
+        from = to
+        order[i] = i.to_u32()
+    }
+    let begin: u64 = 0
+    for r in 0..runs.len() {
+        let end = runs[r].to_u64()
+        if end < begin || end > n { return 0 }
+        std.slice.sort_by<u32>(mut order[begin..end]) { (a: u32, b: u32) -> Ordering =>
+            let by_path = compare(path(text, ends, a.to_u64()), path(text, ends, b.to_u64()))
+            if by_path == Ordering.Equal { ids[a.to_u64()].cmp(ids[b.to_u64()]) } else { by_path } }
+        begin = end
+    }
+    1
+}
+
+@inline(always)
+priv fn path(text: [u8], ends: [u64], i: u64) -> [u8] {
+    text[(if i == 0 { 0 } else { ends[i - 1] })..ends[i]]
+}
+
+/// Component order of plain paths: byte order, except that a separator sorts before every byte
+/// a name can hold.
+priv fn compare(a: [u8], b: [u8]) -> Ordering {
+    let i = std.bytes.common_prefix_len(a, b)
+    if i == a.len() || i == b.len() { return a.len().cmp(b.len()) }
+    if a[i] == '/' { return .Less }
+    if b[i] == '/' { return .Greater }
+    a[i].cmp(b[i])
+}
+
+/// No empty, `.` or `..` component and no trailing separator. Rust's `Path` gives those a meaning
+/// that byte comparison misses. Names that merely start with a dot are plain.
+priv fn is_plain(p: [u8]) -> bool {
+    let n = p.len()
+    if n == 0 { return true }
+    if n > 1 && p[n - 1] == '/' { return false }
+    if p[0] == '.' && dots(p, 0) { return false }
+    let at: u64 = 0
+    let slash = std.simd.u8x32.splat('/')
+    let dot = std.simd.u8x32.splat('.')
+    while at + 33 <= n {
+        let next = std.simd.u8x32.load(p, at + 1)
+        let odd = ((std.simd.u8x32.load(p, at) == slash) & ((next == slash) | (next == dot))).bitmask()
+        while odd != 0 {
+            let i = at + odd.trailing_zeros().to_u64() + 1
+            if p[i] == '/' || dots(p, i) { return false }
+            odd &= odd - 1
+        }
+        at += 32
+    }
+    while at + 1 < n {
+        if p[at] == '/' && (p[at + 1] == '/' || (p[at + 1] == '.' && dots(p, at + 1))) { return false }
+        at += 1
+    }
+    true
+}
+
+/// Whether the component starting with the dot at `at` is exactly `.` or `..`.
+priv fn dots(p: [u8], at: u64) -> bool {
+    let end = if at + 1 < p.len() && p[at + 1] == '.' { at + 2 } else { at + 1 }
+    end == p.len() || p[end] == '/'
+}

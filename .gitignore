@@ -11,3 +11,4 @@ node_modules/
 /assets/icons/tools/contact-sheet.svg
 
 /.claude/
+.blood/

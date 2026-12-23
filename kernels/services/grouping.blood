@@ -1,0 +1,175 @@
+/// Links photos into time groups, visual groups and bursts. The rules are those of
+/// `link_runs` in `src/grouping.rs`.
+namespace shadowroom.services
+
+priv const TIME: u32 = 1
+priv const VISUAL: u32 = 2
+priv const BURST: u32 = 3
+priv const LARGEST_BURST: u32 = 256
+priv const NONE: u32 = 0xffff_ffff
+
+/// `order` lists photos by time and input position, one stream after another. `runs` holds the
+/// begin and end of each stretch of it to regroup. `roots[i]` receives the first member, in input
+/// order, of photo i's group. A hash counts only where `known` is 1.
+/// Returns 1 when `roots` was right already, and 2 when it changed.
+@export("sr_group")
+pub fn group(times: [i64], hashes: [u64], known: [u8], order: [u32], runs: [u32], mode: u32,
+             gap_ms: u64, distance: u32, neighbours: u32, mut roots: [u32]) -> i32 {
+    let n = times.len()
+    if hashes.len() != n || known.len() != n || roots.len() != n { return 0 }
+    if mode < TIME || mode > BURST || neighbours == 0 || runs.len() % 2 != 0 { return 0 }
+    let longest: u64 = 0
+    let at: u64 = 0
+    while at < runs.len() {
+        let begin = runs[at].to_u64(); let end = runs[at + 1].to_u64()
+        if begin > end || end > order.len() { return 0 }
+        longest = std.num.max<u64>(longest, end - begin)
+        at += 2
+    }
+    let state = if mode == TIME { Links.empty() } else { Links.sized(longest) }
+    let span = if gap_ms > 3_750 { 30_000 } else { std.num.max<u64>(gap_ms * 8, 2_000) }
+    let changed = false
+    at = 0
+    while at < runs.len() {
+        let run = order[runs[at].to_u64()..runs[at + 1].to_u64()]
+        at += 2
+        if run.len() == 0 { continue }
+        if mode == TIME { by_time(times, run, gap_ms, mut roots, mut changed) }
+        else {
+            link(mut state, times, hashes, known, run, mode == BURST, gap_ms, distance, neighbours.to_u64(), span)
+            publish(mut state, run, mut roots, mut changed)
+        }
+    }
+    if changed { 2 } else { 1 }
+}
+
+/// `later - earlier` for times in order, which can exceed the signed range.
+@inline(always)
+@overflow(wrap)
+priv fn between(later: i64, earlier: i64) -> u64 { later.to_u64() - earlier.to_u64() }
+
+@inline(always)
+priv fn put_root(photo: u32, root: u32, mut roots: [u32], mut changed: bool) {
+    let at = photo.to_u64()
+    if roots[at] != root {
+        roots[at] = root
+        changed = true
+    }
+}
+
+/// Neighbours in time belong together, so only the gaps matter.
+priv fn by_time(times: [i64], run: [u32], gap_ms: u64, mut roots: [u32], mut changed: bool) {
+    let n = run.len()
+    let begin: u64 = 0
+    while begin < n {
+        let first = run[begin]
+        let previous = times[first.to_u64()]
+        let end = begin + 1
+        while end < n {
+            let next = times[run[end].to_u64()]
+            if between(next, previous) > gap_ms { break }
+            first = std.num.min<u32>(first, run[end])
+            previous = next
+            end += 1
+        }
+        for i in begin..end { put_root(run[i], first, mut roots, mut changed) }
+        begin = end
+    }
+}
+
+/// One run, by position in time. The vectors have room for the longest run. `first`, `last`,
+/// `size` and `anchor` (the photo whose hash stands for the group) are valid for group roots.
+priv struct Links {
+    times: Vec<i64>, hashes: Vec<u64>, known: Vec<u8>,
+    parent: Vec<u32>, size: Vec<u32>, first: Vec<u32>, last: Vec<u32>, anchor: Vec<u32>
+}
+
+priv fn Links.empty() -> Links {
+    Links { times: [], hashes: [], known: [], parent: [], size: [], first: [], last: [], anchor: [] }
+}
+
+priv fn Links.sized(n: u64) -> Links {
+    Links {
+        times: Vec.filled(n, 0i64), hashes: Vec.filled(n, 0u64), known: Vec.filled(n, 0u8),
+        parent: Vec.filled(n, 0u32), size: Vec.filled(n, 0u32), first: Vec.filled(n, 0u32),
+        last: Vec.filled(n, 0u32), anchor: Vec.filled(n, 0u32)
+    }
+}
+
+@inline(always)
+priv fn find(mut parent: [u32], from: u32) -> u32 {
+    let i = from
+    while parent[i.to_u64()] != i {
+        let next = parent[parent[i.to_u64()].to_u64()]
+        parent[i.to_u64()] = next
+        i = next
+    }
+    i
+}
+
+priv fn link(mut s: Links, all_times: [i64], all_hashes: [u64], all_known: [u8], run: [u32], burst: bool,
+             gap_ms: u64, distance: u32, neighbours: u64, span: u64) {
+    let n = run.len()
+    let times = s.times.slice_mut(0, n); let hashes = s.hashes.slice_mut(0, n); let known = s.known.slice_mut(0, n)
+    let parent = s.parent.slice_mut(0, n); let size = s.size.slice_mut(0, n)
+    let first = s.first.slice_mut(0, n); let last = s.last.slice_mut(0, n); let anchor = s.anchor.slice_mut(0, n)
+    for p in 0..n {
+        let photo = run[p].to_u64()
+        let position = p.to_u32()
+        times[p] = all_times[photo]
+        hashes[p] = all_hashes[photo]
+        known[p] = all_known[photo]
+        parent[p] = position
+        size[p] = 1
+        first[p] = position
+        last[p] = position
+        anchor[p] = if all_known[photo] == 1 { position } else { NONE }
+    }
+    for p in 1..n {
+        let time = times[p]; let hash = hashes[p]; let hashed = known[p] == 1
+        let stop = if p > neighbours { p - neighbours } else { 0 }
+        let q = p
+        while q > stop {
+            q -= 1
+            if between(time, times[q]) > gap_ms { break }
+            // A burst takes a photo on time alone until its hash arrives.
+            let similar = if hashed && known[q] == 1 { (hash ^ hashes[q]).popcount() <= distance.to_u64() } else { burst }
+            if !similar { continue }
+            let a = find(mut parent, p.to_u32()).to_u64()
+            let b = find(mut parent, q.to_u32()).to_u64()
+            if a != b {
+                let start = std.num.min<u32>(first[a], first[b])
+                let end = std.num.max<u32>(last[a], last[b])
+                if burst {
+                    if size[a] + size[b] > LARGEST_BURST { continue }
+                    if between(times[end.to_u64()], times[start.to_u64()]) > span { continue }
+                }
+                let left = anchor[a]; let right = anchor[b]
+                if left != NONE && right != NONE
+                    && (hashes[left.to_u64()] ^ hashes[right.to_u64()]).popcount() > distance.to_u64() { continue }
+                let small = if size[a] < size[b] { a } else { b }
+                let root = if size[a] < size[b] { b } else { a }
+                parent[small] = root.to_u32()
+                size[root] = size[root] + size[small]
+                anchor[root] = if right != NONE { right } else { left }
+                first[root] = start
+                last[root] = end
+            }
+            // One compatible older group is enough. Joining several through one ambiguous frame
+            // makes groups drift.
+            break
+        }
+    }
+}
+
+/// Names each group after its first member in input order. `anchor` is spent and holds that name.
+priv fn publish(mut s: Links, run: [u32], mut roots: [u32], mut changed: bool) {
+    let n = run.len()
+    let parent = s.parent.slice_mut(0, n); let name = s.anchor.slice_mut(0, n)
+    for p in 0..n { name[p] = NONE }
+    for p in 0..n {
+        let root = find(mut parent, p.to_u32()).to_u64()
+        name[root] = std.num.min<u32>(name[root], run[p])
+    }
+    for p in 0..n { put_root(run[p], name[find(mut parent, p.to_u32()).to_u64()], mut roots, mut changed) }
+}

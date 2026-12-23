@@ -1,0 +1,426 @@
+/// The destination names of an import, as `plan` in `src/ingest.rs` chooses them.
+namespace shadowroom.ingest
+
+/// What the names of every group depend on.
+priv struct Naming {
+    folder: Vec<Piece>, file: Vec<Piece>, literals: Vec<u8>,
+    day_start: i64, by_shoot_day: bool, stored: u64, extras: u64,
+}
+
+/// One group while it is named.
+@derive(Copy)
+priv struct Shot {
+    /// Days since 1970 of the calendar date and of the day it counts for, and the time of day.
+    day: i64, shoot_day: i64, time: i64,
+    session: u64, day_count: u64, letter: u64,
+}
+
+/// `rows`: per group its capture time and its camera clock time in milliseconds, 1 for a video
+/// with a root of its own or 2 for one in the folder of videos, and its number of files.
+/// `text` and `ends`: the folder template, the file template, the job code and the folder of
+/// videos, then for each group its file names and, if the last option is not 0, its camera, make,
+/// serial number, lens and ISO.
+/// `options`: first hour of a day, 1 when folders use that day, time of import in milliseconds,
+/// the stored counter, a random number, and 1 when groups have these extra texts.
+/// `days`: the counters of capture days, as pairs of a day since 1970 and a count.
+/// `lower`: characters beyond ASCII and their lower case, sorted pairs.
+///
+/// `names` receives per group its capture day and then its relative paths. `name_ends` holds the
+/// end of each path and `letters` the position within the second of each group.
+/// Returns 2 when the Rust function has to make the plan, 3 when `names` needs `needed[0]` bytes.
+@export("sr_plan_names")
+pub fn plan_names(rows: [i64], text: [u8], ends: [u64], options: [i64], days: [i64], lower: [u32],
+    mut names: [u8], mut name_ends: [u64], mut letters_out: [u64], mut needed: [u64]) -> i32 {
+    let groups = rows.len() / 4
+    if rows.len() % 4 != 0 || options.len() != 6 || days.len() % 2 != 0 || lower.len() % 2 != 0
+        || letters_out.len() != groups || needed.len() != 1 || ends.len() < 4 { return 0 }
+    let before: u64 = 0
+    for i in 0..ends.len() { if ends[i] < before { return 0 }; before = ends[i] }
+    if before != text.len() { return 0 }
+    let extras: u64 = if options[5] != 0 { 5 } else { 0 }
+    let files: u64 = 0
+    let sorted = true
+    for g in 0..groups {
+        let count = rows[g * 4 + 3]
+        if count < 1 { return 0 }
+        // Telling files apart compares each with all others, which suits the few of one photo.
+        if count > 64 { return 2 }
+        files += count.to_u64()
+        if g > 0 && floor_div(rows[g * 4], 1000) < floor_div(rows[g * 4 - 4], 1000) { sorted = false }
+        let day = floor_div(rows[g * 4 + 1], DAY_MS)
+        if day < FIRST_DAY || day > LAST_DAY { return 2 }
+    }
+    if name_ends.len() != files || ends.len() != 4 + files + groups * extras { return 0 }
+    if options[3] < 0 || options[4] < 0 || options[3] > 0xffff_ffff_ffff || options[0] < 0 || options[0] > 23 { return 2 }
+
+    let naming = Naming { folder: Vec.new(), file: Vec.new(), literals: Vec.new(), day_start: options[0], by_shoot_day: options[1] != 0, stored: options[3].to_u64(), extras }
+    let job = text[ends[1]..ends[2]]
+    if !compile(text[0..ends[0]], true, job, options[2], mut naming.literals, mut naming.folder) { return 2 }
+    if !compile(text[ends[0]..ends[1]], false, job, options[2], mut naming.literals, mut naming.file) { return 2 }
+    let videos = text[ends[2]..ends[3]]
+
+    let table = KeyTable.new(files + 64, options[4].to_u64())
+    let key: Vec<u8> = Vec.new()
+    for i in 0..days.len() / 2 {
+        number_key(mut key, DAY_KEY, days[i * 2])
+        table.set(key.view_of(), days[i * 2 + 1].to_u64())
+    }
+
+    let written: u64 = 0
+    let next_text: u64 = 4
+    let next_file: u64 = 0
+    let raw: Vec<u8> = Vec.new()
+    let folder: Vec<u8> = Vec.new()
+    let path: Vec<u8> = Vec.new()
+    let day_text: Vec<u8> = Vec.new()
+    let by_day = daily(naming.folder.view_of())
+    let has_folder = false
+    let last_day: i64 = 0
+    let folder_shoot: i64 = 0
+    let last_shoot: i64 = 0
+    let day_entry: u64 = ABSENT
+    let members = Members { prefix: Vec.new(), texts: Vec.new(), ends: Vec.new(), folded: Vec.new(), folded_ends: Vec.new(), alternates: Vec.new() }
+    let letter: u64 = 0
+    for g in 0..groups {
+        let second = floor_div(rows[g * 4], 1000)
+        if sorted { letter = if g > 0 && second == floor_div(rows[g * 4 - 4], 1000) { letter + 1 } else { 0 } }
+        else {
+            number_key(mut key, SECOND_KEY, second)
+            letter = table.value(key.view_of(), 0)
+            table.set(key.view_of(), letter + 1)
+        }
+        letters_out[g] = letter
+        let wall = rows[g * 4 + 1]
+        let day = floor_div(wall, DAY_MS)
+        let time = wall - day * DAY_MS
+        let shoot_day = if time / 3_600_000 < naming.day_start { day - 1 } else { day }
+        if day_entry == ABSENT || shoot_day != last_shoot {
+            number_key(mut key, DAY_KEY, shoot_day)
+            let hash = table.digest(key.view_of())
+            day_entry = table.find(key.view_of(), hash)
+            if day_entry == ABSENT { day_entry = table.add(key.view_of(), hash, 0) }
+            last_shoot = shoot_day
+            day_text.clear()
+            date_text(mut day_text, shoot_day)
+        }
+        let shot = Shot { day, shoot_day, time, session: g + 1, day_count: table.entries[day_entry].value + 1, letter }
+        table.entries[day_entry].value += 1
+
+        let count = rows[g * 4 + 3].to_u64()
+        let video = rows[g * 4 + 2]
+        if !by_day || !has_folder || day != last_day || shoot_day != folder_shoot {
+            raw.clear()
+            expand(naming, naming.folder.view_of(), true, shot, text, ends, next_text, count, mut raw)
+            folder.clear()
+            if !levels(raw.view_of(), mut folder) { return 2 }
+            has_folder = true
+            last_day = day
+            folder_shoot = shoot_day
+        }
+        path.clear()
+        if video == 2 { path.push_bytes(videos); path.push('/') }
+        path.push_bytes(folder.view_of())
+        raw.clear()
+        expand(naming, naming.file.view_of(), false, shot, text, ends, next_text, count, mut raw)
+        let stem = raw.view_of()
+        if stem.len() == 0 || std.slice.eq(stem, b".") || std.slice.eq(stem, b"..") { return 2 }
+        let name_from = path.len()
+        sanitize(stem, mut path)
+        if path.len() == name_from { return 2 }
+
+        members.read(text, ends, next_text, count, path.view_of(), lower, if video == 1 { VIDEO_KEY } else { PATH_KEY })
+        let number = members.reserve(mut table, mut key)
+
+        write(mut names, mut written, day_text.view_of())
+        for i in 0..count {
+            write(mut names, mut written, path.view_of())
+            if members.alternates[i] > 0 {
+                write(mut names, mut written, b".alternate-")
+                write_number(mut names, mut written, members.alternates[i])
+            }
+            if number > 0 { write(mut names, mut written, b"-"); write_number(mut names, mut written, number) }
+            write(mut names, mut written, members.text(i))
+            name_ends[next_file] = written
+            next_file += 1
+        }
+        next_text += count + extras
+    }
+    if written > names.len() { needed[0] = written; return 3 }
+    1
+}
+
+// What a key of the table stands for is its first byte.
+priv const PATH_KEY: u8 = 0
+priv const VIDEO_KEY: u8 = 1
+priv const DAY_KEY: u8 = 2
+priv const SECOND_KEY: u8 = 3
+/// Added to the first byte of a path for the lowest number that can still be free.
+priv const NUMBER_KEY: u8 = 4
+
+priv fn number_key(mut key: Vec<u8>, kind: u8, n: i64) {
+    key.clear()
+    key.push(kind)
+    // Seconds and days are far below the limits, so the sum stays positive.
+    let bits = (n + 0x4000_0000_0000_0000).to_u64()
+    for i in 0..8 { key.push((bits >> (i * 8) & 255).to_u8()) }
+}
+
+/// Copies `text` while there is room. `at` keeps counting, to tell how much is needed.
+@inline(always)
+priv fn write(mut out: [u8], mut at: u64, text: [u8]) {
+    let n = text.len()
+    if at + n <= out.len() { for i in 0..n { out[at + i] = text[i] } }
+    at += n
+}
+
+priv fn write_number(mut out: [u8], mut at: u64, n: u64) {
+    let text = [0u8; 20]
+    let used = digits(mut text, 0, n)
+    write(mut out, mut at, text[0..used])
+}
+
+priv fn date_text(mut out: Vec<u8>, day: i64) {
+    let date = civil(day)
+    padded(mut out, date.year.to_u64(), 4)
+    out.push('-')
+    padded(mut out, date.month.to_u64(), 2)
+    out.push('-')
+    padded(mut out, date.day.to_u64(), 2)
+}
+
+priv const MONTHS: str = "JanFebMarAprMayJunJulAugSepOctNovDec"
+
+/// Writes the text of a template for the group whose texts start at `first`.
+priv fn expand(naming: Naming, pieces: [Piece], folder: bool, shot: Shot, text: [u8], ends: [u64], first: u64, count: u64, mut out: Vec<u8>) {
+    let day = if folder && naming.by_shoot_day { shot.shoot_day } else { shot.day }
+    for i in 0..pieces.len() {
+        let piece = pieces[i]
+        if piece.part == .Literal { out.push_bytes(naming.literals.view_of()[piece.from..piece.to]) }
+        else { token(naming, piece, day, shot, text, ends, first, count, mut out) }
+    }
+}
+
+// Apart from the loop above, which would work out every number a template can hold up front.
+@inline(never)
+priv fn token(naming: Naming, piece: Piece, day: i64, shot: Shot, text: [u8], ends: [u64], first: u64, count: u64, mut out: Vec<u8>) {
+    let name = text[ends[first - 1]..ends[first]]
+    let extra: u64 = 0
+    match piece.part {
+        .Literal => {},
+        .Year => padded(mut out, civil(day).year.to_u64(), 4),
+        .ShortYear => padded(mut out, (civil(day).year % 100).to_u64(), 2),
+        .Month => padded(mut out, civil(day).month.to_u64(), 2),
+        .MonthName => { let from = (civil(day).month.to_u64() - 1) * 3; for at in from..from + 3 { out.push(MONTHS.byte(at)) } },
+        .Day => padded(mut out, civil(day).day.to_u64(), 2),
+        .Date => date_text(mut out, day),
+        .Hour => padded(mut out, (shot.time / 3_600_000).to_u64(), 2),
+        .Minute => padded(mut out, (shot.time / 60_000 % 60).to_u64(), 2),
+        .Second => padded(mut out, (shot.time / 1000 % 60).to_u64(), 2),
+        .Milliseconds => padded(mut out, (shot.time % 1000).to_u64(), 3),
+        .Time => padded(mut out, (shot.time / 3_600_000 * 10_000 + shot.time / 60_000 % 60 * 100 + shot.time / 1000 % 60).to_u64(), 6),
+        .Session => padded(mut out, shot.session, piece.width),
+        .Stored => padded(mut out, naming.stored + shot.session, piece.width),
+        .DayCount => padded(mut out, shot.day_count, piece.width),
+        .Original => sanitize(name[0..split_name(name).0], mut out),
+        .OriginalExtension => sanitize(name[split_name(name).1..name.len()], mut out),
+        .Extension => {
+            let from = out.len()
+            sanitize(name[split_name(name).1..name.len()], mut out)
+            for at in from..out.len() { out[at] = lower_ascii(out[at]) }
+        },
+        .Letter => {
+            let plain: Vec<u8> = Vec.new()
+            letters(shot.letter, mut plain)
+            sanitize(plain.view_of(), mut out)
+        },
+        .Camera => extra = 1,
+        .Make => extra = 2,
+        .Serial => extra = 3,
+        .Lens => extra = 4,
+        .Iso => extra = 5,
+    }
+    if extra > 0 && naming.extras > 0 {
+        let at = first + count + extra - 1
+        sanitize(text[ends[at - 1]..ends[at]], mut out)
+    }
+}
+
+/// Whether a template gives every photo of a day the same text.
+priv fn daily(pieces: [Piece]) -> bool {
+    for i in 0..pieces.len() {
+        match pieces[i].part {
+            .Literal | .Year | .ShortYear | .Month | .MonthName | .Day | .Date => {},
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Appends each level of the folder `raw` as a portable name and a slash.
+priv fn levels(raw: [u8], mut out: Vec<u8>) -> bool {
+    let from: u64 = 0
+    while from <= raw.len() {
+        let to = std.bytes.find_byte(raw, from, raw.len(), '/')
+        let part = raw[from..to]
+        if std.slice.eq(part, b".") || std.slice.eq(part, b"..") { return false }
+        let start = out.len()
+        sanitize(part, mut out)
+        if out.len() > start { out.push('/') }
+        from = to + 1
+    }
+    true
+}
+
+/// Appends lower-case text. `lower` lists the characters beyond ASCII that change.
+priv fn fold(text: [u8], lower: [u32], mut out: Vec<u8>) {
+    let n = text.len()
+    let at: u64 = 0
+    while at < n {
+        let c = text[at]
+        if c < 0x80 { out.push(lower_ascii(c)); at += 1; continue }
+        let size: u64 = if c < 0xe0 { 2 } else if c < 0xf0 { 3 } else { 4 }
+        if at + size > n { out.push(c); at += 1; continue }
+        let code = c.to_u32() & (0x7fu32 >> size.to_u32())
+        for i in 1..size { code = code << 6 | (text[at + i] & 0x3f).to_u32() }
+        let low: u64 = 0
+        let high = lower.len() / 2
+        while low < high {
+            let middle = (low + high) / 2
+            if lower[middle * 2] < code { low = middle + 1 } else { high = middle }
+        }
+        if low * 2 < lower.len() && lower[low * 2] == code { push_char(mut out, lower[low * 2 + 1]) }
+        else { for i in 0..size { out.push(text[at + i]) } }
+        at += size
+    }
+}
+
+priv fn push_char(mut out: Vec<u8>, code: u32) {
+    if code < 0x80 { out.push(code.to_u8()); return }
+    if code < 0x800 { out.push((0xc0 | code >> 6 & 0x1f).to_u8()) }
+    else {
+        if code < 0x10000 { out.push((0xe0 | code >> 12 & 0x0f).to_u8()) }
+        else { out.push((0xf0 | code >> 18 & 0x07).to_u8()); out.push((0x80 | code >> 12 & 0x3f).to_u8()) }
+        out.push((0x80 | code >> 6 & 0x3f).to_u8())
+    }
+    out.push((0x80 | code & 0x3f).to_u8())
+}
+
+/// The files of one group: a common path, then for each a number that keeps files of the same
+/// photo apart, and the text from its first dot on.
+priv struct Members {
+    /// The kind of key and the common path in lower case.
+    prefix: Vec<u8>,
+    texts: Vec<u8>, ends: Vec<u64>,
+    folded: Vec<u8>, folded_ends: Vec<u64>,
+    alternates: Vec<u64>,
+}
+
+priv fn Members.text(m: Members, i: u64) -> [u8] { m.texts.view_of()[(if i > 0 { m.ends[i - 1] } else { 0 })..m.ends[i]] }
+priv fn Members.lower(m: Members, i: u64) -> [u8] { m.folded.view_of()[(if i > 0 { m.folded_ends[i - 1] } else { 0 })..m.folded_ends[i]] }
+
+priv fn Members.read(mut m: Members, text: [u8], ends: [u64], first: u64, count: u64, path: [u8], lower: [u32], kind: u8) {
+    m.prefix.clear(); m.texts.clear(); m.ends.clear(); m.folded.clear(); m.folded_ends.clear(); m.alternates.clear()
+    m.prefix.push(kind)
+    fold(path, lower, mut m.prefix)
+    let stem = split_name(text[ends[first - 1]..ends[first]]).0
+    for i in 0..count {
+        let name = text[ends[first + i - 1]..ends[first + i]]
+        let dot = split_name(name).1
+        let rest = if name.len() > stem && name[stem] == '.' { name[stem + 1..name.len()] } else { name[dot..name.len()] }
+        m.texts.push('.')
+        m.texts.push_bytes(rest)
+        m.ends.push(m.texts.len())
+        m.folded.push('.')
+        fold(rest, lower, mut m.folded)
+        m.folded_ends.push(m.folded.len())
+        let alternate: u64 = 0
+        let other: u64 = 0
+        while other < i {
+            if m.alternates[other] == alternate && std.slice.eq(m.lower(other), m.lower(i)) { alternate += 1; other = 0 } else { other += 1 }
+        }
+        m.alternates.push(alternate)
+    }
+}
+
+/// The key of file `i` when the group gets `number`, 0 for none.
+priv fn Members.key(m: Members, i: u64, number: u64, mut key: Vec<u8>) {
+    key.push_bytes(m.prefix.view_of())
+    if m.alternates[i] > 0 { key.push_bytes(b".alternate-"); padded(mut key, m.alternates[i], 1) }
+    if number > 0 { key.push('-'); padded(mut key, number, 1) }
+    key.push_bytes(m.lower(i))
+}
+
+/// Takes the names of the whole group, or returns the first file whose name is taken.
+priv fn Members.take(m: Members, mut table: KeyTable, number: u64, mut key: Vec<u8>) -> u64 {
+    let count = m.ends.len()
+    let hash: u64 = 0
+    for i in 0..count {
+        key.clear()
+        m.key(i, number, mut key)
+        hash = table.digest(key.view_of())
+        if table.find(key.view_of(), hash) != ABSENT { return i }
+    }
+    if count == 1 { let _ = table.add(key.view_of(), hash, 0); return ABSENT }
+    for i in 0..count {
+        key.clear()
+        m.key(i, number, mut key)
+        table.set(key.view_of(), 0)
+    }
+    ABSENT
+}
+
+/// The key under which the search for a number starts again: every number below the one stored
+/// for these files is blocked by at least one of them.
+priv fn Members.search_key(m: Members, blockers: Vec<u64>, mut key: Vec<u8>) {
+    key.clear()
+    key.push_bytes(m.prefix.view_of())
+    key[0] += NUMBER_KEY
+    for b in 0..blockers.len() {
+        key.push(0u8)
+        padded(mut key, m.alternates[blockers[b]], 1)
+        key.push(0u8)
+        key.push_bytes(m.lower(blockers[b]))
+    }
+}
+
+/// Takes the first free number for all files of the group. Returns 0 when none is needed.
+priv fn Members.reserve(m: Members, mut table: KeyTable, mut key: Vec<u8>) -> u64 {
+    let first = m.take(mut table, 0, mut key)
+    if first == ABSENT { return 0 }
+    let blockers: Vec<u64> = [first]
+    m.search_key(blockers, mut key)
+    let known = table.value(key.view_of(), 1)
+    let number = known
+    loop {
+        let blocked = m.take(mut table, number, mut key)
+        if blocked == ABSENT {
+            m.search_key(blockers, mut key)
+            table.set(key.view_of(), number + 1)
+            return number
+        }
+        // Only files that blocked a number justify skipping it.
+        if number == 1 { blockers.clear() }
+        if !holds(blockers.view_of(), blocked) {
+            if number > known {
+                m.search_key(blockers, mut key)
+                table.set(key.view_of(), number)
+            }
+            // One order for the same set of names, whichever blocked first.
+            let at: u64 = 0
+            while at < blockers.len() && m.before(blockers[at], blocked) { at += 1 }
+            blockers.push(blocked)
+            let i = blockers.len() - 1
+            while i > at { blockers[i] = blockers[i - 1]; i -= 1 }
+            blockers[at] = blocked
+            m.search_key(blockers, mut key)
+            known = table.value(key.view_of(), 1)
+        }
+        number = std.num.max<u64>(number + 1, known)
+    }
+    0
+}
+
+priv fn Members.before(m: Members, a: u64, b: u64) -> bool {
+    if m.alternates[a] != m.alternates[b] { return m.alternates[a] < m.alternates[b] }
+    std.slice.cmp(m.lower(a), m.lower(b)) == .Less
+}

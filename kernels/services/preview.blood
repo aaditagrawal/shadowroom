@@ -1,0 +1,133 @@
+/// The pure parts of serving a preview: its pixels without alpha and the text its cache key
+/// is a hash of.
+namespace shadowroom.services
+
+/// Drops the alpha of packed RGBA pixels.
+@export("sr_rgb_from_rgba")
+pub fn rgb_from_rgba(src: [u8], mut out: [u8]) -> i32 {
+    let count = src.len() / 4
+    if src.len() % 4 != 0 || out.len() != count * 3 { return 0 }
+    let pick = std.simd.u8x16.from_array([0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 255, 255, 255, 255])
+    let i: u64 = 0
+    // Each store writes four spare bytes, which the next one covers.
+    while i + 6 <= count {
+        std.simd.u8x16.load(src, i * 4).swizzle(pick).store(mut out, i * 3)
+        i += 4
+    }
+    while i < count {
+        out[i * 3] = src[i * 4]
+        out[i * 3 + 1] = src[i * 4 + 1]
+        out[i * 3 + 2] = src[i * 4 + 2]
+        i += 1
+    }
+    1
+}
+
+/// Writes `head`, then the compact JSON of a device ID and a photo key, and returns the length.
+/// Bytes and key order are serde_json's for `PhotoKey` in `src/remote/protocol.rs`: they name
+/// files in existing caches. Returns 1 when `out` is too small: it needs 256 bytes, `head` and
+/// six bytes for each byte of text.
+@export("sr_photo_key_json")
+pub fn photo_key_json(head: [u8], device: [u8], root: [u8], volume: [u8], relative: [u8], size: u64, modified: i64,
+                      has_companion: u32, companion: [u8], companion_size: u64, companion_modified: i64,
+                      mut out: [u8]) -> i32 {
+    // Bounded first, so that the sum of the lengths cannot overflow.
+    let limit: u64 = 0x100_0000
+    if head.len() > limit || device.len() > limit || root.len() > limit || volume.len() > limit
+        || relative.len() > limit || companion.len() > limit { return 1 }
+    let text = device.len() + root.len() + volume.len() + relative.len() + companion.len()
+    if out.len() < head.len() + text * 6 + 256 { return 1 }
+    let at: u64 = 0
+    put(mut out, mut at, head)
+    put_string(mut out, mut at, device)
+    put(mut out, mut at, b",{\"root_id\":")
+    put_string(mut out, mut at, root)
+    put(mut out, mut at, b",\"volume_id\":")
+    put_string(mut out, mut at, volume)
+    put(mut out, mut at, b",\"relative_path\":")
+    put_string(mut out, mut at, relative)
+    put(mut out, mut at, b",\"size_bytes\":")
+    put_unsigned(mut out, mut at, size)
+    put(mut out, mut at, b",\"modified_at\":")
+    put_signed(mut out, mut at, modified)
+    put(mut out, mut at, b",\"companion_path\":")
+    if has_companion == 1 { put_string(mut out, mut at, companion) } else { put(mut out, mut at, b"null") }
+    put(mut out, mut at, b",\"companion_size_bytes\":")
+    put_unsigned(mut out, mut at, companion_size)
+    put(mut out, mut at, b",\"companion_modified_at\":")
+    put_signed(mut out, mut at, companion_modified)
+    put(mut out, mut at, b"}")
+    at.to_i32()
+}
+
+@inline(always)
+priv fn put(mut out: [u8], mut at: u64, text: [u8]) {
+    for i in 0..text.len() { out[at + i] = text[i] }
+    at += text.len()
+}
+
+priv fn put_unsigned(mut out: [u8], mut at: u64, value: u64) {
+    let digits = [0u8; 20]
+    let first: u64 = 20
+    let rest = value
+    while true {
+        first -= 1
+        digits[first] = '0' + (rest % 10).to_u8()
+        rest = rest / 10
+        if rest == 0 { break }
+    }
+    put(mut out, mut at, digits[first..20])
+}
+
+@overflow(wrap)
+priv fn put_signed(mut out: [u8], mut at: u64, value: i64) {
+    if value < 0 { put(mut out, mut at, b"-") }
+    // Negating the bits also covers the minimum, which has no positive counterpart.
+    put_unsigned(mut out, mut at, if value < 0 { 0u64 - value.to_u64() } else { value.to_u64() })
+}
+
+/// A quoted JSON string. `out` has room for six bytes and `text` more.
+priv fn put_string(mut out: [u8], mut at: u64, text: [u8]) {
+    out[at] = '"'
+    at += 1
+    let n = text.len()
+    let i: u64 = 0
+    let quote = std.simd.u8x16.splat('"'); let slash = std.simd.u8x16.splat('\\'); let space = std.simd.u8x16.splat(' ')
+    while i < n {
+        if i + 16 <= n {
+            let v = std.simd.u8x16.load(text, i)
+            v.store(mut out, at)
+            let special = (v == quote).bitmask() | (v == slash).bitmask() | (v < space).bitmask()
+            let plain: u64 = if special == 0 { 16 } else { special.trailing_zeros().to_u64() }
+            i += plain
+            at += plain
+            if plain == 16 { continue }
+        }
+        put_escaped(mut out, mut at, text[i])
+        i += 1
+    }
+    out[at] = '"'
+    at += 1
+}
+
+@inline(always)
+priv fn put_escaped(mut out: [u8], mut at: u64, byte: u8) {
+    if byte >= ' ' && byte != '"' && byte != '\\' {
+        out[at] = byte
+        at += 1
+        return
+    }
+    let short: u8 = if byte == '"' || byte == '\\' { byte } else if byte == 8 { 'b' } else if byte == 9 { 't' }
+        else if byte == 10 { 'n' } else if byte == 12 { 'f' } else if byte == 13 { 'r' } else { 0 }
+    out[at] = '\\'
+    if short != 0 {
+        out[at + 1] = short
+        at += 2
+        return
+    }
+    put(mut out, mut at, b"\\u00")
+    out[at] = if byte < 16 { '0' } else { '1' }
+    let low = byte & 15
+    out[at + 1] = if low < 10 { '0' + low } else { 'a' + (low - 10) }
+    at += 2
+}

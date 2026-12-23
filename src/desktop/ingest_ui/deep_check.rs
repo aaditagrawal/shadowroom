@@ -177,6 +177,12 @@ impl DeepCheck {
         self.results.as_ref().is_some_and(|r| r.exact(id))
     }
 
+    /// The groups for which [`Self::exact`] holds.
+    pub(super) fn exact_ids(&self) -> impl Iterator<Item = usize> + '_ {
+        let badges = self.results.iter().flat_map(|r| &r.badges);
+        badges.filter(|(_, exact)| **exact).map(|(&id, _)| id)
+    }
+
     /// A commit or history refresh supersedes the evidence for just these
     /// groups. Compact once after the entire batch, even for a full card.
     pub(super) fn forget(&mut self, id: usize) -> bool {

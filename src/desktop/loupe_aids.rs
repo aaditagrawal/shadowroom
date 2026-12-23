@@ -122,27 +122,26 @@ impl Workspace {
         effect
     }
 
-    /// Paints the overlays `effect` asks for into a BGRA display copy of
-    /// `rgba`. Runs on the background executor.
+    /// The BGRA display copy of `rgba` with the overlays `effect` asks for.
+    /// Runs on the background executor. Clipping paints last: an exposure
+    /// warning outranks an edge.
     /// `stripe` is the clipping stripe period for the scale the copy is
     /// shown at ([`shadowroom::peaking::stripe_period`]).
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn paint_effects(
+    pub(super) fn painted_copy(
         effect: u8,
         style: PeakingStyle,
         rgba: &[u8],
-        bgra: &mut [u8],
         width: u32,
         height: u32,
         stripe: u32,
-    ) {
-        if effect & PEAKING_BIT != 0 {
-            shadowroom::peaking::highlight_with(rgba, bgra, width, height, style);
-        }
-        // Clipping paints last: an exposure warning outranks an edge.
-        if effect & CLIPPING_BIT != 0 {
-            shadowroom::peaking::clipping(rgba, bgra, width, stripe);
-        }
+    ) -> Vec<u8> {
+        shadowroom::peaking::display_copy(
+            rgba,
+            width,
+            height,
+            (effect & PEAKING_BIT != 0).then_some(style),
+            (effect & CLIPPING_BIT != 0).then_some(stripe),
+        )
     }
 
     /// Whether a display texture key carries focus peaking.

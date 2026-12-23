@@ -1,0 +1,134 @@
+/// Text and calendar helpers. The rules are those of Rust's standard library and of chrono.
+namespace shadowroom.ingest
+
+@inline(always)
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+@inline(always)
+priv fn lower_ascii(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c | 32 } else { c } }
+
+@inline(always)
+priv fn pair(d: [u8], at: u64) -> i64 { ((d[at] - '0').to_u32() * 10 + (d[at + 1] - '0').to_u32()).to_i64() }
+
+@inline(always)
+priv fn put(mut out: [u8], at: u64, text: [u8]) -> u64 {
+    for i in 0..text.len() { out[at + i] = text[i] }
+    at + text.len()
+}
+
+priv fn digits(mut out: [u8], at: u64, n: u64) -> u64 {
+    let reversed = [0u8; 20]
+    let used: u64 = 0
+    let rest = n
+    while rest > 0 || used == 0 {
+        reversed[used] = '0' + (rest % 10).to_u8()
+        used += 1
+        rest /= 10
+    }
+    for i in 0..used { out[at + i] = reversed[used - 1 - i] }
+    at + used
+}
+
+/// Length of the white space character at `at`, 0 for anything else.
+priv fn space_at(d: [u8], at: u64, end: u64) -> u64 {
+    let c = d[at]
+    if c < 0x80 { return if c == ' ' || (c >= 9 && c <= 13) { 1 } else { 0 } }
+    if at + 2 > end { return 0 }
+    if c == 0xc2 { return if d[at + 1] == 0x85 || d[at + 1] == 0xa0 { 2 } else { 0 } }
+    if at + 3 > end || (c != 0xe1 && c != 0xe2 && c != 0xe3) { return 0 }
+    let rest = d[at + 1].to_u32() << 8 | d[at + 2].to_u32()
+    let found = if c == 0xe1 { rest == 0x9a80 } else if c == 0xe3 { rest == 0x8080 }
+        else { (rest >= 0x8080 && rest <= 0x808a) || rest == 0x80a8 || rest == 0x80a9 || rest == 0x80af || rest == 0x819f }
+    if found { 3 } else { 0 }
+}
+
+/// Drops white space at both ends of `d[from..to]`, which need not be valid UTF-8.
+priv fn trim(d: [u8], from: u64, to: u64) -> (u64, u64) {
+    let start = from
+    let end = to
+    while start < end {
+        let size = space_at(d, start, end)
+        if size == 0 { break }
+        start += size
+    }
+    while end > start {
+        // The last character starts at the nearest byte that does not continue one.
+        let at = end - 1
+        while at > start && end - at < 3 && d[at] & 0xc0 == 0x80 { at -= 1 }
+        let size = space_at(d, at, end)
+        if size == 0 || at + size != end { break }
+        end = at
+    }
+    (start, end)
+}
+
+priv const NO_OFFSET: i64 = -1_000_000
+
+/// Seconds east for `+05:30`. Rust's integer parser also takes a sign in place of a leading zero.
+priv fn offset_seconds(text: [u8]) -> i64 {
+    if text.len() != 6 || (text[0] != '+' && text[0] != '-') || text[3] != ':' { return NO_OFFSET }
+    let hour = signed_pair(text[1], text[2])
+    let minute = signed_pair(text[4], text[5])
+    if hour > 23 || minute > 59 { return NO_OFFSET }
+    let total = hour * 3600 + minute * 60
+    if text[0] == '-' { -total } else { total }
+}
+
+/// 99, which no limit allows, for anything that is not a number.
+priv fn signed_pair(a: u8, b: u8) -> i64 {
+    if !is_digit(b) { return 99 }
+    let low = (b - '0').to_i64()
+    if a == '+' { low } else if a == '-' { -low } else if is_digit(a) { (a - '0').to_i64() * 10 + low } else { 99 }
+}
+
+priv fn month_days(year: i64, month: i64) -> i64 {
+    if month == 2 { return if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 29 } else { 28 } }
+    if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+}
+
+/// Days since 1970 for a year from 0 to 9999.
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    // Counted from March, so that a leap day ends its year.
+    let y = if month > 2 { year + 400 } else { year + 399 }
+    let of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1
+    y * 365 + y / 4 - y / 100 + y / 400 + of_year - 719_468 - 146_097
+}
+
+priv const DAY_MS: i64 = 86_400_000
+/// 0001-01-02 and 9999-12-30, so that a day and its neighbours have a year of four digits.
+priv const FIRST_DAY: i64 = -719_161
+priv const LAST_DAY: i64 = 2_932_895
+
+@derive(Copy) priv struct Civil { year: i64, month: i64, day: i64 }
+
+/// The calendar date of a day between `FIRST_DAY` and `LAST_DAY`.
+priv fn civil(days: i64) -> Civil {
+    // Counted from March of year 0, in cycles of 400 years.
+    let z = days + 719_468
+    let era = z / 146_097
+    let of_era = z - era * 146_097
+    let year = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365
+    let of_year = of_era - (365 * year + year / 4 - year / 100)
+    let m = (5 * of_year + 2) / 153
+    let month = if m < 10 { m + 3 } else { m - 9 }
+    Civil { year: year + era * 400 + (if month <= 2 { 1 } else { 0 }), month, day: of_year - (153 * m + 2) / 5 + 1 }
+}
+
+@inline(always)
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b < 0 { q - 1 } else { q }
+}
+
+/// Appends `n` with leading zeros up to `width`.
+priv fn padded(mut out: Vec<u8>, n: u64, width: u64) {
+    let reversed = [0u8; 20]
+    let used: u64 = 0
+    let rest = n
+    while rest > 0 || used < width || used == 0 {
+        reversed[used] = '0' + (rest % 10).to_u8()
+        used += 1
+        rest /= 10
+    }
+    while used > 0 { used -= 1; out.push(reversed[used]) }
+}

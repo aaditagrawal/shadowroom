@@ -1,0 +1,174 @@
+/// Search in the command palette: photos by filename and commands by title.
+/// The ranking rules are those of `src/desktop/search.rs` and `fuzzy_score` in `src/workspace.rs`.
+namespace shadowroom.desktop
+
+@inline(always)
+priv fn lower(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+/// Whether `text` holds `needle`, already in lower case, at `at`. ASCII case is ignored.
+@inline(always)
+priv fn folded_at(text: [u8], at: u64, needle: [u8]) -> bool {
+    let i: u64 = 0
+    while i < needle.len() {
+        if lower(text[at + i]) != needle[i] { return false }
+        i += 1
+    }
+    true
+}
+
+/// Finds filenames that contain `needle`, ignoring ASCII case. `names` is every filename joined,
+/// each ending at `ends`; photos in Trash have an empty name. The best rows come first: prefix
+/// matches, then shorter names, then catalog order. One row is the prefix flag (bit 63, set when
+/// the match is not at the start), the name's length (bits 32-62) and the catalog position.
+/// `total` takes the number of rows written and the number of matches.
+@export("sr_search_names")
+pub fn search_names(names: [u8], ends: [u32], needle: [u8], mut rows: [u64], mut total: [u32]) -> i32 {
+    let length = needle.len(); let photos = ends.len()
+    if length == 0 || rows.len() == 0 || total.len() != 2 || names.len() >= 0x7fff_ffff { return 0 }
+    if photos > 0 && ends[photos - 1].to_u64() != names.len() { return 0 }
+    let word: Vec<u8> = Vec.with_capacity(length)
+    for i in 0..length { word.push(lower(needle[i])) }
+    let wanted = word.view_of()
+    let first = wanted[0]; let last = wanted[length - 1]
+    let kept: u64 = 0; let found: u32 = 0
+    let photo: u64 = 0; let start: u64 = 0
+    let at: u64 = 0
+    // Compare the first and last byte at 32 places at once. Setting bit 5 folds letters and lets
+    // a few other bytes through; the full comparison below settles those.
+    let head = std.simd.u8x32.splat(first | 32); let tail = std.simd.u8x32.splat(last | 32)
+    let fold = std.simd.u8x32.splat(32)
+    while at + length <= names.len() {
+        let hits: u32 = 0
+        let wide = at + length - 1 + 32 <= names.len()
+        if wide {
+            let a = std.simd.u8x32.load(names, at) | fold
+            let b = std.simd.u8x32.load(names, at + length - 1) | fold
+            hits = ((a == head) & (b == tail)).bitmask()
+        } else {
+            hits = if lower(names[at]) == first { 1 } else { 0 }
+        }
+        let step: u64 = if wide { 32 } else { 1 }
+        let next = at + step
+        while hits != 0 {
+            let place = at + hits.trailing_zeros().to_u64()
+            hits &= hits - 1
+            while ends[photo].to_u64() <= place { start = ends[photo].to_u64(); photo += 1 }
+            let end = ends[photo].to_u64()
+            if place + length > end || !folded_at(names, place, wanted) { continue }
+            found += 1
+            let key = (if place > start { 1u64 << 63 } else { 0 }) | ((end - start) << 32) | photo
+            kept = keep(mut rows, kept, key)
+            // One match per name is enough. Resume at the next name.
+            if end >= next { next = end; break }
+            hits &= std.u32.MAX << (end - at).to_u32()
+        }
+        at = next
+    }
+    total[0] = kept.to_u32(); total[1] = found
+    1
+}
+
+/// Inserts `key` into the sorted head of `rows`, dropping the largest once they are full.
+@inline(always)
+priv fn keep(mut rows: [u64], count: u64, key: u64) -> u64 {
+    let limit = rows.len()
+    if count == limit && key >= rows[limit - 1] { return count }
+    let i = if count == limit { limit - 1 } else { count }
+    while i > 0 && rows[i - 1] > key { rows[i] = rows[i - 1]; i -= 1 }
+    rows[i] = key
+    if count == limit { count } else { count + 1 }
+}
+
+@inline(always)
+priv fn alphanumeric(b: u8) -> bool { let c = lower(b); (c >= 'a' && c <= 'z') || (b >= '0' && b <= '9') }
+
+/// `char::is_whitespace` for ASCII.
+@inline(always)
+priv fn space(b: u8) -> bool { b == 32 || (b >= 9 && b <= 13) }
+
+/// How well the letters of `query` occur in order in `text`: 8 for a letter next to the last,
+/// 6 at a word start, 1 elsewhere, less one per letter passed over. `NO_MATCH` when they do not.
+priv fn fuzzy(query: [u8], text: [u8]) -> i32 {
+    if query.len() == 0 { return 0 }
+    let q: u64 = 0
+    while q < query.len() && space(query[q]) { q += 1 }
+    let score: i32 = 0; let previous = false; let boundary = true
+    for i in 0..text.len() {
+        let c = text[i]
+        if q < query.len() && lower(query[q]) == lower(c) {
+            q += 1
+            while q < query.len() && space(query[q]) { q += 1 }
+            score += if previous { 8 } else if boundary { 6 } else { 1 }
+            previous = true
+        } else if c & 0xc0 != 0x80 {
+            previous = false
+            score -= 1
+        }
+        boundary = !alphanumeric(c)
+        if q == query.len() { return score }
+    }
+    NO_MATCH
+}
+
+const NO_MATCH: i32 = -2147483648
+
+/// Scores palette rows against an ASCII query. `text` joins a title and a search text per row,
+/// so row `i` has `ends[2 * i]` and `ends[2 * i + 1]`. A row's `tier` is 0 when the title contains
+/// the trimmed query, 1 when its letters occur in order, 2 otherwise. `score` rates the search
+/// text, the lowest `i32` meaning no match. A row with letters beyond ASCII gets tier 255: their
+/// case rules are Unicode's.
+@export("sr_match_titles")
+pub fn match_titles(text: [u8], ends: [u32], query: [u8], mut tier: [u8], mut score: [i32]) -> i32 {
+    let n = tier.len()
+    if ends.len() != n * 2 || score.len() != n { return 0 }
+    let from: u64 = 0; let to = query.len()
+    while from < to && space(query[from]) { from += 1 }
+    while to > from && space(query[to - 1]) { to -= 1 }
+    let word: Vec<u8> = Vec.with_capacity(to - from + 1)
+    for i in from..to { word.push(lower(query[i])) }
+    let phrase = word.view_of()
+    let start: u64 = 0
+    for i in 0..n {
+        let middle = ends[2 * i].to_u64(); let end = ends[2 * i + 1].to_u64()
+        let title = text[start..middle]; let search = text[middle..end]
+        start = end
+        if !simple(title) || !simple(search) { tier[i] = 255; score[i] = NO_MATCH; continue }
+        score[i] = fuzzy(query, search)
+        tier[i] = if score[i] == NO_MATCH { 2 }
+            else if contains(title, phrase) { 0 }
+            else if fuzzy(phrase, title) != NO_MATCH { 1 } else { 2 }
+    }
+    1
+}
+
+/// Whether everything in `text` is ASCII or a punctuation mark, arrow or symbol without case that
+/// counts as no letter or digit: "·", and the ranges U+2010-205F, U+2190-23FF and U+2500-26FF.
+priv fn simple(text: [u8]) -> bool {
+    let wide: u8 = 0
+    for i in 0..text.len() { wide |= text[i] }
+    if wide < 128 { return true }
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text[i]
+        if c < 128 { i += 1; continue }
+        if i + 1 >= text.len() { return false }
+        let next = text[i + 1]
+        if c == 0xc2 && next == 0xb7 { i += 2; continue }
+        if c != 0xe2 || i + 2 >= text.len() { return false }
+        let last = text[i + 2]
+        let mark = (next == 0x80 && last >= 0x90) || (next == 0x81 && last < 0xa0)
+        let symbol = (next == 0x86 && last >= 0x90) || (next >= 0x87 && next <= 0x8f) || (next >= 0x94 && next <= 0x9b)
+        if !mark && !symbol { return false }
+        i += 3
+    }
+    true
+}
+
+priv fn contains(text: [u8], needle: [u8]) -> bool {
+    let at: u64 = 0
+    while at + needle.len() <= text.len() {
+        if folded_at(text, at, needle) { return true }
+        at += 1
+    }
+    false
+}

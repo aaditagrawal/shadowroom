@@ -2,6 +2,7 @@
 //! summaries and plain-language error text. Everything here is a pure
 //! function so the copy is unit-tested in one place.
 use super::NoticeKind;
+use super::kernels;
 use shadowroom::duplicates::{DuplicateScanState, ScanPhase};
 use shadowroom::ingest::{Phase, Progress};
 use shadowroom::model::{ColorLabel, Flag};
@@ -109,6 +110,10 @@ pub(super) fn count(n: usize) -> String {
 
 /// A grouping gap in words: "0.5 s", "2 s", "60 min".
 pub(super) fn duration(ms: u64) -> String {
+    kernels::text_duration(ms).unwrap_or_else(|| duration_text(ms))
+}
+
+fn duration_text(ms: u64) -> String {
     if ms < 60_000 {
         let seconds = ms as f64 / 1000.;
         if ms.is_multiple_of(1000) {
@@ -212,6 +217,10 @@ pub(super) fn subject(count: usize, filename: Option<&str>) -> String {
 
 /// Decimal sizes with one decimal below 10 units: "512 B", "2.4 MB", "48 GB".
 pub(super) fn fmt_bytes(bytes: u64) -> String {
+    kernels::text_bytes(bytes).unwrap_or_else(|| bytes_text(bytes))
+}
+
+fn bytes_text(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut value = bytes as f64;
     let mut unit = 0;
@@ -455,6 +464,10 @@ pub(super) fn import_fraction(progress: &Progress) -> f32 {
 /// A path shortened in the middle at component boundaries, keeping the root
 /// and the last components: "/home/…/Pictures/Library".
 pub(super) fn middle_path(path: &str, max: usize) -> String {
+    kernels::text_middle_path(path, max).unwrap_or_else(|| shortened_path(path, max))
+}
+
+fn shortened_path(path: &str, max: usize) -> String {
     if path.chars().count() <= max {
         return path.to_owned();
     }
@@ -744,6 +757,49 @@ fn sentence(fragment: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kernel_text_reads_like_the_formatter() {
+        let mut random = super::super::random_numbers(5);
+        for i in 0..200_000u64 {
+            assert_eq!(duration(i), duration_text(i));
+            // Close to powers of ten and halves, where rounding turns.
+            let power = 10u64.pow(random(19) as u32);
+            for bytes in [
+                (random(1 << 30) as u64) << random(34),
+                power
+                    .wrapping_mul(1 + random(9) as u64)
+                    .wrapping_add(random(9) as u64)
+                    .wrapping_sub(4),
+                (power / 20).wrapping_mul(random(400) as u64),
+            ] {
+                assert_eq!(fmt_bytes(bytes), bytes_text(bytes), "{bytes}");
+            }
+        }
+        assert_eq!(fmt_bytes(u64::MAX), bytes_text(u64::MAX));
+        let parts = [
+            "/",
+            "/",
+            "\\",
+            "a",
+            "Pictures",
+            "é",
+            "2026-11-27 Wedding",
+            "…",
+            ".",
+            "",
+        ];
+        for _ in 0..50_000 {
+            let count = random(12);
+            let path: String = (0..count).map(|_| parts[random(parts.len())]).collect();
+            let max = random(40);
+            assert_eq!(
+                middle_path(&path, max),
+                shortened_path(&path, max),
+                "{path:?} {max}"
+            );
+        }
+    }
 
     #[test]
     fn plurals_agree_with_their_count() {

@@ -280,6 +280,11 @@ pub(crate) fn load_onnx(bytes: &[u8]) -> Result<Net> {
     for node in &nodes {
         let first = node.inputs.first().context("ONNX node without input")?;
         let output = node.outputs.first().context("ONNX node without output")?;
+        ensure!(
+            node.inputs.len() > 1 || !matches!(node.op.as_str(), "Add" | "Conv" | "Reshape"),
+            "ONNX {} needs a second input",
+            node.op
+        );
         let x = names.id(first);
         let kind = match node.op.as_str() {
             "Conv" => {
@@ -398,7 +403,6 @@ pub(crate) fn load_onnx(bytes: &[u8]) -> Result<Net> {
             output,
         });
     }
-    fuse_activations(&mut ops);
     let outputs = outputs
         .into_iter()
         .map(|name| {
@@ -408,7 +412,8 @@ pub(crate) fn load_onnx(bytes: &[u8]) -> Result<Net> {
                 .context("ONNX output is never produced")?;
             Ok((name, id))
         })
-        .collect::<Result<_>>()?;
+        .collect::<Result<Vec<_>>>()?;
+    fuse_activations(&mut ops, &outputs);
     Ok(Net {
         values: names.0.values().max().map_or(0, |m| m + 1),
         ops,
@@ -458,13 +463,17 @@ fn onnx_window(node: &OnnxNode, kh: usize, kw: usize) -> Result<Window> {
     })
 }
 
-/// Folds a ReLU into the convolution or addition that is its only producer.
-fn fuse_activations(ops: &mut Vec<Op>) {
+/// Folds a ReLU into the convolution or addition that is its only producer, unless something
+/// else reads the value in between.
+fn fuse_activations(ops: &mut Vec<Op>, outputs: &[(String, usize)]) {
     let mut uses: HashMap<usize, usize> = HashMap::new();
     for op in ops.iter() {
         for &i in &op.inputs {
             *uses.entry(i).or_default() += 1;
         }
+    }
+    for (_, i) in outputs {
+        *uses.entry(*i).or_default() += 1;
     }
     let mut i = 1;
     while i < ops.len() {

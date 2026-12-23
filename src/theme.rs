@@ -536,15 +536,20 @@ impl Theme {
             .unwrap_or(fallback)
     }
 
-    /// Resolve a missing theme color against the same-appearance built-in palette.
-    pub fn resolved_color(&self, key: &str) -> String {
+    /// The built-in palette of an appearance, built once.
+    pub fn fallback_for(appearance: &str) -> &'static Self {
         static LIGHT: std::sync::OnceLock<Theme> = std::sync::OnceLock::new();
         static DARK: std::sync::OnceLock<Theme> = std::sync::OnceLock::new();
-        let base = if self.appearance == "light" {
+        if appearance == "light" {
             LIGHT.get_or_init(Self::light)
         } else {
             DARK.get_or_init(Self::dark)
-        };
+        }
+    }
+
+    /// Resolve a missing theme color against the same-appearance built-in palette.
+    pub fn resolved_color(&self, key: &str) -> String {
+        let base = Self::fallback_for(&self.appearance);
         self.color(
             key,
             base.colors
@@ -681,6 +686,21 @@ pub struct Rgba {
     pub a: u8,
 }
 
+/// Linear light of every channel value.
+fn linear_light() -> &'static [f64; 256] {
+    static TABLE: std::sync::OnceLock<[f64; 256]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        std::array::from_fn(|channel| {
+            let value = channel as f64 / 255.0;
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        })
+    })
+}
+
 impl Rgba {
     /// Zed colors use CSS hexadecimal order: #RGBA / #RRGGBBAA (alpha last).
     pub fn parse(input: &str) -> Option<Self> {
@@ -741,14 +761,8 @@ impl Rgba {
         }
     }
     pub fn relative_luminance(self) -> f64 {
-        let linear = |channel: u8| {
-            let value = channel as f64 / 255.0;
-            if value <= 0.04045 {
-                value / 12.92
-            } else {
-                ((value + 0.055) / 1.055).powf(2.4)
-            }
-        };
+        let table = linear_light();
+        let linear = |channel: u8| table[usize::from(channel)];
         0.2126 * linear(self.r) + 0.7152 * linear(self.g) + 0.0722 * linear(self.b)
     }
     /// Foreground alpha composites over an opaque supplied background.
@@ -894,7 +908,16 @@ pub fn read_theme_file(path: &Path) -> Result<Vec<Theme>> {
 }
 
 pub(crate) fn normalize_jsonc(input: &str) -> Result<String> {
-    let mut bytes = input.trim_start_matches('\u{feff}').as_bytes().to_vec();
+    let input = input.trim_start_matches('\u{feff}');
+    if let Some(bytes) = crate::kernels::services::jsonc(input) {
+        let bytes = bytes.context("Unterminated JSON block comment")?;
+        return String::from_utf8(bytes).context("Invalid UTF-8 in JSON");
+    }
+    normalize_jsonc_in_rust(input)
+}
+
+pub(crate) fn normalize_jsonc_in_rust(input: &str) -> Result<String> {
+    let mut bytes = input.as_bytes().to_vec();
     let mut i = 0;
     let mut quoted = false;
     while i < bytes.len() {

@@ -1,0 +1,429 @@
+{
+ "machine": "Intel Core i5-10300H, Fedora 45; other builds were running (load 2-8)",
+ "builds": {
+  "before": "f924c70, x86-64",
+  "before_v3": "f924c70, target-cpu=x86-64-v3",
+  "rust": "this change, SHADOWROOM_BLOOD=0",
+  "blood": "this change"
+ },
+ "statistic": "median of process medians, ms",
+ "pixels": {
+  "01-alpine_fit": {
+   "before": 83.93,
+   "before_v3": 72.42,
+   "rust": 78.08,
+   "blood": 51.52,
+   "before_without_turbojpeg": 76.97,
+   "blood_without_turbojpeg": 54.54
+  },
+  "01-alpine_full": {
+   "before": 79.69,
+   "before_v3": 75.98,
+   "rust": 78.3,
+   "blood": 51.04,
+   "before_without_turbojpeg": 80.11,
+   "blood_without_turbojpeg": 54.05
+  },
+  "01-alpine_thumbnail": {
+   "before": 33.85,
+   "before_v3": 31.53,
+   "rust": 32.04,
+   "blood": 25.79,
+   "before_without_turbojpeg": 40.27,
+   "blood_without_turbojpeg": 26.39
+  },
+  "clipping_24mp": {
+   "before": 79.0,
+   "before_v3": 77.38,
+   "rust": 79.35,
+   "blood": 40.3,
+   "before_without_turbojpeg": 77.05,
+   "blood_without_turbojpeg": 41.06
+  },
+  "dhash_24mp": {
+   "before": 44.62,
+   "before_v3": 34.84,
+   "rust": 47.72,
+   "blood": 30.21,
+   "before_without_turbojpeg": 44.54,
+   "blood_without_turbojpeg": 28.54
+  },
+  "frame-00_fit": {
+   "before": 137.87,
+   "before_v3": 118.17,
+   "rust": 136.54,
+   "blood": 98.85,
+   "before_without_turbojpeg": 144.52,
+   "blood_without_turbojpeg": 100.3
+  },
+  "frame-00_full": {
+   "before": 203.42,
+   "before_v3": 169.4,
+   "rust": 191.64,
+   "blood": 137.03,
+   "before_without_turbojpeg": 193.44,
+   "blood_without_turbojpeg": 131.11
+  },
+  "frame-00_thumbnail": {
+   "before": 53.33,
+   "before_v3": 48.59,
+   "rust": 52.27,
+   "blood": 23.4,
+   "before_without_turbojpeg": 72.53,
+   "blood_without_turbojpeg": 26.51
+  },
+  "histogram_24mp": {
+   "before": 12.01,
+   "before_v3": 12.33,
+   "rust": 12.98,
+   "blood": 13.67,
+   "before_without_turbojpeg": 13.32,
+   "blood_without_turbojpeg": 8.93
+  },
+  "peaking_24mp": {
+   "before": 57.83,
+   "before_v3": 43.82,
+   "rust": 56.94,
+   "blood": 25.73,
+   "before_without_turbojpeg": 57.42,
+   "blood_without_turbojpeg": 24.95
+  },
+  "synthetic_24mp_fit": {
+   "before": 174.1,
+   "before_v3": 152.07,
+   "rust": 175.89,
+   "blood": 118.08,
+   "before_without_turbojpeg": 189.86,
+   "blood_without_turbojpeg": 120.44
+  },
+  "synthetic_24mp_full": {
+   "before": 263.26,
+   "before_v3": 219.15,
+   "rust": 249.44,
+   "blood": 161.0,
+   "before_without_turbojpeg": 273.83,
+   "blood_without_turbojpeg": 188.0
+  },
+  "synthetic_24mp_thumbnail": {
+   "before": 88.65,
+   "before_v3": 79.74,
+   "rust": 84.31,
+   "blood": 47.99,
+   "before_without_turbojpeg": 119.37,
+   "blood_without_turbojpeg": 48.12
+  }
+ },
+ "codecs": {
+  "IMG_0001.HEIC": {
+   "before": 80.24,
+   "before_peak_mib": 4.0,
+   "before_v3": 81.67,
+   "before_v3_peak_mib": 4.0,
+   "rust": 81.11,
+   "rust_peak_mib": 4.0,
+   "blood": 78.46,
+   "blood_peak_mib": 4.0
+  },
+  "tiff_gray8": {
+   "before": 548.93,
+   "before_peak_mib": 115.0,
+   "before_v3": 317.05,
+   "before_v3_peak_mib": 115.0,
+   "rust": 571.15,
+   "rust_peak_mib": 115.0,
+   "blood": 55.48,
+   "blood_peak_mib": 92.0
+  },
+  "tiff_rgb16": {
+   "before": 548.91,
+   "before_peak_mib": 229.0,
+   "before_v3": 347.89,
+   "before_v3_peak_mib": 229.0,
+   "rust": 585.71,
+   "rust_peak_mib": 229.0,
+   "blood": 60.38,
+   "blood_peak_mib": 92.0
+  },
+  "tiff_rgb16_icc": {
+   "before": 6580.91,
+   "before_peak_mib": 228.0,
+   "before_v3": 5794.54,
+   "before_v3_peak_mib": 229.0,
+   "rust": 6251.57,
+   "rust_peak_mib": 229.0,
+   "blood": 344.01,
+   "blood_peak_mib": 92.0
+  },
+  "tiff_rgb16_lzw": {
+   "before": 1139.22,
+   "before_peak_mib": 228.0,
+   "before_v3": 899.65,
+   "before_v3_peak_mib": 228.0,
+   "rust": 1126.74,
+   "rust_peak_mib": 228.0,
+   "blood": 338.96,
+   "blood_peak_mib": 229.0
+  },
+  "tiff_rgb16_rotated": {
+   "before": 712.2,
+   "before_peak_mib": 229.0,
+   "before_v3": 486.4,
+   "before_v3_peak_mib": 229.0,
+   "rust": 726.47,
+   "rust_peak_mib": 229.0,
+   "blood": 90.85,
+   "blood_peak_mib": 92.0
+  },
+  "tiff_rgb32f": {
+   "before": 1256.48,
+   "before_peak_mib": 366.0,
+   "before_v3": 994.77,
+   "before_v3_peak_mib": 366.0,
+   "rust": 1328.4,
+   "rust_peak_mib": 366.0,
+   "blood": 164.58,
+   "blood_peak_mib": 92.0
+  },
+  "tiff_rgb8": {
+   "before": 525.91,
+   "before_peak_mib": 160.0,
+   "before_v3": 314.35,
+   "before_v3_peak_mib": 160.0,
+   "rust": 547.71,
+   "rust_peak_mib": 160.0,
+   "blood": 32.96,
+   "blood_peak_mib": 92.0
+  },
+  "tiff_rgb8_deflate": {
+   "before": 805.68,
+   "before_peak_mib": 160.0,
+   "before_v3": 573.8,
+   "before_v3_peak_mib": 160.0,
+   "rust": 800.91,
+   "rust_peak_mib": 160.0,
+   "blood": 315.01,
+   "blood_peak_mib": 160.0
+  },
+  "tiff_rgb8_icc": {
+   "before": 6167.47,
+   "before_peak_mib": 160.0,
+   "before_v3": 5829.31,
+   "before_v3_peak_mib": 160.0,
+   "rust": 6139.45,
+   "rust_peak_mib": 160.0,
+   "blood": 256.65,
+   "blood_peak_mib": 92.0
+  },
+  "tiff_rgb8_rotated": {
+   "before": 663.4,
+   "before_peak_mib": 183.0,
+   "before_v3": 452.84,
+   "before_v3_peak_mib": 183.0,
+   "rust": 677.15,
+   "rust_peak_mib": 183.0,
+   "blood": 75.42,
+   "blood_peak_mib": 92.0
+  },
+  "tiff_rgba16": {
+   "before": 579.12,
+   "before_peak_mib": 274.0,
+   "before_v3": 377.07,
+   "before_v3_peak_mib": 275.0,
+   "rust": 640.92,
+   "rust_peak_mib": 275.0,
+   "blood": 54.64,
+   "blood_peak_mib": 92.0
+  },
+  "tiff_rgba16_associated": {
+   "before": 955.41,
+   "before_peak_mib": 274.0,
+   "before_v3": 638.29,
+   "before_v3_peak_mib": 275.0,
+   "rust": 1041.79,
+   "rust_peak_mib": 275.0,
+   "blood": 283.26,
+   "blood_peak_mib": 92.0
+  }
+ },
+ "grid": {
+  "with_turbojpeg": {
+   "before": {
+    "open_folder.grid.open.first_ms": [
+     202.0,
+     341.0,
+     334.2,
+     387.7
+    ],
+    "open_folder.grid.open.all_ms": [
+     550.9,
+     805.4,
+     724.5,
+     909.9
+    ],
+    "open_folder.grid.end1.all_ms": [
+     428.7,
+     598.5,
+     523.9,
+     695.2
+    ],
+    "relaunch.grid.open.all_ms": [
+     296.8,
+     392.9,
+     322.7,
+     631.0
+    ],
+    "app_cpu_s": [
+     3.6,
+     4.11,
+     4.16,
+     4.18
+    ],
+    "peak_mb": [
+     447.2,
+     455.5,
+     450.0,
+     448.0
+    ]
+   },
+   "blood": {
+    "open_folder.grid.open.first_ms": [
+     193.9,
+     314.1,
+     364.0,
+     599.9
+    ],
+    "open_folder.grid.open.all_ms": [
+     454.1,
+     855.6,
+     765.1,
+     793.8
+    ],
+    "open_folder.grid.end1.all_ms": [
+     347.5,
+     411.1,
+     548.2,
+     396.8
+    ],
+    "relaunch.grid.open.all_ms": [
+     261.6,
+     361.3,
+     379.5,
+     550.4
+    ],
+    "app_cpu_s": [
+     2.47,
+     2.94,
+     2.98,
+     2.94
+    ],
+    "peak_mb": [
+     441.9,
+     435.6,
+     436.7,
+     427.7
+    ]
+   }
+  },
+  "without_turbojpeg": {
+   "before": {
+    "open_folder.grid.open.first_ms": [
+     317.3,
+     406.1,
+     537.2,
+     306.6
+    ],
+    "open_folder.grid.open.all_ms": [
+     830.2,
+     1068.0,
+     999.9,
+     785.2
+    ],
+    "open_folder.grid.end1.all_ms": [
+     689.1,
+     762.6,
+     1074.6,
+     725.9
+    ],
+    "relaunch.grid.open.all_ms": [
+     407.8,
+     400.0,
+     370.5,
+     322.6
+    ],
+    "app_cpu_s": [
+     5.44,
+     5.62,
+     5.6,
+     5.37
+    ],
+    "peak_mb": [
+     454.7,
+     450.6,
+     454.5,
+     458.6
+    ]
+   },
+   "blood": {
+    "open_folder.grid.open.first_ms": [
+     224.2,
+     339.0,
+     611.8,
+     465.4
+    ],
+    "open_folder.grid.open.all_ms": [
+     551.3,
+     753.1,
+     804.1,
+     595.6
+    ],
+    "open_folder.grid.end1.all_ms": [
+     352.7,
+     562.5,
+     478.5,
+     437.8
+    ],
+    "relaunch.grid.open.all_ms": [
+     284.1,
+     396.9,
+     364.2,
+     367.8
+    ],
+    "app_cpu_s": [
+     2.66,
+     2.79,
+     2.9,
+     2.78
+    ],
+    "peak_mb": [
+     439.8,
+     442.7,
+     439.5,
+     436.3
+    ]
+   }
+  }
+ },
+ "codecs_note": "minimum of two process medians",
+ "idle": {
+  "before": {
+   "wakeups_per_s": [
+    123.15,
+    122.5
+   ],
+   "cpu_ms_per_min": [
+    196.0,
+    197.4
+   ]
+  },
+  "blood": {
+   "wakeups_per_s": [
+    76.67,
+    76.82
+   ],
+   "cpu_ms_per_min": [
+    126.9,
+    111.4
+   ]
+  }
+ }
+}

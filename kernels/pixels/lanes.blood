@@ -1,0 +1,23 @@
+/// Small lane helpers shared by the kernels. Every kernel must give the same bytes as the Rust
+/// code it stands in for, so nothing here fuses a multiply with an add or reorders a float sum.
+namespace shadowroom.pixels
+
+@inline(always)
+@overflow(wrap)
+priv fn add8(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> { a + b }
+
+@inline(always)
+@overflow(wrap)
+priv fn add4(a: simd<i32, 4>, b: simd<i32, 4>) -> simd<i32, 4> { a + b }
+
+/// Eight bytes from `src[at..]`, zero-extended and converted to `f32`.
+@inline(always)
+priv fn floats8(src: [u8], at: u64) -> simd<f32, 8> {
+    let b = std.bytes.load_u64_le(src, at)
+    std.simd.f32x8.from_array([
+        (b & 255).to_u8().to_f32(), ((b >> 8) & 255).to_u8().to_f32(),
+        ((b >> 16) & 255).to_u8().to_f32(), ((b >> 24) & 255).to_u8().to_f32(),
+        ((b >> 32) & 255).to_u8().to_f32(), ((b >> 40) & 255).to_u8().to_f32(),
+        ((b >> 48) & 255).to_u8().to_f32(), (b >> 56).to_u8().to_f32(),
+    ])
+}

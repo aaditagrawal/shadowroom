@@ -1,0 +1,258 @@
+/// Closed-eye analysis of one photo: detector at two sizes, then the face mesh on every face
+/// large enough to judge. Same results as `analyze` in `src/eyes.rs`.
+namespace shadowroom.eyes
+
+/// Eyes closer than this many pixels are too small to judge.
+priv const MIN_EYES: f32 = 20.0f32
+priv const CROP_SCALE: f32 = 1.5f32
+priv const OPEN_RATIO: f32 = 0.25f32
+priv const NOSE_TIP: u64 = 1
+/// Floats per face in the result, in the order of `FaceEyes`.
+priv const FACE: u64 = 10
+
+/// Outer corner, inner corner, three upper and three lower lid points of the mesh.
+priv const RIGHT_EYE: [u64; 8] = [33, 133, 160, 159, 158, 144, 145, 153]
+priv const LEFT_EYE: [u64; 8] = [263, 362, 387, 386, 385, 373, 374, 380]
+
+@derive(Copy) priv struct Photo { w: u64, h: u64 }
+
+/// One sample at a continuous position, blended from its four nearest pixels. Pixels outside
+/// the photo are black.
+@inline(never)
+priv fn edge_sample(rgba: [u8], photo: Photo, px: f32, py: f32) -> simd<f32, 4> {
+    let x0 = px.floor(); let y0 = py.floor()
+    let fx = px - x0; let fy = py - y0
+    let gx = 1.0f32 - fx; let gy = 1.0f32 - fy
+    let w = [gx * gy, fx * gy, gx * fy, fx * fy]
+    let sum = std.simd.f32x4.splat(0.0f32)
+    for k in 0..4u64 {
+        let x = x0 + (k % 2).to_f32(); let y = y0 + (k / 2).to_f32()
+        if !(x >= 0.0f32 && y >= 0.0f32 && x < photo.w.to_f32() && y < photo.h.to_f32()) { continue }
+        let at = (y.to_u64() * photo.w + x.to_u64()) * 4
+        let p = std.simd.f32x4.from_array([rgba[at].to_f32(), rgba[at + 1].to_f32(), rgba[at + 2].to_f32(), 0.0f32])
+        sum = sum + p * std.simd.f32x4.splat(w[k])
+    }
+    sum
+}
+
+/// Four bytes as floats.
+@inline(always)
+priv fn floats4(rgba: [u8], at: u64) -> simd<f32, 4> {
+    let b = std.bytes.load_u32_le(rgba, at)
+    std.simd.f32x4.from_array([
+        (b & 255).to_u8().to_f32(), ((b >> 8) & 255).to_u8().to_f32(),
+        ((b >> 16) & 255).to_u8().to_f32(), (b >> 24).to_u8().to_f32(),
+    ])
+}
+
+/// Rounds down. Exact below 2^22, and anything larger is outside every photo.
+@inline(always)
+priv fn floor8(v: simd<f32, 8>) -> simd<f32, 8> {
+    let bias = std.simd.f32x8.splat(12_582_912.0f32)
+    let near = v + bias - bias
+    std.simd.f32x8.select(near > v, near - std.simd.f32x8.splat(1.0f32), near)
+}
+
+/// `y * wide + x` for whole numbers from 0 to 2^23. Adding 2^23 leaves such a number in the
+/// low bits of the float.
+@inline(always)
+@overflow(wrap)
+priv fn pixel8(x: simd<f32, 8>, y: simd<f32, 8>, wide: simd<i32, 8>) -> [i32; 8] {
+    let bias = std.simd.f32x8.splat(8_388_608.0f32)
+    let head = std.simd.i32x8.splat(0x4b00_0000)
+    let buf = [0u8; 64]
+    (x + bias).store(mut buf, 0)
+    (y + bias).store(mut buf, 32)
+    ((std.simd.i32x8.load(buf, 32) - head) * wide + (std.simd.i32x8.load(buf, 0) - head)).to_array()
+}
+
+/// Samples `rgba` at `xs - dx`, `ys + dy`, four floats each into `out`. The count is a multiple
+/// of eight.
+@inline(never)
+priv fn sample_line(rgba: [u8], photo: Photo, xs: [f32], ys: [f32], dx: f32, dy: f32, mut out: [f32]) {
+    let n = xs.len()
+    if ys.len() < n || out.len() < n * 4 { return }
+    let half = std.simd.f32x8.splat(0.5f32)
+    let one = std.simd.f32x8.splat(1.0f32)
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let right = std.simd.f32x8.splat((photo.w - 1).to_f32())
+    let low = std.simd.f32x8.splat((photo.h - 1).to_f32())
+    let wide = std.simd.i32x8.splat(photo.w.to_i32())
+    let row = photo.w * 4
+    let left = std.simd.f32x8.splat(dx); let down = std.simd.f32x8.splat(dy)
+    let t: u64 = 0
+    while t + 8 <= n {
+        let px = std.simd.f32x8.load_slice(xs, t) - left - half
+        let py = std.simd.f32x8.load_slice(ys, t) + down - half
+        let x0 = floor8(px); let y0 = floor8(py)
+        if !(((x0 >= zero) & (y0 >= zero) & (x0 < right) & (y0 < low)).all()) {
+            let x = px.to_array(); let y = py.to_array()
+            for k in 0..8 { edge_sample(rgba, photo, x[k], y[k]).store_slice(mut out, (t + k) * 4) }
+            t += 8
+            continue
+        }
+        let fx = px - x0; let fy = py - y0
+        let gx = one - fx; let gy = one - fy
+        let a = (gx * gy).to_array(); let b = (fx * gy).to_array()
+        let c = (gx * fy).to_array(); let d = (fx * fy).to_array()
+        let at = pixel8(x0, y0, wide)
+        for k in 0..8 {
+            let i = at[k].to_u64() * 4
+            let top = rgba[i..i + 8]
+            let bottom = rgba[i + row..i + row + 8]
+            let sum = floats4(top, 0) * std.simd.f32x4.splat(a[k])
+            sum = sum + floats4(top, 4) * std.simd.f32x4.splat(b[k])
+            sum = sum + floats4(bottom, 0) * std.simd.f32x4.splat(c[k])
+            sum = sum + floats4(bottom, 4) * std.simd.f32x4.splat(d[k])
+            sum.store_slice(mut out, (t + k) * 4)
+        }
+        t += 8
+    }
+}
+
+/// Fills the mesh input at `out`: the face box, squared, enlarged and turned so the eyes are
+/// level, as RGB in 0 to 1. A large face is sampled up to 4 x 4 times per output pixel.
+priv fn crop(rgba: [u8], photo: Photo, d: Detection, mw: u64, mh: u64, mut s: [f32], out: u64) needs { Libm } {
+    let angle = Libm.atan2f(d.points[3] - d.points[1], d.points[2] - d.points[0])
+    let cos = Libm.cosf(angle); let sin = Libm.sinf(angle)
+    let mid_x = d.rect[0] + d.rect[2] / 2.0f32
+    let mid_y = d.rect[1] + d.rect[3] / 2.0f32
+    let size = most(d.rect[2], d.rect[3]) * CROP_SCALE
+    let n = std.num.clamp<u64>((size / mw.to_f32()).ceil().to_u64(), 1, 4)
+    let offset = [0.0f32; 4]
+    for i in 0..n { offset[i] = (i.to_f32() + 0.5f32) / n.to_f32() }
+    // Column parts of the rotated position, the same for every row, filled up to a whole vector.
+    let total = (mw * n + 7) / 8 * 8
+    let across: Vec<f32> = Vec.with_capacity(total)
+    let downward: Vec<f32> = Vec.with_capacity(total)
+    for t in 0..total {
+        let du = (((t / n).to_f32() + offset[t % n]) / mw.to_f32() - 0.5f32) * size
+        across.push(mid_x + du * cos)
+        downward.push(mid_y + du * sin)
+    }
+    let samples: Vec<f32> = Vec.filled(total * 4, 0.0f32)
+    let sums: Vec<f32> = Vec.filled(mw * 4, 0.0f32)
+    let norm = std.simd.f32x4.splat(255.0f32 * (n * n).to_f32())
+    for v in 0..mh {
+        for j in 0..n {
+            let dv = ((v.to_f32() + offset[j]) / mh.to_f32() - 0.5f32) * size
+            {
+                let to = samples.view_of_mut()
+                sample_line(rgba, photo, across.view_of(), downward.view_of(), dv * sin, dv * cos, mut to)
+            }
+            let line = samples.view_of()
+            for u in 0..mw {
+                let sum = if j == 0 { std.simd.f32x4.splat(0.0f32) } else { std.simd.f32x4.load_slice(sums.view_of(), u * 4) }
+                let own = line[u * n * 4..(u + 1) * n * 4]
+                let i: u64 = 0
+                while i + 4 <= own.len() { sum = sum + std.simd.f32x4.load_slice(own, i); i += 4 }
+                let to = sums.view_of_mut()
+                sum.store_slice(mut to, u * 4)
+            }
+        }
+        let line = sums.view_of()
+        // The fourth lane is the next pixel's first, written after this one.
+        for u in 0..mw { (std.simd.f32x4.load_slice(line, u * 4) / norm).store_slice(mut s, out + (v * mw + u) * 3) }
+    }
+}
+
+priv fn distance(mesh: [f32], a: u64, b: u64) -> f32 needs { Libm } {
+    Libm.hypotf(mesh[a * 3] - mesh[b * 3], mesh[a * 3 + 1] - mesh[b * 3 + 1])
+}
+
+/// Mean eyelid gap over eye width.
+priv fn eye_ratio(mesh: [f32], eye: [u64; 8]) -> f32 needs { Libm } {
+    let wide = most(distance(mesh, eye[0], eye[1]), 0.00000011920929f32)
+    let gap = 0.0f32 + distance(mesh, eye[2], eye[5]) + distance(mesh, eye[3], eye[6]) + distance(mesh, eye[4], eye[7])
+    gap / 3.0f32 / wide
+}
+
+/// The mesh outputs: landmark position and presence.
+priv fn mesh_outputs(plan: [u32], head: Head, places: [Place], s: [f32]) -> (u64, f32) fails { Refused } {
+    let marks: Option<u64> = .None
+    let named: Option<f32> = .None
+    let other: Option<f32> = .None
+    for i in 0..head.outputs {
+        let o = read_output(plan, i)
+        let p = places[o.value]
+        if p.len() >= 468 * 3 && marks is .None { marks = .Some(p.at) }
+        if p.len() == 1 && other is .None { other = .Some(s[p.at]) }
+        if p.len() == 1 && o.role == PRESENCE && named is .None { named = .Some(s[p.at]) }
+    }
+    let .Some(at) = marks else { fail Refused { why: 90 } }
+    (at, named ?? (other ?? 0.0f32))
+}
+
+/// Presence, both eye ratios and the head turn from the mesh of one face.
+priv fn judge(mesh: [f32], logit: f32) -> [f32; 4] needs { Libm } {
+    let presence = 1.0f32 / (1.0f32 + Libm.expf(-logit))
+    let right = mesh[RIGHT_EYE[0] * 3]
+    let span = mesh[LEFT_EYE[0] * 3] - right
+    let yaw = if span.abs() > 0.00000011920929f32 { ((mesh[NOSE_TIP * 3] - right) / span - 0.5f32) * 2.0f32 } else { 1.0f32 }
+    [presence, eye_ratio(mesh, RIGHT_EYE), eye_ratio(mesh, LEFT_EYE), if yaw < -1.0f32 { -1.0f32 } else if yaw > 1.0f32 { 1.0f32 } else { yaw }]
+}
+
+/// Finds faces in straight RGBA pixels and measures their eyes. `faces` receives ten floats for
+/// each of at most 24 faces: box as fractions of the photo, detector score, presence, both eye
+/// ratios, head turn, eye distance. `counts` receives the number of faces and the floats
+/// `scratch` needs. Returns 1 when done, 2 when the photo or a network is outside what this
+/// supports, and 3 when `scratch` is too small.
+@export("sr_eyes_analyze")
+pub fn analyze(
+    rgba: [u8], width: u32, height: u32,
+    detector: [u32], detector_weights: [f32], mesh: [u32], mesh_weights: [f32],
+    mut scratch: [f32], mut faces: [f32], mut counts: [u64],
+) -> i32 needs { Libm } {
+    let photo = Photo { w: width.to_u64(), h: height.to_u64() }
+    if counts.len() < 2 || faces.len() < MAX_FACES * FACE { return 0 }
+    if photo.w == 0 || photo.h == 0 || photo.w > LONGEST || photo.h > LONGEST || photo.w * photo.h > LARGEST { return 2 }
+    if rgba.len() != photo.w * photo.h * 4 { return 0 }
+    try {
+        let look = read_head(detector)?
+        let face = read_head(mesh)?
+        if face.c != 3 || face.h == 0 || face.w == 0 { fail Refused { why: 91 } }
+        // The small detector input waits below everything else while the large one runs.
+        let small = reducer(photo.w, photo.h, 320, SPARE)
+        let base = SPARE + small.pw * small.ph * 3 + SLACK
+        let large = reducer(photo.w, photo.h, 640, base)
+        if !fits(small) || !fits(large) { fail Refused { why: 92 } }
+        let places: Vec<Place> = []
+        let small_places: Vec<Place> = []
+        let mesh_places: Vec<Place> = []
+        let end = layout(detector, look, detector_weights.len(), Place { h: large.ph, w: large.pw, c: 3 }, base, mut places)?
+        end = std.num.max<u64>(end, layout(detector, look, detector_weights.len(), Place { h: small.ph, w: small.pw, c: 3 }, SPARE, mut small_places)?)
+        end = std.num.max<u64>(end, layout(mesh, face, mesh_weights.len(), Place { h: face.h, w: face.w, c: 3 }, SPARE, mut mesh_places)?)
+        counts[1] = end
+        if end > scratch.len() { return 3 }
+        let stride = photo.w * 4
+        for y in 0..photo.h {
+            let line = rgba[y * stride..y * stride + stride]
+            feed(mut large, line, y, mut scratch)
+            feed(mut small, line, y, mut scratch)
+        }
+        finish(large, mut scratch)
+        finish(small, mut scratch)
+        let all: Vec<Detection> = []
+        run(detector, look, detector_weights, places.view_of(), 0, mut scratch)?
+        candidates(detector, look, places.view_of(), scratch, large, mut all)?
+        run(detector, look, detector_weights, small_places.view_of(), 0, mut scratch)?
+        candidates(detector, look, small_places.view_of(), scratch, small, mut all)?
+        let found = suppress(mut all)
+        for i in 0..found.len() {
+            let d = found[i]
+            let eyes = Libm.hypotf(d.points[2] - d.points[0], d.points[3] - d.points[1])
+            let judged = [0.0f32, OPEN_RATIO, OPEN_RATIO, 0.0f32]
+            if !(eyes < MIN_EYES) {
+                crop(rgba, photo, d, face.w, face.h, mut scratch, mesh_places[face.input].at)
+                run(mesh, face, mesh_weights, mesh_places.view_of(), 0, mut scratch)?
+                let (at, logit) = mesh_outputs(mesh, face, mesh_places.view_of(), scratch)?
+                judged = judge(scratch[at..at + 468 * 3], logit)
+            }
+            let w = photo.w.to_f32(); let h = photo.h.to_f32()
+            let values = [d.rect[0] / w, d.rect[1] / h, d.rect[2] / w, d.rect[3] / h, d.score, judged[0], judged[1], judged[2], judged[3], eyes]
+            for k in 0..FACE { faces[i * FACE + k] = values[k] }
+        }
+        counts[0] = found.len()
+        1
+    } catch { Refused { .. } => 2 }
+}

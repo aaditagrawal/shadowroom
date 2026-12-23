@@ -1,0 +1,134 @@
+/// Entropy-coded data with byte stuffing removed, in a window that slides over the scan. The block
+/// decoders then load eight bytes at a time without looking for 0xff.
+namespace shadowroom.jpeg
+
+priv const WINDOW: u64 = 32768
+
+/// More than one MCU can use: ten blocks of 64 symbols, each with 16 code and 15 value bits.
+priv const MARGIN: u64 = 4096
+
+/// The next bits are the top `count` bits of `buffer`. Bits below them may already hold the bytes
+/// from `at` on; loading those again leaves them unchanged.
+@derive(Copy)
+pub struct Bits { at: u64, buffer: u64, count: u64 }
+
+pub struct Reader {
+    next: u64,
+    filled: u64,
+    complete: bool,
+    window: Vec<u8>,
+}
+
+pub fn Reader.new() -> Reader {
+    Reader { next: 0, filled: 0, complete: false, window: Vec.filled<u8>(WINDOW + MARGIN * 2, 0u8) }
+}
+
+/// Starts a restart interval, or a scan, at `next`.
+pub fn Reader.start(mut r: Reader, data: [u8], next: u64) -> Bits fails { Fault } {
+    r.next = next
+    r.filled = 0
+    r.complete = false
+    let bits = Bits { at: 0, buffer: 0, count: 0 }
+    r.fill(data, mut bits)?
+    bits
+}
+
+/// Slides the unread bytes to the front and unstuffs behind them until the window is full or a
+/// marker follows. Zeros after the last byte keep a damaged stream inside the window.
+@overflow(wrap)
+priv fn Reader.fill(mut r: Reader, data: [u8], mut bits: Bits) fails { Fault } {
+    let keep = if bits.at < r.filled { r.filled - bits.at } else { 0 }
+    let win = std.buf.slice_mut<u8>(mut r.window.items, 0, WINDOW + MARGIN * 2)
+    if keep > WINDOW { fail Fault.Damaged }
+    win.copy_within(0, bits.at, keep)
+    bits.at = 0
+    let src = r.next
+    let dst = keep
+    let stuffed = std.simd.u8x32.splat(255u8)
+    while dst < WINDOW {
+        if src + 33 <= data.len() {
+            let v = std.simd.u8x32.load(data, src)
+            v.store(mut win, dst)
+            let mask = std.simd.boolx32.bitmask(v == stuffed)
+            if mask == 0 { src += 32; dst += 32; continue }
+            let n = mask.trailing_zeros().to_u64()
+            src += n; dst += n
+        } else {
+            if src + 1 >= data.len() { fail Fault.Damaged }
+            win[dst] = data[src]
+            if data[src] != 255 { src += 1; dst += 1; continue }
+        }
+        if data[src + 1] != 0 { r.complete = true; break }
+        src += 2; dst += 1
+    }
+    r.next = src
+    r.filled = dst
+    if r.complete {
+        let zero = std.simd.u8x32.splat(0u8)
+        for i in 0..MARGIN / 32 + 2 { zero.store(mut win, dst + i * 32) }
+    }
+}
+
+/// Makes sure the bits of one more MCU can be read.
+@inline(always)
+pub fn Reader.ensure(mut r: Reader, data: [u8], mut bits: Bits) fails { Fault } {
+    if bits.at + MARGIN > r.filled { r.more(data, mut bits)? }
+}
+
+@inline(never)
+priv fn Reader.more(mut r: Reader, data: [u8], mut bits: Bits) fails { Fault } {
+    if !r.complete { r.fill(data, mut bits)? }
+    if bits.at > r.filled + 8 { fail Fault.Damaged }
+}
+
+/// Checks that exactly the padding bits are left, then returns the position of the marker.
+/// libjpeg warns when a scan ends early or late.
+pub fn Reader.finish(r: view Reader, data: [u8], bits: Bits) -> u64 fails { Fault } {
+    let used = bits.at * 8 - bits.count
+    let all = r.filled * 8
+    if !r.complete || used > all || all - used > 7 { fail Fault.Damaged }
+    let at = r.next
+    while at + 1 < data.len() && data[at + 1] == 255 { at += 1 }
+    at
+}
+
+/// Tops the buffer up to at least 56 bits.
+@inline(always)
+@overflow(wrap)
+pub fn refill(win: [u8], mut bits: Bits) {
+    bits.buffer |= std.bytes.load_u64_le(win, bits.at).swap_bytes() >> bits.count
+    bits.at += (63 - bits.count) >> 3
+    bits.count |= 56
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn drop_bits(mut bits: Bits, n: u64) {
+    bits.buffer = bits.buffer << n
+    bits.count -= n
+}
+
+/// The value that follows a symbol: `size` bits at the top of `buffer`, EXTENDed. Zero for size 0.
+@inline(always)
+@overflow(wrap)
+pub fn top_value(buffer: u64, size: u64) -> i32 {
+    let raw = (buffer >> 1u64) >> (63 - size)
+    let low = ((buffer.to_i64() >> 63i64) ^ -1i64) & (1i64 - (1i64 << size.to_i64()))
+    (raw.to_i64() + low).to_i32()
+}
+
+/// The next symbol, one code at a time. For codes the lookup tables do not hold.
+@cold
+@overflow(wrap)
+pub fn long_symbol(mut bits: Bits, table: view Table) -> u32 fails { Fault } {
+    if table.present {
+        for size in 1..17u64 {
+            let code = (bits.buffer >> (64 - size)).to_i32()
+            if code <= table.last[size] {
+                drop_bits(mut bits, size)
+                return table.symbols[(code + table.shift[size]).to_u64() & 255].to_u32()
+            }
+        }
+    }
+    fail Fault.Damaged
+}

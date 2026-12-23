@@ -1,0 +1,65 @@
+/// Display quantization of decoded JPEG XL rows, as in `src/jxl.rs`.
+namespace shadowroom.codecs
+
+/// Rows of 3 or 4 float channels in 0..=1 to RGBA bytes. Returns 1 when done and 2 when a sample
+/// is not finite.
+@export("sr_unit_rgba")
+pub fn unit_rgba(samples: [f32], channels: u32, mut out: [u8]) -> i32 {
+    if channels != 3 && channels != 4 { return 0 }
+    let step = channels.to_u64()
+    if samples.len() % step != 0 || out.len() != samples.len() / step * 4 { return 0 }
+    // A block stays in the first-level cache between the two passes.
+    let block = 4096 / step * step
+    let bytes: Vec<u8> = Vec.filled(4096 + 16, 0)
+    let at: u64 = 0
+    while at < samples.len() {
+        let end = std.num.min<u64>(at + block, samples.len())
+        if !unit_bytes(samples[at..end], mut bytes) { return 2 }
+        let to = at / step * 4
+        if step == 3 { opaque(bytes, (end - at) / 3, mut out, to) } else { copy(bytes[0..end - at], mut out, to) }
+        at = end
+    }
+    1
+}
+
+/// `clamp(v, 0, 1) * 255 + 0.5`, truncated. False if any sample is not finite.
+@overflow(wrap)
+priv fn unit_bytes(samples: [f32], mut bytes: [u8]) -> bool {
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let one = std.simd.f32x8.splat(1.0f32)
+    let most = std.simd.f32x8.splat(255.0f32)
+    let half = std.simd.f32x8.splat(0.5f32)
+    let bias = std.simd.f32x8.splat(8_388_608.0f32)
+    let exponent = std.simd.u32x8.splat(0x7f80_0000)
+    let odd = exponent != exponent
+    let pick = std.simd.u8x32.from_array([
+        0, 4, 8, 12, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+        0, 4, 8, 12, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+    ])
+    let buf = [0u8; 32]
+    let n = samples.len()
+    let i: u64 = 0
+    while i + 8 <= n {
+        let v = std.simd.f32x8.load_slice(samples, i)
+        v.store(mut buf, 0)
+        odd = odd | ((std.simd.u32x8.load(buf, 0) & exponent) == exponent)
+        let scaled = std.simd.f32x8.min(std.simd.f32x8.max(v, zero), one) * most + half
+        // Adding 2^23 leaves the nearest integer in the low bits; step back if that rounded up.
+        let near = scaled + bias
+        std.simd.f32x8.select(near - bias > scaled, near - one, near).store(mut buf, 0)
+        std.simd.u8x32.load(buf, 0).swizzle(pick).store(mut buf, 0)
+        std.bytes.store_u32_le_slice(mut bytes, i, std.bytes.load_u32_le(buf, 0))
+        std.bytes.store_u32_le_slice(mut bytes, i + 4, std.bytes.load_u32_le(buf, 16))
+        i += 8
+    }
+    let good = !odd.any()
+    while i < n {
+        if !finite(samples[i]) { good = false }
+        else {
+            let held = if samples[i] > 0.0f32 { if samples[i] < 1.0f32 { samples[i] } else { 1.0f32 } } else { 0.0f32 }
+            bytes[i] = (held * 255.0f32 + 0.5f32).to_u32().to_u8()
+        }
+        i += 1
+    }
+    good
+}

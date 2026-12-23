@@ -1,0 +1,263 @@
+/// Resize for pixels with straight alpha: a triangle filter over colour times coverage and over
+/// coverage, then back to straight alpha. Same weights, order of operations and rounding as
+/// `resize_alpha` in `src/media.rs`.
+namespace shadowroom.pixels
+
+/// `kind` only selects the sample type.
+priv trait Sample {
+    /// Colour times alpha, and alpha itself, as floats. Pixels with no alpha give zeros. False
+    /// when a sample is too large or not a number, so sums could stop being finite.
+    fn weigh(kind: Self, src: [Self], step: u64, mut row: [f32]) -> bool
+    fn largest(kind: Self) -> f32
+    /// Samples from levels between zero and the largest, rounded away from zero for integers.
+    fn from_levels(kind: Self, v: simd<f32, 4>) -> [Self; 4]
+    fn nonzero(v: Self) -> bool
+}
+
+@inline(always)
+priv fn weigh_scalar(at: u64, step: u64, alpha: f32, max: f32, mut row: [f32]) {
+    let share = alpha / max
+    for c in 0..step - 1 { row[at + c] = if share > 0.0f32 { row[at + c] * share } else { 0.0f32 } }
+    row[at + step - 1] = if share > 0.0f32 { alpha } else { 0.0f32 }
+}
+
+/// Eight float samples: two pixels of four channels or four of two.
+@inline(always)
+priv fn weigh8(v: simd<f32, 8>, step: u64, max: f32) -> simd<f32, 8> {
+    let s = v.to_array()
+    let alpha = if step == 4 { std.simd.f32x8.from_array([s[3], s[3], s[3], s[3], s[7], s[7], s[7], s[7]]) }
+        else { std.simd.f32x8.from_array([s[1], s[1], s[3], s[3], s[5], s[5], s[7], s[7]]) }
+    let share = alpha / std.simd.f32x8.splat(max)
+    let own = if step == 4 { std.simd.boolx8.from_array([false, false, false, true, false, false, false, true]) }
+        else { std.simd.boolx8.from_array([false, true, false, true, false, true, false, true]) }
+    let zero = std.simd.f32x8.splat(0.0f32)
+    std.simd.f32x8.select(share > zero, std.simd.f32x8.select(own, v, v * share), zero)
+}
+
+/// Whole numbers from levels between 0 and 65535, halves away from zero: see `round_low8`.
+@inline(always)
+priv fn round4(v: simd<f32, 4>) -> simd<i32, 4> {
+    let bias = std.simd.f32x4.splat(8_388_608.0f32)
+    let doubled = v + v
+    let near = doubled + bias
+    let whole = std.simd.f32x4.select(near - bias > doubled, near - std.simd.f32x4.splat(1.0f32), near)
+    let buf = [0u8; 16]
+    whole.store(mut buf, 0)
+    let bits = std.simd.i32x4.load(buf, 0) & std.simd.i32x4.splat(0x7f_ffff)
+    add4(bits, std.simd.i32x4.splat(1)) >> std.simd.i32x4.splat(1)
+}
+
+@inline(always)
+priv fn limit4(v: simd<f32, 4>, most: f32) -> simd<f32, 4> {
+    let top = std.simd.f32x4.splat(most); let zero = std.simd.f32x4.splat(0.0f32)
+    let low = std.simd.f32x4.select(v < zero, zero, v)
+    std.simd.f32x4.select(low > top, top, low)
+}
+
+impl Sample for u8 {
+    @inline(always)
+    fn weigh(kind: Self, src: [u8], step: u64, mut row: [f32]) -> bool {
+        let n = src.len()
+        if row.len() != n { return false }
+        let i: u64 = 0
+        while i + 8 <= n { weigh8(floats8(src, i), step, 255.0f32).store_slice(mut row, i); i += 8 }
+        while i < n {
+            for c in 0..step { row[i + c] = src[i + c].to_f32() }
+            weigh_scalar(i, step, src[i + step - 1].to_f32(), 255.0f32, mut row)
+            i += step
+        }
+        true
+    }
+    @inline(always)
+    fn largest(kind: Self) -> f32 { 255.0f32 }
+    @inline(always)
+    fn from_levels(kind: Self, v: simd<f32, 4>) -> [u8; 4] {
+        let n = (round4(v) & std.simd.i32x4.splat(255)).to_array()
+        [n[0].to_u8(), n[1].to_u8(), n[2].to_u8(), n[3].to_u8()]
+    }
+    @inline(always)
+    fn nonzero(v: Self) -> bool { v != 0 }
+}
+
+impl Sample for u16 {
+    @inline(always)
+    fn weigh(kind: Self, src: [u16], step: u64, mut row: [f32]) -> bool {
+        let n = src.len()
+        if row.len() != n { return false }
+        let i: u64 = 0
+        while i + 8 <= n {
+            let v = std.simd.f32x8.from_array([
+                src[i].to_f32(), src[i + 1].to_f32(), src[i + 2].to_f32(), src[i + 3].to_f32(),
+                src[i + 4].to_f32(), src[i + 5].to_f32(), src[i + 6].to_f32(), src[i + 7].to_f32(),
+            ])
+            weigh8(v, step, 65535.0f32).store_slice(mut row, i)
+            i += 8
+        }
+        while i < n {
+            for c in 0..step { row[i + c] = src[i + c].to_f32() }
+            weigh_scalar(i, step, src[i + step - 1].to_f32(), 65535.0f32, mut row)
+            i += step
+        }
+        true
+    }
+    @inline(always)
+    fn largest(kind: Self) -> f32 { 65535.0f32 }
+    @inline(always)
+    fn from_levels(kind: Self, v: simd<f32, 4>) -> [u16; 4] {
+        let n = (round4(v) & std.simd.i32x4.splat(65535)).to_array()
+        [n[0].to_u16(), n[1].to_u16(), n[2].to_u16(), n[3].to_u16()]
+    }
+    @inline(always)
+    fn nonzero(v: Self) -> bool { v != 0 }
+}
+
+/// Far above any light level, far below where a product or a sum could overflow.
+const MOST: f32 = 1000000000000.0f32
+
+impl Sample for f32 {
+    @inline(always)
+    fn weigh(kind: Self, src: [f32], step: u64, mut row: [f32]) -> bool {
+        let n = src.len()
+        if row.len() != n { return false }
+        let fine = std.simd.boolx8.splat(true)
+        let most = std.simd.f32x8.splat(MOST); let least = std.simd.f32x8.splat(-MOST)
+        let i: u64 = 0
+        while i + 8 <= n {
+            let v = std.simd.f32x8.load_slice(src, i)
+            fine = fine & (v < most) & (v > least)
+            weigh8(v, step, 1.0f32).store_slice(mut row, i)
+            i += 8
+        }
+        let rest = true
+        while i < n {
+            for c in 0..step {
+                let v = src[i + c]
+                if !(v < MOST && v > -MOST) { rest = false }
+                row[i + c] = v
+            }
+            weigh_scalar(i, step, src[i + step - 1], 1.0f32, mut row)
+            i += step
+        }
+        fine.all() && rest
+    }
+    @inline(always)
+    fn largest(kind: Self) -> f32 { 1.0f32 }
+    @inline(always)
+    fn from_levels(kind: Self, v: simd<f32, 4>) -> [f32; 4] { v.to_array() }
+    @inline(always)
+    fn nonzero(v: Self) -> bool { v != 0.0f32 }
+}
+
+@inline(always)
+priv fn add_weighted(mut sums: [f32], row: [f32], weight: f32) {
+    let n = sums.len()
+    if row.len() != n { return }
+    let w = std.simd.f32x8.splat(weight)
+    let i: u64 = 0
+    while i + 8 <= n {
+        (std.simd.f32x8.load_slice(sums, i) + std.simd.f32x8.load_slice(row, i) * w).store_slice(mut sums, i)
+        i += 8
+    }
+    while i < n { sums[i] = sums[i] + row[i] * weight; i += 1 }
+}
+
+/// One output row from its weighted column sums, back in straight alpha.
+@inline(always)
+priv fn finish_row<T: Sample + std.Copy>(sums: [f32], across: view Plan, step: u64, zero: T, mut out: [T], base: u64) {
+    let weights = across.weights.view_of()
+    let spans = across.spans.view_of()
+    let max = zero.largest()
+    for x in 0..spans.len() {
+        let s = spans[x]
+        let w = weights[s.at..s.at + s.count]
+        let taps = sums[s.first * step..(s.first + s.count) * step]
+        let to = base + x * step
+        let total = std.simd.f32x4.splat(0.0f32)
+        for i in 0..s.count {
+            let at = i * step
+            let v = if step == 4 { std.simd.f32x4.load_slice(taps, at) }
+                else { std.simd.f32x4.from_array([taps[at], taps[at + 1], 0.0f32, 0.0f32]) }
+            total = total + v * std.simd.f32x4.splat(w[i])
+        }
+        let sum = total.to_array()
+        let alpha = if step == 4 { sum[3] } else { sum[1] }
+        // Level 3 is alpha. Colour is unused where that rounds to nothing.
+        let straight = (total * std.simd.f32x4.splat(max) / std.simd.f32x4.splat(alpha)).to_array()
+        let levels = std.simd.f32x4.from_array([straight[0], straight[1], straight[2], alpha])
+        let made = zero.from_levels(limit4(levels, max))
+        let seen = made[3].nonzero() && alpha > 0.0f32
+        for c in 0..step - 1 { out[to + c] = if seen { made[c] } else { zero } }
+        out[to + step - 1] = made[3]
+    }
+}
+
+/// How many output rows are unfinished at once.
+priv fn rows_open(down: view Plan) -> u64 {
+    let most: u64 = 1
+    let oldest: u64 = 0
+    for k in 0..down.spans.len() {
+        while down.spans[oldest].first + down.spans[oldest].count <= down.spans[k].first { oldest += 1 }
+        most = std.num.max<u64>(most, k + 1 - oldest)
+    }
+    most
+}
+
+@inline(always)
+priv fn resize_sampled<T: Sample + std.Copy>(src: [T], sw: u32, sh: u32, step: u64, dw: u32, dh: u32, zero: T, mut out: [T]) -> i32 {
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 { return 0 }
+    let stride = sw.to_u64() * step
+    let pitch = dw.to_u64() * step
+    if src.len() != stride * sh.to_u64() || out.len() != pitch * dh.to_u64() { return 0 }
+    let across = plan(sw, dw)
+    let down = plan(sh, dh)
+    let room = rows_open(down)
+    let open: Vec<Vec<f32>> = []
+    for i in 0..room { open.push(Vec.filled(stride, 0.0f32)) }
+    let row: Vec<f32> = Vec.filled(stride, 0.0f32)
+    let height = dh.to_u64()
+    // Output rows `oldest..next` still need source rows. Each source row is converted once.
+    let oldest: u64 = 0
+    let next: u64 = 0
+    for y in 0..sh.to_u64() {
+        while next < height && down.spans[next].first <= y {
+            let sums = open[next % room].slice_mut(0, stride)
+            sums.fill(0.0f32)
+            next += 1
+        }
+        if oldest == next { continue }
+        {
+            let scratch = row.slice_mut(0, stride)
+            if !zero.weigh(src[y * stride..(y + 1) * stride], step, mut scratch) { return 2 }
+        }
+        for k in oldest..next {
+            let sums = open[k % room].slice_mut(0, stride)
+            add_weighted(mut sums, row.view_of(), weight_at(down, down.spans[k], y))
+        }
+        while oldest < next && down.spans[oldest].first + down.spans[oldest].count <= y + 1 {
+            finish_row(open[oldest % room].view_of(), across, step, zero, mut out, oldest * pitch)
+            oldest += 1
+        }
+    }
+    if oldest == height { 1 } else { 0 }
+}
+
+/// `channels` is 2 (grey and alpha) or 4. Returns 1 when `out` is complete.
+@export("sr_resize_alpha_u8")
+pub fn resize_alpha_u8(src: [u8], sw: u32, sh: u32, channels: u32, dw: u32, dh: u32, mut out: [u8]) -> i32 {
+    if channels == 2 { resize_sampled(src, sw, sh, 2, dw, dh, 0u8, mut out) }
+    else if channels == 4 { resize_sampled(src, sw, sh, 4, dw, dh, 0u8, mut out) }
+    else { 0 }
+}
+
+@export("sr_resize_alpha_u16")
+pub fn resize_alpha_u16(src: [u16], sw: u32, sh: u32, channels: u32, dw: u32, dh: u32, mut out: [u16]) -> i32 {
+    if channels == 2 { resize_sampled(src, sw, sh, 2, dw, dh, 0u16, mut out) }
+    else if channels == 4 { resize_sampled(src, sw, sh, 4, dw, dh, 0u16, mut out) }
+    else { 0 }
+}
+
+/// RGBA floats. Returns 2 for input that is not finite or is out of any sensible range.
+@export("sr_resize_alpha_f32")
+pub fn resize_alpha_f32(src: [f32], sw: u32, sh: u32, dw: u32, dh: u32, mut out: [f32]) -> i32 {
+    resize_sampled(src, sw, sh, 4, dw, dh, 0.0f32, mut out)
+}

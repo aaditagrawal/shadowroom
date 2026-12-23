@@ -12,6 +12,7 @@ use anyhow::{Context as _, Result};
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, unbounded};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    io::{Read, Write},
     path::PathBuf,
     sync::{Arc, Mutex},
     thread,
@@ -439,7 +440,8 @@ fn run_catalog(
         data.clone(),
         catalog.clone(),
         events.clone(),
-        remote_changed,
+        // Kept here too, so that a stopped service cannot spin the receiver.
+        remote_changed.clone(),
         settings.remote_cache_bytes(),
     ) {
         Ok(service) => Some(service),
@@ -539,18 +541,35 @@ fn run_catalog(
         })
         .expect("Start export worker");
 
-    let (drive_stop, drive_cancelled) = bounded::<()>(1);
+    let (drive_stopped, mut drive_wake) = std::io::pipe().expect("Create drive discovery signal");
     let drive_slot = Arc::new(Mutex::new(None));
     let drive_output = drive_slot.clone();
+    // As for `ingest_changed`, the sender kept here outlives the worker.
+    let (drives_found, drive_changes) = bounded(1);
+    let drives_changed = drives_found.clone();
     thread::Builder::new()
         .name("shadowroom-drives".into())
         .spawn(move || {
-            loop {
-                replace(&drive_output, discover_drives());
-                match drive_cancelled.recv_timeout(Duration::from_secs(5)) {
-                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-                    _ => break,
+            let mut watch = MountWatch::new(drive_stopped);
+            let mut known = None;
+            let mut wake = DriveWake::Asked;
+            while wake != DriveWake::Stopped {
+                let drives = discover_drives();
+                // A label or camera folder can appear on a mounted drive
+                // without another mount event.
+                let again = if wake == DriveWake::Mounts {
+                    Some(Duration::from_secs(1))
+                } else if watch.mounts.is_none() || !drives.is_empty() {
+                    Some(Duration::from_secs(5))
+                } else {
+                    None
+                };
+                if wake == DriveWake::Asked || known.as_ref() != Some(&drives) {
+                    known = Some(drives.clone());
+                    replace(&drive_output, drives);
+                    let _ = drives_changed.try_send(());
                 }
+                wake = watch.wait(again);
             }
         })
         .expect("Start drive discovery worker");
@@ -574,8 +593,8 @@ fn run_catalog(
     let mut status = None;
     let mut busy = None;
     let mut pending_drives = None;
-    // The drive scan repeats every few seconds; forward only actual changes so
-    // an idle window is not repainted for an identical list.
+    // Forward only actual changes, so an idle window is not repainted for an
+    // identical list.
     let mut published_drives: Option<Vec<Drive>> = None;
     let mut shutdown = Vec::<Sender<()>>::new();
     let mut active_exports = 0usize;
@@ -610,7 +629,15 @@ fn run_catalog(
             && status.is_none()
             && busy.is_none()
             && pending_drives.is_none();
-        let wait = Duration::from_millis(if idle { 250 } else { 25 });
+        // Settling and postponed library scans have no signal of their own.
+        // Everything else an idle actor waits for wakes the select below.
+        let postponed =
+            reconcile_requested || !reconcile_queue.pending.is_empty() || watcher.pending();
+        let wait = match (idle, postponed) {
+            (true, false) => IDLE_WAKE,
+            (true, true) => Duration::from_millis(250),
+            _ => Duration::from_millis(25),
+        };
         // Wake on index events too. Waiting for the tick once per small
         // directory used to add 25 ms per root during reconciliation.
         let completion = duplicate_job
@@ -633,6 +660,12 @@ fn run_catalog(
                 first_index = event.ok();
                 None
             },
+            recv(remote_changes) -> _ => {
+                refresh_needed = true;
+                None
+            },
+            recv(drive_changes) -> _ => None,
+            recv(watcher.changes()) -> _ => None,
             default(wait) => None,
         };
         // Drain a finite batch so indexing and settings debouncing still progress.
@@ -1039,6 +1072,7 @@ fn run_catalog(
                     next.normalize();
                     if next.auto_discover_drives && !settings.auto_discover_drives {
                         seen_drives.clear();
+                        let _ = drive_wake.write_all(&[0]);
                     }
                     if next.ingest_library_root != settings.ingest_library_root {
                         reconcile_requested = true;
@@ -1046,7 +1080,9 @@ fn run_catalog(
                     if grouping_options(&next) != grouping_options(&settings) {
                         grouping.configure(grouping_options(&next), snapshots.photos());
                     }
-                    if let Some(network) = &network {
+                    if next.remote_cache_bytes() != settings.remote_cache_bytes()
+                        && let Some(network) = &network
+                    {
                         if let Err(error) = network.set_cache_budget(next.remote_cache_bytes()) {
                             reliable(
                                 &events,
@@ -1220,15 +1256,15 @@ fn run_catalog(
         }
 
         if let Some(drives) = take(&drive_slot) {
-            // Camera cards and other removable media get no sidecar writes.
-            catalog.set_sidecar_read_only(
-                drives
-                    .iter()
-                    .filter(|drive| drive.removable)
-                    .map(|drive| drive.path.clone())
-                    .collect(),
-            );
             if published_drives.as_ref() != Some(&drives) {
+                // Camera cards and other removable media get no sidecar writes.
+                catalog.set_sidecar_read_only(
+                    drives
+                        .iter()
+                        .filter(|drive| drive.removable)
+                        .map(|drive| drive.path.clone())
+                        .collect(),
+                );
                 // A drive came or went: its folders appear or hide.
                 reconcile_requested = true;
             }
@@ -1550,7 +1586,7 @@ fn run_catalog(
     let export_result = export_worker
         .join()
         .map_err(|_| anyhow::anyhow!("Export worker did not stop cleanly"));
-    let _ = drive_stop.try_send(());
+    drop(drive_wake);
     drop(grouping);
     if let Some(index) = job {
         index.cancel();
@@ -1576,6 +1612,68 @@ fn run_catalog(
             &events,
             IoEvent::Error(format!("Shutdown flush failed: {error:#}")),
         ),
+    }
+}
+
+/// Fallback wake-up of an idle actor. Commands, workers, drives and folder
+/// changes wake it directly; this only bounds any missed-signal edge case.
+const IDLE_WAKE: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy, PartialEq)]
+enum DriveWake {
+    /// Publish the drives even if they are the same.
+    Asked,
+    Mounts,
+    Timeout,
+    Stopped,
+}
+/// Blocks the drive scan until it is worth repeating.
+struct MountWatch {
+    asked: std::io::PipeReader,
+    /// The kernel flags this file when a file system is mounted or unmounted.
+    /// Absent where there is no such file; the scan then repeats on a timer.
+    mounts: Option<std::fs::File>,
+}
+impl MountWatch {
+    fn new(asked: std::io::PipeReader) -> Self {
+        Self {
+            asked,
+            mounts: std::fs::File::open("/proc/self/mountinfo").ok(),
+        }
+    }
+    fn wait(&mut self, timeout: Option<Duration>) -> DriveWake {
+        use std::os::fd::AsRawFd;
+        let mut files = [
+            libc::pollfd {
+                fd: self.asked.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                // A negative descriptor is skipped.
+                fd: self.mounts.as_ref().map_or(-1, |file| file.as_raw_fd()),
+                events: libc::POLLPRI,
+                revents: 0,
+            },
+        ];
+        let timeout = timeout.map_or(-1, |timeout| timeout.as_millis() as libc::c_int);
+        // SAFETY: `files` outlives the call and both descriptors stay open.
+        let ready = unsafe { libc::poll(files.as_mut_ptr(), files.len() as _, timeout) };
+        if ready < 0 {
+            // Interrupted, or no memory: scan again without spinning.
+            thread::sleep(Duration::from_millis(100));
+            return DriveWake::Timeout;
+        }
+        if files[0].revents != 0 {
+            return match self.asked.read(&mut [0; 16]) {
+                Ok(1..) => DriveWake::Asked,
+                _ => DriveWake::Stopped,
+            };
+        }
+        if files[1].revents != 0 {
+            return DriveWake::Mounts;
+        }
+        DriveWake::Timeout
     }
 }
 
@@ -1818,9 +1916,7 @@ struct GroupWorker {
 #[derive(Default)]
 struct GroupState {
     epoch: Option<u64>,
-    photos: GroupSamples,
-    positions: HashMap<i64, usize>,
-    cache: Option<(GroupingOptions, GroupingCache)>,
+    cache: GroupingCache,
 }
 
 impl GroupState {
@@ -1834,42 +1930,22 @@ impl GroupState {
         // A new epoch withdrew any pending result, so always supply its own
         // first result, including an empty catalog or a switch to Off.
         let fresh = self.epoch.replace(epoch) != Some(epoch);
-        if let Some(photos) = replacement {
-            self.positions = photos.positions();
-            self.photos = photos;
-            self.cache = None;
-        }
         // Retain hashes even in Off and Time. Switching to a visual mode
         // must see all analysis completed since the last catalog snapshot.
-        for (&id, &hash) in &hashes {
-            if let Some(&i) = self.positions.get(&id) {
-                self.photos.set_hash(i, hash);
+        let changed = if replacement.is_none() && self.cache.options() == options {
+            self.cache.apply_hashes(hashes).groups
+        } else {
+            if let Some(photos) = replacement {
+                self.cache = GroupingCache::from_samples(photos);
             }
-        }
-        match options.mode {
-            GroupingMode::Off | GroupingMode::Time => {
-                self.cache = None;
-                fresh.then(|| {
-                    if options.mode == GroupingMode::Off {
-                        Vec::new()
-                    } else {
-                        self.photos.groups(options)
-                    }
-                })
-            }
-            GroupingMode::Visual | GroupingMode::Burst => {
-                if let Some((key, cache)) = &mut self.cache
-                    && *key == options
-                {
-                    let changes = cache.apply_hashes(hashes);
-                    return (fresh || changes.groups).then(|| cache.groups());
-                }
-                let cache = GroupingCache::from_samples(&self.photos, options);
-                let groups = cache.groups();
-                self.cache = Some((options, cache));
-                Some(groups)
-            }
-        }
+            self.cache.record_hashes(hashes);
+            self.cache.configure(options);
+            true
+        };
+        (fresh || changed).then(|| match options.mode {
+            GroupingMode::Off => Vec::new(),
+            _ => self.cache.groups(),
+        })
     }
 }
 
@@ -2014,6 +2090,28 @@ impl GroupWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drive_scans_wait_until_asked_or_stopped() {
+        let (asked, mut wake) = std::io::pipe().unwrap();
+        let mut watch = MountWatch::new(asked);
+        // Mounts of other programs may come and go meanwhile.
+        let mut next = |timeout: u64| {
+            loop {
+                match watch.wait(Some(Duration::from_millis(timeout))) {
+                    DriveWake::Mounts => {}
+                    other => break other,
+                }
+            }
+        };
+        assert!(next(20) == DriveWake::Timeout);
+        wake.write_all(&[0]).unwrap();
+        wake.write_all(&[0]).unwrap();
+        assert!(next(5000) == DriveWake::Asked);
+        assert!(next(20) == DriveWake::Timeout);
+        drop(wake);
+        assert!(next(5000) == DriveWake::Stopped);
+    }
     use crate::model::{ColorLabel, Flag};
 
     #[test]
@@ -3232,7 +3330,7 @@ mod tests {
                 let hashes = batch.iter().map(|p| (p.id, (p.id / 8) as u64)).collect();
                 let result = state
                     .apply(1, None, hashes, options)
-                    .or_else(|| always_publish.then(|| state.cache.as_ref().unwrap().1.groups()));
+                    .or_else(|| always_publish.then(|| state.cache.groups()));
                 if std::hint::black_box(result).is_some() {
                     published += 1;
                 }

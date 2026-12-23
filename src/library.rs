@@ -5,6 +5,7 @@
 //! the app appear or disappear without a manual refresh. See docs/LIBRARY.md.
 use crate::catalog::Catalog;
 use anyhow::Result;
+use crossbeam_channel::{Receiver, Sender};
 use std::{
     collections::HashSet,
     fs, io,
@@ -113,10 +114,15 @@ pub struct Watcher {
     watcher: Option<notify::RecommendedWatcher>,
     watched: HashSet<PathBuf>,
     dirty: Arc<Mutex<Dirty>>,
+    changes: Receiver<()>,
+    // Keeps `changes` connected when no watcher could be created.
+    _notify: Sender<()>,
 }
 
 #[derive(Default)]
 struct Dirty {
+    /// Every root being watched, or about to be.
+    watched: Vec<PathBuf>,
     roots: HashSet<PathBuf>,
     since: Option<Instant>,
 }
@@ -128,6 +134,8 @@ impl Watcher {
     pub fn new() -> Self {
         let dirty = Arc::new(Mutex::new(Dirty::default()));
         let sink = dirty.clone();
+        let (notify, changes) = crossbeam_channel::bounded(1);
+        let changed = notify.clone();
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
             let Ok(event) = event else {
                 return;
@@ -135,17 +143,28 @@ impl Watcher {
             if matches!(event.kind, notify::EventKind::Access(_)) {
                 return;
             }
-            let relevant: Vec<_> = event
-                .paths
-                .into_iter()
-                .filter(|path| !ignored(path))
-                .collect();
+            let relevant: Vec<_> = event.paths.iter().filter(|path| !ignored(path)).collect();
             if relevant.is_empty() {
                 return;
             }
             if let Ok(mut dirty) = sink.lock() {
-                dirty.roots.extend(relevant);
-                dirty.since = Some(Instant::now());
+                let dirty = &mut *dirty;
+                for path in relevant {
+                    // A copy of thousands of files changes one root.
+                    if dirty.roots.iter().any(|root| path.starts_with(root)) {
+                        continue;
+                    }
+                    dirty.roots.extend(
+                        dirty
+                            .watched
+                            .iter()
+                            .find(|root| path.starts_with(root))
+                            .cloned(),
+                    );
+                }
+                if dirty.since.replace(Instant::now()).is_none() {
+                    let _ = changed.try_send(());
+                }
             }
         })
         .ok();
@@ -153,7 +172,15 @@ impl Watcher {
             watcher,
             watched: HashSet::new(),
             dirty,
+            changes,
+            _notify: notify,
         }
+    }
+
+    /// Receives a message when a first change arrives; the changes that follow
+    /// it are silent until [`Self::take_settled`] returns them.
+    pub fn changes(&self) -> &Receiver<()> {
+        &self.changes
     }
 
     pub fn available(&self) -> bool {
@@ -167,6 +194,9 @@ impl Watcher {
             return;
         };
         let wanted: HashSet<_> = roots.iter().cloned().collect();
+        if let Ok(mut dirty) = self.dirty.lock() {
+            dirty.watched = roots.to_vec();
+        }
         for old in self
             .watched
             .difference(&wanted)
@@ -590,5 +620,39 @@ mod tests {
         assert!(!verifiably_missing(Path::new(
             "/media/nobody-shadowroom-test/DCIM/a.jpg"
         )));
+    }
+
+    #[test]
+    fn a_burst_of_changes_signals_once_and_names_its_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let roots = [base.join("one"), base.join("two")];
+        for root in &roots {
+            fs::create_dir(root).unwrap();
+        }
+        let mut watcher = Watcher::new();
+        watcher.watch(&roots);
+        assert!(watcher.changes().is_empty() && !watcher.pending());
+        fs::write(roots[1].join(".hidden"), "x").unwrap();
+        fs::write(roots[1].join("a.xmp"), "x").unwrap();
+        fs::create_dir(roots[1].join("day")).unwrap();
+        watcher
+            .changes()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        for i in 0..50 {
+            fs::write(roots[1].join(format!("{i}.jpg")), "x").unwrap();
+        }
+        assert!(watcher.pending());
+        assert!(watcher.take_settled(&roots).is_empty());
+        std::thread::sleep(SETTLE + Duration::from_millis(200));
+        assert!(watcher.changes().is_empty());
+        assert_eq!(watcher.take_settled(&roots), [roots[1].clone()]);
+        assert!(!watcher.pending());
+        fs::write(roots[0].join("b.jpg"), "x").unwrap();
+        watcher
+            .changes()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
     }
 }

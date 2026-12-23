@@ -1,0 +1,401 @@
+/// The EXIF fields of a photo row, with the rules of `apply_exif` in `src/indexer.rs` on top of
+/// those of the kamadak-exif crate. Anything unusual is refused, so that crate stays the judge of
+/// damaged files and of values with an unexpected type.
+namespace shadowroom.ingest
+
+/// The tags that are kept. Their order is that of `Found.at`.
+priv const WANTED: u64 = 16
+priv const MAKE: u64 = 0
+priv const MODEL: u64 = 1
+priv const WIDTH: u64 = 2
+priv const HEIGHT: u64 = 3
+priv const ORIENTATION: u64 = 4
+priv const PIXEL_X: u64 = 5
+priv const PIXEL_Y: u64 = 6
+priv const ISO: u64 = 7
+priv const EXPOSURE: u64 = 8
+priv const APERTURE: u64 = 9
+priv const FOCAL: u64 = 10
+priv const DATE: u64 = 11
+priv const SUBSECOND: u64 = 12
+priv const OFFSET: u64 = 13
+priv const LENS: u64 = 14
+priv const SERIAL: u64 = 15
+
+/// A directory with its own meaning for tag numbers.
+@derive(Copy, Eq) priv enum Context { Tiff, Exif, Gps, Interop }
+
+/// The last entry of each wanted tag in the first image, as its place in the data. 0 is absent.
+priv struct Found { at: [u64; 16], little: bool, partial: bool }
+
+/// Reads the fields of the TIFF data `d`. `flags`: 1 keeps the readable part of damaged data, 2
+/// also looks for the sensor size of a RAW file.
+///
+/// `numbers`: a bit set of the values present in the order below, width, height, orientation,
+/// ISO, capture time in milliseconds, sensor width and height, and the length of the exposure
+/// text in `text`. The last bit asks the caller to judge the date itself.
+/// `reals`: aperture and focal length.
+/// `spans`: offset and length in `d` of make, model, lens, serial number, exposure, date,
+/// subsecond and offset text, without surrounding white space.
+///
+/// Returns 2 when the EXIF crate has to read this data.
+@export("sr_exif_fields")
+pub fn exif_fields(d: [u8], flags: u32, mut numbers: [i64], mut reals: [f64], mut spans: [u32], mut text: [u8]) -> i32 {
+    if numbers.len() != 9 || reals.len() != 2 || spans.len() != 16 || text.len() < 64 { return 0 }
+    if d.len() < 8 || d.len() > 0x7fff_ffff { return 2 }
+    let little = d[0] == 'I'
+    if d[0] != d[1] || (!little && d[0] != 'M') || half(d, 2, little) != 42 { return 2 }
+    let found = Found { at: [0u64; 16], little, partial: flags & 1 != 0 }
+    let offset = word(d, 4, little)
+    let image: u64 = 0
+    while offset != 0 {
+        if image == 8 { if found.partial { break } else { return 2 } }
+        offset = directory(d, offset, .Tiff, image, mut found)
+        if offset == BROKEN { if found.partial { break } else { return 2 } }
+        image += 1
+        // Later images add no wanted fields. They matter only for whether the data is sound.
+        if found.partial { break }
+    }
+    numbers.fill(0)
+    spans.fill(0)
+    let present: i64 = 0
+    let width = whole(d, found, PIXEL_X)
+    if width < 0 { width = whole(d, found, WIDTH) }
+    if width >= 0 { present |= 1; numbers[1] = width }
+    let height = whole(d, found, PIXEL_Y)
+    if height < 0 { height = whole(d, found, HEIGHT) }
+    if height >= 0 { present |= 2; numbers[2] = height }
+    let orientation = whole(d, found, ORIENTATION)
+    if orientation >= 1 && orientation <= 8 { present |= 4; numbers[3] = orientation }
+    let iso = whole(d, found, ISO)
+    if iso >= 0 { present |= 8; numbers[4] = iso }
+    if rational(d, found, APERTURE, mut reals, 0) { present |= 16 }
+    if rational(d, found, FOCAL, mut reals, 1) { present |= 32 }
+
+    // Make and serial number are only read as text. The other tags are printed whatever they hold.
+    string(d, found, MAKE, 0, mut spans)
+    string(d, found, SERIAL, 6, mut spans)
+    if !string(d, found, MODEL, 2, mut spans) || !string(d, found, LENS, 4, mut spans)
+        || !string(d, found, DATE, 10, mut spans) || !string(d, found, SUBSECOND, 12, mut spans)
+        || !string(d, found, OFFSET, 14, mut spans) { return 2 }
+    if !string(d, found, EXPOSURE, 8, mut spans) {
+        let length = exposure(d, found, mut text)
+        if length == 0 { return 2 }
+        numbers[8] = length.to_i64()
+    }
+    let date = span(d, spans, 10)
+    if date.len() > 0 {
+        let time: i64 = 0
+        if capture_time(date, span(d, spans, 12), span(d, spans, 14), mut time) { present |= 64; numbers[5] = time }
+        else { present |= 256 }
+    }
+    if flags & 2 != 0 {
+        let size = sensor_size(d, little)
+        if size != 0 { present |= 128; numbers[6] = (size >> 32).to_i64(); numbers[7] = (size & 0xffff_ffff).to_i64() }
+    }
+    numbers[0] = present
+    1
+}
+
+@inline(always)
+priv fn half(d: [u8], at: u64, little: bool) -> u64 {
+    (if little { std.bytes.load_u16_le(d, at) } else { std.bytes.load_u16_be(d, at) }).to_u64()
+}
+
+@inline(always)
+priv fn word(d: [u8], at: u64, little: bool) -> u64 {
+    (if little { std.bytes.load_u32_le(d, at) } else { std.bytes.load_u32_be(d, at) }).to_u64()
+}
+
+/// Bytes of one value of a field type, 0 for an unknown type.
+@inline(always)
+priv fn unit(kind: u64) -> u64 { if kind < 13 { UNITS[kind].to_u64() } else { 0 } }
+priv const UNITS: [u8; 13] = [0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8]
+
+priv const BROKEN: u64 = 0xffff_ffff_ffff_ffff
+
+/// Reads the directory at `start` and those below it. Returns the offset of the next one, or
+/// `BROKEN` when it ends early or, unless `found.partial`, holds a bad entry.
+priv fn directory(d: [u8], start: u64, context: Context, image: u64, mut found: Found) -> u64 {
+    let n = d.len()
+    if n < start || n - start < 2 { return BROKEN }
+    let little = found.little
+    let count = half(d, start, little)
+    let at = start + 2
+    for _ in 0..count {
+        if n - at < 12 { return BROKEN }
+        let tag = half(d, at, little)
+        let kind = half(d, at + 2, little)
+        let size = unit(kind) * word(d, at + 4, little)
+        if size > 4 {
+            let from = word(d, at + 8, little)
+            if n < from || n - from < size {
+                if !found.partial { return BROKEN }
+                at += 12
+                continue
+            }
+        }
+        let child = child_of(context, tag)
+        if child == .Tiff {
+            if image == 0 {
+                let slot = slot_of(context, tag)
+                if slot < WANTED { found.at[slot] = at }
+            }
+        } else {
+            let to = integer(d, at, little)
+            let next = if to < 0 { BROKEN } else { directory(d, to.to_u64(), child, image, mut found) }
+            if next != 0 && !found.partial { return BROKEN }
+        }
+        at += 12
+    }
+    if n - at < 4 { return BROKEN }
+    word(d, at, little)
+}
+
+/// The kind of directory a tag points to, `.Tiff` for an ordinary tag.
+@inline(always)
+priv fn child_of(context: Context, tag: u64) -> Context {
+    if tag == 0x8769 && context == .Tiff { .Exif }
+    else if tag == 0x8825 && context == .Tiff { .Gps }
+    else if tag == 0xa005 && context == .Exif { .Interop }
+    else { .Tiff }
+}
+
+@inline(always)
+priv fn slot_of(context: Context, tag: u64) -> u64 {
+    match context {
+        .Tiff => match tag { 0x10f => MAKE, 0x110 => MODEL, 0x100 => WIDTH, 0x101 => HEIGHT, 0x112 => ORIENTATION, _ => WANTED },
+        .Exif => match tag {
+            0xa002 => PIXEL_X, 0xa003 => PIXEL_Y, 0x8827 => ISO, 0x829a => EXPOSURE, 0x829d => APERTURE, 0x920a => FOCAL,
+            0x9003 => DATE, 0x9291 => SUBSECOND, 0x9011 => OFFSET, 0xa434 => LENS, 0xa431 => SERIAL, _ => WANTED,
+        },
+        .Gps | .Interop => WANTED,
+    }
+}
+
+/// The first value of the entry at `at` when it is an unsigned whole number, else -1.
+priv fn integer(d: [u8], at: u64, little: bool) -> i64 {
+    let kind = half(d, at + 2, little)
+    let count = word(d, at + 4, little)
+    if count == 0 || (kind != 1 && kind != 3 && kind != 4) { return -1 }
+    let from = place(d, at, little)
+    (if kind == 1 { d[from].to_u64() } else if kind == 3 { half(d, from, little) } else { word(d, from, little) }).to_i64()
+}
+
+/// Where the values of the entry at `at` are. The entry was checked by [[directory]].
+@inline(always)
+priv fn place(d: [u8], at: u64, little: bool) -> u64 {
+    if unit(half(d, at + 2, little)) * word(d, at + 4, little) > 4 { word(d, at + 8, little) } else { at + 8 }
+}
+
+@inline(always)
+priv fn whole(d: [u8], found: view Found, slot: u64) -> i64 {
+    if found.at[slot] == 0 { -1 } else { integer(d, found.at[slot], found.little) }
+}
+
+priv fn rational(d: [u8], found: view Found, slot: u64, mut reals: [f64], to: u64) -> bool {
+    let at = found.at[slot]
+    if at == 0 || half(d, at + 2, found.little) != 5 || word(d, at + 4, found.little) == 0 { return false }
+    let from = word(d, at + 8, found.little)
+    reals[to] = word(d, from, found.little).to_f64() / word(d, from + 4, found.little).to_f64()
+    true
+}
+
+/// Finds the first text of an ASCII tag. An absent tag is empty. Returns false for other types.
+priv fn string(d: [u8], found: view Found, slot: u64, to: u64, mut spans: [u32]) -> bool {
+    let at = found.at[slot]
+    if at == 0 { return true }
+    if half(d, at + 2, found.little) != 2 { return false }
+    let from = place(d, at, found.little)
+    let limit = from + word(d, at + 4, found.little)
+    let end = std.bytes.find_byte(d, from, limit, 0)
+    let trimmed = trim(d, from, end)
+    spans[to] = trimmed.0.to_u32()
+    spans[to + 1] = (trimmed.1 - trimmed.0).to_u32()
+    true
+}
+
+@inline(always)
+priv fn span(d: [u8], spans: [u32], at: u64) -> [u8] {
+    let from = spans[at].to_u64()
+    d[from..from + spans[at + 1].to_u64()]
+}
+
+/// The exposure as `1/250 s`, or in seconds from one second up. Returns 0 for other types.
+priv fn exposure(d: [u8], found: view Found, mut text: [u8]) -> u64 {
+    let at = found.at[EXPOSURE]
+    if half(d, at + 2, found.little) != 5 || word(d, at + 4, found.little) != 1 { return 0 }
+    let from = word(d, at + 8, found.little)
+    let top = word(d, from, found.little)
+    let bottom = word(d, from + 4, found.little)
+    let end = if top >= bottom { decimal(mut text, 0, top, bottom) }
+        else if top != 0 { decimal(mut text, put(mut text, 0, b"1/"), bottom, top) }
+        else { digits(mut text, put(mut text, 0, b"0/"), bottom) }
+    put(mut text, end, b" s")
+}
+
+/// `top / bottom`, which is at least one, as Rust prints that `f64`.
+priv fn decimal(mut out: [u8], at: u64, top: u64, bottom: u64) -> u64 {
+    if bottom == 0 { return put(mut out, at, if top == 0 { b"NaN" } else { b"inf" }) }
+    // Both are below 2^32, so an exact quotient prints as a whole number.
+    if top % bottom == 0 { return digits(mut out, at, top / bottom) }
+    let shortest = ""
+    std.text.push_f64_shortest(mut shortest, top.to_f64() / bottom.to_f64())
+    put(mut out, at, shortest)
+}
+
+/// Milliseconds since 1970 for `2026:01:31 23:59:58` with the rules of `parse_capture_time`.
+/// Returns false for any other form, and for a date that does not exist.
+priv fn capture_time(date: [u8], subsecond: [u8], offset: [u8], mut time: i64) -> bool {
+    if date.len() != 19 || date[4] != ':' || date[7] != ':' || date[10] != ' ' || date[13] != ':' || date[16] != ':' { return false }
+    for i in 0..19 { if i != 4 && i != 7 && i != 10 && i != 13 && i != 16 && !is_digit(date[i]) { return false } }
+    let year = pair(date, 0) * 100 + pair(date, 2)
+    let month = pair(date, 5)
+    let day = pair(date, 8)
+    let hour = pair(date, 11)
+    let minute = pair(date, 14)
+    let second = pair(date, 17)
+    if month < 1 || month > 12 || day < 1 || day > month_days(year, month) || hour > 23 || minute > 59 || second > 59 { return false }
+    let fraction: i64 = 0
+    let scale: i64 = 100
+    let i: u64 = 0
+    while i < subsecond.len() && i < 3 && is_digit(subsecond[i]) {
+        fraction += (subsecond[i] - '0').to_i64() * scale
+        scale /= 10
+        i += 1
+    }
+    let seconds = days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second
+    let shift = offset_seconds(offset)
+    time = (seconds - (if shift == NO_OFFSET { 0 } else { shift })) * 1000 + fraction
+    true
+}
+
+/// The size of the largest full-resolution image of a DNG or NEF, whose first directory can
+/// describe a preview. Width in the upper half, 0 when there is none. As `raw_sensor_dimensions`.
+priv fn sensor_size(d: [u8], little: bool) -> u64 {
+    let n = d.len()
+    let pending: Vec<u64> = [word(d, 4, little)]
+    let visited = [0u64; 64]
+    let seen: u64 = 0
+    let best: u64 = 0
+    while pending.len() > 0 {
+        let offset = pending.pop() ?? 0
+        if seen == 64 { break }
+        if offset == 0 || holds(visited[0..seen], offset) { continue }
+        visited[seen] = offset
+        seen += 1
+        if offset + 2 > n { continue }
+        let count = half(d, offset, little)
+        let width: u64 = 0
+        let height: u64 = 0
+        let photometric: u64 = 0
+        let reduced = false
+        for i in 0..std.num.min<u64>(count, 512) {
+            let at = offset + 2 + i * 12
+            if at + 8 > n { break }
+            let tag = half(d, at, little)
+            if tag != 254 && tag != 256 && tag != 257 && tag != 262 && tag != 330 { continue }
+            let kind = half(d, at + 2, little)
+            let values = word(d, at + 4, little)
+            if tag == 330 {
+                if (kind != 4 && kind != 13) || values > 32 { continue }
+                let from = if values == 1 { at + 8 } else if at + 12 <= n { word(d, at + 8, little) } else { continue }
+                for child in 0..values {
+                    let to = from + child * 4
+                    if to + 4 <= n { pending.push(word(d, to, little)) }
+                }
+                continue
+            }
+            let value: u64 = if values != 1 { 0 }
+                else if kind == 3 && at + 10 <= n { half(d, at + 8, little) }
+                else if (kind == 4 || kind == 13) && at + 12 <= n { word(d, at + 8, little) }
+                else { 0 }
+            if tag == 254 { reduced = value & 1 != 0 }
+            else if tag == 256 { width = value }
+            else if tag == 257 { height = value }
+            else { photometric = value }
+        }
+        if !reduced && (photometric == 32803 || photometric == 34892) && width > 0 && height > 0
+            && larger(width * height, best) { best = width << 32 | height }
+        let next = offset + 2 + count * 12
+        if next + 4 <= n {
+            let to = word(d, next, little)
+            if to != 0 { pending.push(to) }
+        }
+    }
+    best
+}
+
+priv fn holds(list: [u64], n: u64) -> bool {
+    for i in 0..list.len() { if list[i] == n { return true } }
+    false
+}
+
+@inline(always)
+priv fn larger(pixels: u64, best: u64) -> bool { best == 0 || pixels > (best >> 32) * (best & 0xffff_ffff) }
+
+priv const PREFIX_LIMIT: u64 = 262_144
+
+/// How much of a TIFF or RAW file its fields need. `d` holds the start of the file, `at_end` is 1
+/// when that is all of it. Returns 1 when `d` suffices, else 2 with the wanted length in
+/// `need[0]`. Follows the same order and limits as `read_tiff_prefix`.
+@export("sr_tiff_prefix")
+pub fn tiff_prefix(d: [u8], at_end: u32, mut need: [u64]) -> i32 {
+    if need.len() != 1 || d.len() > PREFIX_LIMIT { return 0 }
+    let n = d.len()
+    let all = at_end != 0
+    if !all && n < 4096 { need[0] = 4096; return 2 }
+    if n < 8 { return 1 }
+    let little = d[0] == 'I'
+    let pending: Vec<u64> = [word(d, 4, little)]
+    let visited = [0u64; 64]
+    let seen: u64 = 0
+    while pending.len() > 0 {
+        let offset = pending.pop() ?? 0
+        if offset == 0 || offset >= PREFIX_LIMIT || holds(visited[0..seen], offset) { continue }
+        // A chain this long is unusual or hostile. Take everything that is allowed.
+        if seen == 64 { return want(PREFIX_LIMIT, n, all, mut need) }
+        visited[seen] = offset
+        seen += 1
+        if want(offset + 2, n, all, mut need) == 2 { return 2 }
+        if offset + 2 > n { continue }
+        let count = half(d, offset, little)
+        let end = offset + 2 + count * 12
+        if want(end + 4, n, all, mut need) == 2 { return 2 }
+        if end + 4 <= n { pending.push(word(d, end, little)) }
+        for i in 0..count {
+            let at = offset + 2 + i * 12
+            if at + 12 > n { break }
+            let tag = half(d, at, little)
+            let kind = half(d, at + 2, little)
+            let values = word(d, at + 4, little)
+            let size = values * (if kind == 13 { 4 } else { unit(kind) })
+            let from = at + 8
+            if size > 4 {
+                from = word(d, at + 8, little)
+                if want(from + size, n, all, mut need) == 2 { return 2 }
+            }
+            if tag == 34665 || tag == 34853 || tag == 40965 {
+                if values == 0 { continue }
+                if kind == 1 && from < n { pending.push(d[from].to_u64()) }
+                else if kind == 3 && from + 2 <= n { pending.push(half(d, from, little)) }
+                else if kind == 4 && from + 4 <= n { pending.push(word(d, from, little)) }
+            } else if tag == 330 && (kind == 4 || kind == 13) && values <= 32 {
+                for child in 0..values {
+                    let to = from + child * 4
+                    if to + 4 <= n { pending.push(word(d, to, little)) }
+                }
+            }
+        }
+    }
+    1
+}
+
+/// 2 when bytes up to `end` could still be read, rounded up to whole pages.
+priv fn want(end: u64, n: u64, all: bool, mut need: [u64]) -> i32 {
+    if all || end <= n { return 1 }
+    let whole = std.num.min<u64>(end + 4095, PREFIX_LIMIT) / 4096 * 4096
+    if whole <= n { return 1 }
+    need[0] = whole
+    2
+}

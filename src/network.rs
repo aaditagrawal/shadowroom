@@ -241,14 +241,18 @@ impl HostSnapshot {
 struct Store {
     path: PathBuf,
     hosts: Mutex<BTreeMap<String, HostSnapshot>>,
+    /// What the file holds. `None` after a failed write, which may still have
+    /// replaced it.
+    saved: Mutex<Option<Vec<u8>>>,
 }
 impl Store {
     fn open(path: PathBuf) -> Result<Self> {
-        let mut hosts: BTreeMap<String, HostSnapshot> = match std::fs::read(&path) {
-            Ok(bytes) => {
-                serde_json::from_slice(&bytes).context("Read hosts.json (file left unchanged)")?
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+        let (mut hosts, saved): (BTreeMap<String, HostSnapshot>, _) = match std::fs::read(&path) {
+            Ok(bytes) => (
+                serde_json::from_slice(&bytes).context("Read hosts.json (file left unchanged)")?,
+                bytes,
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
             Err(e) => return Err(e.into()),
         };
         for snapshot in hosts.values_mut() {
@@ -258,23 +262,40 @@ impl Store {
         Ok(Self {
             path,
             hosts: Mutex::new(hosts),
+            saved: Mutex::new(Some(saved)),
         })
+    }
+    fn save(&self, hosts: &BTreeMap<String, HostSnapshot>) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(hosts)?;
+        let mut saved = self.saved.lock().unwrap();
+        if saved.as_ref() != Some(&bytes) {
+            *saved = None;
+            crate::settings::atomic_write(&self.path, &bytes)?;
+            *saved = Some(bytes);
+        }
+        Ok(())
     }
     fn put(&self, snapshot: HostSnapshot) -> Result<()> {
         let mut hosts = self.hosts.lock().unwrap();
-        let mut next = hosts.clone();
-        next.insert(snapshot.config.id.clone(), snapshot);
-        crate::settings::atomic_write(&self.path, &serde_json::to_vec_pretty(&next)?)?;
-        *hosts = next;
-        Ok(())
+        let id = snapshot.config.id.clone();
+        let before = hosts.insert(id.clone(), snapshot);
+        let result = self.save(&hosts);
+        if result.is_err() {
+            match before {
+                Some(before) => hosts.insert(id, before),
+                None => hosts.remove(&id),
+            };
+        }
+        result
     }
     fn remove(&self, id: &str) -> Result<()> {
         let mut hosts = self.hosts.lock().unwrap();
-        let mut next = hosts.clone();
-        next.remove(id);
-        crate::settings::atomic_write(&self.path, &serde_json::to_vec_pretty(&next)?)?;
-        *hosts = next;
-        Ok(())
+        let before = hosts.remove(id);
+        let result = self.save(&hosts);
+        if let (Err(_), Some(before)) = (&result, before) {
+            hosts.insert(id.to_owned(), before);
+        }
+        result
     }
 }
 #[derive(Debug)]
@@ -342,7 +363,7 @@ impl RemoteService {
         cache_bytes: u64,
     ) -> Result<Self> {
         let provider = Arc::new(RemotePreviewProvider::new(data.join("remote-previews"))?);
-        provider.set_budget(cache_bytes)?;
+        provider.cache().defer_budget(cache_bytes);
         let store = Arc::new(Store::open(data.join("hosts.json"))?);
         let mut service = Self {
             actors: BTreeMap::new(),
@@ -797,14 +818,15 @@ fn run_host(
                     }
                     scan?;
                 }
-                let device = &remote.hello().device_id;
+                let hello = remote.shared_hello();
+                let device = &hello.device_id;
                 let mut revision =
                     sync_root(&catalog, remote, device, &root, full, epoch, &cancel, &stop)?;
                 snapshot.revisions.insert(root.clone(), revision);
                 let _ = changed.try_send(());
                 // Photos are visible now; fill in perceptual hashes on the agent so
                 // burst grouping is complete without fetching every preview.
-                if index && remote.hello().capabilities.iter().any(|c| c == "analyze") {
+                if index && hello.capabilities.iter().any(|c| c == "analyze") {
                     stream_index(
                         remote,
                         Request::Analyze { root: root.clone() },
@@ -1012,6 +1034,31 @@ mod tests {
             local_program: None,
             local_args: vec![],
         }
+    }
+
+    #[test]
+    fn a_failed_save_is_written_again_even_if_it_replaced_the_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.json");
+        let store = Store::open(path.clone()).unwrap();
+        store.put(HostSnapshot::new(config())).unwrap();
+        let kept = std::fs::read(&path).unwrap();
+        // The new file takes its place, but its folder cannot be synced.
+        let mode = |mode| {
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        mode(0o300);
+        if std::fs::File::open(dir.path()).is_ok() {
+            return; // Root reads any folder.
+        }
+        let mut renamed = HostSnapshot::new(config());
+        renamed.config.display_name = "Refused".into();
+        assert!(store.put(renamed).is_err());
+        mode(0o700);
+        assert_ne!(std::fs::read(&path).unwrap(), kept);
+        store.put(HostSnapshot::new(config())).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), kept);
     }
 
     #[test]

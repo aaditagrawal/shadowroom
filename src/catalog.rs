@@ -373,9 +373,11 @@ impl Catalog {
         let mut stmt = conn.prepare_cached(sql)?;
         let mut rows = stmt.query(params)?;
         let mut photos = Vec::new();
+        let mut reader = PhotoReader::default();
         while let Some(row) = rows.next()? {
-            photos.push(photo_from_row(row)?);
+            reader.push(row, |photo| photos.push(photo))?;
         }
+        reader.finish(|photo| photos.push(photo))?;
         Ok(photos)
     }
     /// Every photo in ID order with its metadata revision and decisions;
@@ -463,23 +465,23 @@ impl Catalog {
                 }
             }
         }
-        for id in &original_ids {
-            transaction.execute(
-                "DELETE FROM photos WHERE id=?1 AND source_device IS NULL",
-                [id],
-            )?;
-        }
-        for (id, data) in companions {
-            transaction.execute(
+        {
+            let mut delete = transaction
+                .prepare_cached("DELETE FROM photos WHERE id=?1 AND source_device IS NULL")?;
+            for id in &original_ids {
+                delete.execute([id])?;
+            }
+            let mut update = transaction.prepare_cached(
                 "UPDATE photos SET data=?1 WHERE id=?2 AND source_device IS NULL",
-                params![data, id],
             )?;
-        }
-        for path in removed {
-            transaction.execute(
-                "DELETE FROM exact_hashes WHERE path=?1",
-                [path.to_string_lossy()],
-            )?;
+            for (id, data) in companions {
+                update.execute(params![data, id])?;
+            }
+            let mut forget_hash =
+                transaction.prepare_cached("DELETE FROM exact_hashes WHERE path=?1")?;
+            for path in removed {
+                forget_hash.execute([path.to_string_lossy()])?;
+            }
         }
         transaction.commit()?;
         Ok(original_ids.len())
@@ -934,12 +936,63 @@ impl Catalog {
 // allocating a temporary JSON String and two decision Strings for every row.
 fn photo_from_row(row: &rusqlite::Row<'_>) -> Result<Photo> {
     let mut photo: Photo = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
-    photo.id = row.get(0)?;
-    photo.rating = row.get(2)?;
-    photo.flag = Flag::from(row.get_ref(3)?.as_str()?);
-    photo.label = ColorLabel::from(row.get_ref(4)?.as_str()?);
-    photo.trashed = row.get(5)?;
+    decision_columns(row)?.apply_to(&mut photo);
     Ok(photo)
+}
+
+/// The decision of a row that starts with `id,data,rating,flag,label,trashed`.
+fn decision_columns(row: &rusqlite::Row<'_>) -> rusqlite::Result<PhotoDecision> {
+    Ok(PhotoDecision {
+        id: row.get(0)?,
+        rating: row.get(2)?,
+        flag: Flag::from(row.get_ref(3)?.as_str()?),
+        label: ColorLabel::from(row.get_ref(4)?.as_str()?),
+        trashed: row.get(5)?,
+    })
+}
+
+/// [`photo_from_row`] for many rows. Photos arrive in row order, up to one
+/// batch late, and an error is that of the first bad row.
+#[derive(Default)]
+struct PhotoReader {
+    rows: crate::kernels::catalog::PhotoRows,
+    decisions: Vec<PhotoDecision>,
+}
+impl PhotoReader {
+    fn push(&mut self, row: &rusqlite::Row<'_>, mut each: impl FnMut(Photo)) -> Result<()> {
+        if !crate::kernels::available() {
+            each(photo_from_row(row)?);
+            return Ok(());
+        }
+        let decision = row
+            .get_ref(1)
+            .and_then(|data| Ok(data.as_str()?))
+            .and_then(|json| {
+                self.rows.push(json);
+                decision_columns(row)
+            });
+        match decision {
+            Ok(decision) => self.decisions.push(decision),
+            Err(error) => {
+                self.finish(each)?;
+                return Err(error.into());
+            }
+        }
+        if self.rows.is_full() {
+            self.finish(each)?;
+        }
+        Ok(())
+    }
+    fn finish(&mut self, mut each: impl FnMut(Photo)) -> Result<()> {
+        let mut decisions = self.decisions.drain(..);
+        self.rows.finish(|mut photo| {
+            if let Some(decision) = decisions.next() {
+                decision.apply_to(&mut photo);
+                each(photo);
+            }
+        })?;
+        Ok(())
+    }
 }
 
 /// Which originals to copy, or whether to generate decision sidecars instead.

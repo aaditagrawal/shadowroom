@@ -1,0 +1,9 @@
+/// Shadowroom's functional core, exported to the Rust application as one C library.
+/// Each folder is one area with a wrapper of the same name in `src/kernels/`.
+Package {
+    name: "shadowroom"
+    src: "."
+    toolchain: "0.0.19"
+    caps: []
+    ffi: Ffi { symbols: ["sr_*", "atan2f", "cosf", "expf", "hypotf", "sinf"] }
+}

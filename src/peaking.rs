@@ -100,6 +100,14 @@ pub struct PeakingStyle {
     pub sensitivity: PeakingSensitivity,
 }
 
+impl PeakingStyle {
+    /// The colour as a little-endian BGR word with a zero top byte.
+    fn ink(self) -> u32 {
+        let [b, g, r] = self.color.bgr();
+        u32::from_le_bytes([b, g, r, 0])
+    }
+}
+
 /// Highlight strong, local luminance edges in a BGRA display copy of RGBA
 /// pixels, in the default style.
 pub fn highlight(rgba: &[u8], bgra: &mut [u8], width: u32, height: u32) {
@@ -218,6 +226,56 @@ pub fn stripe_period(display_scale: f32) -> u32 {
     ((STRIPE_DISPLAY / scale).round() as u32).clamp(4, 512)
 }
 
+/// A usable stripe period, then the shadow and highlight inks as BGR words.
+fn clipping_inks(period: u32) -> (u32, u32, u32) {
+    let word = |[r, g, b]: [u8; 3]| u32::from_le_bytes([b, g, r, 0]);
+    (period.max(4), word(SHADOW_INK), word(HIGHLIGHT_INK))
+}
+
+/// The BGRA copy of RGBA pixels the screen shows, with focus peaking and then
+/// clipping stripes of the given period painted in when asked for. The same as
+/// a plain copy passed to [`highlight_with`] and [`clipping`], without reading
+/// the whole image again for each.
+pub fn display_copy(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    peaking: Option<PeakingStyle>,
+    stripes: Option<u32>,
+) -> Vec<u8> {
+    let marks = peaking.map(|style| (style.ink(), style.sensitivity.threshold()));
+    if let Some(bgra) =
+        crate::kernels::pixels::display(rgba, (width, height), marks, stripes.map(clipping_inks))
+    {
+        return bgra;
+    }
+    // Swapping red and blue as packed words lets LLVM vectorize this
+    // single pass. Green and alpha retain their original byte positions.
+    let mut bgra = rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&pixel| {
+            let value = u32::from_le_bytes(pixel);
+            ((value & 0xff00_ff00) | (value.rotate_left(16) & 0x00ff_00ff)).to_le_bytes()
+        })
+        .collect::<Vec<_>>()
+        .into_flattened();
+    if let Some(style) = peaking {
+        highlight_with(rgba, &mut bgra, width, height, style);
+    }
+    if let Some(period) = stripes {
+        clipping(rgba, &mut bgra, width, period);
+    }
+    bgra
+}
+
+/// The smaller BGRA copy of an RGBA preview that `desktop::display_bgra`
+/// describes, when the kernels can make it.
+pub fn shrunk_display_copy(rgba: &[u8], size: (u32, u32), target: (u32, u32)) -> Option<Vec<u8>> {
+    crate::kernels::pixels::shrink_display(rgba, size, target)
+}
+
 /// Paint clipped pixels in a BGRA display copy of RGBA pixels, by [`classify`]:
 /// crushed shadows solid blue; highlights as 45° magenta stripes, wide where
 /// every channel is blown and thin where only one or two are, so the two read
@@ -227,7 +285,11 @@ pub fn stripe_period(display_scale: f32) -> u32 {
 pub fn clipping(rgba: &[u8], bgra: &mut [u8], width: u32, period: u32) {
     assert_eq!(bgra.len(), rgba.len());
     let width = width.max(1) as usize;
-    let period = period.max(4) as usize;
+    let (period, shadow, highlight) = clipping_inks(period);
+    if crate::kernels::pixels::clipping(rgba, bgra, width as u32, period, shadow, highlight) {
+        return;
+    }
+    let period = period as usize;
     let thin = (period / 4).max(1);
     let wide = period / 2;
     let [hr, hg, hb] = HIGHLIGHT_INK;
@@ -271,9 +333,11 @@ pub fn highlight_with(rgba: &[u8], bgra: &mut [u8], width: u32, height: u32, sty
     if w < 3 || h < 3 {
         return;
     }
-    let [b, g, r] = style.color.bgr();
-    let ink = u32::from_le_bytes([b, g, r, 0]);
+    let ink = style.ink();
     let threshold = style.sensitivity.threshold();
+    if crate::kernels::pixels::peaking(rgba, bgra, (width, height), ink, threshold) {
+        return;
+    }
     let (source, _) = rgba.as_chunks::<4>();
     let (display, _) = bgra.as_chunks_mut::<4>();
     let mut scratch = [[0_i16; PEAKING_STRIP + 2]; 3];

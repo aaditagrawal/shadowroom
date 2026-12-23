@@ -1,0 +1,186 @@
+/// Everything a new preview needs from its pixels, in one pass over the image: the RGBA copy, the
+/// histogram and the 9 x 8 miniature the difference hash compares. A photo is larger than the
+/// processor's caches, so three passes would read it from memory three times.
+namespace shadowroom.pixels
+
+const SMALL_WIDTH: u32 = 9
+const SMALL_HEIGHT: u32 = 8
+
+/// `row += a * w[0] + b * w[1] + ...` for two output rows, which share the converted samples.
+@inline(always)
+priv fn add_two(mut p: [f32], mut q: [f32], a: [u8], b: [u8], c: [u8], d: [u8], wp: [f32; 4], wq: [f32; 4]) {
+    let n = p.len()
+    if q.len() != n || a.len() < n || b.len() < n || c.len() < n || d.len() < n { return }
+    let p0 = std.simd.f32x8.splat(wp[0]); let p1 = std.simd.f32x8.splat(wp[1])
+    let p2 = std.simd.f32x8.splat(wp[2]); let p3 = std.simd.f32x8.splat(wp[3])
+    let q0 = std.simd.f32x8.splat(wq[0]); let q1 = std.simd.f32x8.splat(wq[1])
+    let q2 = std.simd.f32x8.splat(wq[2]); let q3 = std.simd.f32x8.splat(wq[3])
+    let i: u64 = 0
+    while i + 8 <= n {
+        let fa = floats8(a, i); let fb = floats8(b, i); let fc = floats8(c, i); let fd = floats8(d, i)
+        (std.simd.f32x8.load_slice(p, i) + fa * p0 + fb * p1 + fc * p2 + fd * p3).store_slice(mut p, i)
+        (std.simd.f32x8.load_slice(q, i) + fa * q0 + fb * q1 + fc * q2 + fd * q3).store_slice(mut q, i)
+        i += 8
+    }
+    while i < n {
+        let fa = a[i].to_f32(); let fb = b[i].to_f32(); let fc = c[i].to_f32(); let fd = d[i].to_f32()
+        p[i] = p[i] + fa * wp[0] + fb * wp[1] + fc * wp[2] + fd * wp[3]
+        q[i] = q[i] + fa * wq[0] + fb * wq[1] + fc * wq[2] + fd * wq[3]
+        i += 1
+    }
+}
+
+/// The weight of source row `y`, zero outside the span. Adding a zero term changes no sum here.
+@inline(always)
+priv fn weight_at(plan: view Plan, s: Span, y: u64) -> f32 {
+    if y >= s.first && y < s.first + s.count { plan.weights[s.at + y - s.first] } else { 0.0f32 }
+}
+
+/// RGB or grey to opaque RGBA, written from `base` on.
+@inline(always)
+priv fn expand(src: [u8], step: u64, mut out: [u8], base: u64) {
+    let n = src.len() / step
+    if out.len() < base + n * 4 { return }
+    let opaque = std.simd.u8x32.from_array([
+        0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255,
+        0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255,
+    ])
+    let x: u64 = 0
+    if step == 3 {
+        let pick = std.simd.u8x32.from_array([
+            0, 1, 2, 16, 3, 4, 5, 16, 6, 7, 8, 16, 9, 10, 11, 16,
+            0, 1, 2, 16, 3, 4, 5, 16, 6, 7, 8, 16, 9, 10, 11, 16,
+        ])
+        // Each half takes 12 bytes but loads 16.
+        while x * 3 + 28 <= src.len() {
+            let a = std.simd.u32x4.load(src, x * 3).to_array()
+            let b = std.simd.u32x4.load(src, x * 3 + 12).to_array()
+            let buf = [0u8; 32]
+            std.simd.u32x8.from_array([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]).store(mut buf, 0)
+            (std.simd.u8x32.load(buf, 0).swizzle(pick) | opaque).store(mut out, base + x * 4)
+            x += 8
+        }
+    } else {
+        let pick = std.simd.u8x32.from_array([
+            0, 0, 0, 16, 1, 1, 1, 16, 2, 2, 2, 16, 3, 3, 3, 16,
+            4, 4, 4, 16, 5, 5, 5, 16, 6, 6, 6, 16, 7, 7, 7, 16,
+        ])
+        while x + 8 <= src.len() {
+            let v = std.bytes.load_u64_le(src, x)
+            let low = (v & 0xffff_ffff).to_u32(); let high = (v >> 32).to_u32()
+            let buf = [0u8; 32]
+            std.simd.u32x8.from_array([low, high, 0, 0, low, high, 0, 0]).store(mut buf, 0)
+            (std.simd.u8x32.load(buf, 0).swizzle(pick) | opaque).store(mut out, base + x * 4)
+            x += 8
+        }
+    }
+    while x < n {
+        let at = x * step; let to = base + x * 4
+        out[to] = src[at]
+        out[to + 1] = if step == 3 { src[at + 1] } else { src[at] }
+        out[to + 2] = if step == 3 { src[at + 2] } else { src[at] }
+        out[to + 3] = 255
+        x += 1
+    }
+}
+
+/// Whether every RGBA pixel is opaque.
+@inline(always)
+priv fn all_opaque(src: [u8]) -> bool {
+    let all = std.simd.u32x8.splat(0xffff_ffff)
+    let at: u64 = 0
+    while at + 32 <= src.len() {
+        all = all & std.simd.u32x8.load(src, at)
+        at += 32
+    }
+    let alpha: u8 = 255
+    while at + 4 <= src.len() { alpha &= src[at + 3]; at += 4 }
+    let seen = (all & std.simd.u32x8.splat(0xff00_0000)) == std.simd.u32x8.splat(0xff00_0000)
+    seen.all() && alpha == 255
+}
+
+/// `channels` is 1, 3 or 4. `rgba` receives the opaque copy of grey or RGB pixels and is empty for
+/// RGBA. `small` is 72 pixels with the same channels, resized as `sr_resize_u8` does. `counts` is
+/// as in `sr_histogram`. Returns 1, or 2 for an RGBA image with transparency, which needs a
+/// different resize.
+@export("sr_finish_preview")
+pub fn finish_preview(src: [u8], width: u32, height: u32, channels: u32, mut rgba: [u8], mut small: [u8], mut counts: [u32]) -> i32 {
+    if channels == 3 { finish(src, width, height, 3, mut rgba, mut small, mut counts) }
+    else if channels == 4 { finish(src, width, height, 4, mut rgba, mut small, mut counts) }
+    else if channels == 1 { finish(src, width, height, 1, mut rgba, mut small, mut counts) }
+    else { 0 }
+}
+
+@inline(always)
+priv fn finish(src: [u8], width: u32, height: u32, step: u64, mut rgba: [u8], mut small: [u8], mut counts: [u32]) -> i32 {
+    let w = width.to_u64(); let h = height.to_u64()
+    if w == 0 || h == 0 { return 0 }
+    let stride = w * step
+    if src.len() != stride * h || counts.len() != COUNTS || small.len() != 72 * step { return 0 }
+    if rgba.len() != (if step == 4 { 0 } else { w * h * 4 }) { return 0 }
+    let grid = sampling(w, h)
+    let bins = no_counts()
+    let across = plan(width, SMALL_WIDTH)
+    let down = plan(height, SMALL_HEIGHT)
+    // One spare lane lets a three-channel pixel be read as four.
+    let sums: Vec<Vec<f32>> = []
+    for i in 0..8 { sums.push(Vec.filled(stride + 1, 0.0f32)) }
+    let unused: Vec<f32> = Vec.filled(stride + 1, 0.0f32)
+    let nothing: Vec<u8> = Vec.filled(stride, 0u8)
+    let counted: u64 = 0
+    let y: u64 = 0
+    while y < h {
+        let end = std.num.min<u64>(y + 4, h)
+        if step == 4 {
+            if !all_opaque(src[y * stride..end * stride]) { return 2 }
+        } else {
+            expand(src[y * stride..end * stride], step, mut rgba, y * w * 4)
+        }
+        // Rows past the end have no weight anywhere.
+        let a = src[y * stride..(y + 1) * stride]
+        let b = if y + 1 < h { src[(y + 1) * stride..(y + 2) * stride] } else { nothing.view_of() }
+        let c = if y + 2 < h { src[(y + 2) * stride..(y + 3) * stride] } else { nothing.view_of() }
+        let d = if y + 3 < h { src[(y + 3) * stride..(y + 4) * stride] } else { nothing.view_of() }
+        let k: u64 = 0
+        while k < 8 {
+            let s = down.spans[k]
+            if s.first >= end || s.first + s.count <= y { k += 1; continue }
+            let wp = [weight_at(down, s, y), weight_at(down, s, y + 1), weight_at(down, s, y + 2), weight_at(down, s, y + 3)]
+            let wq = [0.0f32; 4]
+            let p = std.mem.take(mut sums[k])
+            {
+                let row = p.slice_mut(0, stride)
+                if k + 1 < 8 {
+                    let t = down.spans[k + 1]
+                    wq = [weight_at(down, t, y), weight_at(down, t, y + 1), weight_at(down, t, y + 2), weight_at(down, t, y + 3)]
+                    let next = sums[k + 1].slice_mut(0, stride)
+                    add_two(mut row, mut next, a, b, c, d, wp, wq)
+                } else {
+                    let next = unused.slice_mut(0, stride)
+                    add_two(mut row, mut next, a, b, c, d, wp, wq)
+                }
+            }
+            sums[k] = move p
+            k += 2
+        }
+        while counted < grid.rows && cell_end(grid, h, counted) <= end {
+            count_row(src, w, h, step, grid, counted, mut bins)
+            counted += 1
+        }
+        y = end
+    }
+    let pitch = 9 * step
+    for pair in 0..4 {
+        let top = sums[pair * 2].view_of(); let bottom = sums[pair * 2 + 1].view_of()
+        if step == 1 {
+            horizontal_gray(top, across, mut small, pair * 2 * pitch)
+            horizontal_gray(bottom, across, mut small, (pair * 2 + 1) * pitch)
+        } else if step == 3 {
+            horizontal2(top, bottom, across, 3, mut small, pair * 2 * pitch, (pair * 2 + 1) * pitch)
+        } else {
+            horizontal2(top, bottom, across, 4, mut small, pair * 2 * pitch, (pair * 2 + 1) * pitch)
+        }
+    }
+    write_counts(bins, mut counts)
+    1
+}

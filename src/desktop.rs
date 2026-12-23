@@ -1,4 +1,5 @@
 mod appearance;
+mod columns;
 mod copy;
 mod culling;
 mod deletion_ui;
@@ -33,6 +34,7 @@ mod thumbnail_slider;
 #[cfg(target_os = "linux")]
 mod x11_startup;
 use anyhow::{Context as _, Result};
+use columns::{Columns, label_index};
 use copy::plural;
 use crossbeam_channel::{Receiver, Sender};
 use dialog::{ButtonKind, FocusScope, FocusTarget};
@@ -53,6 +55,7 @@ use shadowroom::{
     duplicates::{ScanPhase, ScanStage},
     indexer::Drive,
     ingest::Phase,
+    kernels::desktop as kernels,
     media::{
         ColorStatus, DisplayAdmissionError, MediaPipeline, MediaStats, PreviewKind, PreviewLookup,
     },
@@ -408,6 +411,10 @@ struct PaletteCache {
     items: Vec<PaletteItem>,
     command_count: usize,
     matches: Vec<usize>,
+    /// [`match_tier`] of each match, for the query it was scored with.
+    tiers: Vec<u8>,
+    /// Title and search text of each item joined, and where each ends.
+    texts: (Vec<u8>, Vec<u32>),
     query: Option<String>,
     photo_matches: search::CompleteMatches,
     photos_only: bool,
@@ -451,15 +458,10 @@ impl PaletteCache {
         if self.query.as_deref() == Some(query) {
             return;
         }
-        let mut scored: Vec<_> = self
-            .items
-            .iter()
-            .enumerate()
-            .filter_map(|(i, item)| fuzzy_score(query, &item.search).map(|score| (score, i)))
-            .collect();
+        let mut scored = self.scored(query);
         if query.is_empty() {
             // Recent commands first, then culling before housekeeping.
-            scored.sort_by_key(|&(_, i)| {
+            scored.sort_by_key(|&(.., i)| {
                 let item = &self.items[i];
                 (
                     recent
@@ -472,18 +474,40 @@ impl PaletteCache {
         } else {
             // Titles that contain the query, then titles that match it
             // loosely, then rows matched only through their description.
-            scored.sort_by_cached_key(|&(score, i)| {
-                (match_tier(query, &self.items[i].title), -score)
-            });
+            scored.sort_by_key(|&(tier, score, _)| (tier, -score));
         }
-        self.matches = scored.into_iter().map(|(_, i)| i).collect();
+        self.tiers = scored.iter().map(|row| row.0).collect();
+        self.matches = scored.into_iter().map(|(.., i)| i).collect();
         self.query = Some(query.into());
+    }
+    /// The rows that answer the query: title tier, score and position.
+    fn scored(&mut self, query: &str) -> Vec<(u8, i32, usize)> {
+        let (text, ends) = &mut self.texts;
+        if ends.len() != self.items.len() * 2 {
+            text.clear();
+            ends.clear();
+            for part in self.items.iter().flat_map(|i| [&i.title, &i.search]) {
+                text.extend_from_slice(part.as_bytes());
+                ends.push(text.len() as u32);
+            }
+        }
+        let known = kernels::match_titles(text, ends, query);
+        let score = |(i, item): (usize, &PaletteItem)| {
+            if let Some((tiers, scores)) = &known
+                && tiers[i] != kernels::NOT_ASCII
+            {
+                return (scores[i] != kernels::NO_MATCH).then_some((tiers[i], scores[i], i));
+            }
+            let score = fuzzy_score(query, &item.search)?;
+            Some((match_tier(query, &item.title), score, i))
+        };
+        self.items.iter().enumerate().filter_map(score).collect()
     }
     /// Adds photo and folder results after the commands whose title contains
     /// the query; photo mode shows only them. Beside real results the palette
     /// stays precise (R4-overlays-04): at most [`PALETTE_LOOSE`] commands whose
     /// title matches loosely follow, and description-only matches are dropped.
-    fn merge_found(&mut self, found: Vec<PaletteItem>, query: &str, photos_only: bool) {
+    fn merge_found(&mut self, found: Vec<PaletteItem>, photos_only: bool) {
         let start = self.items.len();
         let found_rows = start..start + found.len();
         self.items.extend(found);
@@ -494,12 +518,14 @@ impl PaletteCache {
         if found_rows.is_empty() {
             return;
         }
-        let tier = |i: usize| match_tier(query, &self.items[i].title);
-        let exact = self.matches.iter().copied().filter(|&i| tier(i) == 0);
-        let loose = self.matches.iter().copied().filter(|&i| tier(i) == 1);
-        self.matches = exact
+        let of_tier = |wanted: u8| {
+            let rows = self.matches.iter().zip(&self.tiers);
+            rows.filter(move |&(_, &tier)| tier == wanted)
+                .map(|(&i, _)| i)
+        };
+        self.matches = of_tier(0)
             .chain(found_rows)
-            .chain(loose.take(PALETTE_LOOSE))
+            .chain(of_tier(1).take(PALETTE_LOOSE))
             .collect();
     }
 }
@@ -724,6 +750,21 @@ fn duplicate_slots(
 fn order_duplicate_rows(rows: &mut [usize], mut group: impl FnMut(usize) -> Option<usize>) {
     // Rebuild emits rows in catalog order. Stable sorting preserves that
     // order within a group and looks up each visible photo at most once.
+    if rows.len() > 1 && shadowroom::kernels::available() {
+        let mut groups = 0;
+        let by_row: Vec<u32> = rows
+            .iter()
+            .map(|&row| {
+                let group = group(row).map_or(u32::MAX, |g| g as u32);
+                groups = groups.max(group.wrapping_add(1));
+                group
+            })
+            .collect();
+        if let Some(ordered) = kernels::order_by_group(rows, &by_row, groups as usize) {
+            rows.copy_from_slice(&ordered);
+            return;
+        }
+    }
     rows.sort_by_cached_key(|&row| group(row).unwrap_or(usize::MAX));
 }
 
@@ -854,16 +895,6 @@ struct CollectionCounts {
     /// Photos per star count, 0-5, for the rating menu's counts.
     ratings: [usize; 6],
 }
-fn label_index(label: ColorLabel) -> usize {
-    match label {
-        ColorLabel::None => 0,
-        ColorLabel::Red => 1,
-        ColorLabel::Yellow => 2,
-        ColorLabel::Green => 3,
-        ColorLabel::Blue => 4,
-        ColorLabel::Purple => 5,
-    }
-}
 impl CollectionCounts {
     fn adjust(&mut self, d: Decision, add: bool) {
         let bump = |n: &mut usize| {
@@ -904,6 +935,35 @@ impl CollectionCounts {
         }
         counts
     }
+    /// The order the kernels write them in, which is also the field order.
+    fn from_kernel(counts: &[u32]) -> Self {
+        let at = |i: usize| counts[i] as usize;
+        Self {
+            all: at(0),
+            picks: at(1),
+            unrated: at(2),
+            rejects: at(3),
+            trash: at(4),
+            rated: at(5),
+            labels: std::array::from_fn(|i| at(6 + i)),
+            ratings: std::array::from_fn(|i| at(12 + i)),
+        }
+    }
+}
+
+/// What one pass over the catalog finds for the current scope and filters.
+struct View {
+    /// Catalog positions of the rows shown, and each photo's row.
+    filtered: Vec<usize>,
+    positions: Vec<usize>,
+    reviewed: usize,
+    picks: usize,
+    /// Eye checks among them, and those with closed eyes.
+    checked: usize,
+    closed: usize,
+    scoped: Option<CollectionCounts>,
+    rated: Option<CollectionCounts>,
+    cameras: Option<Vec<(String, usize)>>,
 }
 
 /// Selection after the visible list changes: the kept photo's new position
@@ -979,45 +1039,77 @@ fn adjust_folder(folders: &mut Vec<(String, usize)>, folder: &str, add: bool) {
     }
 }
 
+/// Burst membership by catalog position. Rebuild it when the groups, the photo
+/// list or its order change.
 #[derive(Default)]
 struct BurstIndex {
-    slots: HashMap<i64, (usize, usize, usize)>,
-    picks: Vec<usize>,
-    /// Photos in bursts with no pick, for the filter.
-    unresolved: HashSet<i64>,
-    /// How many bursts those photos make up, for the sidebar.
+    /// The group each photo belongs to and its place in it, or [`NO_GROUP`].
+    group: Vec<u32>,
+    frame: Vec<u32>,
+    /// Photos and picks per group. One photo alone is a group but no burst.
+    sizes: Vec<u32>,
+    picks: Vec<u32>,
+    /// How many bursts have no pick, for the sidebar.
     unresolved_bursts: usize,
 }
+const NO_GROUP: u32 = u32::MAX;
 impl BurstIndex {
     fn new(groups: &[Vec<i64>], photos: &[Photo], index: &HashMap<i64, usize>) -> Self {
         let mut result = Self {
-            picks: vec![0; groups.len()],
+            group: vec![NO_GROUP; photos.len()],
+            frame: vec![NO_GROUP; photos.len()],
             ..Self::default()
         };
         for (g, ids) in groups.iter().enumerate() {
-            // Visual analysis starts with many singletons. They have no
-            // burst slot and never participate in the unresolved filter.
-            if ids.len() <= 1 {
-                continue;
-            }
-            let picks = ids
-                .iter()
-                .filter(|id| index.get(id).is_some_and(|&i| photos[i].flag == Flag::Pick))
-                .count();
-            result.picks[g] = picks;
-            result.unresolved_bursts += usize::from(picks == 0);
-            for (frame, &id) in ids.iter().enumerate() {
-                result.slots.insert(id, (g, frame, ids.len()));
-                if picks == 0 {
-                    result.unresolved.insert(id);
+            let mut picks = 0;
+            for (frame, id) in ids.iter().enumerate() {
+                if let Some(&i) = index.get(id) {
+                    result.group[i] = g as u32;
+                    result.frame[i] = frame as u32;
+                    picks += u32::from(photos[i].flag == Flag::Pick);
                 }
             }
+            result.sizes.push(ids.len() as u32);
+            result.picks.push(picks);
+            result.unresolved_bursts += usize::from(ids.len() > 1 && picks == 0);
         }
         result
     }
+    fn from_columns(groups: &[Vec<i64>], columns: &Columns) -> Option<Self> {
+        let mut members = Vec::with_capacity(columns.ids.len());
+        let mut ends = Vec::with_capacity(groups.len());
+        for ids in groups {
+            members.extend_from_slice(ids);
+            ends.push(u32::try_from(members.len()).ok()?);
+        }
+        let index = kernels::burst_index(&columns.ids, &columns.marks, &ends, &members)?;
+        Some(Self {
+            group: index.group,
+            frame: index.frame,
+            sizes: groups.iter().map(|ids| ids.len() as u32).collect(),
+            picks: index.picks,
+            unresolved_bursts: index.unresolved,
+        })
+    }
+    /// The group of the photo at a catalog position, bursts or not.
+    fn group(&self, position: usize) -> Option<usize> {
+        let &group = self.group.get(position)?;
+        (group != NO_GROUP).then_some(group as usize)
+    }
+    /// (group, frame, frames) for a photo in a burst of two or more.
+    fn slot(&self, position: usize) -> Option<(usize, usize, usize)> {
+        let group = self.group(position)?;
+        let frames = self.sizes[group] as usize;
+        (frames > 1).then(|| (group, self.frame[position] as usize, frames))
+    }
+    /// Whether the photo is in a burst with no pick, for the filter.
+    fn unresolved(&self, position: usize) -> bool {
+        self.slot(position)
+            .is_some_and(|(group, ..)| self.picks[group] == 0)
+    }
     // Only a zero/nonzero transition changes the unresolved collection.
-    fn change_pick(&mut self, id: i64, picked: bool, groups: &[Vec<i64>]) -> bool {
-        let Some(&(g, _, _)) = self.slots.get(&id) else {
+    fn change_pick(&mut self, position: usize, picked: bool) -> bool {
+        let Some((g, ..)) = self.slot(position) else {
             return false;
         };
         let was_unresolved = self.picks[g] == 0;
@@ -1034,13 +1126,6 @@ impl BurstIndex {
             self.unresolved_bursts += 1;
         } else {
             self.unresolved_bursts -= 1;
-        }
-        for id in &groups[g] {
-            if unresolved {
-                self.unresolved.insert(*id);
-            } else {
-                self.unresolved.remove(id);
-            }
         }
         true
     }
@@ -1612,6 +1697,8 @@ pub struct Workspace {
     theme_appearance: Option<WindowAppearance>,
     photos: Vec<Photo>,
     photo_index: HashMap<i64, usize>,
+    /// What filters and counts read of `photos`, in the same order.
+    columns: Columns,
     counts: CollectionCounts,
     filtered_positions: Vec<usize>,
     filtered_reviewed: usize,
@@ -1645,7 +1732,6 @@ pub struct Workspace {
     source_scroll: UniformListScrollHandle,
     library_scroll: ScrollHandle,
     groups: Vec<Vec<i64>>,
-    group_lookup: HashMap<i64, usize>,
     mode: ViewMode,
     reference: Option<i64>,
     reference_focus: bool,
@@ -2114,6 +2200,23 @@ impl CatalogSelection {
         )
     }
 
+    /// Counts a large selection from the columns ahead of [`Self::summary`].
+    fn summarise(&self, epoch: u64, columns: &Columns, index: &HashMap<i64, usize>) {
+        // Looking at a few photo records is quicker than the call.
+        if self.len() < 256 || self.summary.borrow().as_ref().is_some_and(|s| s.0 == epoch) {
+            return;
+        }
+        let rows: Vec<u32> = self
+            .ids
+            .iter()
+            .filter_map(|id| index.get(id).map(|&i| i as u32))
+            .collect();
+        if let Some(counts) = kernels::mark_counts(&columns.marks, Some(&rows)) {
+            let summary = SelectionSummary::from_kernel(&counts[18..]);
+            *self.summary.borrow_mut() = Some((epoch, summary));
+        }
+    }
+
     fn summary(
         &self,
         epoch: u64,
@@ -2224,6 +2327,16 @@ struct SelectionSummary {
     labels: [usize; 6],
 }
 impl SelectionSummary {
+    /// The order `sr_mark_counts` writes them in.
+    fn from_kernel(counts: &[u32]) -> Self {
+        let at = |i: usize| counts[i] as usize;
+        Self {
+            count: at(0),
+            flags: std::array::from_fn(|i| at(1 + i)),
+            ratings: std::array::from_fn(|i| at(4 + i)),
+            labels: std::array::from_fn(|i| at(10 + i)),
+        }
+    }
     fn add(&mut self, p: &Photo) {
         self.adjust(Decision::from(p), true);
     }
@@ -2467,6 +2580,7 @@ impl Workspace {
             theme_appearance: None,
             photos: Vec::new(),
             photo_index: HashMap::new(),
+            columns: Columns::default(),
             counts: CollectionCounts::default(),
             filtered_positions: Vec::new(),
             filtered_reviewed: 0,
@@ -2498,7 +2612,6 @@ impl Workspace {
             source_scroll: UniformListScrollHandle::new(),
             library_scroll: ScrollHandle::new(),
             groups: Vec::new(),
-            group_lookup: HashMap::new(),
             mode,
             reference: None,
             reference_focus: false,
@@ -2795,6 +2908,8 @@ impl Workspace {
     /// Decisions across a multi-selection of two or more photos. Large
     /// selections are summarised once per selection/decision change.
     fn selection_summary(&self) -> Option<SelectionSummary> {
+        self.multi
+            .summarise(self.decision_epoch, &self.columns, &self.photo_index);
         self.multi
             .summary(self.decision_epoch, &self.photos, &self.photo_index)
     }
@@ -3493,9 +3608,16 @@ impl Workspace {
                 if changed {
                     self.analysis_cursor = 0;
                     self.eyes.auto_pending = true;
-                    self.photo_index = shadowroom::snapshot::positions(&self.photos);
-                    self.counts = CollectionCounts::from_photos(&self.photos);
-                    self.bursts = BurstIndex::new(&self.groups, &self.photos, &self.photo_index);
+                    let columns = Columns::new(&self.photos);
+                    let before = std::mem::replace(&mut self.columns, columns);
+                    let same_rows = before.ids == self.columns.ids;
+                    if !same_rows {
+                        self.photo_index = shadowroom::snapshot::positions(&self.photos);
+                    }
+                    if !same_rows || before.marks != self.columns.marks {
+                        self.counts = self.count_collections();
+                        self.index_bursts();
+                    }
                     // A renamed folder keeps its view open under the new name.
                     self.follow_moved_folders(moved);
                     self.invalidate_duplicate_results();
@@ -3668,8 +3790,28 @@ impl Workspace {
     }
 
     fn refresh_folders(&mut self) {
-        self.folders = folder_counts(&self.photos);
-        self.folder_tree = folder_tree::FolderTree::from_counts(&self.folders);
+        let folders = self
+            .columns
+            .folder_counts()
+            .unwrap_or_else(|| folder_counts(&self.photos));
+        if folders != self.folders {
+            self.folders = folders;
+            self.folder_tree = folder_tree::FolderTree::from_counts(&self.folders);
+        }
+    }
+    fn count_collections(&self) -> CollectionCounts {
+        kernels::mark_counts(&self.columns.marks, None).map_or_else(
+            || CollectionCounts::from_photos(&self.photos),
+            |counts| CollectionCounts::from_kernel(&counts),
+        )
+    }
+    fn index_bursts(&mut self) {
+        self.bursts = BurstIndex::from_columns(&self.groups, &self.columns)
+            .unwrap_or_else(|| BurstIndex::new(&self.groups, &self.photos, &self.photo_index));
+    }
+    /// The group a photo belongs to; a photo alone in its group counts too.
+    fn group_of(&self, id: i64) -> Option<usize> {
+        self.bursts.group(*self.photo_index.get(&id)?)
     }
     /// Retire textures whose photo is gone or whose display identity changed.
     /// Looks up only the resident textures, not every catalog photo.
@@ -3720,7 +3862,11 @@ impl Workspace {
             && (!self.duplicates_only
                 || (self.duplicate_slots.contains_key(&p.id) && self.duplicate_results_current()))
             && self.label_filter.is_none_or(|l| p.label == l)
-            && (!self.bursts_only || self.bursts.unresolved.contains(&p.id))
+            && (!self.bursts_only
+                || self
+                    .photo_index
+                    .get(&p.id)
+                    .is_some_and(|&i| self.bursts.unresolved(i)))
     }
     fn visible_position(&self, id: i64) -> Option<usize> {
         let &index = self.photo_index.get(&id)?;
@@ -3757,6 +3903,152 @@ impl Workspace {
         self.film.follow();
         self.survey_cache = None;
         self.grid_contents_changed = true;
+        debug_assert!(self.columns.agree_with(&self.photos));
+        let mut view = self.view_columns().unwrap_or_else(|| self.view_photos());
+        if self.duplicates_only {
+            order_duplicate_rows(&mut view.filtered, |i| {
+                self.duplicate_slots.get(&self.columns.ids[i]).map(|s| s.0)
+            });
+            index_filtered_positions(&mut view.positions, self.photos.len(), &view.filtered);
+        }
+        self.scope_counts = view.scoped;
+        self.rated_counts = view.rated;
+        self.camera_rows = view.cameras;
+        self.decision_epoch = self.decision_epoch.wrapping_add(1);
+        self.filtered_reviewed = view.reviewed;
+        self.filtered_picks = view.picks;
+        self.eyes.visible_checked = view.checked;
+        self.eyes.visible_closed = view.closed;
+        self.filtered = view.filtered;
+        self.filtered_positions = view.positions;
+        self.retain_visible_selection();
+        self.retain_selection(keep);
+        self.decision_membership_changed = false;
+    }
+    /// The rows the current scope and filters leave, in one pass over the
+    /// catalog columns. `None` leaves the work to [`Self::view_photos`].
+    fn view_columns(&mut self) -> Option<View> {
+        use kernels::{ViewQuery, catalog_filter, member};
+        let columns = &self.columns;
+        let by_folder: Vec<u8> = self.scope.as_deref().map_or_else(Vec::new, |scope| {
+            let inside = |folder: &columns::Folder| self.photos[folder.photo].matches_scope(scope);
+            columns.folders.iter().map(|f| inside(f).into()).collect()
+        });
+        // An empty catalog has no folders, and none would mean "anywhere".
+        if (self.scope.is_some() && by_folder.is_empty()) || self.min_rating > 5 {
+            return None;
+        }
+        let subset = self
+            .review_subset
+            .as_ref()
+            .filter(|_| self.mode != ViewMode::Grid && self.review_folder == self.scope);
+        let mut listed_bits = 0;
+        let mut members = Vec::new();
+        if self.import_scope.is_some()
+            || subset.is_some()
+            || self.duplicates_only
+            || self.bursts_only
+            || !self.eyes.reports.is_empty()
+        {
+            // Start from each set, not from the catalog: they are usually small.
+            members = vec![0u8; self.photos.len()];
+            let mut add = |id: &i64, bit: u8| {
+                if let Some(&i) = self.photo_index.get(id) {
+                    members[i] |= bit;
+                }
+            };
+            if let Some(ids) = subset {
+                listed_bits |= member::SUBSET;
+                ids.iter().for_each(|id| add(id, member::SUBSET));
+            }
+            if self.duplicates_only {
+                listed_bits |= member::DUPLICATE;
+                if self.duplicate_results_current() {
+                    let ids = self.duplicate_slots.keys();
+                    ids.for_each(|id| add(id, member::DUPLICATE));
+                }
+            }
+            let checked = self.eyes.reports.keys();
+            checked.for_each(|id| add(id, member::EYES_CHECKED));
+            let closed = self.eyes.closed.iter();
+            closed.for_each(|id| add(id, member::EYES_CLOSED));
+            if self.bursts_only {
+                listed_bits |= member::BURST;
+                for (i, bits) in members.iter_mut().enumerate() {
+                    *bits |= u8::from(self.bursts.unresolved(i)) * member::BURST;
+                }
+            }
+            for (id, verified) in self.import_scope.iter().flat_map(|ids| ids.iter()) {
+                if let Some(&i) = self.photo_index.get(id)
+                    && verified.matches(&self.photos[i])
+                {
+                    members[i] |= member::SCOPE;
+                }
+            }
+        }
+        let count_cameras = self.camera_rows.is_some();
+        let query = ViewQuery {
+            folders_in_scope: &by_folder,
+            member: &members,
+            filter: match self.filter {
+                Filter::All => 0,
+                Filter::Picks => 1,
+                Filter::Unrated => 2,
+                Filter::Rejects => 3,
+                Filter::Trash => 4,
+            },
+            min_rating: self.min_rating,
+            label: self.label_filter.map(|label| label_index(label) as u32),
+            // A model no photo has matches no camera index.
+            camera: self.camera_filter.as_ref().map(|model| {
+                let known = columns.cameras.iter().position(|camera| camera == model);
+                known.map_or(u32::MAX - 1, |i| i as u32)
+            }),
+            scope_bits: if self.import_scope.is_some() {
+                member::SCOPE
+            } else {
+                0
+            },
+            listed_bits,
+            cameras: if count_cameras {
+                columns.cameras.len()
+            } else {
+                0
+            },
+        };
+        let found = catalog_filter(
+            &columns.marks,
+            &columns.folder,
+            &columns.camera,
+            &query,
+            std::mem::take(&mut self.filtered),
+            std::mem::take(&mut self.filtered_positions),
+        )?;
+        Some(View {
+            filtered: found.visible,
+            positions: found.positions,
+            reviewed: found.reviewed,
+            picks: found.picks,
+            checked: found.eyes_checked,
+            closed: found.eyes_closed,
+            scoped: (self.scope.is_some() || self.import_scope.is_some())
+                .then(|| CollectionCounts::from_kernel(&found.scoped)),
+            rated: (self.min_rating > 0 || self.camera_filter.is_some())
+                .then(|| CollectionCounts::from_kernel(&found.rated)),
+            cameras: count_cameras.then(|| {
+                let counts = columns.cameras.iter().zip(&found.cameras);
+                let counts = counts.filter(|(_, count)| **count > 0);
+                culling::camera_rows(
+                    counts
+                        .map(|(model, &count)| (model.as_str(), count as usize))
+                        .collect(),
+                    self.camera_filter.as_deref(),
+                )
+            }),
+        })
+    }
+    /// The same as [`Self::view_columns`], from the photo records.
+    fn view_photos(&mut self) -> View {
         // Reuse the allocation; positions also serve as the membership set.
         let mut filtered = std::mem::take(&mut self.filtered);
         filtered.clear();
@@ -3801,25 +4093,20 @@ impl Workspace {
                 Some(i)
             }));
         }
-        if self.duplicates_only {
-            order_duplicate_rows(&mut filtered, |i| {
-                self.duplicate_slots.get(&self.photos[i].id).map(|s| s.0)
-            });
+        let mut positions = std::mem::take(&mut self.filtered_positions);
+        index_filtered_positions(&mut positions, self.photos.len(), &filtered);
+        View {
+            filtered,
+            positions,
+            reviewed,
+            picks,
+            checked,
+            closed,
+            scoped,
+            rated,
+            cameras: cameras
+                .map(|counts| culling::camera_rows(counts, self.camera_filter.as_deref())),
         }
-        index_filtered_positions(&mut self.filtered_positions, self.photos.len(), &filtered);
-        self.scope_counts = scoped;
-        self.rated_counts = rated;
-        self.camera_rows =
-            cameras.map(|counts| culling::camera_rows(counts, self.camera_filter.as_deref()));
-        self.decision_epoch = self.decision_epoch.wrapping_add(1);
-        self.filtered_reviewed = reviewed;
-        self.filtered_picks = picks;
-        self.eyes.visible_checked = checked;
-        self.eyes.visible_closed = closed;
-        self.filtered = filtered;
-        self.retain_visible_selection();
-        self.retain_selection(keep);
-        self.decision_membership_changed = false;
     }
     fn retain_visible_selection(&mut self) {
         self.multi.retain(|id| {
@@ -3941,13 +4228,7 @@ impl Workspace {
             self.groups = groups;
             self.survey_cache = None;
             self.invalidate_ledger_groups();
-            self.group_lookup.clear();
-            for (g, ids) in self.groups.iter().enumerate() {
-                for id in ids {
-                    self.group_lookup.insert(*id, g);
-                }
-            }
-            self.bursts = BurstIndex::new(&self.groups, &self.photos, &self.photo_index);
+            self.index_bursts();
             if self.bursts_only {
                 self.rebuild(self.selected_id());
             }
@@ -3985,7 +4266,6 @@ impl Workspace {
             self.groups.clear();
             self.survey_cache = None;
             self.invalidate_ledger_groups();
-            self.group_lookup.clear();
             self.bursts = BurstIndex::default();
             self.analysis_pending.clear();
             if self.bursts_only {
@@ -4002,7 +4282,7 @@ impl Workspace {
             let &(group, _, _) = self.duplicate_slots.get(&id)?;
             self.duplicate_scan_in_view()?.display_groups().get(group)
         } else {
-            self.group_lookup.get(&id).and_then(|&i| self.groups.get(i))
+            self.group_of(id).and_then(|i| self.groups.get(i))
         }
     }
 
@@ -4370,6 +4650,7 @@ impl Workspace {
             p.flag = d.flag;
             p.label = d.label;
             p.trashed = d.trashed;
+            self.columns.set_mark(i, p);
             self.counts.adjust(*d, true);
             if let Some(counts) = self.scope_counts.as_mut().filter(|_| in_scope) {
                 counts.adjust(before, false);
@@ -4395,9 +4676,7 @@ impl Workspace {
                 folders_changed = true;
             }
             if (before.flag == Flag::Pick) != (d.flag == Flag::Pick) {
-                let changed = self
-                    .bursts
-                    .change_pick(d.id, d.flag == Flag::Pick, &self.groups);
+                let changed = self.bursts.change_pick(i, d.flag == Flag::Pick);
                 self.decision_membership_changed |= self.bursts_only && changed;
             }
             self.decision_membership_changed |=
@@ -5561,7 +5840,7 @@ impl Workspace {
                     if self.duplicates_only {
                         self.duplicate_slots.get(&id).map(|s| s.0)
                     } else {
-                        self.group_lookup.get(&id).copied()
+                        self.group_of(id)
                     }
                 }) {
                     let mut next = g as isize + direction;
@@ -6794,7 +7073,7 @@ impl Workspace {
                 cache.match_query(&self.palette_query, &self.palette_recent);
             }
             let found = self.search_items(&self.palette_query, &mut cache.photo_matches);
-            cache.merge_found(found, &self.palette_query, self.palette_photos);
+            cache.merge_found(found, self.palette_photos);
         }
         drop(cell);
         std::cell::Ref::map(self.palette_cache.borrow(), |cache| {
@@ -7353,17 +7632,15 @@ fn display_bgra(
     debug_assert!(tail.is_empty());
     debug_assert_eq!(pixels.len(), source_width as usize * source_height as usize);
     let Some((width, height)) = shrink else {
-        // Swapping red and blue as packed words lets LLVM vectorize this
-        // single pass. Green and alpha retain their original byte positions.
-        return pixels
-            .iter()
-            .map(|&pixel| {
-                let value = u32::from_le_bytes(pixel);
-                ((value & 0xff00_ff00) | (value.rotate_left(16) & 0x00ff_00ff)).to_le_bytes()
-            })
-            .collect::<Vec<_>>()
-            .into_flattened();
+        return shadowroom::peaking::display_copy(rgba, source_width, source_height, None, None);
     };
+    if let Some(bgra) = shadowroom::peaking::shrunk_display_copy(
+        rgba,
+        (source_width, source_height),
+        (width, height),
+    ) {
+        return bgra;
+    }
     // Same pixel blocks and rounding as image::imageops::thumbnail when
     // shrinking both axes. Compute horizontal bounds once and read each
     // block as contiguous RGBA rows, emitting its average directly in BGRA.
@@ -10042,18 +10319,12 @@ impl Workspace {
             )
         });
         let convert = move || {
-            let mut bgra = display_bgra(&preview.rgba, preview.width, preview.height, shrink);
-            if let Some((style, stripe)) = overlays {
-                Self::paint_effects(
-                    effect,
-                    style,
-                    &preview.rgba,
-                    &mut bgra,
-                    width,
-                    height,
-                    stripe,
-                );
-            }
+            let bgra = match overlays {
+                Some((style, stripe)) => {
+                    Self::painted_copy(effect, style, &preview.rgba, width, height, stripe)
+                }
+                None => display_bgra(&preview.rgba, preview.width, preview.height, shrink),
+            };
             let buffer = image::RgbaImage::from_raw(width, height, bgra)
                 .expect("validated preview dimensions");
             Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]))
@@ -10902,7 +11173,7 @@ impl Workspace {
         let group = if self.duplicates_only {
             self.duplicate_slots.get(&id).map(|s| s.0)
         } else {
-            self.group_lookup.get(&id).copied()
+            self.group_of(id)
         }
         .filter(|_| self.review_group(id).is_some_and(|g| g.len() > 1));
         const NEIGHBOURS: usize = 9;
@@ -11509,7 +11780,7 @@ impl Workspace {
         if self.duplicates_only {
             self.duplicate_slots.get(&id).copied().filter(|s| s.2 > 1)
         } else {
-            self.bursts.slots.get(&id).copied()
+            self.bursts.slot(*self.photo_index.get(&id)?)
         }
     }
 
@@ -14372,8 +14643,8 @@ impl Workspace {
             sorted_themes.sort_by_cached_key(|(_, theme)| {
                 (theme.appearance == "light", theme.name.to_lowercase())
             });
-            let light_fallback = Theme::light();
-            let dark_fallback = Theme::dark();
+            let light_fallback = Theme::fallback_for("light");
+            let dark_fallback = Theme::fallback_for("dark");
             let mut last_appearance = None;
             let mut child = 0;
             let theme_count = sorted_themes.len();
@@ -14410,11 +14681,7 @@ impl Workspace {
                 let name = theme.name.clone();
                 let palette = shadowroom::theme::PreparedColors::new(
                     theme,
-                    if light {
-                        &light_fallback
-                    } else {
-                        &dark_fallback
-                    },
+                    if light { light_fallback } else { dark_fallback },
                     [
                         ("editor.background", "#0f0f0f"),
                         ("text.accent", "#5b9bd5"),
@@ -15952,10 +16219,21 @@ pub fn run() -> Result<()> {
     Ok(())
 }
 
+/// Numbers below the bound asked for, the same on every run.
+#[cfg(test)]
+fn random_numbers(mut seed: u64) -> impl FnMut(usize) -> usize {
+    move |bound| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 33) as usize % bound
+    }
+}
+
 #[cfg(test)]
 mod ui_tests {
     use super::{
-        AddHostForm, BurstIndex, Cmd, CollectionCounts, DeferredSave, LibraryPage,
+        AddHostForm, BurstIndex, Cmd, CollectionCounts, Columns, DeferredSave, LibraryPage,
         NAVIGATION_PERSIST, Notice, NoticeKind, Overlay, PALETTE_PAGE, PaletteCache, PanDrag,
         PaneGeometry, SelectionSummary, SurveyKey, SurveySummary, UiInbox, ViewMode, adjust_folder,
         clear_notice, copy, grip_owns_key, index_filtered_positions, is_quit_chord, item,
@@ -16500,7 +16778,7 @@ mod ui_tests {
             } else {
                 Flag::Pick
             };
-            bursts.change_pick(p.id, p.flag == Flag::Pick, &groups);
+            bursts.change_pick(index[&p.id], p.flag == Flag::Pick);
             let expected: HashSet<_> = groups
                 .iter()
                 .filter(|g| g.len() > 1)
@@ -16511,7 +16789,9 @@ mod ui_tests {
                 .flatten()
                 .copied()
                 .collect();
-            assert_eq!(bursts.unresolved, expected);
+            for (i, photo) in photos.iter().enumerate() {
+                assert_eq!(bursts.unresolved(i), expected.contains(&photo.id));
+            }
             // The sidebar counts bursts, not their photos.
             let count = groups
                 .iter()
@@ -16521,13 +16801,14 @@ mod ui_tests {
             let rescan = BurstIndex::new(&groups, &photos, &index);
             assert_eq!(rescan.unresolved_bursts, count);
         }
-        assert_eq!(bursts.slots[&3], (0, 3, 4));
-        assert!(!bursts.slots.contains_key(&6));
+        assert_eq!(bursts.slot(index[&3]), Some((0, 3, 4)));
+        assert_eq!(bursts.slot(index[&6]), None);
+        assert_eq!(bursts.group(index[&6]), Some(2));
         // Trash preserves flags, and hence preserves the original burst predicate.
         photos[1].flag = Flag::Pick;
         photos[1].trashed = true;
         let bursts = BurstIndex::new(&groups, &photos, &index);
-        assert!(!bursts.unresolved.contains(&0));
+        assert!(!bursts.unresolved(index[&0]));
     }
 
     #[test]
@@ -16575,6 +16856,63 @@ mod ui_tests {
                 cache.matches,
                 expected.into_iter().map(|(_, i)| i).collect::<Vec<_>>()
             );
+        }
+    }
+
+    /// Rows and queries the kernel scores must rank as `fuzzy_score` and
+    /// `match_tier` rank them, whatever symbols they hold.
+    #[test]
+    fn palette_scores_are_those_of_the_text_functions() {
+        let mut random = super::random_numbers(7);
+        let parts = [
+            "Pick", "pick", " ", " · ", "…", "→", "⌘", "é", "Σ", "ß", "İ", "photo 2", "-", "ab",
+            "K", "\u{2028}", "★", "Export", "\t",
+        ];
+        for round in 0..3_000 {
+            let mut text = |most: usize| {
+                let count = random(most + 1);
+                (0..count)
+                    .map(|_| parts[random(parts.len())])
+                    .collect::<String>()
+            };
+            let items: Vec<_> = (0..6)
+                .map(|_| item(&text(5), &text(6), "", "pick", Cmd::Close))
+                .collect();
+            let query = text(3);
+            let expected: Vec<_> = items
+                .iter()
+                .enumerate()
+                .filter_map(|(i, item)| {
+                    let score = fuzzy_score(&query, &item.search)?;
+                    Some((match_tier(&query, &item.title), score, i))
+                })
+                .collect();
+            let mut cache = PaletteCache {
+                items,
+                ..PaletteCache::default()
+            };
+            assert_eq!(cache.scored(&query), expected, "round {round}: {query:?}");
+        }
+    }
+
+    /// Every symbol the kernel takes on itself has no case and is no letter,
+    /// digit or space, so ASCII rules rank it as Unicode's would.
+    #[test]
+    fn palette_symbols_follow_ascii_rules() {
+        for c in ('\u{80}'..='\u{ffff}').filter(|c| c.len_utf8() < 4) {
+            let title = format!("a{c}b");
+            let ends = [title.len() as u32, title.len() as u32 * 2];
+            let text = title.repeat(2);
+            let Some((tiers, scores)) = super::kernels::match_titles(text.as_bytes(), &ends, "a b")
+            else {
+                return;
+            };
+            if tiers[0] == super::kernels::NOT_ASCII {
+                continue;
+            }
+            assert_eq!(c.to_lowercase().to_string(), c.to_string(), "{c:?}");
+            assert_eq!(Some(scores[0]), fuzzy_score("a b", &title), "{c:?}");
+            assert_eq!(tiers[0], match_tier("a b", &title), "{c:?}");
         }
     }
 
@@ -16681,7 +17019,7 @@ mod ui_tests {
                 ..PaletteCache::default()
             };
             cache.match_query(query, &[]);
-            cache.merge_found(vec![photo()], query, false);
+            cache.merge_found(vec![photo()], false);
             assert_eq!(titles(&cache), expected, "query {query:?}");
         }
         let mut cache = PaletteCache {
@@ -17092,6 +17430,7 @@ mod ui_tests {
         let sources = [
             ("desktop.rs", include_str!("desktop.rs")),
             ("appearance.rs", include_str!("desktop/appearance.rs")),
+            ("columns.rs", include_str!("desktop/columns.rs")),
             ("copy.rs", include_str!("desktop/copy.rs")),
             ("culling.rs", include_str!("desktop/culling.rs")),
             ("deletion_ui.rs", include_str!("desktop/deletion_ui.rs")),
@@ -17114,6 +17453,10 @@ mod ui_tests {
             ),
             ("import_tab.rs", include_str!("desktop/import_tab.rs")),
             ("ingest_ui.rs", include_str!("desktop/ingest_ui.rs")),
+            (
+                "ingest_ui/captures.rs",
+                include_str!("desktop/ingest_ui/captures.rs"),
+            ),
             (
                 "ingest_ui/deep_check.rs",
                 include_str!("desktop/ingest_ui/deep_check.rs"),
@@ -17417,6 +17760,30 @@ mod ui_tests {
         photos[2].rating = 1;
         photos[2].label = ColorLabel::Red;
         assert_eq!(selected.summary(2, &photos, &index), Some(first));
+    }
+
+    #[test]
+    fn large_selection_summaries_match_the_photo_records() {
+        let mut random = super::random_numbers(3);
+        let photos = super::columns::tests::photos(&mut random, 3_000);
+        let columns = Columns::new(&photos);
+        let index = shadowroom::snapshot::positions(&photos);
+        for epoch in 0..20 {
+            let picked = 1 + random(4);
+            let mut selected: super::CatalogSelection = photos
+                .iter()
+                .filter(|_| random(picked) == 0)
+                .map(|p| p.id)
+                .collect();
+            // An id can outlive its photo until the next rebuild.
+            selected.insert(-1);
+            let mut expected = SelectionSummary::default();
+            for photo in photos.iter().filter(|p| selected.contains(&p.id)) {
+                expected.add(photo);
+            }
+            selected.summarise(epoch, &columns, &index);
+            assert_eq!(selected.summary(epoch, &photos, &index), Some(expected));
+        }
     }
 
     #[test]
@@ -18119,7 +18486,52 @@ mod ui_tests {
                 .filter_map(|id| index.get(&(id * 37)).map(|&i| &photos[i]))
                 .map(|p| (super::preview_mtime(p), super::preview_size(p)))
                 .count();
-            counts.all + bursts.slots.len() + filtered.len() + folders.len() + textures
+            counts.all + bursts.group.len() + filtered.len() + folders.len() + textures
+        }
+        // The same through the columns, given those of the previous list.
+        fn rebuild_columns(
+            photos: &[Photo],
+            groups: &[Vec<i64>],
+            before: &Columns,
+            index: &HashMap<i64, usize>,
+        ) -> Option<usize> {
+            use super::kernels;
+            let columns = Columns::new(photos);
+            let moved = (before.ids != columns.ids).then(|| positions(photos));
+            let index = moved.as_ref().unwrap_or(index);
+            let counts = kernels::mark_counts(&columns.marks, None)?;
+            let bursts = BurstIndex::from_columns(groups, &columns)?;
+            let scope: Vec<u8> = columns
+                .folders
+                .iter()
+                .map(|f| photos[f.photo].matches_scope("/bench/folder001").into())
+                .collect();
+            let query = kernels::ViewQuery {
+                folders_in_scope: &scope,
+                member: &[],
+                filter: 0,
+                min_rating: 0,
+                label: None,
+                camera: None,
+                scope_bits: 0,
+                listed_bits: 0,
+                cameras: 0,
+            };
+            let view = kernels::catalog_filter(
+                &columns.marks,
+                &columns.folder,
+                &columns.camera,
+                &query,
+                Vec::new(),
+                Vec::new(),
+            )?;
+            let folders = columns.folder_counts()?;
+            let textures = (0..400)
+                .filter_map(|id| index.get(&(id * 37)).map(|&i| &photos[i]))
+                .map(|p| (super::preview_mtime(p), super::preview_size(p)))
+                .count();
+            let found = view.visible.len() + folders.len() + textures;
+            Some(counts[0] as usize + bursts.group.len() + found)
         }
         fn best(mut run: impl FnMut() -> Duration) -> Duration {
             (0..7).map(|_| run()).min().unwrap()
@@ -18173,6 +18585,40 @@ mod ui_tests {
                 started.elapsed()
             });
             println!("BENCH {n}: delta of 500 indexed photos + rebuild {indexed:?}");
+            let columns = Columns::new(&base);
+            for (what, upserts) in [
+                ("500 indexed photos", (n..n + 500).map(photo).collect()),
+                (
+                    "100 external decisions",
+                    (0..100)
+                        .map(|i| Photo {
+                            rating: 5 - base[i * 7].rating,
+                            ..base[i * 7].clone()
+                        })
+                        .collect::<Vec<_>>(),
+                ),
+            ] {
+                let mut photos = base.clone();
+                let removed = Vec::new();
+                assert!(apply_delta(
+                    &mut photos,
+                    &index,
+                    PhotoDelta { upserts, removed }
+                ));
+                if let Some(found) = rebuild_columns(&photos, &groups, &columns, &index) {
+                    assert_eq!(found, rebuild(&photos, &groups));
+                    let [mut records, mut arrays] = [Duration::MAX; 2];
+                    for _ in 0..15 {
+                        let started = Instant::now();
+                        black_box(rebuild(&photos, &groups));
+                        records = records.min(started.elapsed());
+                        let started = Instant::now();
+                        black_box(rebuild_columns(&photos, &groups, &columns, &index));
+                        arrays = arrays.min(started.elapsed());
+                    }
+                    println!("BENCH {n}: rebuild after {what}: {records:?}, columns {arrays:?}");
+                }
+            }
             let decided = best(|| {
                 let mut photos = base.clone();
                 let delta = PhotoDelta {

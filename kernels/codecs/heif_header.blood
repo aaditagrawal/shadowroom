@@ -1,0 +1,199 @@
+/// Bounded HEIF container metadata, with the limits of `inspect` in `src/heif.rs`.
+namespace shadowroom.codecs
+
+@derive(Copy) priv struct Part { kind: u32, from: u64, to: u64 }
+priv struct Damaged { }
+
+priv const BOX_LIMIT: u64 = 4096
+
+@inline(always)
+priv fn sound(holds: bool) -> () fails { Damaged } { if !holds { fail Damaged {} } }
+
+/// The box at `at` in a container that ends at `end`.
+@inline(always)
+priv fn box_at(data: [u8], at: u64, end: u64) -> Part fails { Damaged } {
+    sound(end - at >= 8)?
+    let short = std.bytes.load_u32_be(data, at).to_u64()
+    let header: u64 = 8
+    let size = short
+    if short == 0 { size = end - at }
+    else if short == 1 {
+        sound(end - at >= 16)?
+        size = std.bytes.load_u64_be(data, at + 8)
+        header = 16
+    }
+    sound(size >= header && size <= end - at)?
+    Part { kind: std.bytes.load_u32_be(data, at + 4), from: at + header, to: at + size }
+}
+
+/// The two boxes of the given kinds in `within`, each of which must occur once. Checks every
+/// box. Pass the same kind twice to look for one.
+priv fn two_boxes(data: [u8], within: Part, a: u32, b: u32) -> (Part, Part) fails { Damaged } {
+    let first: Option<Part> = .None
+    let second: Option<Part> = .None
+    let at = within.from
+    let count: u64 = 0
+    while at < within.to {
+        sound(count < BOX_LIMIT)?
+        count += 1
+        let part = box_at(data, at, within.to)?
+        if part.kind == a { sound(first is .None)?; first = .Some(part) }
+        if part.kind == b { sound(second is .None)?; second = .Some(part) }
+        at = part.to
+    }
+    match (first, second) { (.Some(x), .Some(y)) => (x, y), _ => fail Damaged {} }
+}
+
+@inline(always)
+priv fn field32(data: [u8], part: Part, at: u64) -> u32 fails { Damaged } {
+    sound(part.to - part.from >= at + 4)?
+    std.bytes.load_u32_be(data, part.from + at)
+}
+@inline(always)
+priv fn field16(data: [u8], part: Part, at: u64) -> u32 fails { Damaged } {
+    sound(part.to - part.from >= at + 2)?
+    std.bytes.load_u16_be(data, part.from + at).to_u32()
+}
+@inline(always)
+priv fn field8(data: [u8], part: Part, at: u64) -> u32 fails { Damaged } {
+    sound(part.to - part.from > at)?
+    data[part.from + at].to_u32()
+}
+
+@inline(always)
+priv fn fair_canvas(w: u64, h: u64) -> () fails { Damaged } {
+    sound(w > 0 && h > 0 && w <= 100_000 && h <= 100_000 && w * h <= 160_000_000)?
+}
+
+/// Fills `facts` with display width and height, coded width and height, the largest declared
+/// surface in pixels, bit depth, primaries, transfer (both plus one, 0 if absent) and 1 for an
+/// ICC profile. With `padding`, surfaces are rounded up to whole blocks of that many pixels.
+///
+/// Returns 1 when complete and 3 for a file that has to be refused.
+@export("sr_heif_inspect")
+pub fn heif_inspect(data: [u8], padding: u32, mut facts: [u64]) -> i32 {
+    if facts.len() != 9 || padding == 0 || padding > 4096 { return 0 }
+    try { read_heif(data, padding.to_u64(), mut facts)?; 1 } catch { Damaged {} => 3 }
+}
+
+priv fn read_heif(data: [u8], padding: u64, mut facts: [u64]) -> () fails { Damaged } {
+    let whole = Part { kind: 0, from: 0, to: data.len() }
+    let (ftyp, meta) = two_boxes(data, whole, 0x66747970, 0x6d657461)?
+    check_brand(data, ftyp)?
+    sound(meta.to - meta.from >= 4 && meta.to - meta.from <= 8_388_608)?
+    let (pitm, iprp) = two_boxes(data, Part { kind: 0, from: meta.from + 4, to: meta.to }, 0x7069746d, 0x69707270)?
+    let version = field8(data, pitm, 0)?
+    sound(version <= 1)?
+    let primary = if version == 0 { field16(data, pitm, 4)? } else { field32(data, pitm, 4)? }
+    let (ipco, _) = two_boxes(data, iprp, 0x6970636f, 0x6970636f)?
+
+    let properties: Vec<Part> = []
+    let surface: u64 = 0
+    let at = ipco.from
+    while at < ipco.to {
+        // Every surface counts, not only the primary image's: a hidden tile must not get an
+        // unlimited allocation.
+        sound(properties.len() < 1024)?
+        let part = box_at(data, at, ipco.to)?
+        if part.kind == 0x69737065 {
+            let w = field32(data, part, 4)?.to_u64(); let h = field32(data, part, 8)?.to_u64()
+            fair_canvas(w, h)?
+            surface = std.num.max<u64>(surface, padded(w, padding) * padded(h, padding))
+        }
+        properties.push(part)
+        at = part.to
+    }
+
+    let associated: Vec<u32> = []
+    at = iprp.from
+    while at < iprp.to {
+        let part = box_at(data, at, iprp.to)?
+        if part.kind == 0x69706d61 { associate(data, part, primary, properties.len(), mut associated)? }
+        at = part.to
+    }
+
+    let coded_w: u64 = 0; let coded_h: u64 = 0
+    let aperture_w: u64 = 0; let aperture_h: u64 = 0
+    let clipped = false
+    let turned = false
+    let depth: u32 = 8
+    let primaries: u64 = 0; let transfer: u64 = 0; let profile: u64 = 0
+    for index in associated {
+        let p = properties[(index - 1).to_u64()]
+        if p.kind == 0x69737065 {
+            coded_w = field32(data, p, 4)?.to_u64(); coded_h = field32(data, p, 8)?.to_u64()
+        } else if p.kind == 0x69726f74 {
+            turned = field8(data, p, 0)? & 1 == 1
+        } else if p.kind == 0x636c6170 {
+            let wn = field32(data, p, 0)?; let wd = field32(data, p, 4)?
+            let hn = field32(data, p, 8)?; let hd = field32(data, p, 12)?
+            sound(wd > 0 && hd > 0 && wn % wd == 0 && hn % hd == 0)?
+            aperture_w = (wn / wd).to_u64(); aperture_h = (hn / hd).to_u64()
+            clipped = true
+        } else if p.kind == 0x70697869 {
+            let count = field8(data, p, 4)?
+            sound(count >= 1 && count <= 4)?
+            for c in 0..count { depth = std.num.max<u32>(depth, field8(data, p, 5 + c.to_u64())?) }
+        } else if p.kind == 0x68766343 {
+            depth = std.num.max<u32>(depth, 8 + (field8(data, p, 17)? & 7))
+            depth = std.num.max<u32>(depth, 8 + (field8(data, p, 18)? & 7))
+        } else if p.kind == 0x636f6c72 && p.to - p.from >= 4 {
+            let kind = field32(data, p, 0)?
+            if kind == 0x6e636c78 {
+                primaries = field16(data, p, 4)?.to_u64() + 1
+                transfer = field16(data, p, 6)?.to_u64() + 1
+            } else if kind == 0x70726f66 || kind == 0x72494343 {
+                sound(p.to - p.from - 4 <= 4_194_304)?
+                profile = 1
+            }
+        }
+    }
+    fair_canvas(coded_w, coded_h)?
+    let w = if clipped { aperture_w } else { coded_w }
+    let h = if clipped { aperture_h } else { coded_h }
+    fair_canvas(w, h)?
+    sound(w <= coded_w && h <= coded_h)?
+    let values = [if turned { h } else { w }, if turned { w } else { h }, coded_w, coded_h, surface, depth.to_u64(), primaries, transfer, profile]
+    for i in 0..9u64 { facts[i] = values[i] }
+}
+
+@inline(always)
+priv fn padded(v: u64, padding: u64) -> u64 { (v + padding - 1) / padding * padding }
+
+priv fn check_brand(data: [u8], ftyp: Part) -> () fails { Damaged } {
+    let size = ftyp.to - ftyp.from
+    sound(size >= 8 && size <= 1024)?
+    let at: u64 = 0
+    while at + 4 <= size {
+        let brand = std.bytes.load_u32_be(data, ftyp.from + at)
+        // The second word is a version, not a brand.
+        if at != 4 && (brand == 0x68656963 || brand == 0x68656978 || brand == 0x68657663 || brand == 0x68657678 || brand == 0x6d696631 || brand == 0x6d736631) { return }
+        at += 4
+    }
+    fail Damaged {}
+}
+
+/// Checks one `ipma` box and appends the property numbers of item `primary`.
+priv fn associate(data: [u8], part: Part, primary: u32, properties: u64, mut associated: Vec<u32>) -> () fails { Damaged } {
+    let version = field8(data, part, 0)?
+    sound(version <= 1)?
+    let wide = field32(data, part, 0)? & 1 == 1
+    let count = field32(data, part, 4)?
+    sound(count.to_u64() <= BOX_LIMIT)?
+    let at: u64 = 8
+    for _ in 0..count {
+        let id = if version == 0 { field16(data, part, at)? } else { field32(data, part, at)? }
+        at += if version == 0 { 2 } else { 4 }
+        let n = field8(data, part, at)?
+        at += 1
+        for _ in 0..n {
+            let index = if wide { field16(data, part, at)? & 0x7fff } else { field8(data, part, at)? & 0x7f }
+            at += if wide { 2 } else { 1 }
+            sound(index.to_u64() <= properties)?
+            if id == primary && index != 0 {
+                sound(associated.len() < 64)?
+                associated.push(index)
+            }
+        }
+    }
+}
