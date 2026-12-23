@@ -120,8 +120,16 @@ jobs:
         run: cargo test --locked --no-default-features
       - name: Native media backends
         run: cargo test --locked --no-default-features --features native-color,native-codecs
-      - name: Build Blood kernels
+      - name: Cache Blood kernels
+        id: kernels
         if: runner.os == 'Linux'
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: .local/kernels/x86_64-unknown-linux-gnu
+          # The compiler is pinned by the script and release-inputs.json.
+          key: kernels-ubuntu-24.04-${{ hashFiles('kernels/**', 'scripts/build-kernels.sh', 'packaging/release-inputs.json') }}
+      - name: Build Blood kernels
+        if: runner.os == 'Linux' && steps.kernels.outputs.cache-hit != 'true'
         run: |
           bun scripts/fetch-release-inputs.ts --kind blood-linux-x86_64 --output .local/release-inputs
           scripts/build-kernels.sh
@@ -201,19 +209,29 @@ jobs:
         with:
           path: .local/ci-linux-tools/debs/*.deb
           key: linux-display-ubuntu-24.04-${{ hashFiles('scripts/ci-linux-tools.sh') }}
-      - name: Linux package and headless display tools
-        run: scripts/ci-linux-tools.sh
       - name: Validate version and tag
         id: release
         run: bun scripts/release-metadata.ts
       - name: Fetch verified public codec and AppImage sources
         run: bun scripts/fetch-release-inputs.ts --output .local/release-inputs
+      - name: Cache Blood kernels
+        id: kernels
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: .local/kernels/x86_64-unknown-linux-gnu
+          # The compiler is pinned by the script and release-inputs.json.
+          key: kernels-ubuntu-24.04-${{ hashFiles('kernels/**', 'scripts/build-kernels.sh', 'packaging/release-inputs.json') }}
       - name: Build Blood kernels
+        if: steps.kernels.outputs.cache-hit != 'true'
         run: |
           bun scripts/fetch-release-inputs.ts --kind blood-linux-x86_64 --output .local/release-inputs
           scripts/build-kernels.sh
       - name: Build native desktop and codecs on EL8
-        run: scripts/ci-linux-build.sh
+        # Packaging needs the display tools; the build does not wait for them.
+        run: |
+          scripts/ci-linux-tools.sh > .local/ci-linux-tools.log 2>&1 & tools=$!
+          scripts/ci-linux-build.sh
+          wait "$tools" || { cat .local/ci-linux-tools.log; exit 1; }
       - name: Package Linux and AppImage
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/.local/ci-linux/target
