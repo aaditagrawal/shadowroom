@@ -264,31 +264,96 @@ pub fn read_frame<T: serde::de::DeserializeOwned>(
         .context("Truncated frame payload")?;
     Ok(Some(Frame { header, payload }))
 }
+/// Largest payload copied behind its header so that a frame needs one write.
+const INLINE_PAYLOAD: usize = 64 * 1024;
 pub fn write_frame<T: Serialize>(writer: &mut impl Write, frame: &Frame<T>) -> Result<usize> {
+    let mut bytes = Vec::with_capacity(1024);
+    let inline = frame.payload.len() <= INLINE_PAYLOAD;
+    push_header(&mut bytes, frame)?;
+    if inline {
+        bytes.extend_from_slice(&frame.payload);
+    }
+    writer.write_all(&bytes)?;
+    if !inline {
+        writer.write_all(&frame.payload)?;
+    }
+    writer.flush()?;
+    Ok(bytes.len() + if inline { 0 } else { frame.payload.len() })
+}
+/// Appends both lengths and the JSON envelope. `out` is unchanged on error.
+pub(super) fn push_header<T: Serialize>(out: &mut Vec<u8>, frame: &Frame<T>) -> Result<()> {
     ensure!(
         frame.header.payload_len == frame.payload.len(),
         "Payload length mismatch"
     );
-    let json = serde_json::to_vec(&frame.header)?;
-    let length = 4 + json.len() + frame.payload.len();
-    if json.is_empty()
-        || json.len() > MAX_HEADER
+    let start = out.len();
+    out.extend_from_slice(&[0; 8]);
+    let result = serde_json::to_writer(&mut *out, &frame.header);
+    let json = out.len() - start - 8;
+    let length = 4 + json + frame.payload.len();
+    if result.is_err()
+        || json == 0
+        || json > MAX_HEADER
         || length > MAX_FRAME
         || frame.payload.len() > MAX_PAYLOAD
     {
+        out.truncate(start);
+        result?;
         bail!("Frame exceeds bounds");
     }
-    writer.write_all(&(length as u32).to_le_bytes())?;
-    writer.write_all(&(json.len() as u32).to_le_bytes())?;
-    writer.write_all(&json)?;
-    writer.write_all(&frame.payload)?;
-    writer.flush()?;
-    Ok(length + 4)
+    out[start..start + 4].copy_from_slice(&(length as u32).to_le_bytes());
+    out[start + 4..start + 8].copy_from_slice(&(json as u32).to_le_bytes());
+    Ok(())
 }
 
 #[cfg(test)]
 mod rendering_tests {
     use super::*;
+
+    #[test]
+    fn frames_keep_their_bytes_and_small_ones_take_one_write() {
+        #[derive(Default)]
+        struct Writes(Vec<Vec<u8>>);
+        impl Write for Writes {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.push(bytes.to_vec());
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        for (payload, writes) in [(0, 1), (INLINE_PAYLOAD, 1), (INLINE_PAYLOAD + 1, 2)] {
+            let frame = Frame::new(7, true, Response::Range, vec![10; payload]);
+            let json = serde_json::to_vec(&frame.header).unwrap();
+            let mut expected = ((4 + json.len() + payload) as u32).to_le_bytes().to_vec();
+            expected.extend((json.len() as u32).to_le_bytes());
+            expected.extend(json);
+            expected.extend(&frame.payload);
+            let mut output = Writes::default();
+            assert_eq!(write_frame(&mut output, &frame).unwrap(), expected.len());
+            assert_eq!(output.0.len(), writes);
+            assert_eq!(output.0.concat(), expected);
+        }
+        // A frame that is refused must not damage a batch.
+        let mut batch = vec![1, 2, 3];
+        let long = Response::Pong;
+        let mut frame = Frame::new(1, true, long, vec![0; 8]);
+        frame.header.payload_len = 9;
+        assert!(push_header(&mut batch, &frame).is_err());
+        let text = "x".repeat(MAX_HEADER);
+        let frame = Frame::new(
+            1,
+            true,
+            Response::Error {
+                code: text,
+                message: String::new(),
+            },
+            vec![],
+        );
+        assert!(push_header(&mut batch, &frame).is_err());
+        assert_eq!(batch, [1, 2, 3]);
+    }
 
     #[test]
     fn legacy_hello_and_optional_renderer_capability_share_v1_framing() {

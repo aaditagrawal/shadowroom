@@ -1,0 +1,135 @@
+/// The preview histogram: at most 512 point samples an axis, with one repeatable jittered sample
+/// in each cell. Same positions and counts as `sampled_histogram` in `src/media.rs`.
+namespace shadowroom.pixels
+
+const COUNTS: u64 = 1029
+
+/// Fixed arrays, so a byte needs no bounds check as an index.
+priv struct Bins {
+    red: [u32; 256]
+    green: [u32; 256]
+    blue: [u32; 256]
+    luma: [u32; 256]
+    samples: u32
+    visible: u32
+    shadows: u32
+    coloured: u32
+    blown: u32
+}
+
+priv fn no_counts() -> Bins {
+    let none = [0u32; 256]
+    Bins { red: none, green: none, blue: none, luma: none, samples: 0, visible: 0, shadows: 0, coloured: 0, blown: 0 }
+}
+
+/// The sampling grid. Images up to 512 pixels in both directions are counted whole.
+priv struct Grid { whole: bool, columns: u64, rows: u64, lefts: Vec<u32> }
+
+priv fn sampling(w: u64, h: u64) -> Grid {
+    let columns = std.num.min<u64>(w, 512)
+    let whole = w <= 512 && h <= 512
+    let lefts: Vec<u32> = []
+    if !whole {
+        lefts.reserve(columns + 1)
+        for c in 0..=columns { lefts.push((c * w / columns).to_u32()) }
+    }
+    Grid { whole, columns, rows: std.num.min<u64>(h, 512), lefts: move lefts }
+}
+
+/// Image row below the cells of sample row `row`.
+@inline(always)
+priv fn cell_end(grid: view Grid, h: u64, row: u64) -> u64 { (row + 1) * h / grid.rows }
+
+@inline(always)
+priv fn add_sample(r: u8, g: u8, b: u8, a: u8, mut bins: Bins) {
+    if a == 0 { return }
+    bins.samples += 1
+    bins.red[r.to_u64()] += 1
+    bins.green[g.to_u64()] += 1
+    bins.blue[b.to_u64()] += 1
+    bins.luma[((54 * r.to_u32() + 183 * g.to_u32() + 19 * b.to_u32()) >> 8).to_u64() & 255] += 1
+    if a < 128 { return }
+    bins.visible += 1
+    let high = (if r >= 254 { 1 } else { 0 }) + (if g >= 254 { 1 } else { 0 }) + (if b >= 254 { 1u64 } else { 0 })
+    if high == 3 { bins.blown += 1 }
+    else if high > 0 { bins.coloured += 1 }
+    else if (r | g | b) <= 3 && r <= 2 && g <= 2 && b <= 2 { bins.shadows += 1 }
+}
+
+@inline(always)
+priv fn sample_at(src: [u8], at: u64, step: u64, mut bins: Bins) {
+    if step == 4 { add_sample(src[at], src[at + 1], src[at + 2], src[at + 3], mut bins) }
+    else if step == 3 { add_sample(src[at], src[at + 1], src[at + 2], 255, mut bins) }
+    else { add_sample(src[at], src[at], src[at], 255, mut bins) }
+}
+
+/// Counts one row of samples.
+@inline(always)
+priv fn count_row(src: [u8], w: u64, h: u64, step: u64, grid: view Grid, row: u64, mut bins: Bins) {
+    if grid.whole {
+        let line = src[row * w * step..(row + 1) * w * step]
+        let at: u64 = 0
+        while at + step <= line.len() {
+            sample_at(line, at, step, mut bins)
+            at += step
+        }
+        return
+    }
+    let top = row * h / grid.rows
+    let tall = (cell_end(grid, h, row) - top).to_u32()
+    let left = grid.lefts.view_of()
+    let n = grid.columns
+    if left.len() <= n { return }
+    for column in 0..n {
+        let j = mix(row * n + column)
+        let x = left[column].to_u64() + below((j & 0xffff_ffff).to_u32(), left[column + 1] - left[column]).to_u64()
+        let y = top + below((j >> 32).to_u32(), tall).to_u64()
+        sample_at(src, (y * w + x) * step, step, mut bins)
+    }
+}
+
+priv fn write_counts(bins: view Bins, mut counts: [u32]) {
+    for i in 0..256 {
+        counts[i] = bins.red[i]
+        counts[256 + i] = bins.green[i]
+        counts[512 + i] = bins.blue[i]
+        counts[768 + i] = bins.luma[i]
+    }
+    counts[1024] = bins.samples
+    counts[1025] = bins.visible
+    counts[1026] = bins.shadows
+    counts[1027] = bins.coloured
+    counts[1028] = bins.blown
+}
+
+/// `counts` receives 256 red, green, blue and luma bins, then the sample, visible, shadow,
+/// one-or-two channel and fully blown totals. RGB or RGBA input. Fully transparent samples are
+/// skipped, and the last four totals also skip anything below half opacity.
+@export("sr_histogram")
+pub fn histogram(src: [u8], width: u32, height: u32, channels: u32, mut counts: [u32]) -> i32 {
+    let step = channels.to_u64(); let w = width.to_u64(); let h = height.to_u64()
+    if step != 3 && step != 4 { return 0 }
+    if w == 0 || h == 0 || src.len() != w * h * step || counts.len() != COUNTS { return 0 }
+    let grid = sampling(w, h)
+    let bins = no_counts()
+    if step == 3 { for row in 0..grid.rows { count_row(src, w, h, 3, grid, row, mut bins) } }
+    else { for row in 0..grid.rows { count_row(src, w, h, 4, grid, row, mut bins) } }
+    write_counts(bins, mut counts)
+    1
+}
+
+/// SplitMix64's output step.
+@inline(always)
+@overflow(wrap)
+priv fn mix(n: u64) -> u64 {
+    let z = n + 0x9e37_79b9_7f4a_7c15
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+
+/// `n % size`. Cells are one pixel wide on small images and rarely wide enough to need a divide.
+@inline(always)
+priv fn below(n: u32, size: u32) -> u32 {
+    if size & (size - 1) == 0 { n & (size - 1) } else { n % size }
+}

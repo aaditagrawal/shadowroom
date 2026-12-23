@@ -1,0 +1,114 @@
+/// Numbers and paths as the interface prints them, with the wording of `src/desktop/copy.rs`.
+/// Each export writes UTF-8 into `out` and returns the length.
+namespace shadowroom.desktop
+
+@inline(always)
+priv fn put(mut out: [u8], at: u64, text: [u8]) -> u64 {
+    for i in 0..text.len() { out[at + i] = text[i] }
+    at + text.len()
+}
+
+priv fn digits(mut out: [u8], at: u64, n: u64) -> u64 {
+    let reversed = [0u8; 20]
+    let used: u64 = 0; let rest = n
+    loop {
+        reversed[used] = '0' + (rest % 10).to_u8()
+        used += 1; rest /= 10
+        if rest == 0 { break }
+        continue
+    }
+    for i in 0..used { out[at + i] = reversed[used - 1 - i] }
+    at + used
+}
+
+/// `value` in tenths or whole units, rounded from its exact binary value with ties to even, as
+/// `{:.1}` and `{:.0}` do. Takes values from 0.001 up to 2^53.
+priv fn rounded(value: f64, tenths: bool) -> u64 {
+    let bits = value.to_bits()
+    let exponent = (bits >> 52) & 0x7ff
+    let mantissa = ((bits & 0xf_ffff_ffff_ffff) | (1u64 << 52)) * (if tenths { 10 } else { 1 })
+    let shift = 1075 - exponent
+    if shift == 0 { return mantissa }
+    let whole = mantissa >> shift
+    let part = mantissa & ((1u64 << shift) - 1)
+    let half = 1u64 << (shift - 1)
+    if part > half || (part == half && whole & 1 == 1) { whole + 1 } else { whole }
+}
+
+priv fn decimal(mut out: [u8], at: u64, value: f64, tenths: bool) -> u64 {
+    let n = rounded(value, tenths)
+    if !tenths { return digits(mut out, at, n) }
+    let end = digits(mut out, at, n / 10)
+    out[end] = '.'; out[end + 1] = '0' + (n % 10).to_u8()
+    end + 2
+}
+
+/// "512 B", "2.4 MB", "48 GB": decimal units, one decimal below ten.
+@export("sr_text_bytes")
+pub fn text_bytes(bytes: u64, mut out: [u8]) -> i32 {
+    let value = bytes.to_f64(); let unit: u64 = 0
+    while value >= 1000.0 && unit < 4 { value /= 1000.0; unit += 1 }
+    let end = if unit == 0 { digits(mut out, 0, bytes) } else { decimal(mut out, 0, value, value < 10.0) }
+    out[end] = ' '
+    end += 1
+    if unit > 0 { out[end] = b"BKMGT"[unit]; end += 1 }
+    out[end] = 'B'
+    (end + 1).to_i32()
+}
+
+/// "0.5 s", "2 s", "60 min".
+@export("sr_text_duration")
+pub fn text_duration(ms: u64, mut out: [u8]) -> i32 {
+    let end: u64 = 0
+    if ms < 60000 {
+        end = if ms % 1000 == 0 { digits(mut out, 0, ms / 1000) } else { decimal(mut out, 0, ms.to_f64() / 1000.0, true) }
+        put(mut out, end, b" s").to_i32()
+    } else {
+        if ms > 0xffff_ffff_0000_0000 { return 0 }
+        end = digits(mut out, 0, (ms + 30000) / 60000)
+        put(mut out, end, b" min").to_i32()
+    }
+}
+
+/// Characters in valid UTF-8.
+priv fn characters(text: [u8]) -> u64 {
+    let n: u64 = 0
+    for i in 0..text.len() { n += if text[i] & 0xc0 == 0x80 { 0 } else { 1 } }
+    n
+}
+
+/// Shortens `path` in the middle at component boundaries to about `limit` characters, keeping
+/// the root and the last components: "/home/…/Pictures/Library". `out` needs four more bytes
+/// than `path`.
+@export("sr_text_middle_path")
+pub fn text_middle_path(path: [u8], limit: u64, mut out: [u8]) -> i32 {
+    let n = path.len()
+    if n == 0 || n > 0x0fff_ffff || out.len() < n + 4 { return 0 }
+    if characters(path) <= limit { return put(mut out, 0, path).to_i32() }
+    let slashes: u64 = 0; let backslashes: u64 = 0
+    for i in 0..n { slashes += if path[i] == '/' { 1 } else { 0 }; backslashes += if path[i] == '\\' { 1 } else { 0 } }
+    let windows = slashes == 0 && backslashes > 0
+    let separator: u8 = if windows { '\\' } else { '/' }
+    let parts = (if windows { backslashes } else { slashes }) + 1
+    if parts < 3 { return put(mut out, 0, path).to_i32() }
+    // The head is the first component, or the root and the first name after it.
+    let head_parts: u64 = if path[0] == separator { 2 } else { 1 }
+    let head = std.bytes.find_byte(path, if head_parts == 2 { 1 } else { 0 }, n, separator)
+    let head_length = characters(path[0..head])
+    // Take components from the end while they fit beside the head and the ellipsis.
+    let start = n; let taken: u64 = 0; let length: u64 = 0
+    while taken < parts - head_parts {
+        let end = if taken == 0 { n } else { start - 1 }
+        let from = end
+        while from > 0 && path[from - 1] != separator { from -= 1 }
+        let next = length + characters(path[from..end]) + 1
+        if taken > 0 && head_length + 2 + next > limit { break }
+        start = from; taken += 1; length = next
+    }
+    if taken + head_parts >= parts { return put(mut out, 0, path).to_i32() }
+    let end = put(mut out, 0, path[0..head])
+    out[end] = separator
+    end = put(mut out, end + 1, b"\xe2\x80\xa6")
+    out[end] = separator
+    put(mut out, end + 1, path[start..n]).to_i32()
+}

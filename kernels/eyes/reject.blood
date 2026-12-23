@@ -1,0 +1,94 @@
+/// Which photos of a selection to propose for Reject because someone's eyes are closed
+/// and a better photo of the same burst stays. Same rules as `plan_auto_reject_indexed` in
+/// `src/eyes.rs`.
+namespace shadowroom.eyes
+
+priv const PICKED: u8 = 1
+priv const REJECTED: u8 = 2
+priv const TRASHED: u8 = 4
+priv const CHECKED: u8 = 8
+
+/// Floats per face: presence, eye distance, yaw, both eye ratios.
+priv const LOOK: u64 = 5
+priv const MIN_PRESENCE: f32 = 0.5f32
+priv const MAX_YAW: f32 = 0.55f32
+priv const CLOSED_RATIO: f32 = 0.10f32
+/// Words per photo in `room`: judged faces, closed ones, fewest closed among the photos of the
+/// group with as many judged faces, next list entry.
+priv const ENTRY: u64 = 4
+priv const NO_GROUP: u32 = 4_294_967_295
+
+@inline(always)
+priv fn judged(faces: [f32], at: u64) -> bool {
+    faces[at] >= MIN_PRESENCE && faces[at + 1] >= MIN_EYES && faces[at + 2].abs() <= MAX_YAW
+}
+
+@inline(always)
+priv fn closed(faces: [f32], at: u64, threshold: f32) -> bool {
+    let ratio = (faces[at + 3] + faces[at + 4]) / 2.0f32
+    // The threshold lies within 0 to 1, so clamping the confidence would change nothing.
+    (OPEN_RATIO - ratio) / (OPEN_RATIO - CLOSED_RATIO) >= threshold
+}
+
+/// Marks proposed photos in `reject`: those with closed eyes whose group has a photo with fewer
+/// closed and no fewer judged faces. `end[i]` is where the faces of photo i stop.
+/// `room` holds a list head per group and `ENTRY` words per photo; 3 asks for `need` words.
+@export("sr_auto_reject")
+pub fn auto_reject(
+    state: [u8], group: [u32], end: [u32], faces: [f32], groups: u32, threshold: f32,
+    mut room: [u32], mut reject: [u8], mut need: [u64],
+) -> i32 {
+    let n = state.len()
+    if group.len() != n || end.len() != n || reject.len() != n || need.len() == 0 { return 0 }
+    if !(threshold > 0.0f32 && threshold <= 1.0f32) || n >= NO_GROUP.to_u64() { return 0 }
+    let heads = groups.to_u64()
+    need[0] = heads + n * ENTRY
+    if room.len() < need[0] { return 3 }
+    for g in 0..heads { room[g] = NO_GROUP }
+    let from = 0u64
+    for i in 0..n {
+        let to = end[i].to_u64()
+        if to < from || to * LOOK > faces.len() { return 0 }
+        let first = from
+        from = to
+        reject[i] = 0
+        if state[i] & (REJECTED | TRASHED) != 0 || state[i] & CHECKED == 0 || group[i] == NO_GROUP { continue }
+        if group[i] >= groups { return 0 }
+        let seen = 0u32; let shut = 0u32
+        for f in first..to {
+            if !judged(faces, f * LOOK) { continue }
+            seen = seen + 1
+            if closed(faces, f * LOOK, threshold) { shut = shut + 1 }
+        }
+        let at = heads + i * ENTRY
+        room[at] = seen; room[at + 1] = shut; room[at + 2] = shut
+        if state[i] & PICKED == 0 && shut > 0 { reject[i] = 1 }
+        // One entry per distinct face count is enough to compare with, even in a long burst.
+        let head = group[i].to_u64()
+        let k = room[head]
+        while k != NO_GROUP {
+            let other = heads + k.to_u64() * ENTRY
+            if room[other] == seen {
+                if shut < room[other + 2] { room[other + 2] = shut }
+                break
+            }
+            k = room[other + 3]
+        }
+        if k == NO_GROUP {
+            room[at + 3] = room[head]
+            room[head] = i.to_u32()
+        }
+    }
+    for i in 0..n {
+        if reject[i] == 0 { continue }
+        let at = heads + i * ENTRY
+        let k = room[group[i].to_u64()]
+        while k != NO_GROUP {
+            let other = heads + k.to_u64() * ENTRY
+            if room[other] >= room[at] && room[other + 2] < room[at + 1] { break }
+            k = room[other + 3]
+        }
+        if k == NO_GROUP { reject[i] = 0 }
+    }
+    1
+}

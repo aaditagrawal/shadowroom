@@ -1,0 +1,4 @@
+# Clang for scripts/build-kernels.sh on hosts without one. Fedora 45, November 2026.
+FROM registry.fedoraproject.org/fedora@sha256:cd137fd325cf4435b8866ba9ada1544e67a645cee56f1017e4289a9a0b6ac8ce
+RUN dnf -y install --setopt=install_weak_deps=False clang lld llvm gcc glibc-devel binutils \
+ && dnf clean all

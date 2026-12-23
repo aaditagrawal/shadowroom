@@ -27,6 +27,32 @@ fn same_position(a: &Photo, b: &Photo) -> bool {
         && a.path == b.path
 }
 
+/// Sort by [`snapshot_order`].
+fn sort_photos(photos: &mut [Photo]) {
+    // Sorting positions first moves each of these large rows at most twice.
+    // Shorter lists gain nothing.
+    if photos.len() >= 8192 {
+        if photos.is_sorted_by(|a, b| snapshot_order(a, b).is_le()) {
+            return;
+        }
+        if let Some(mut order) = crate::kernels::catalog::snapshot_order(photos) {
+            for start in 0..order.len() {
+                let mut hole = start;
+                loop {
+                    let from = std::mem::replace(&mut order[hole], hole as u32) as usize;
+                    if from == start || from == hole {
+                        break;
+                    }
+                    photos.swap(hole, from);
+                    hole = from;
+                }
+            }
+            return;
+        }
+    }
+    photos.sort_by(snapshot_order);
+}
+
 /// Changes since the previous snapshot. Each ID appears at most once across
 /// both lists.
 #[derive(Debug, Default)]
@@ -75,44 +101,75 @@ pub fn apply_delta(
     if photos.is_empty() {
         // An initial snapshot already owns the whole list. Keep its storage.
         *photos = delta.upserts;
-        photos.sort_by(snapshot_order);
+        sort_photos(photos);
         return !photos.is_empty();
     }
+    update(photos, index, delta).is_some()
+}
+
+/// [`apply_delta`] for a list with photos. Returns the first position that
+/// may now hold another photo, or None when nothing changed.
+fn update(
+    photos: &mut Vec<Photo>,
+    index: &HashMap<i64, usize>,
+    delta: PhotoDelta,
+) -> Option<usize> {
     let mut changed = false;
-    let mut resort = false;
+    let mut first = photos.len();
+    let mut arriving = 0;
+    let mut earliest: Option<&Photo> = None;
+    for photo in &delta.upserts {
+        match index.get(&photo.id) {
+            Some(&position) if same_position(&photos[position], photo) => continue,
+            Some(&position) => first = first.min(position),
+            None => {}
+        }
+        arriving += 1;
+        if earliest.is_none_or(|other| snapshot_order(photo, other).is_lt()) {
+            earliest = Some(photo);
+        }
+    }
+    if let Some(photo) = earliest {
+        first = first.min(photos.partition_point(|row| snapshot_order(row, photo).is_lt()));
+    }
     for photo in delta.upserts {
         match index.get(&photo.id) {
             Some(&position) => {
-                let current = &mut photos[position];
-                if *current != photo {
-                    resort |= !same_position(current, &photo);
-                    *current = photo;
+                if photos[position] != photo {
+                    photos[position] = photo;
                     changed = true;
                 }
             }
             None => {
                 photos.push(photo);
                 changed = true;
-                resort = true;
             }
         }
     }
     let removed: HashSet<i64> = delta
         .removed
         .into_iter()
-        .filter(|id| index.contains_key(id))
+        .filter(|id| {
+            let position = index.get(id);
+            first = position.map_or(first, |&position| first.min(position));
+            position.is_some()
+        })
         .collect();
     if !removed.is_empty() {
         // Removal keeps the remaining order; appended IDs are never removed.
         photos.retain(|photo| !removed.contains(&photo.id));
         changed = true;
     }
-    if resort {
+    // Rows before the first arrival are in order already.
+    let rest = &mut photos[first..];
+    if arriving > rest.len() / 2 {
+        sort_photos(rest);
+    } else if arriving > 0 {
         // Stable and adaptive: a sorted list with a few changed or appended
         // rows costs close to one linear pass.
-        photos.sort_by(snapshot_order);
+        rest.sort_by(snapshot_order);
     }
-    changed
+    changed.then_some(first)
 }
 
 /// ID to position for a snapshot list.
@@ -287,7 +344,7 @@ impl SnapshotBuilder {
         }
         if self.photos.is_empty() {
             // Sort once before cloning so the UI receives a sorted list too.
-            delta.upserts.sort_by(snapshot_order);
+            sort_photos(&mut delta.upserts);
             self.photos = delta.upserts.clone();
             self.index = positions(&self.photos);
         } else if delta.removed.is_empty()
@@ -298,7 +355,7 @@ impl SnapshotBuilder {
             })
         {
             // A later shoot leaves every previous position unchanged.
-            delta.upserts.sort_by(snapshot_order);
+            sort_photos(&mut delta.upserts);
             let start = self.photos.len();
             self.index.extend(
                 delta
@@ -324,8 +381,20 @@ impl SnapshotBuilder {
                 upserts: delta.upserts.clone(),
                 removed: delta.removed.clone(),
             };
-            if apply_delta(&mut self.photos, &self.index, baseline) {
-                self.index = positions(&self.photos);
+            match update(&mut self.photos, &self.index, baseline) {
+                // Replacing most entries costs more than a new map.
+                Some(first) if first < self.photos.len() / 2 => {
+                    self.index = positions(&self.photos);
+                }
+                Some(first) => {
+                    for id in &delta.removed {
+                        self.index.remove(id);
+                    }
+                    // Earlier rows kept their positions.
+                    let moved = self.photos.iter().enumerate().skip(first);
+                    self.index.extend(moved.map(|(i, photo)| (photo.id, i)));
+                }
+                None => {}
             }
         }
         self.publication = Publication::Current;
@@ -517,6 +586,7 @@ mod tests {
                 let refresh = builder.refresh(&catalog, &hashes).unwrap();
                 let expected = full_rebuild(&catalog, &hashes);
                 assert_eq!(builder.photos(), expected, "seed {seed} step {step}");
+                assert_eq!(builder.index, positions(&expected));
                 let samples = builder.samples();
                 if !refresh.grouping_hashes.is_empty() {
                     assert!(refresh.regroup);

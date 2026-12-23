@@ -39,15 +39,8 @@ pub fn group_photos(photos: &[Photo], options: GroupingOptions) -> Vec<Vec<i64>>
     if options.mode == GroupingMode::Off {
         return photos.iter().map(|p| vec![p.id]).collect();
     }
-    GroupSamples::new(photos.iter()).groups(options)
-}
-
-#[derive(Clone, Copy)]
-struct GroupNode {
-    id: i64,
-    time: i64,
-    hash: Option<u64>,
-    order: usize,
+    let samples = GroupSamples::new(photos.iter());
+    samples.groups(&samples.roots(options))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -73,194 +66,246 @@ fn clock_domain(photo: &Photo) -> ClockDomain {
     }
 }
 
-/// A grouping snapshot keeps stream identity as an index. The camera,
-/// folder, clock and remote provenance are borrowed only during collection.
+/// A grouping snapshot in flat arrays, one entry per photo in input order. The
+/// camera, folder, clock and remote provenance are borrowed only during
+/// collection: photos that agree in all of them form one stream of `order`.
 /// Changing modes can reuse the streams, including all subsequent hashes.
 #[derive(Default)]
 pub(crate) struct GroupSamples {
-    nodes: Vec<GroupNode>,
-    streams: Vec<Vec<usize>>,
+    ids: Vec<i64>,
+    times: Vec<i64>,
+    /// Meaningful only where `known` is 1.
+    hashes: Vec<u64>,
+    known: Vec<u8>,
+    /// Input positions, stream after stream, by time then position in each.
+    order: Vec<u32>,
+    /// Where each stream ends in `order`.
+    ends: Vec<u32>,
 }
 
 impl GroupSamples {
     pub(crate) fn new<'a>(photos: impl Iterator<Item = &'a Photo>) -> Self {
         let (min, max) = photos.size_hint();
-        let mut nodes = Vec::with_capacity(max.unwrap_or(min));
-        let mut identities = HashMap::<_, usize>::new();
-        let mut streams: Vec<Vec<usize>> = Vec::new();
+        let capacity = max.unwrap_or(min);
+        let mut samples = Self {
+            ids: Vec::with_capacity(capacity),
+            times: Vec::with_capacity(capacity),
+            hashes: Vec::with_capacity(capacity),
+            known: Vec::with_capacity(capacity),
+            ..Self::default()
+        };
+        let mut identities = HashMap::<_, u32>::new();
+        let mut streams: Vec<u32> = Vec::with_capacity(capacity);
         let mut previous = None;
-        for (i, p) in photos.enumerate() {
-            nodes.push(GroupNode {
-                id: p.id,
-                time: timestamp(p),
-                hash: p.dhash,
-                order: i,
-            });
+        for p in photos {
+            samples.ids.push(p.id);
+            samples.times.push(timestamp(p));
+            samples.hashes.push(p.dhash.unwrap_or(0));
+            samples.known.push(p.dhash.is_some().into());
             let key = (p.grouping_key(), clock_domain(p));
             let stream = match previous {
                 Some((previous_key, stream)) if previous_key == key => stream,
-                _ => *identities.entry(key).or_insert_with(|| {
-                    streams.push(Vec::new());
-                    streams.len() - 1
-                }),
+                _ => {
+                    let next = identities.len() as u32;
+                    *identities.entry(key).or_insert(next)
+                }
             };
-            streams[stream].push(i);
+            streams.push(stream);
             previous = Some((key, stream));
         }
-        for stream in &mut streams {
-            stream.sort_unstable_by_key(|&i| (nodes[i].time, i));
+        // Counting keeps the input order inside each stream, which is most
+        // often the time order already.
+        let mut starts = vec![0; identities.len()];
+        for &stream in &streams {
+            starts[stream as usize] += 1;
         }
-        Self { nodes, streams }
+        let mut total = 0;
+        for start in &mut starts {
+            (*start, total) = (total, total + *start);
+        }
+        samples.order = vec![0; streams.len()];
+        for (i, &stream) in streams.iter().enumerate() {
+            let at = &mut starts[stream as usize];
+            samples.order[*at as usize] = i as u32;
+            *at += 1;
+        }
+        samples.ends = starts;
+        let mut start = 0;
+        for &end in &samples.ends {
+            samples.order[start..end as usize]
+                .sort_unstable_by_key(|&i| (samples.times[i as usize], i));
+            start = end as usize;
+        }
+        samples
     }
-    pub(crate) fn positions(&self) -> HashMap<i64, usize> {
-        self.nodes
-            .iter()
-            .map(|node| (node.id, node.order))
-            .collect()
+    fn hash(&self, index: usize) -> Option<u64> {
+        (self.known[index] == 1).then(|| self.hashes[index])
     }
-    pub(crate) fn set_hash(&mut self, index: usize, hash: u64) {
-        self.nodes[index].hash = Some(hash);
+    /// The first member of each photo's group. Every photo starts alone.
+    fn roots(&self, options: GroupingOptions) -> Vec<u32> {
+        let mut roots: Vec<_> = (0..self.ids.len() as u32).collect();
+        if options.mode != GroupingMode::Off {
+            link_runs(self, &self.runs(), options, &mut roots);
+        }
+        roots
     }
-    pub(crate) fn groups(&self, options: GroupingOptions) -> Vec<Vec<i64>> {
-        group_nodes(&self.nodes, &self.streams, options)
-            .into_iter()
-            .map(|(_, ids)| ids)
-            .collect()
+    /// Begin and end of every stream in `order`.
+    pub(crate) fn runs(&self) -> Vec<u32> {
+        let mut runs = Vec::with_capacity(self.ends.len() * 2);
+        let mut start = 0;
+        for &end in &self.ends {
+            runs.extend([start, end]);
+            start = end;
+        }
+        runs
     }
-}
-fn group_nodes(
-    nodes: &[GroupNode],
-    streams: &[Vec<usize>],
-    options: GroupingOptions,
-) -> Vec<(usize, Vec<i64>)> {
-    if options.mode == GroupingMode::Time {
-        // Temporal connectivity is a sorted adjacent-gap scan, with no union
-        // state, representative hashes or per-component span bookkeeping.
-        let mut roots = vec![0; nodes.len()];
-        let mut sizes = vec![0; nodes.len()];
-        for stream in streams {
-            let Some(&first) = stream.first() else {
-                continue;
-            };
-            let mut root = first;
-            let mut previous = first;
-            for &i in stream {
-                if nodes[i].time.abs_diff(nodes[previous].time) > options.gap_ms {
-                    root = i;
-                }
-                roots[i] = root;
-                sizes[root] += 1;
-                previous = i;
+    fn groups(&self, roots: &[u32]) -> Vec<Vec<i64>> {
+        let mut sizes = vec![0u32; roots.len()];
+        let mut count = 0;
+        for (i, &root) in roots.iter().enumerate() {
+            count += usize::from(root as usize == i);
+            sizes[root as usize] += 1;
+        }
+        // From here on a first member's entry is the position of its group.
+        let mut groups: Vec<Vec<i64>> = Vec::with_capacity(count);
+        for (i, &root) in roots.iter().enumerate() {
+            let root = root as usize;
+            if root == i {
+                let mut group = Vec::with_capacity(sizes[i] as usize);
+                group.push(self.ids[i]);
+                sizes[i] = groups.len() as u32;
+                groups.push(group);
+            } else {
+                groups[sizes[root] as usize].push(self.ids[i]);
             }
         }
-        return collect_groups(nodes, &roots, &sizes);
+        groups
     }
-    let mut parent: Vec<usize> = (0..nodes.len()).collect();
-    let mut sizes = vec![1usize; nodes.len()];
-    let mut anchor: Vec<Option<usize>> = nodes
-        .iter()
-        .enumerate()
-        .map(|(i, p)| p.hash.map(|_| i))
-        .collect();
-    let mut first: Vec<i64> = nodes.iter().map(|p| p.time).collect();
-    let mut last = first.clone();
-    let burst_span = options.gap_ms.saturating_mul(8).clamp(2_000, 30_000);
-    let limit = if options.mode == GroupingMode::Time {
-        1
-    } else {
-        options.max_neighbors.clamp(1, 256)
-    };
-    let threshold = options.hamming_distance.min(64);
-    for stream in streams {
-        for pos in 1..stream.len() {
-            let i = stream[pos];
-            for prev in (pos.saturating_sub(limit)..pos).rev() {
-                let j = stream[prev];
-                if nodes[i].time.abs_diff(nodes[j].time) > options.gap_ms {
-                    break;
-                }
-                let similar = match options.mode {
-                    GroupingMode::Time => true,
-                    GroupingMode::Visual => {
-                        matches!((nodes[i].hash,nodes[j].hash),(Some(a),Some(b)) if (a^b).count_ones()<=threshold)
-                    }
-                    GroupingMode::Burst => match (nodes[i].hash, nodes[j].hash) {
-                        (Some(a), Some(b)) => (a ^ b).count_ones() <= threshold,
-                        _ => true,
-                    },
-                    GroupingMode::Off => false,
-                };
-                if similar {
-                    let a = find(&mut parent, i);
-                    let b = find(&mut parent, j);
-                    if a != b {
-                        let start = first[a].min(first[b]);
-                        let end = last[a].max(last[b]);
-                        if options.mode == GroupingMode::Burst
-                            && (end.abs_diff(start) > burst_span || sizes[a] + sizes[b] > 256)
-                        {
-                            continue;
-                        }
-                        if matches!(options.mode, GroupingMode::Visual | GroupingMode::Burst) {
-                            if let (Some(left), Some(right)) = (anchor[a], anchor[b]) {
-                                if (nodes[left].hash.unwrap() ^ nodes[right].hash.unwrap())
-                                    .count_ones()
-                                    > threshold
-                                {
-                                    continue;
-                                }
-                            }
-                        }
-                        let representative = anchor[b].or(anchor[a]);
-                        let root;
-                        if sizes[a] < sizes[b] {
-                            parent[a] = b;
-                            sizes[b] += sizes[a];
-                            root = b;
-                        } else {
-                            parent[b] = a;
-                            sizes[a] += sizes[b];
-                            root = a;
-                        }
-                        anchor[root] = representative;
-                        first[root] = start;
-                        last[root] = end;
-                    }
-                    // Attach to one compatible preceding group. Joining several
-                    // old groups through a single ambiguous frame creates drift.
-                    break;
-                }
-            }
-        }
-    }
-    for i in 0..parent.len() {
-        parent[i] = find(&mut parent, i);
-    }
-    collect_groups(nodes, &parent, &sizes)
-}
-fn collect_groups(nodes: &[GroupNode], roots: &[usize], sizes: &[usize]) -> Vec<(usize, Vec<i64>)> {
-    // Roots are dense indices: a vector avoids an extra hash table/probe per photo.
-    let mut indices = vec![usize::MAX; nodes.len()];
-    let mut groups: Vec<(usize, Vec<i64>)> = Vec::new();
-    for (i, p) in nodes.iter().enumerate() {
-        let root = roots[i];
-        let index = if indices[root] == usize::MAX {
-            indices[root] = groups.len();
-            groups.push((p.order, Vec::with_capacity(sizes[root])));
-            groups.len() - 1
-        } else {
-            indices[root]
-        };
-        groups[index].1.push(p.id);
-    }
-    groups
 }
 
-struct CachedComponent {
-    nodes: Vec<GroupNode>,
-    stream: Vec<usize>,
-    groups: Vec<(usize, Vec<i64>)>,
-    dirty: bool,
+/// Regroups the stretches of `order` whose begin and end are listed in `runs`,
+/// and reports whether any photo's group changed. A stretch must not end
+/// between photos closer than the time gap.
+pub(crate) fn link_runs(
+    samples: &GroupSamples,
+    runs: &[u32],
+    options: GroupingOptions,
+    roots: &mut [u32],
+) -> bool {
+    let options = GroupingOptions {
+        hamming_distance: options.hamming_distance.min(64),
+        max_neighbors: options.max_neighbors.clamp(1, 256),
+        ..options
+    };
+    if let Some(changed) = crate::kernels::services::group(
+        (&samples.times, &samples.hashes, &samples.known),
+        &samples.order,
+        runs,
+        options,
+        roots,
+    ) {
+        return changed;
+    }
+    // A failed kernel may have left its own roots behind.
+    link_runs_in_rust(samples, runs, options, roots) || crate::kernels::available()
+}
+
+pub(crate) fn link_runs_in_rust(
+    samples: &GroupSamples,
+    runs: &[u32],
+    options: GroupingOptions,
+    roots: &mut [u32],
+) -> bool {
+    let mut changed = false;
+    let mut links = Vec::new();
+    for run in runs.chunks_exact(2) {
+        let run = &samples.order[run[0] as usize..run[1] as usize];
+        links.clear();
+        if options.mode == GroupingMode::Time {
+            // Temporal connectivity is a sorted adjacent-gap scan, with no union
+            // state, representative hashes or per-component span bookkeeping.
+            for (at, &i) in run.iter().enumerate() {
+                let parent = match at.checked_sub(1) {
+                    Some(previous)
+                        if samples.times[i as usize]
+                            .abs_diff(samples.times[run[previous] as usize])
+                            <= options.gap_ms =>
+                    {
+                        links[previous]
+                    }
+                    _ => at,
+                };
+                links.push(parent);
+            }
+        } else {
+            link(samples, run, options, &mut links);
+        }
+        // Name each group after its first member in input order.
+        let mut names = vec![u32::MAX; run.len()];
+        for (at, &i) in run.iter().enumerate() {
+            let root = find(&mut links, at);
+            names[root] = names[root].min(i);
+        }
+        for (at, &i) in run.iter().enumerate() {
+            let name = names[find(&mut links, at)];
+            changed |= std::mem::replace(&mut roots[i as usize], name) != name;
+        }
+    }
+    changed
+}
+
+/// Union-find over one run, by position in time.
+fn link(samples: &GroupSamples, run: &[u32], options: GroupingOptions, parent: &mut Vec<usize>) {
+    let time = |at: usize| samples.times[run[at] as usize];
+    let hash = |at: usize| samples.hash(run[at] as usize);
+    parent.extend(0..run.len());
+    let mut sizes = vec![1usize; run.len()];
+    let mut anchor: Vec<Option<u64>> = (0..run.len()).map(hash).collect();
+    // The earliest and latest member of each group.
+    let mut first = parent.clone();
+    let mut last = parent.clone();
+    let burst_span = options.gap_ms.saturating_mul(8).clamp(2_000, 30_000);
+    let threshold = options.hamming_distance;
+    for pos in 1..run.len() {
+        for prev in (pos.saturating_sub(options.max_neighbors)..pos).rev() {
+            if time(pos).abs_diff(time(prev)) > options.gap_ms {
+                break;
+            }
+            let similar = match (hash(pos), hash(prev)) {
+                (Some(a), Some(b)) => (a ^ b).count_ones() <= threshold,
+                _ => options.mode == GroupingMode::Burst,
+            };
+            if !similar {
+                continue;
+            }
+            let a = find(parent, pos);
+            let b = find(parent, prev);
+            if a != b {
+                let start = first[a].min(first[b]);
+                let end = last[a].max(last[b]);
+                if options.mode == GroupingMode::Burst
+                    && (time(end).abs_diff(time(start)) > burst_span || sizes[a] + sizes[b] > 256)
+                {
+                    continue;
+                }
+                if let (Some(left), Some(right)) = (anchor[a], anchor[b])
+                    && (left ^ right).count_ones() > threshold
+                {
+                    continue;
+                }
+                let representative = anchor[b].or(anchor[a]);
+                let (small, root) = if sizes[a] < sizes[b] { (a, b) } else { (b, a) };
+                parent[small] = root;
+                sizes[root] += sizes[small];
+                anchor[root] = representative;
+                first[root] = start;
+                last[root] = end;
+            }
+            // Attach to one compatible preceding group. Joining several
+            // old groups through a single ambiguous frame creates drift.
+            break;
+        }
+    }
 }
 
 /// A new visual hash can leave all provisional bursts exactly as they were.
@@ -269,97 +314,68 @@ pub(crate) struct GroupingChanges {
     hashes: bool,
     pub(crate) groups: bool,
 }
-/// Persistent grouping for a stable photo snapshot and fixed options. Hash
-/// batches only recompute affected time-connected components; no re-sort or
-/// scan of unrelated photos. Recreate after snapshot/order/options changes.
+/// Persistent grouping for a stable photo snapshot. Hash batches only
+/// recompute affected time-connected components; no re-sort or scan of
+/// unrelated photos. Recreate after snapshot/order changes.
 /// Photo IDs must be unique, as in the catalog/service grouping worker.
 /// Worst case for one continuous time stream is still O(n * max_neighbors).
 /// Materializing all returned IDs necessarily costs O(n).
+#[derive(Default)]
 pub struct GroupingCache {
+    samples: GroupSamples,
     options: GroupingOptions,
-    components: Vec<CachedComponent>,
-    positions: HashMap<i64, (usize, usize)>,
-    heads: Vec<Option<(usize, usize)>>,
-    dirty_components: Vec<usize>,
+    roots: Vec<u32>,
+    /// Input position by photo ID and place in `order` by input position.
+    /// Built for the first new hash; an analysed library never needs them.
+    positions: HashMap<i64, u32>,
+    ranks: Vec<u32>,
 }
 impl GroupingCache {
     pub fn new(photos: &[Photo], options: GroupingOptions) -> Self {
-        Self::from_samples(&GroupSamples::new(photos.iter()), options)
-    }
-    pub(crate) fn from_samples(samples: &GroupSamples, options: GroupingOptions) -> Self {
-        let GroupSamples { nodes, streams } = samples;
-        let mut cache = Self {
-            options,
-            components: Vec::new(),
-            positions: HashMap::with_capacity(nodes.len()),
-            heads: vec![None; nodes.len()],
-            dirty_components: Vec::new(),
-        };
-        // No compatible edge can cross a gap, including representative and span
-        // checks. Such components can safely be recomputed independently.
-        for stream in streams {
-            let mut start = 0;
-            for end in 1..=stream.len() {
-                if end == stream.len()
-                    || nodes[stream[end]]
-                        .time
-                        .abs_diff(nodes[stream[end - 1]].time)
-                        > options.gap_ms
-                {
-                    let mut local: Vec<_> = stream[start..end].iter().map(|&i| nodes[i]).collect();
-                    local.sort_unstable_by_key(|p| p.order);
-                    let mut order: Vec<_> = (0..local.len()).collect();
-                    order.sort_unstable_by_key(|&i| (local[i].time, local[i].order));
-                    let component = cache.components.len();
-                    for (i, node) in local.iter().enumerate() {
-                        cache.positions.insert(node.id, (component, i));
-                    }
-                    cache.components.push(CachedComponent {
-                        nodes: local,
-                        stream: order,
-                        groups: Vec::new(),
-                        dirty: false,
-                    });
-                    cache.recompute(component);
-                    start = end;
-                }
-            }
-        }
+        let mut cache = Self::from_samples(GroupSamples::new(photos.iter()));
+        cache.configure(options);
         cache
     }
-    fn recompute(&mut self, index: usize) -> bool {
-        let component = &mut self.components[index];
-        let next = if self.options.mode == GroupingMode::Off || component.nodes.len() == 1 {
-            component
-                .nodes
-                .iter()
-                .map(|p| (p.order, vec![p.id]))
-                .collect()
-        } else {
-            group_nodes(
-                &component.nodes,
-                std::slice::from_ref(&component.stream),
-                self.options,
-            )
-        };
-        // Compare just the affected component, including heads and member
-        // order. Its new hashes still matter for every subsequent update.
-        if next == component.groups {
-            return false;
+    /// Groups nothing until [`Self::configure`].
+    pub(crate) fn from_samples(samples: GroupSamples) -> Self {
+        Self {
+            samples,
+            ..Self::default()
         }
-        for (head, _) in &component.groups {
-            self.heads[*head] = None;
-        }
-        component.groups = next;
-        for (group, (head, _)) in component.groups.iter().enumerate() {
-            self.heads[*head] = Some((index, group));
-        }
-        true
+    }
+    pub(crate) fn options(&self) -> GroupingOptions {
+        self.options
+    }
+    pub(crate) fn configure(&mut self, options: GroupingOptions) {
+        self.options = options;
+        self.roots = self.samples.roots(options);
     }
     /// Returns whether any known photo's hash changed. Repeated/unknown updates
     /// do no grouping work; multiple changes in a component are coalesced.
     pub fn update_hashes(&mut self, hashes: impl IntoIterator<Item = (i64, u64)>) -> bool {
         self.apply_hashes(hashes).hashes
+    }
+    /// Stores new hashes without regrouping and returns the places in `order`
+    /// of the photos they changed.
+    pub(crate) fn record_hashes(
+        &mut self,
+        hashes: impl IntoIterator<Item = (i64, u64)>,
+    ) -> Vec<u32> {
+        let mut dirty = Vec::new();
+        for (id, hash) in hashes {
+            if self.positions.is_empty() {
+                self.locate();
+            }
+            if let Some(&position) = self.positions.get(&id) {
+                let position = position as usize;
+                if self.samples.hash(position) != Some(hash) {
+                    self.samples.hashes[position] = hash;
+                    self.samples.known[position] = 1;
+                    dirty.push(self.ranks[position]);
+                }
+            }
+        }
+        dirty
     }
     /// The worker only needs to clone the entire partition if a component
     /// changed membership. Keep update_hashes' public hash-change contract.
@@ -367,39 +383,68 @@ impl GroupingCache {
         &mut self,
         hashes: impl IntoIterator<Item = (i64, u64)>,
     ) -> GroupingChanges {
-        let mut changed = GroupingChanges::default();
-        for (id, hash) in hashes {
-            if let Some(&(component, position)) = self.positions.get(&id) {
-                let entry = &mut self.components[component];
-                let node = &mut entry.nodes[position];
-                if node.hash != Some(hash) {
-                    node.hash = Some(hash);
-                    changed.hashes = true;
-                    if entry.nodes.len() > 1
-                        && !entry.dirty
-                        && matches!(
-                            self.options.mode,
-                            GroupingMode::Visual | GroupingMode::Burst
-                        )
-                    {
-                        entry.dirty = true;
-                        self.dirty_components.push(component);
-                    }
-                }
+        let dirty = self.record_hashes(hashes);
+        let hashes = !dirty.is_empty();
+        let visual = matches!(
+            self.options.mode,
+            GroupingMode::Visual | GroupingMode::Burst
+        );
+        let runs = if visual {
+            self.runs_around(dirty)
+        } else {
+            Vec::new()
+        };
+        GroupingChanges {
+            hashes,
+            groups: !runs.is_empty()
+                && link_runs(&self.samples, &runs, self.options, &mut self.roots),
+        }
+    }
+    fn locate(&mut self) {
+        let ids = self.samples.ids.iter().copied();
+        self.positions = ids.zip(0..).collect();
+        self.ranks = vec![0; self.samples.order.len()];
+        for (rank, &position) in self.samples.order.iter().enumerate() {
+            self.ranks[position as usize] = rank as u32;
+        }
+    }
+    /// The time-connected stretches of `order` that hold these places, without
+    /// single photos. No compatible edge can cross a gap, including
+    /// representative and span checks, so each is recomputed on its own.
+    fn runs_around(&self, mut ranks: Vec<u32>) -> Vec<u32> {
+        let GroupSamples {
+            times, order, ends, ..
+        } = &self.samples;
+        let connected = |at: usize| {
+            times[order[at] as usize].abs_diff(times[order[at - 1] as usize]) <= self.options.gap_ms
+        };
+        ranks.sort_unstable();
+        let mut runs = Vec::new();
+        let mut done = 0;
+        for rank in ranks {
+            let rank = rank as usize;
+            if rank < done {
+                continue;
             }
+            let stream = ends.partition_point(|&end| end as usize <= rank);
+            let low = stream.checked_sub(1).map_or(0, |i| ends[i] as usize);
+            let high = ends[stream] as usize;
+            let (mut start, mut end) = (rank, rank + 1);
+            while start > low && connected(start) {
+                start -= 1;
+            }
+            while end < high && connected(end) {
+                end += 1;
+            }
+            if end - start > 1 {
+                runs.extend([start as u32, end as u32]);
+            }
+            done = end;
         }
-        while let Some(component) = self.dirty_components.pop() {
-            self.components[component].dirty = false;
-            changed.groups |= self.recompute(component);
-        }
-        changed
+        runs
     }
     pub fn groups(&self) -> Vec<Vec<i64>> {
-        self.heads
-            .iter()
-            .flatten()
-            .map(|&(component, group)| self.components[component].groups[group].1.clone())
-            .collect()
+        self.samples.groups(&self.roots)
     }
 }
 

@@ -16,6 +16,7 @@ use crate::{
     catalog::Catalog,
     deletion::{CanonicalFolder, SidecarCache},
     ingest::{IngestGroup, IngestOptions, SequenceState, SourceFile, naming},
+    kernels::files::{self as kernel, NextName, Verdict},
     model::Photo,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -449,8 +450,79 @@ impl ClaimedNumbers {
     }
 }
 
+/// Numbers for the folders of a batch, with and without regard to case.
+struct NameTable {
+    names: kernel::NameTable,
+    exact: HashMap<PathBuf, (u32, u32)>,
+    folded: HashMap<String, u32>,
+    last: (PathBuf, (u32, u32)),
+}
+impl NameTable {
+    fn new(sources: &RenameSources) -> Option<Self> {
+        Some(Self {
+            names: kernel::NameTable::new(sources.file_count())?,
+            exact: HashMap::new(),
+            folded: HashMap::new(),
+            last: Default::default(),
+        })
+    }
+
+    fn folder(&mut self, folder: &Path) -> (u32, u32) {
+        if self.exact.is_empty() || self.last.0.as_os_str() != folder.as_os_str() {
+            let (exact, folded) = (self.exact.len() as u32, self.folded.len() as u32);
+            let known = *self.exact.entry(folder.into()).or_insert_with(|| {
+                // Joining a name adds a slash only where one is missing.
+                let name = folder.to_string_lossy();
+                let name = name.trim_end_matches('/').to_lowercase();
+                (*self.folded.entry(name).or_insert(folded), exact)
+            });
+            self.last = (folder.into(), known);
+        }
+        self.last.1
+    }
+
+    /// `None` when the kernel failed and the batch has to start again without it.
+    fn reserve(
+        &mut self,
+        source: &RenameSource,
+        folder: &Path,
+        bases: &[(String, String)],
+        targets: impl Fn(usize) -> Vec<PathBuf>,
+        collision: &impl Fn(&Path, &Path) -> Option<Collision>,
+    ) -> Result<Option<(Vec<PathBuf>, bool)>> {
+        let (folded, exact) = self.folder(folder);
+        self.names.photo(folded, exact, bases);
+        let (mut number, mut verdict) = (0, Verdict::Start);
+        loop {
+            number = match self.names.next(number, verdict) {
+                Some(NextName::Number(number)) => number,
+                Some(NextName::Exhausted) => bail!("No free name for {}", source.path().display()),
+                None => return Ok(None),
+            };
+            let chosen = targets(number as usize);
+            let taken = chosen
+                .iter()
+                .zip(&source.members)
+                .enumerate()
+                .filter(|(_, (target, member))| *target != &member.path)
+                .find_map(|(file, (target, member))| {
+                    collision(target, &member.path).map(|kind| (file, kind))
+                });
+            verdict = match taken {
+                None => {
+                    return Ok(self.names.claim(number).map(|()| (chosen, number != 0)));
+                }
+                Some((_, Collision::Taken)) => Verdict::Taken,
+                Some((file, Collision::Unowned)) => Verdict::Unowned(file),
+            };
+        }
+    }
+}
+
 #[derive(Default)]
 struct ReservedNames {
+    table: Option<NameTable>,
+    // Without the table:
     claimed: HashSet<String>,
     numbered: HashMap<(String, String), ClaimedNumbers>,
     // Unlike the batch's own reservations, disk entries are case-sensitive.
@@ -467,13 +539,14 @@ enum Collision {
 impl ReservedNames {
     /// Reserve the first free set of targets for the whole photo, including
     /// its companion and sidecars. Return whether they needed a shared suffix.
+    /// `None` asks to start the batch again without the table.
     fn reserve(
         &mut self,
         source: &RenameSource,
         folder: &Path,
         stem: &str,
         collision: &impl Fn(&Path, &Path) -> Option<Collision>,
-    ) -> Result<(Vec<PathBuf>, bool)> {
+    ) -> Result<Option<(Vec<PathBuf>, bool)>> {
         // Members share the stem; a second member with the same extension
         // (rare) gets `.alternate-N`, as on import.
         let mut used = HashSet::new();
@@ -505,6 +578,9 @@ impl ReservedNames {
                 })
                 .collect()
         };
+        if let Some(table) = &mut self.table {
+            return table.reserve(source, folder, &bases, targets, collision);
+        }
         let conflict =
             |paths: &[PathBuf]| {
                 paths.iter().zip(&source.members).enumerate().find_map(
@@ -572,7 +648,7 @@ impl ReservedNames {
         for target in &chosen {
             self.claimed.insert(target.to_string_lossy().to_lowercase());
         }
-        Ok((chosen, suffixed))
+        Ok(Some((chosen, suffixed)))
     }
 }
 
@@ -632,6 +708,30 @@ fn plan_with(
     on_disk: bool,
     collision: impl Fn(&Path, &Path) -> Option<Collision>,
 ) -> Result<RenamePlan> {
+    let mut names = ReservedNames {
+        table: NameTable::new(sources),
+        ..Default::default()
+    };
+    if let Some(plan) = plan_names(sources, options, on_disk, &collision, &mut names)? {
+        return Ok(plan);
+    }
+    plan_names(
+        sources,
+        options,
+        on_disk,
+        &collision,
+        &mut Default::default(),
+    )?
+    .context("Rename planning did not finish")
+}
+
+fn plan_names(
+    sources: &RenameSources,
+    options: &RenameOptions,
+    on_disk: bool,
+    collision: &impl Fn(&Path, &Path) -> Option<Collision>,
+    names: &mut ReservedNames,
+) -> Result<Option<RenamePlan>> {
     ensure!(options.day_start_hour <= 23, "Invalid day start");
     ensure!(options.job_code.len() <= 256, "Job code is too long");
     ensure!(
@@ -649,7 +749,6 @@ fn plan_with(
     };
     let mut sequences = SequenceState::default();
     let mut seconds = HashMap::<i64, u64>::new();
-    let mut names = ReservedNames::default();
     let mut result = RenamePlan::default();
     let needs_camera = options.uses_camera_identity();
     for (index, source) in sources.sources.iter().enumerate() {
@@ -676,7 +775,9 @@ fn plan_with(
         };
         let stem = context.expand(&options.file_template, false)?;
         let stem = stem.to_string_lossy();
-        let (chosen, suffixed) = names.reserve(source, &folder, &stem, &collision)?;
+        let Some((chosen, suffixed)) = names.reserve(source, &folder, &stem, collision)? else {
+            return Ok(None);
+        };
         sequences.stored += 1;
         *sequences
             .days
@@ -720,7 +821,7 @@ fn plan_with(
             moves,
         });
     }
-    Ok(result)
+    Ok(Some(result))
 }
 
 /// The moves of one photo that are in effect on disk.
@@ -1026,6 +1127,33 @@ pub(crate) fn move_noreplace(from: &Path, to: &Path) -> Result<()> {
     }
 }
 
+/// A photo's stored metadata after its original or its companion moved to `to`.
+fn moved_metadata(data: &str, original: bool, to: &Path, to_text: &str) -> Result<String> {
+    let moved = if original {
+        kernel::Moved::Photo
+    } else {
+        kernel::Moved::Companion
+    };
+    if let Some(data) = kernel::move_metadata(data, moved, to_text) {
+        return Ok(data);
+    }
+    let mut metadata: serde_json::Value = serde_json::from_str(data)?;
+    let object = metadata
+        .as_object_mut()
+        .context("Photo metadata is not an object")?;
+    if original {
+        let text = |value: Option<&std::ffi::OsStr>| {
+            serde_json::Value::from(value.unwrap_or_default().to_string_lossy().into_owned())
+        };
+        object.insert("path".into(), to_text.into());
+        object.insert("filename".into(), text(to.file_name()));
+        object.insert("folder".into(), text(to.parent().map(Path::as_os_str)));
+    } else {
+        object.insert("companion_path".into(), to_text.into());
+    }
+    Ok(serde_json::to_string(&metadata)?)
+}
+
 impl Catalog {
     /// Records local files that moved on disk (`(old, new)` paths, as the
     /// catalog knows them). The record follows its file, so IDs, ratings,
@@ -1057,6 +1185,18 @@ impl Catalog {
         let mut relocated = 0;
         {
             let mut rows = transaction.prepare("SELECT id,path,data FROM photos WHERE source_device IS NULL AND (path=?1 OR json_extract(data,'$.companion_path')=?1)")?;
+            let mut remove = transaction
+                .prepare("DELETE FROM photos WHERE path=?1 AND id<>?2 AND source_device IS NULL")?;
+            let mut relocate =
+                transaction.prepare("UPDATE photos SET path=?1,data=?2 WHERE id=?3")?;
+            let mut repair = transaction.prepare("UPDATE photos SET data=?1 WHERE id=?2")?;
+            let mut hashes =
+                transaction.prepare("UPDATE OR REPLACE exact_hashes SET path=?2 WHERE path=?1")?;
+            let mut states = has_xmp_state
+                .then(|| {
+                    transaction.prepare("UPDATE OR REPLACE xmp_state SET path=?2 WHERE path=?1")
+                })
+                .transpose()?;
             for (from, to) in moves {
                 let (from, to_text) = (from.to_string_lossy(), to.to_string_lossy());
                 let found = rows
@@ -1069,47 +1209,21 @@ impl Catalog {
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 for (id, path, data) in found {
-                    let mut metadata: serde_json::Value = serde_json::from_str(&data)?;
-                    let object = metadata
-                        .as_object_mut()
-                        .context("Photo metadata is not an object")?;
-                    if path == from {
-                        let text = |value: Option<&std::ffi::OsStr>| {
-                            serde_json::Value::from(
-                                value.unwrap_or_default().to_string_lossy().into_owned(),
-                            )
-                        };
-                        object.insert("path".into(), to_text.as_ref().into());
-                        object.insert("filename".into(), text(to.file_name()));
-                        object.insert("folder".into(), text(to.parent().map(Path::as_os_str)));
+                    let original = path == from;
+                    let data = moved_metadata(&data, original, to, &to_text)?;
+                    if original {
                         // A record left behind by a file that vanished outside
                         // the app cannot keep the name the move just took.
-                        transaction.execute(
-                            "DELETE FROM photos WHERE path=?1 AND id<>?2 AND source_device IS NULL",
-                            params![to_text.as_ref(), id],
-                        )?;
-                        transaction.execute(
-                            "UPDATE photos SET path=?1,data=?2 WHERE id=?3",
-                            params![to_text.as_ref(), serde_json::to_string(&metadata)?, id],
-                        )?;
+                        remove.execute(params![to_text.as_ref(), id])?;
+                        relocate.execute(params![to_text.as_ref(), data, id])?;
                         relocated += 1;
                     } else {
-                        object.insert("companion_path".into(), to_text.as_ref().into());
-                        transaction.execute(
-                            "UPDATE photos SET data=?1 WHERE id=?2",
-                            params![serde_json::to_string(&metadata)?, id],
-                        )?;
+                        repair.execute(params![data, id])?;
                     }
                 }
-                transaction.execute(
-                    "UPDATE OR REPLACE exact_hashes SET path=?2 WHERE path=?1",
-                    params![from.as_ref(), to_text.as_ref()],
-                )?;
-                if has_xmp_state {
-                    transaction.execute(
-                        "UPDATE OR REPLACE xmp_state SET path=?2 WHERE path=?1",
-                        params![from.as_ref(), to_text.as_ref()],
-                    )?;
+                hashes.execute(params![from.as_ref(), to_text.as_ref()])?;
+                if let Some(states) = &mut states {
+                    states.execute(params![from.as_ref(), to_text.as_ref()])?;
                 }
             }
         }
@@ -1141,7 +1255,346 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernels::files::testing;
     use crate::model::Flag;
+
+    type Preview = Result<(usize, Vec<(i64, bool, PathBuf, PathBuf)>), String>;
+    fn preview(plan: Result<RenamePlan>) -> Preview {
+        plan.map(|plan| {
+            let moves = plan.groups.iter().flat_map(|group| {
+                group
+                    .moves
+                    .iter()
+                    .map(|m| (group.photo_id, group.suffixed, m.from.clone(), m.to.clone()))
+            });
+            (plan.unchanged, moves.collect())
+        })
+        .map_err(|error| format!("{error:#}"))
+    }
+
+    #[test]
+    fn name_table_matches_the_rust_plan() {
+        let mut rng = testing::random(6);
+        let parts = [
+            "a", "A", "ΑΣ", "Σ", "İ", "ß", "1", "-1", "-2", ".b", "é", "x",
+        ];
+        let endings = [".jpg", ".JPG", ".CR3", ".xmp", ".CR3.xmp", ".Σ", ""];
+        for round in 0..150 {
+            let root = tempfile::tempdir().unwrap();
+            let root = root.path().canonicalize().unwrap();
+            let mut photos = Vec::new();
+            for folder in ["one", "One", "ΣΣ"] {
+                for _ in 0..rand::Rng::random_range(&mut rng, 1..25) {
+                    let ending = endings[rand::Rng::random_range(&mut rng, 0..endings.len())];
+                    let name = format!("n{}{ending}", testing::join(&mut rng, &parts, 3));
+                    let path = root.join(folder).join(name);
+                    if path.exists() {
+                        continue;
+                    }
+                    write(&path, b"");
+                    let id = photos.len() as i64 + 1;
+                    if crate::indexer::is_photo(&path) && rand::Rng::random_bool(&mut rng, 0.7) {
+                        photos.push(photo(id, &path, None, NOON + id / 3));
+                    }
+                }
+            }
+            if photos.is_empty() {
+                continue;
+            }
+            // Pair some neighbours, which gives groups of several files.
+            if photos.len() > 4 {
+                let companion = photos.pop().unwrap();
+                let first = &mut photos[0];
+                if first.path.parent() == companion.path.parent() {
+                    first.companion_path = Some(companion.path);
+                }
+            }
+            let sources = prepare(&photos, std::slice::from_ref(&root)).unwrap();
+            for template in [
+                "{original}",
+                "na",
+                "nΑΣ",
+                "n{letter}",
+                "{original}-1",
+                "NA.b",
+                "n-{letter}",
+            ] {
+                let mut options = options(template);
+                options.move_folders = round % 3 == 0;
+                options.folder_template = ["", "One", "{ext}", "one/ΣΣ"][round % 4].into();
+                let _ = testing::same(|| preview(plan_on_disk(&sources, &options)));
+                let seed: u64 = rand::Rng::random(&mut rng);
+                let _ = testing::same(|| {
+                    preview(plan(&sources, &options, |target, source| {
+                        use std::hash::{Hash, Hasher};
+                        let mut hash = std::hash::DefaultHasher::new();
+                        (seed, target).hash(&mut hash);
+                        // Owned files can answer differently for each source.
+                        (source.as_os_str().len() % 2).hash(&mut hash);
+                        hash.finish() % 3 == 0
+                    }))
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn name_table_stops_at_the_existing_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        write(&root.join("a.jpg"), b"");
+        let photos = [photo(1, &root.join("a.jpg"), None, NOON)];
+        let sources = prepare(&photos, &[]).unwrap();
+        for free in [1, 9998, 9999, 10_000] {
+            let result = testing::same(|| {
+                preview(plan(&sources, &options("b"), |target, _| {
+                    target.file_name().unwrap() != format!("b-{free}.jpg").as_str()
+                }))
+            });
+            assert_eq!(result.is_ok(), free < 10_000);
+        }
+    }
+
+    #[test]
+    fn moved_metadata_matches_a_parsed_rewrite() {
+        // Rust writes names in sorted order without the desktop's features, so
+        // compare bytes only for text that came from a parsed value.
+        fn check(data: &str, to: &str) {
+            for original in [true, false] {
+                let run =
+                    || moved_metadata(data, original, Path::new(to), to).map_err(|e| e.to_string());
+                let (blood, rust) = (run(), kernel::in_rust(run));
+                match (blood, rust) {
+                    (Ok(blood), Ok(rust)) => {
+                        let value =
+                            |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+                        assert_eq!(value(&blood), value(&rust), "{data}");
+                        let plain = serde_json::from_str::<serde_json::Value>(data).unwrap();
+                        if plain.to_string() == data && plain.get("path").is_some() {
+                            assert_eq!(blood, rust);
+                        }
+                    }
+                    (blood, rust) => assert_eq!(blood, rust),
+                }
+            }
+        }
+        let mut rng = testing::random(7);
+        let texts = [
+            "a", "é", "\"", "\\", "\n", "\u{1}", "\u{1f}", "\u{7f}", "/", " ", "\u{2028}", "😀",
+            "\t",
+        ];
+        for i in 0..4000 {
+            let mut photo = Photo {
+                id: i,
+                path: format!("/p/{}", testing::join(&mut rng, &texts, 5)).into(),
+                camera: testing::join(&mut rng, &texts, 5),
+                aperture: rand::Rng::random_bool(&mut rng, 0.8).then(|| {
+                    f64::from(rand::Rng::random_range(&mut rng, 0..9999u32))
+                        / [10.0, 100.0, 1e6, 3.0][i as usize % 4]
+                }),
+                focal_length: Some(
+                    rand::Rng::random::<f64>(&mut rng) * 10f64.powi(i as i32 % 40 - 20),
+                ),
+                dhash: Some(rand::Rng::random(&mut rng)),
+                companion_modified_at: rand::Rng::random(&mut rng),
+                captured_at: Some(-rand::Rng::random_range(&mut rng, 0..i64::MAX)),
+                ..Default::default()
+            };
+            if i % 2 == 0 {
+                photo.companion_path = Some("/p/q/c.jpg".into());
+                photo.focal_length = Some(35.5);
+            }
+            let to = format!("/new/{}", testing::join(&mut rng, &texts, 6));
+            let data = serde_json::to_string(&photo).unwrap();
+            check(&data, &to);
+            let value: serde_json::Value = serde_json::from_str(&data).unwrap();
+            check(&value.to_string(), &to);
+            // Broken or unusual text must reach the parser.
+            let mut cut = rand::Rng::random_range(&mut rng, 0..data.len());
+            while !data.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            check(&data[..cut], &to);
+            check(
+                &format!("{}{}", &data[..cut], &data[cut..].replacen(',', ", ", 1)),
+                &to,
+            );
+        }
+        for number in [
+            "0",
+            "-0",
+            "-0.0",
+            "0.0",
+            "00",
+            "1.50",
+            "1e3",
+            "1E3",
+            "1.0",
+            "0.0001",
+            "0.00001",
+            "0.001234",
+            "100000.25",
+            "123456789012345.0",
+            "9223372036854775807",
+            "9223372036854775808",
+            "-9223372036854775808",
+            "-9223372036854775809",
+            "18446744073709551615",
+            "18446744073709551616",
+            "1.7799999713897705",
+            "-3.5",
+            "1.",
+            ".5",
+            "-",
+            "+1",
+            "0.10",
+            "99999999999999999999",
+            "0.30000000000000004",
+            "0.3000000000000000444",
+            "2.200000047683716",
+            "999999999999999.9",
+            "999999999999999.95",
+        ] {
+            check(
+                &format!(r#"{{"filename":"","folder":"","path":"","z":{number}}}"#),
+                "/a/b",
+            );
+            check(
+                &format!(
+                    r#"{{"companion_path":null,"y":[{number},{{}},[]],"z":{{"a":{number}}}}}"#
+                ),
+                "/a/b",
+            );
+        }
+        // Phones store single precision fractions.
+        for i in 0..20_000u32 {
+            let number = f64::from(i as f32 / [7.0, 100.0, 1000.0][i as usize % 3]);
+            check(
+                &format!(r#"{{"filename":"","folder":"","path":"","z":{number:?}}}"#),
+                "/a/b",
+            );
+        }
+        for data in [
+            r#"{"path":"a","path":"b"}"#,
+            r#"{"path":"","filename":"","folder":"","a":1,"a":2}"#,
+            r#"{"path":"","filename":"","folder":"","a":{"b":1,"b":2}}"#,
+            r#"{"path":"\/a","filename":"","folder":""}"#,
+            r#"{"path":"","filename":"","folder":"","a":"\u0041"}"#,
+            r#"{"path":"","filename":"","folder":"","a":"\u001F"}"#,
+            r#"{"path":"","filename":"","folder":"","a":"\u001f\u0000\b"}"#,
+            r#"{"path":"","filename":"","folder":"","a":"\u000a"}"#,
+            "{}",
+            "[]",
+            "null",
+            "",
+            "{",
+            r#"{"path":"","filename":"","folder":""} "#,
+            r#"{"a":tru}"#,
+            r#"{"a":true,}"#,
+        ] {
+            check(data, "/a/b");
+        }
+        check(&format!("{}{}", r#"{"path":"#.repeat(40), "1"), "/a");
+        for to in [
+            "/", "/a", "relative", "/a//b", "/a/", "/a/./b", "/a/../b", "",
+        ] {
+            check(
+                r#"{"companion_path":null,"filename":"","folder":"","path":""}"#,
+                to,
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "time the catalog part of a rename with --release --ignored --nocapture"]
+    fn benchmark_relocating_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let catalog = Catalog::open(&root.join("catalog.sqlite")).unwrap();
+        let path = |name: &str, i: i64| root.join(format!("{name}_{i:05}.CR3"));
+        let photos: Vec<_> = (0..2048)
+            .map(|i| {
+                write(&path("IMG", i), b"");
+                write(&path("Harbour", i), b"");
+                photo(i + 1, &path("IMG", i), None, NOON + i * 700)
+            })
+            .collect();
+        catalog.upsert_photos(&photos).unwrap();
+        let mut names = ("IMG", "Harbour");
+        let mut times = Vec::new();
+        for _ in 0..15 {
+            let moves: Vec<_> = (0..2048)
+                .map(|i| (path(names.0, i), path(names.1, i)))
+                .collect();
+            let start = std::time::Instant::now();
+            assert_eq!(catalog.relocate_files(&moves).unwrap(), 2048);
+            times.push(start.elapsed());
+            names = (names.1, names.0);
+        }
+        times.sort();
+        eprintln!("relocate 2048 files: {:?}, median {:?}", times[0], times[7]);
+        let start = std::time::Instant::now();
+        let mut connection = catalog.connection.lock().unwrap();
+        let transaction = connection.transaction().unwrap();
+        for i in 0..2048 {
+            crate::folders::follow_path(&transaction, &path("a", i), &path("b", i)).unwrap();
+        }
+        eprintln!("follow 2048 paths: {:?}", start.elapsed());
+    }
+
+    #[test]
+    #[ignore = "compare the kernels with Rust using --release --ignored --nocapture"]
+    fn benchmark_rename_kernels() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let photos: Vec<_> = (0..2048)
+            .map(|i| {
+                let path = root.join(format!("IMG_{i:05}.CR3"));
+                write(&path, b"");
+                write(&root.join(format!("IMG_{i:05}.xmp")), b"");
+                photo(i + 1, &path, None, NOON + i * 700)
+            })
+            .collect();
+        let sources = prepare(&photos, &[]).unwrap();
+        for template in ["{date}_{time}_{seq_session:4}", "Harbour", "{original}"] {
+            let options = options(template);
+            testing::time(&format!("plan 2048 pairs as {template}"), 25, || {
+                plan(&sources, &options, |_, _| false).unwrap()
+            });
+            testing::time(
+                &format!("plan 2048 pairs on disk as {template}"),
+                25,
+                || plan_on_disk(&sources, &options).unwrap(),
+            );
+        }
+        let mut full = photos[7].clone();
+        full.aperture = Some(2.8);
+        full.focal_length = Some(35.0);
+        full.camera = "X-T5".into();
+        full.lens = "XF35mmF1.4 R".into();
+        full.captured_offset = Some("+02:00".into());
+        full.dhash = Some(0xf0f0_1234_5678_9abc);
+        let data = serde_json::to_string(&full).unwrap();
+        let to = Path::new("/home/me/Pictures/2026/2026-05-28 Harbour/IMG_1234.CR3");
+        testing::time(
+            &format!("metadata of {} bytes x1000", data.len()),
+            100,
+            || {
+                for _ in 0..1000 {
+                    std::hint::black_box(moved_metadata(&data, true, to, to.to_str().unwrap()))
+                        .unwrap();
+                }
+            },
+        );
+        full.aperture = Some(1.7799999713897705);
+        let data = serde_json::to_string(&full).unwrap();
+        testing::time("metadata with a long fraction x1000", 100, || {
+            for _ in 0..1000 {
+                std::hint::black_box(moved_metadata(&data, true, to, to.to_str().unwrap()))
+                    .unwrap();
+            }
+        });
+    }
 
     const NOON: i64 = 1_780_000_000_000; // 2026-05-28 20:26:40 UTC
 

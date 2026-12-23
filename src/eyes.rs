@@ -14,6 +14,7 @@ mod formats;
 mod net;
 pub mod scan;
 
+use crate::kernels::eyes::{Format, Frames, Model};
 use anyhow::{Context, Result, ensure};
 use net::{Net, Tensor};
 use serde::{Deserialize, Serialize};
@@ -211,6 +212,54 @@ pub fn plan_auto_reject_indexed(
     group_of: &HashMap<i64, usize>,
     options: AutoRejectOptions,
 ) -> Vec<i64> {
+    // Without the burst rule this is one filter: flattening would cost more than it.
+    options
+        .require_better_frame
+        .then(|| plan_in_kernel(frames, group_of, options.sensitivity))
+        .flatten()
+        .unwrap_or_else(|| plan_in_rust(frames, group_of, options))
+}
+
+/// The plan with `require_better_frame`.
+fn plan_in_kernel(
+    frames: &[Frame],
+    group_of: &HashMap<i64, usize>,
+    sensitivity: Sensitivity,
+) -> Option<Vec<i64>> {
+    use crate::model::Flag;
+
+    if !crate::kernels::available() {
+        return None;
+    }
+    let mut flat = Frames::with_capacity(frames.len());
+    for f in frames {
+        let mut state = match f.flag {
+            Flag::None => 0,
+            Flag::Pick => Frames::PICKED,
+            Flag::Reject => Frames::REJECTED,
+        };
+        if f.trashed {
+            state |= Frames::TRASHED;
+        }
+        let faces = f.report.map_or(&[][..], |report| &report.faces);
+        if f.report.is_some() {
+            state |= Frames::CHECKED;
+        }
+        let faces = faces
+            .iter()
+            .map(|f| [f.presence, f.eye_distance, f.yaw, f.ear[0], f.ear[1]]);
+        flat.push(state, group_of.get(&f.id).copied(), faces)?;
+    }
+    let reject = flat.auto_reject(sensitivity.threshold())?;
+    let marked = frames.iter().zip(reject).filter(|(_, reject)| *reject != 0);
+    Some(marked.map(|(f, _)| f.id).collect())
+}
+
+fn plan_in_rust(
+    frames: &[Frame],
+    group_of: &HashMap<i64, usize>,
+    options: AutoRejectOptions,
+) -> Vec<i64> {
     use crate::model::Flag;
 
     let eligible = frames.iter().filter_map(|f| {
@@ -286,8 +335,29 @@ fn models() -> Result<&'static Models> {
         .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
+/// Both networks in the form `kernels/eyes/` runs, or `None` to use the interpreter above.
+fn kernel_models() -> Option<&'static [Model; 2]> {
+    static MODELS: OnceLock<Option<[Model; 2]>> = OnceLock::new();
+    MODELS
+        .get_or_init(|| {
+            if !crate::kernels::available() {
+                return None;
+            }
+            verify(DETECTOR, DETECTOR_BLAKE3, "face detector").ok()?;
+            verify(LANDMARKS, LANDMARKS_BLAKE3, "face mesh").ok()?;
+            Some([
+                Model::load(DETECTOR, Format::Onnx)?,
+                Model::load(LANDMARKS, Format::Tflite)?,
+            ])
+        })
+        .as_ref()
+}
+
 /// Checks the bundled models once; cheap after the first call.
 pub fn ensure_models() -> Result<()> {
+    if kernel_models().is_some() {
+        return Ok(());
+    }
     models().map(|_| ())
 }
 
@@ -556,6 +626,55 @@ pub fn analyze(image: &Image) -> Result<EyeReport> {
         image.width > 0 && image.height > 0 && image.rgba.len() == image.width * image.height * 4,
         "analysis image size does not match its pixels"
     );
+    if let Some(faces) = analyze_in_kernel(image) {
+        return Ok(report(image, faces));
+    }
+    interpret(image)
+}
+
+fn analyze_in_kernel(image: &Image) -> Option<Vec<FaceEyes>> {
+    let [detector, mesh] = kernel_models()?;
+    let size = (image.width.try_into().ok()?, image.height.try_into().ok()?);
+    let faces = crate::kernels::eyes::analyze(image.rgba, size, detector, mesh)?;
+    Some(
+        faces
+            .into_iter()
+            .map(
+                |[
+                    x,
+                    y,
+                    w,
+                    h,
+                    detection,
+                    presence,
+                    right,
+                    left,
+                    yaw,
+                    eye_distance,
+                ]| FaceEyes {
+                    bbox: [x, y, w, h],
+                    detection,
+                    presence,
+                    ear: [right, left],
+                    yaw,
+                    eye_distance,
+                },
+            )
+            .collect(),
+    )
+}
+
+fn report(image: &Image, faces: Vec<FaceEyes>) -> EyeReport {
+    EyeReport {
+        version: ANALYSIS_VERSION,
+        width: image.width as u32,
+        height: image.height as u32,
+        faces,
+    }
+}
+
+/// The same analysis without the kernels.
+fn interpret(image: &Image) -> Result<EyeReport> {
     let mut faces = Vec::new();
     for face in detect(image)? {
         let eye_distance =
@@ -580,13 +699,10 @@ pub fn analyze(image: &Image) -> Result<EyeReport> {
         }
         faces.push(measure(image, &face)?);
     }
-    Ok(EyeReport {
-        version: ANALYSIS_VERSION,
-        width: image.width as u32,
-        height: image.height as u32,
-        faces,
-    })
+    Ok(report(image, faces))
 }
 
+#[cfg(test)]
+mod kernel_tests;
 #[cfg(test)]
 mod tests;

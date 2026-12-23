@@ -4,7 +4,7 @@
 //! rewrites every catalog path beneath it in one transaction. Photo IDs, and
 //! with them ratings, flags, labels, Trash state and undo history, never
 //! change. If the catalog update fails, the directory is moved back.
-use crate::catalog::Catalog;
+use crate::{catalog::Catalog, kernels::files as kernel};
 use anyhow::{Context, Result, ensure};
 use rusqlite::params;
 use std::{
@@ -56,6 +56,9 @@ pub struct FolderRename {
 
 /// `path` with its leading `from` replaced by `to`, if it lies at or under `from`.
 pub fn rebase(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
+    if let Some(moved) = kernel::rebase(path, from, to) {
+        return moved;
+    }
     let rest = path.strip_prefix(from).ok()?;
     Some(if rest.as_os_str().is_empty() {
         to.to_path_buf()
@@ -203,6 +206,13 @@ fn relocate(connection: &mut rusqlite::Connection, from: &Path, to: &Path) -> Re
         let mut update = transaction.prepare("UPDATE photos SET path=?1,data=?2 WHERE id=?3")?;
         for (id, path, data) in &rows {
             let path = rebase(path, from, to).context("Catalog path outside the folder")?;
+            if let (Some(from), Some(to), Some(path)) = (from.to_str(), to.to_str(), path.to_str())
+                && let Some(moved) =
+                    kernel::move_metadata(data, kernel::Moved::Folder(from, to), path)
+            {
+                update.execute(params![path, moved, id])?;
+                continue;
+            }
             let mut metadata: serde_json::Value = serde_json::from_str(data)?;
             let object = metadata
                 .as_object_mut()
@@ -257,6 +267,9 @@ fn relocate(connection: &mut rusqlite::Connection, from: &Path, to: &Path) -> Re
 /// share a parent and the same path below one renamed component
 /// (`P/a/rest` → `P/b/rest`). Moves between drives or folders never match.
 fn renamed_component(old: &Path, new: &Path) -> Option<(PathBuf, PathBuf)> {
+    if let Some(found) = kernel::renamed_part(old, new) {
+        return found.map(|(a, b)| (kernel::head(old, a).into(), kernel::head(new, b).into()));
+    }
     let old_parts: Vec<_> = old.components().collect();
     let new_parts: Vec<_> = new.components().collect();
     let common = old_parts
@@ -344,11 +357,11 @@ pub(crate) fn renamed_record(
 fn path_keyed_tables(transaction: &rusqlite::Transaction<'_>) -> Result<Vec<&'static str>> {
     let mut tables = Vec::new();
     for table in ["exact_hashes", "xmp_state", "sources"] {
-        let exists: bool = transaction.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-            [table],
-            |row| row.get(0),
-        )?;
+        let exists: bool = transaction
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            )?
+            .query_row([table], |row| row.get(0))?;
         if exists {
             tables.push(table);
         }
@@ -367,10 +380,11 @@ pub(crate) fn follow_path(
         .into_iter()
         .filter(|table| *table != "sources")
     {
-        transaction.execute(
-            &format!("UPDATE OR REPLACE {table} SET path=?1 WHERE path=?2"),
-            params![new.to_string_lossy(), old.to_string_lossy()],
-        )?;
+        transaction
+            .prepare_cached(&format!(
+                "UPDATE OR REPLACE {table} SET path=?1 WHERE path=?2"
+            ))?
+            .execute(params![new.to_string_lossy(), old.to_string_lossy()])?;
     }
     Ok(())
 }
@@ -443,6 +457,78 @@ fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernels::files::testing;
+
+    #[test]
+    fn renamed_components_match_the_rust_rules() {
+        let mut rng = testing::random(2);
+        let names = ["a", "b", "ab", "abc", ".", "..", "", "photo.jpg"];
+        let mut found = 0;
+        for i in 0..60_000 {
+            let mut random = |limit: usize| rand::Rng::random_range(&mut rng, 0..limit);
+            let mut path = |count: usize| -> Vec<&str> {
+                (0..count)
+                    .map(|_| names[[3, names.len()][i % 2].min(random(64) % 8)])
+                    .collect()
+            };
+            let old = path(i % 6);
+            let mut new = if i % 5 == 0 { path(i % 4) } else { old.clone() };
+            for _ in 0..random(3) {
+                if !new.is_empty() {
+                    let at = random(new.len());
+                    new[at] = names[random(names.len())];
+                }
+            }
+            let text = |parts: Vec<&str>| {
+                let root = if i % 9 == 0 { "" } else { "/" };
+                format!("{root}{}", parts.join("/"))
+            };
+            let (old, new) = (text(old), text(new));
+            let result = testing::same(|| renamed_component(Path::new(&old), Path::new(&new)));
+            found += usize::from(result.is_some());
+            // The exact text matters too: the catalog compares paths by bytes.
+            for to in ["/x", "/x/", "/", "", "x", "/x//y"] {
+                let end = old.len().min(i % 13);
+                let end = (0..=end)
+                    .rev()
+                    .find(|&end| old.is_char_boundary(end))
+                    .unwrap();
+                for from in [&old[..end], &new] {
+                    testing::same(|| {
+                        rebase(Path::new(&old), Path::new(from), Path::new(to))
+                            .map(PathBuf::into_os_string)
+                    });
+                }
+            }
+        }
+        assert!(found > 5000, "{found}");
+        assert_eq!(
+            testing::same(|| renamed_component(
+                Path::new("/p/a/x/1.jpg"),
+                Path::new("/p/ab/x/1.jpg")
+            )),
+            Some(("/p/a".into(), "/p/ab".into()))
+        );
+    }
+
+    #[test]
+    #[ignore = "compare the kernels with Rust using --release --ignored --nocapture"]
+    fn benchmark_folder_kernels() {
+        let old = Path::new("/home/me/Pictures/2026/2026-05-28 Harbour walk/Selects/IMG_1234.CR3");
+        let new = Path::new("/home/me/Pictures/2026/2026-05-28 Harbour/Selects/IMG_1234.CR3");
+        testing::time("rebase x1000", 500, || {
+            for _ in 0..1000 {
+                let from = Path::new("/home/me/Pictures/2026/2026-05-28 Harbour walk");
+                std::hint::black_box(rebase(old, from, std::hint::black_box(new))).unwrap();
+            }
+        });
+        testing::time("renamed component x1000", 500, || {
+            for _ in 0..1000 {
+                std::hint::black_box(renamed_component(old, std::hint::black_box(new))).unwrap();
+            }
+        });
+    }
+
     use crate::model::{Flag, Photo};
 
     fn photo(path: &Path) -> Photo {

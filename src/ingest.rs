@@ -10,6 +10,7 @@ pub mod worker;
 use crate::{
     catalog::Catalog,
     indexer,
+    kernels::{self, ingest::ExifExtra},
     model::{Flag, Photo, SourceIdentity},
     settings::Settings,
 };
@@ -248,6 +249,10 @@ pub fn timeline_from_times(
     gap_minutes: u32,
     day_start_hour: u8,
 ) -> Vec<TimeGroup> {
+    let captures: Vec<_> = captures.into_iter().collect();
+    if let Some(groups) = kernels::ingest::timeline(&captures, gap_minutes, day_start_hour) {
+        return groups;
+    }
     let mut groups: Vec<TimeGroup> = Vec::new();
     let gap = chrono::Duration::minutes(i64::from(gap_minutes.max(1)));
     let mut last: Option<(chrono::NaiveDateTime, chrono::NaiveDate)> = None;
@@ -359,7 +364,7 @@ pub fn plan(scan: &Scan, options: IngestOptions, sequences: SequenceState) -> Re
 
 /// Only the dispatcher can provide an exclusively owned plan for this same
 /// scan, with all source decisions and duplicate classifications unchanged.
-fn plan_with_previous(
+pub(crate) fn plan_with_previous(
     scan: &Scan,
     options: IngestOptions,
     mut sequences: SequenceState,
@@ -371,6 +376,7 @@ fn plan_with_previous(
         sequences.days.clear();
     }
     let mut previous_groups = Vec::new();
+    let mut keeps_names = false;
     let timeline = match previous {
         Some(mut old) if old.options.grouping_hour() == options.grouping_hour() => {
             if old.sequences == sequences && old.options.same_inputs_except_checks(&options, &route)
@@ -380,10 +386,9 @@ fn plan_with_previous(
                     old.update_examples(&route);
                     return Ok(old);
                 }
-                if !options.selection_affects_names() {
-                    previous_groups = old.groups;
-                }
+                keeps_names = !options.selection_affects_names();
             }
+            previous_groups = old.groups;
             old.timeline
         }
         _ => timeline_with_day_start(scan, 60, options.grouping_hour()),
@@ -400,6 +405,27 @@ fn plan_with_previous(
             "Unknown ingest group ID"
         );
     }
+    let included = |group: &IngestGroup| {
+        let decision = &group.photo;
+        selected
+            .as_ref()
+            .map_or(group.selected, |ids| ids.contains(&group.id))
+            && (group.kind != "video" || options.include_videos)
+            && !decision.trashed
+            && match options.selection.as_str() {
+                "picks" => decision.flag == Flag::Pick,
+                "except_rejects" => decision.flag != Flag::Reject,
+                "rated" => decision.rating >= options.min_rating,
+                _ => true,
+            }
+    };
+    // Checking names that stay as they are is quicker than making them again in a small import.
+    let mut names = if keeps_names && scan.groups.len() < 2000 {
+        None
+    } else {
+        let chosen = scan.groups.iter().filter(|group| included(group));
+        kernels::ingest::plan_names(chosen, &options, &route, &sequences)
+    };
     let mut groups = Vec::new();
     let mut seconds = HashMap::<i64, u64>::new();
     let mut library_paths = PlanPaths::default();
@@ -411,45 +437,36 @@ fn plan_with_previous(
     for group in &scan.groups {
         // Both arrays follow scan order. Advance even when this group is now unchecked.
         let previous = previous_groups.next_if(|old| old.group.id == group.id);
-        if !selected
-            .as_ref()
-            .map_or(group.selected, |ids| ids.contains(&group.id))
-            || (group.kind == "video" && !options.include_videos)
-        {
+        if !included(group) {
             continue;
         }
-        let decision = &group.photo;
-        if decision.trashed
-            || match options.selection.as_str() {
-                "picks" => decision.flag != Flag::Pick,
-                "except_rejects" => decision.flag == Flag::Reject,
-                "rated" => decision.rating < options.min_rating,
-                _ => false,
-            }
-        {
-            continue;
-        }
-        let letter = seconds
-            .entry(group.capture_ms.div_euclid(1000))
-            .or_default();
-        let session = groups.len() as u64;
-        let mut planned = match previous.filter(|p| !p.may_have_collision_suffix()) {
-            Some(mut old) => {
-                old.session = session;
-                old.letter = *letter;
-                old
-            }
-            None => name_group(group, &options, &sequences, session, *letter)?,
-        };
-        // Videos in a folder of their own share no names with the library.
-        if group.kind == "video" && route.separate_root().is_some() {
-            video_paths.reserve(&mut planned);
+        let planned = if let Some(names) = &mut names {
+            names.next(group, previous)
         } else {
-            library_paths.reserve(&mut planned);
-        }
-        sequences.stored += 1;
-        *sequences.days.entry(planned.day.clone()).or_default() += 1;
-        *letter += 1;
+            let letter = seconds
+                .entry(group.capture_ms.div_euclid(1000))
+                .or_default();
+            let session = groups.len() as u64;
+            let previous = previous.filter(|p| keeps_names && !p.may_have_collision_suffix());
+            let mut planned = match previous {
+                Some(mut old) => {
+                    old.session = session;
+                    old.letter = *letter;
+                    old
+                }
+                None => name_group(group, &options, &sequences, session, *letter)?,
+            };
+            // Videos in a folder of their own share no names with the library.
+            if group.kind == "video" && route.separate_root().is_some() {
+                video_paths.reserve(&mut planned);
+            } else {
+                library_paths.reserve(&mut planned);
+            }
+            sequences.stored += 1;
+            *sequences.days.entry(planned.day.clone()).or_default() += 1;
+            *letter += 1;
+            planned
+        };
         if group.kind == "video" {
             videos += 1;
         } else {
@@ -1028,24 +1045,11 @@ fn scan_internal<'a>(
                 let mut serial = String::new();
                 let mut warning = None;
                 if !video {
-                    match main.read_exif(&mut warnings) {
-                        Ok(Some(exif)) => {
-                            indexer::apply_exif(&mut photo, &exif);
-                            let text = |tag| {
-                                exif.get_field(tag, exif::In::PRIMARY)
-                                    .and_then(|f| match &f.value {
-                                        exif::Value::Ascii(values) => values.first().map(|s| {
-                                            String::from_utf8_lossy(s)
-                                                .trim_matches('\0')
-                                                .trim()
-                                                .to_string()
-                                        }),
-                                        _ => None,
-                                    })
-                                    .unwrap_or_default()
-                            };
-                            make = text(exif::Tag::Make);
-                            serial = text(exif::Tag::BodySerialNumber);
+                    match main.read_exif(&mut photo, &mut warnings) {
+                        Ok(Some(extra)) => {
+                            photo.metadata_version = indexer::exif_version(&photo, extra.sensor);
+                            make = extra.make;
+                            serial = extra.serial;
                         }
                         Ok(None) => {}
                         Err(error) => warning = Some(format!("Metadata: {error:#}")),
@@ -1053,10 +1057,15 @@ fn scan_internal<'a>(
                     if let Some(member) = &paired {
                         if !indexer::metadata_incomplete(&photo) {
                             member.check_readable(&mut warnings);
-                        } else if let Ok(Some(exif)) = member.read_exif(&mut warnings) {
+                        } else {
                             let mut fallback = Photo::default();
-                            indexer::apply_exif(&mut fallback, &exif);
-                            indexer::fill_missing_metadata(&mut photo, &fallback);
+                            match member.read_exif(&mut fallback, &mut warnings) {
+                                Ok(Some(_)) => {
+                                    indexer::fill_missing_metadata(&mut photo, &fallback)
+                                }
+                                Ok(None) => {}
+                                Err(_) => photo.metadata_version = 0,
+                            }
                         }
                     }
                 }
@@ -1267,14 +1276,22 @@ impl ScanMember {
         }
     }
 
-    fn read_exif(&self, warnings: &mut Vec<(usize, String)>) -> Result<Option<exif::Exif>> {
+    fn read_exif(
+        &self,
+        photo: &mut Photo,
+        warnings: &mut Vec<(usize, String)>,
+    ) -> Result<Option<ExifExtra>> {
         // A bounded EXIF read (including no EXIF) already opens the file.
         // Only an I/O error needs a probe to distinguish open and read failures.
-        indexer::read_exif_bounded(&self.file.path).inspect_err(|error| {
-            if error.is::<std::io::Error>() {
-                self.check_readable(warnings);
-            }
-        })
+        let path = &self.file.path;
+        fs::File::open(path)
+            .map_err(anyhow::Error::from)
+            .and_then(|mut file| indexer::exif_into(path, &mut file, photo, indexer::is_raw(path)))
+            .inspect_err(|error| {
+                if error.is::<std::io::Error>() {
+                    self.check_readable(warnings);
+                }
+            })
     }
 }
 
@@ -1580,6 +1597,138 @@ mod scan_tests {
         assert_eq!(find("fallback.ORF").capture_kind, "offset");
         assert_eq!(find("fallback.ORF").capture_ms, find("full.ORF").capture_ms);
     }
+    #[test]
+    fn imported_rows_match_an_index_of_the_library_without_reading_complete_headers_again() {
+        use exif::{Field, In, Rational, Tag, Value, experimental::Writer};
+        let (_temp, root, catalog) = fixture();
+        let text = |value: &str| Value::Ascii(vec![value.as_bytes().to_vec()]);
+        let size = [
+            (Tag::ImageWidth, Value::Long(vec![640])),
+            (Tag::ImageLength, Value::Long(vec![480])),
+        ];
+        let base = [
+            (Tag::Orientation, Value::Short(vec![6])),
+            (Tag::Model, text("Camera")),
+            (Tag::DateTimeOriginal, text("2025:09:01 11:30:00")),
+        ];
+        let rest = [
+            (Tag::LensModel, text("Lens")),
+            (Tag::PhotographicSensitivity, Value::Short(vec![200])),
+            (
+                Tag::FNumber,
+                Value::Rational(vec![Rational { num: 4, denom: 1 }]),
+            ),
+            (Tag::OffsetTimeOriginal, text("+05:30")),
+        ];
+        let tiff = |parts: &[&[(Tag, Value)]]| {
+            let fields: Vec<_> = parts
+                .concat()
+                .into_iter()
+                .map(|(tag, value)| Field {
+                    tag,
+                    ifd_num: In::PRIMARY,
+                    value,
+                })
+                .collect();
+            let mut writer = Writer::new();
+            fields.iter().for_each(|field| writer.push_field(field));
+            let mut tiff = std::io::Cursor::new(Vec::new());
+            writer.write(&mut tiff, true).unwrap();
+            tiff.into_inner()
+        };
+        let mut plain = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(32, 24)
+            .write_to(&mut plain, image::ImageFormat::Jpeg)
+            .unwrap();
+        let plain = plain.into_inner();
+        let jpeg = |tiff: &[u8]| {
+            let mut bytes = vec![0xff, 0xd8, 0xff, 0xe1];
+            bytes.extend((tiff.len() as u16 + 8).to_be_bytes());
+            bytes.extend(b"Exif\0\0");
+            bytes.extend(tiff);
+            bytes.extend(&plain[2..]);
+            bytes
+        };
+        let full = tiff(&[&size, &base, &rest]);
+        let short = tiff(&[&size, &base]);
+        let sizeless = tiff(&[&base, &rest]);
+        let unrotated = tiff(&[&size, &rest]);
+        // The first word is what the import alone settles.
+        let files: [(bool, &str, Vec<u8>); 16] = [
+            (true, "alone.JPG", jpeg(&full)),
+            (true, "short.jpeg", jpeg(&short)),
+            (false, "sizeless.jpg", jpeg(&sizeless)),
+            (false, "unrotated.jpg", jpeg(&unrotated)),
+            (false, "plain.jpg", plain.clone()),
+            (false, "broken.jpg", b"broken".to_vec()),
+            (true, "pair.ORF", full.clone()),
+            (false, "pair.JPG", jpeg(&short)),
+            (true, "filled.ORF", short.clone()),
+            (false, "filled.JPG", jpeg(&full)),
+            (false, "sized.ORF", sizeless.clone()),
+            (false, "sized.JPG", jpeg(&full)),
+            (false, "damaged.ORF", short.clone()),
+            (false, "damaged.JPG", b"broken".to_vec()),
+            (true, "alone.ARW.arw", full.clone()),
+            (false, "still.PNG", b"broken".to_vec()),
+        ];
+        for (_, name, bytes) in &files {
+            fs::write(root.join(name), bytes).unwrap();
+        }
+        let library = root.with_file_name("library");
+        fs::create_dir(&library).unwrap();
+        let options = IngestOptions {
+            library_root: library.clone(),
+            folder_template: String::new(),
+            file_template: "{original}".into(),
+            backup_roots: Vec::new(),
+            ..Default::default()
+        };
+        let scanned = scan(&root, &catalog, |_| {}, &Control::default()).unwrap();
+        let plan = plan(&scanned, options, SequenceState::default()).unwrap();
+        execute(&plan, &catalog, &Control::default(), |_| {}).unwrap();
+
+        let index = |catalog: &Catalog| {
+            let index = indexer::Indexer::start(
+                catalog.clone(),
+                library.clone(),
+                indexer::IndexOptions::default(),
+            );
+            let unchanged = loop {
+                match index.recv_timeout(Duration::from_secs(60)).unwrap() {
+                    indexer::IndexEvent::Finished(progress) => break progress.unchanged,
+                    indexer::IndexEvent::Failed { message, .. } => panic!("{message}"),
+                    _ => {}
+                }
+            };
+            index.join().unwrap();
+            let mut photos = catalog.photos().unwrap();
+            photos.sort_by(|a, b| a.path.cmp(&b.path));
+            photos.iter_mut().for_each(|photo| photo.id = 0);
+            (unchanged, photos)
+        };
+        let fresh = Catalog::open(&root.with_file_name("fresh.sqlite3")).unwrap();
+        let (unchanged, photos) = index(&catalog);
+        assert_eq!(photos, index(&fresh).1);
+        assert_eq!(unchanged, files.iter().filter(|file| file.0).count() as u64);
+    }
+}
+
+/// Source and mount point of each line of `/proc/mounts`.
+#[cfg(target_os = "linux")]
+pub(crate) fn mount_points(mounts: &str) -> Vec<[String; 2]> {
+    if let Some(rows) = kernels::ingest::mounts(mounts) {
+        return rows;
+    }
+    mounts
+        .lines()
+        .filter_map(|row| {
+            let mut fields = row.split_whitespace();
+            let (source, mount) = (fields.next()?, fields.next()?);
+            let mount = mount.replace("\\040", " ").replace("\\134", "\\");
+            Some([source.to_owned(), mount])
+        })
+        .collect()
 }
 
 /// Use a block-volume UUID when available, label as fallback; folder identity is
@@ -1589,14 +1738,9 @@ pub fn volume_identity(path: &Path) -> String {
     {
         if let Ok(mounts) = fs::read_to_string("/proc/mounts") {
             let mut best = (0, String::new());
-            for row in mounts.lines() {
-                let fields: Vec<_> = row.split_whitespace().collect();
-                if fields.len() < 2 {
-                    continue;
-                }
-                let mount = PathBuf::from(fields[1].replace("\\040", " ").replace("\\134", "\\"));
-                if path.starts_with(&mount) && mount.as_os_str().len() >= best.0 {
-                    best = (mount.as_os_str().len(), fields[0].to_string());
+            for [source, mount] in mount_points(&mounts) {
+                if path.starts_with(&mount) && mount.len() >= best.0 {
+                    best = (mount.len(), source);
                 }
             }
             let device = fs::canonicalize(&best.1).ok();

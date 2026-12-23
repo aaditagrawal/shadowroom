@@ -1,6 +1,6 @@
 //! Explicit, read-only exact-duplicate scans. One cooperative worker, bounded
 //! sample/stream buffers, and a durable local fingerprint cache; never auto-trash.
-use crate::model::Photo;
+use crate::{kernels::files as kernel, model::Photo};
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -267,6 +267,25 @@ impl Source {
     }
 }
 pub(crate) fn fingerprint(metadata: &Metadata) -> Result<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (time, before_epoch) = match metadata.modified()?.duration_since(UNIX_EPOCH) {
+            Ok(time) => (time, false),
+            Err(error) => (error.duration(), true),
+        };
+        let numbers = [
+            metadata.len(),
+            time.as_secs(),
+            u64::from(time.subsec_nanos()),
+            metadata.dev(),
+            metadata.ino(),
+        ];
+        let changed = [metadata.ctime(), metadata.ctime_nsec()];
+        if let Some(text) = kernel::fingerprint(numbers, before_epoch, changed) {
+            return Ok(text);
+        }
+    }
     let modified = metadata.modified()?.duration_since(UNIX_EPOCH).map_or_else(
         |e| format!("-{}", e.duration().as_nanos()),
         |d| d.as_nanos().to_string(),
@@ -293,6 +312,87 @@ pub(crate) fn fingerprint(metadata: &Metadata) -> Result<String> {
         Ok(format!("v1:{}:{modified}:{created:?}", metadata.len()))
     }
 }
+/// Leaves the candidates that share their sizes with another one, ordered by
+/// those sizes. Unique sizes need no source reads.
+fn same_sizes(mut candidates: Vec<Candidate>) -> Vec<Candidate> {
+    let sizes = |candidate: &Candidate| {
+        let companion = candidate.sources.get(1).map(|source| source.size);
+        (candidate.sources[0].size, companion)
+    };
+    if kernel::available() {
+        let mut keys = kernel::List::with_capacity(candidates.len(), candidates.len() * 17);
+        for candidate in &candidates {
+            let (size, companion) = sizes(candidate);
+            keys.push(&[
+                &size.to_be_bytes(),
+                &[u8::from(companion.is_some())],
+                &companion.unwrap_or(0).to_be_bytes(),
+            ]);
+        }
+        if let Some((order, ends)) = kernel::group_keys(&keys) {
+            let starts = std::iter::once(0).chain(ends.iter().copied());
+            return starts
+                .zip(&ends)
+                .filter(|(start, end)| *end - start > 1)
+                .flat_map(|(start, end)| &order[start as usize..*end as usize])
+                .map(|&i| std::mem::take(&mut candidates[i as usize]))
+                .collect();
+        }
+    }
+    let mut buckets = HashMap::<(u64, Option<u64>), Vec<Candidate>>::new();
+    for candidate in candidates {
+        buckets
+            .entry(sizes(&candidate))
+            .or_default()
+            .push(candidate);
+    }
+    let mut buckets: Vec<_> = buckets
+        .into_iter()
+        .filter(|(_, values)| values.len() > 1)
+        .collect();
+    buckets.sort_unstable_by_key(|(key, _)| *key);
+    buckets.into_iter().flat_map(|(_, values)| values).collect()
+}
+
+/// Collects the candidates of each hash, in the order of the hashes. Equal
+/// ones stay in scan order.
+fn group(mut keyed: Vec<(Vec<String>, Candidate)>) -> Vec<(Vec<String>, Vec<Candidate>)> {
+    // A zero byte sorts a list of texts before its longer versions. Hashes
+    // read from the cache are not trusted to be free of it.
+    let plain =
+        |key: &[String]| !key.is_empty() && !key.iter().any(|text| text.as_bytes().contains(&0));
+    if kernel::available() && keyed.iter().all(|(key, _)| plain(key)) {
+        let mut keys = kernel::List::with_capacity(keyed.len(), keyed.len() * 129);
+        for (key, _) in &keyed {
+            match key.as_slice() {
+                [one] => keys.push(&[one.as_bytes()]),
+                [one, two] => keys.push(&[one.as_bytes(), b"\0", two.as_bytes()]),
+                _ => keys.push(&[key.join("\0").as_bytes()]),
+            }
+        }
+        if let Some((order, ends)) = kernel::group_keys(&keys) {
+            let mut take = |i: u32| std::mem::take(&mut keyed[i as usize]);
+            let mut order = order.into_iter();
+            let mut from = 0;
+            return ends
+                .into_iter()
+                .map(|end| {
+                    let (key, first) = take(order.next().expect("one position per key"));
+                    let rest = order.by_ref().take((end - from) as usize - 1);
+                    let bucket = std::iter::once(first).chain(rest.map(|i| take(i).1));
+                    from = end;
+                    (key, bucket.collect())
+                })
+                .collect();
+        }
+    }
+    let mut groups = BTreeMap::<Vec<String>, Vec<Candidate>>::new();
+    for (key, candidate) in keyed {
+        groups.entry(key).or_default().push(candidate);
+    }
+    groups.into_iter().collect()
+}
+#[derive(Default)]
 struct Candidate {
     id: i64,
     sources: Vec<Source>,
@@ -511,7 +611,7 @@ fn scan(
         return Ok(());
     }
     let mut cache = Cache::open(path)?;
-    let mut sizes = HashMap::<(u64, Option<u64>), Vec<Candidate>>::new();
+    let mut found = Vec::new();
     let mut update_at = Instant::now();
     for photo in photos {
         if stopped(cancelled) {
@@ -530,13 +630,7 @@ fn scan(
         })();
         match candidate {
             Ok(candidate) => {
-                sizes
-                    .entry((
-                        candidate.sources[0].size,
-                        candidate.sources.get(1).map(|source| source.size),
-                    ))
-                    .or_default()
-                    .push(candidate);
+                found.push(candidate);
             }
             Err(error) => state.error(format!("{}: {error:#}", photo.path.display())),
         }
@@ -546,19 +640,11 @@ fn scan(
         }
         thread::yield_now();
     }
-    // Size collection is expected O(n). Sort only non-singleton buckets to
-    // retain the prior deterministic scan/error order; unique sizes need no
-    // source reads and no O(n log n) tree insertions.
-    let mut buckets: Vec<_> = sizes
-        .into_iter()
-        .filter(|(_, values)| values.len() > 1)
-        .collect();
-    buckets.sort_unstable_by_key(|(key, _)| *key);
-    let candidates: Vec<_> = buckets.into_iter().flat_map(|(_, values)| values).collect();
+    let candidates = same_sizes(found);
     state.candidates = candidates.len();
     state.stage = ScanStage::Sampling;
     progress(state);
-    let mut samples = BTreeMap::<Vec<String>, Vec<Candidate>>::new();
+    let mut samples = Vec::with_capacity(candidates.len());
     for candidate in candidates {
         if stopped(cancelled) {
             cache.flush()?;
@@ -586,7 +672,7 @@ fn scan(
         })();
         match result {
             Ok(key) => {
-                samples.entry(key).or_default().push(candidate);
+                samples.push((key, candidate));
             }
             Err(error) => {
                 if error.downcast_ref::<rusqlite::Error>().is_some() {
@@ -606,9 +692,9 @@ fn scan(
     }
     state.stage = ScanStage::Verifying;
     progress(state);
-    let mut verified = BTreeMap::<Vec<String>, Vec<Candidate>>::new();
+    let mut verified = Vec::new();
     let mut buffer = vec![0u8; CHUNK];
-    for bucket in samples.into_values() {
+    for (_, bucket) in group(samples) {
         if bucket.len() < 2 {
             state.processed += bucket.len();
             continue;
@@ -645,7 +731,7 @@ fn scan(
             })();
             match result {
                 Ok(key) => {
-                    verified.entry(key).or_default().push(candidate);
+                    verified.push((key, candidate));
                 }
                 Err(error) => {
                     if error.downcast_ref::<rusqlite::Error>().is_some() {
@@ -666,7 +752,10 @@ fn scan(
     cache.flush()?;
     let mut result_ids = 0;
     let mut proof = CleanupProof::default();
-    for (digests, bucket) in verified.into_iter().filter(|(_, values)| values.len() > 1) {
+    for (digests, bucket) in group(verified)
+        .into_iter()
+        .filter(|(_, values)| values.len() > 1)
+    {
         if stopped(cancelled) {
             return Ok(());
         }
@@ -707,6 +796,193 @@ fn scan(
 mod tests {
     use super::*;
     use crate::catalog::Catalog;
+    use crate::kernels::files::{self as kernel, testing};
+
+    #[cfg(unix)]
+    #[test]
+    fn fingerprints_match_the_rust_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        fs::write(&path, "photo").unwrap();
+        let file = File::options().write(true).open(&path).unwrap();
+        for offset in [
+            0,
+            1,
+            999_999_999,
+            1_000_000_000,
+            1_700_000_000_123_456_789,
+            86_400_000_000_007,
+        ] {
+            for time in [
+                UNIX_EPOCH + Duration::from_nanos(offset),
+                UNIX_EPOCH - Duration::from_nanos(offset),
+            ] {
+                file.set_modified(time).unwrap();
+                testing::same(|| fingerprint(&path.metadata().unwrap()).unwrap());
+            }
+        }
+        if !kernel::available() {
+            return;
+        }
+        let mut rng = testing::random(9);
+        for _ in 0..20_000 {
+            let mut number =
+                || rand::Rng::random::<u64>(&mut rng) >> rand::Rng::random_range(&mut rng, 0..64);
+            let (seconds, nanoseconds) = (number(), number() % 1_000_000_000);
+            let (size, device, inode) = (number(), number(), number());
+            let changed = [number() as i64, -(number() as i64 >> 1)];
+            let total = u128::from(seconds) * 1_000_000_000 + u128::from(nanoseconds);
+            assert_eq!(
+                kernel::fingerprint(
+                    [size, seconds, nanoseconds, device, inode],
+                    size & 1 == 1,
+                    changed
+                )
+                .unwrap(),
+                format!(
+                    "v1:{size}:{}{total}:{device}:{inode}:{}:{}",
+                    if size & 1 == 1 { "-" } else { "" },
+                    changed[0],
+                    changed[1]
+                )
+            );
+        }
+        let widest = kernel::fingerprint(
+            [u64::MAX, u64::MAX, 999_999_999, u64::MAX, u64::MAX],
+            true,
+            [i64::MIN; 2],
+        );
+        assert!(
+            widest
+                .unwrap()
+                .ends_with(":-9223372036854775808:-9223372036854775808")
+        );
+    }
+
+    fn keyed(
+        rng: &mut rand::rngs::StdRng,
+        count: usize,
+        different: usize,
+    ) -> Vec<(Vec<String>, i64)> {
+        (0..count)
+            .map(|i| {
+                let mut hash = || {
+                    let i = rand::Rng::random_range(rng, 0..different);
+                    blake3::hash(&i.to_le_bytes()).to_hex().to_string()
+                };
+                let mut key = vec![hash()];
+                if i % 3 == 0 {
+                    key.push(hash());
+                }
+                (key, i as i64)
+            })
+            .collect()
+    }
+    fn grouped(keys: &[(Vec<String>, i64)]) -> Vec<(Vec<String>, Vec<i64>)> {
+        let keyed = keys
+            .iter()
+            .map(|(key, id)| {
+                let candidate = Candidate {
+                    id: *id,
+                    sources: Vec::new(),
+                };
+                (key.clone(), candidate)
+            })
+            .collect();
+        group(keyed)
+            .into_iter()
+            .map(|(key, bucket)| (key, bucket.into_iter().map(|c| c.id).collect()))
+            .collect()
+    }
+
+    fn copy_of(candidate: &Candidate) -> Candidate {
+        Candidate {
+            id: candidate.id,
+            sources: candidate.sources.clone(),
+        }
+    }
+    fn sized(rng: &mut rand::rngs::StdRng, count: usize, different: u64) -> Vec<Candidate> {
+        (0..count)
+            .map(|i| {
+                let sources = (0..rand::Rng::random_range(rng, 1..3))
+                    .map(|_| Source {
+                        path: PathBuf::new(),
+                        size: rand::Rng::random_range(rng, 0..different) * 0x1_0000_0101,
+                        fingerprint: String::new(),
+                    })
+                    .collect();
+                Candidate {
+                    id: i as i64,
+                    sources,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn size_buckets_match_the_rust_order() {
+        for round in 0..300 {
+            testing::same(|| {
+                let mut rng = testing::random(round);
+                let candidates = sized(&mut rng, round as usize % 50, 1 + round % 17);
+                let kept: Vec<_> = same_sizes(candidates).iter().map(|c| c.id).collect();
+                kept
+            });
+        }
+    }
+
+    #[test]
+    fn hash_groups_match_the_rust_order() {
+        let mut rng = testing::random(10);
+        for round in 0..300 {
+            let mut keys = keyed(&mut rng, round % 60, 1 + round % 25);
+            if round % 4 == 0 {
+                // A damaged cache can hold any text.
+                for (key, _) in &mut keys {
+                    if rand::Rng::random_bool(&mut rng, 0.5) {
+                        *key = (0..rand::Rng::random_range(&mut rng, 0..4))
+                            .map(|_| testing::join(&mut rng, &["", "a", "\0", "ab", "é"], 3))
+                            .collect();
+                    }
+                }
+            }
+            testing::same(|| grouped(&keys));
+        }
+    }
+
+    #[test]
+    #[ignore = "compare the kernels with Rust using --release --ignored --nocapture"]
+    fn benchmark_duplicate_kernels() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        fs::write(&path, "photo").unwrap();
+        let metadata = path.metadata().unwrap();
+        testing::time("fingerprint x1000", 500, || {
+            for _ in 0..1000 {
+                std::hint::black_box(fingerprint(std::hint::black_box(&metadata))).unwrap();
+            }
+        });
+        let mut rng = testing::random(11);
+        for count in [2262, 50_000] {
+            let candidates = sized(&mut rng, count, count as u64);
+            testing::time(&format!("size buckets of {count}, with a copy"), 40, || {
+                same_sizes(candidates.iter().map(copy_of).collect())
+            });
+            testing::time(&format!("copy {count} candidates"), 40, || {
+                candidates.iter().map(copy_of).collect::<Vec<_>>()
+            });
+        }
+        for count in [64, 2262, 20_000] {
+            let keys = keyed(&mut rng, count, count / 2);
+            testing::time(
+                &format!("group {count} hashes, with a copy of the input"),
+                60,
+                || grouped(&keys),
+            );
+            testing::time(&format!("copy {count} hashes"), 60, || keys.clone());
+        }
+    }
+
     fn photo(id: i64, path: PathBuf) -> Photo {
         Photo {
             id,

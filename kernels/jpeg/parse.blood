@@ -1,0 +1,269 @@
+/// Markers, up to and between the scans. Anything libjpeg warns about is an error here.
+namespace shadowroom.jpeg
+
+/// Largest image the app opens, and the most scans it lets a progressive file have.
+priv const MAX_PIXELS: u64 = 160_000_000
+priv const MAX_SCANS: u64 = 64
+
+pub struct Component {
+    h: u64,
+    v: u64,
+    table: u64,
+    // Quantizers in the order of `PLACE`, `BY_ROW` and 16 zeros.
+    quant: [i16; 96],
+    latched: bool,
+    // Blocks that hold image data, and blocks including the padding of interleaved scans.
+    real_x: u64,
+    real_y: u64,
+    stored_x: u64,
+    stored_y: u64,
+    // Progressive only: all coefficients, and how many low bits each still lacks (-1: not sent).
+    coefs: Vec<i16>,
+    missing: [i8; 64],
+}
+
+pub struct Frame {
+    width: u64,
+    height: u64,
+    max_h: u64,
+    max_v: u64,
+    progressive: bool,
+    restart: u64,
+    components: Vec<Component>,
+    quants: Vec<[i16; 96]>,
+    have_quant: [bool; 4],
+    dc: Vec<Table>,
+    ac: Vec<Table>,
+    jfif: bool,
+    // Colour transform of the Adobe marker.
+    adobe: Option<u8>,
+    // Next marker.
+    at: u64,
+}
+
+pub struct Scan {
+    components: Vec<u64>,
+    dc: [u64; 3],
+    ac: [u64; 3],
+    first: u64,
+    last: u64,
+    high: u32,
+    low: u32,
+    // Start of the entropy-coded data.
+    data: u64,
+}
+
+@derive(Copy)
+priv struct Marker { code: u8, from: u64, end: u64 }
+
+@inline
+priv fn word(data: [u8], at: u64) -> u64 { (data[at].to_u64() << 8) | data[at + 1].to_u64() }
+
+/// The marker at `frame.at`, which must be right there. Moves past its segment.
+priv fn Frame.marker(mut frame: Frame, data: [u8]) -> Marker fails { Fault } {
+    let at = frame.at
+    if at + 2 > data.len() || data[at] != 255 { fail Fault.Damaged }
+    while at < data.len() && data[at] == 255 { at += 1 }
+    if at >= data.len() { fail Fault.Damaged }
+    let code = data[at]
+    at += 1
+    if code == 0xd9 || code == 0x01 || (code >= 0xd0 && code <= 0xd7) {
+        frame.at = at
+        return Marker { code, from: at, end: at }
+    }
+    if code < 0xc0 || code == 0xd8 { fail Fault.Damaged }
+    if at + 2 > data.len() { fail Fault.Damaged }
+    let size = word(data, at)
+    if size < 2 || size > data.len() - at { fail Fault.Damaged }
+    frame.at = at + size
+    Marker { code, from: at + 2, end: at + size }
+}
+
+/// Tables and application segments, which may stand before any scan.
+priv fn Frame.table_marker(mut frame: Frame, data: [u8], m: Marker) fails { Fault } {
+    let at = m.from
+    let size = m.end - m.from
+    if m.code == 0xdb {
+        while at < m.end {
+            let info = data[at].to_u64()
+            let bytes: u64 = if (info >> 4) == 0 { 64 } else { 128 }
+            let id = info & 15
+            at += 1
+            if id > 3 || (info >> 4) > 1 || m.end - at < bytes { fail Fault.Damaged }
+            for i in 0..64u64 {
+                let q = if bytes == 64 { data[at + i].to_u64() } else { word(data, at + i * 2) }
+                frame.quants[id][PLACE[i]] = wrap16(q)
+            }
+            for i in 0..16u64 { frame.quants[id][64 + i] = BY_ROW[i] }
+            frame.have_quant[id] = true
+            at += bytes
+        }
+    } else if m.code == 0xc4 {
+        while at < m.end {
+            let info = data[at].to_u64()
+            let id = info & 15
+            if id > 3 || (info >> 4) > 1 { fail Fault.Damaged }
+            if info < 16 {
+                let end = frame.dc[id].read(data, at + 1, m.end)?
+                for i in at + 17..end { if data[i] > 15 { fail Fault.Damaged } }
+                at = end
+            } else { at = frame.ac[id].read(data, at + 1, m.end)? }
+        }
+    } else if m.code == 0xdd {
+        if size != 2 { fail Fault.Damaged }
+        frame.restart = word(data, at)
+    } else if m.code == 0xe0 && size >= 5 && data[at..at + 5].eq(b"JFIF\x00") {
+        // Too short to count as JFIF for libjpeg, or a version it warns about.
+        if size < 14 || data[at + 5] != 1 { fail Fault.Unsupported }
+        frame.jfif = true
+    } else if m.code == 0xee && size >= 12 && data[at..at + 5].eq(b"Adobe") {
+        frame.adobe = .Some(data[at + 11])
+    } else if m.code != 0xfe && (m.code < 0xe0 || m.code > 0xef) {
+        if m.code != 0x01 && (m.code < 0xd0 || m.code > 0xd7) { fail Fault.Unsupported }
+    }
+}
+
+@overflow(wrap)
+priv fn wrap16(v: u64) -> i16 { v.to_i16() }
+
+/// Reads up to the frame header.
+pub fn Frame.open(data: [u8]) -> Frame fails { Fault } {
+    if data.len() < 4 || data[0] != 255 || data[1] != 0xd8 { fail Fault.Unsupported }
+    let frame = Frame {
+        width: 0, height: 0, max_h: 1, max_v: 1, progressive: false, restart: 0, components: [],
+        quants: Vec.filled<[i16; 96]>(4, [0i16; 96]), have_quant: [false; 4],
+        dc: [Table.empty(), Table.empty(), Table.empty(), Table.empty()],
+        ac: [Table.empty(), Table.empty(), Table.empty(), Table.empty()],
+        jfif: false, adobe: .None, at: 2,
+    }
+    loop {
+        let m = frame.marker(data)?
+        if m.code == 0xd9 || m.code == 0xda { fail Fault.Damaged }
+        if m.code >= 0xc0 && m.code <= 0xc2 {
+            frame.header(data, m)?
+            return frame
+        }
+        frame.table_marker(data, m)?
+    }
+}
+
+/// Gray, or YCbCr with component ids 1, 2 and 3: the images whose colours every decoder reads
+/// the same way.
+priv fn Frame.header(mut frame: Frame, data: [u8], m: Marker) fails { Fault } {
+    let at = m.from
+    let size = m.end - at
+    if size < 6 || data[at] != 8 { fail Fault.Unsupported }
+    frame.height = word(data, at + 1)
+    frame.width = word(data, at + 3)
+    frame.progressive = m.code == 0xc2
+    let count = data[at + 5].to_u64()
+    if (count != 1 && count != 3) || size != 6 + count * 3 { fail Fault.Unsupported }
+    if frame.width == 0 || frame.height == 0 || frame.width * frame.height > MAX_PIXELS { fail Fault.Unsupported }
+    for i in 0..count {
+        let spec = at + 6 + i * 3
+        let h = data[spec + 1].to_u64() >> 4
+        let v = data[spec + 1].to_u64() & 15
+        let table = data[spec + 2].to_u64()
+        if data[spec].to_u64() != i + 1 || h == 0 || h > 4 || v == 0 || v > 4 || table > 3 { fail Fault.Unsupported }
+        // One component alone is never interleaved, whatever its factors say.
+        if count == 1 { h = 1; v = 1 }
+        frame.max_h = std.num.max<u64>(frame.max_h, h)
+        frame.max_v = std.num.max<u64>(frame.max_v, v)
+        frame.components.push(Component {
+            h, v, table, quant: [0; 96], latched: false, real_x: 0, real_y: 0, stored_x: 0, stored_y: 0, coefs: [], missing: [-1; 64],
+        })
+    }
+    let mcus_x = frame.mcus_x()
+    let mcus_y = frame.mcus_y()
+    for c in mut frame.components {
+        c.real_x = up(frame.width * c.h, frame.max_h * 8)
+        c.real_y = up(frame.height * c.v, frame.max_v * 8)
+        c.stored_x = mcus_x * c.h
+        c.stored_y = mcus_y * c.v
+    }
+}
+
+/// Division that rounds up.
+@inline
+pub fn up(value: u64, by: u64) -> u64 { (value + by - 1) / by }
+
+pub fn Frame.mcus_x(frame: view Frame) -> u64 { up(frame.width, frame.max_h * 8) }
+pub fn Frame.mcus_y(frame: view Frame) -> u64 { up(frame.height, frame.max_v * 8) }
+
+/// Reads up to the next scan. None at the end of the image.
+pub fn Frame.next_scan(mut frame: Frame, data: [u8]) -> Option<Scan> fails { Fault } {
+    loop {
+        let m = frame.marker(data)?
+        if m.code == 0xd9 { return .None }
+        if m.code == 0xda { return .Some(frame.scan_header(data, m)?) }
+        frame.table_marker(data, m)?
+    }
+}
+
+priv fn Frame.scan_header(mut frame: Frame, data: [u8], m: Marker) -> Scan fails { Fault } {
+    let at = m.from
+    let size = m.end - at
+    if size < 1 { fail Fault.Damaged }
+    let count = data[at].to_u64()
+    if count == 0 || count > frame.components.len() || size != 4 + count * 2 { fail Fault.Damaged }
+    let scan = Scan { components: [], dc: [0; 3], ac: [0; 3], first: 0, last: 0, high: 0, low: 0, data: m.end }
+    let blocks: u64 = 0
+    let before: u64 = 0
+    for i in 0..count {
+        let id = data[at + 1 + i * 2].to_u64()
+        let tables = data[at + 2 + i * 2].to_u64()
+        // Photos list the components in order.
+        if id <= before || id > frame.components.len() { fail Fault.Unsupported }
+        if (tables >> 4) > 3 || (tables & 15) > 3 { fail Fault.Damaged }
+        before = id
+        scan.dc[i] = tables >> 4
+        scan.ac[i] = tables & 15
+        scan.components.push(id - 1)
+        blocks += frame.components[id - 1].h * frame.components[id - 1].v
+        if !frame.components[id - 1].latched {
+            let table = frame.components[id - 1].table
+            if !frame.have_quant[table] { fail Fault.Damaged }
+            frame.components[id - 1].quant = frame.quants[table]
+            frame.components[id - 1].latched = true
+        }
+    }
+    if count > 1 && blocks > 10 { fail Fault.Damaged }
+    scan.first = data[at + 1 + count * 2].to_u64()
+    scan.last = data[at + 2 + count * 2].to_u64()
+    let bits = data[at + 3 + count * 2].to_u32()
+    scan.high = bits >> 4
+    scan.low = bits & 15
+    if !frame.progressive {
+        if count != frame.components.len() { fail Fault.Unsupported }
+        if scan.first != 0 || scan.last != 63 || bits != 0 { fail Fault.Damaged }
+        return scan
+    }
+    if scan.last > 63 || scan.first > scan.last || (scan.first == 0) != (scan.last == 0) || scan.low > 13 { fail Fault.Damaged }
+    if (scan.first > 0 && count != 1) || (scan.high != 0 && scan.low + 1 != scan.high) { fail Fault.Damaged }
+    // Every coefficient has to arrive once, then lose its missing bits one by one.
+    for id in scan.components {
+        if scan.first > 0 && frame.components[id].missing[0] < 0 { fail Fault.Damaged }
+        for k in scan.first..scan.last + 1 {
+            let known = frame.components[id].missing[k]
+            if (if known < 0 { 0i8 } else { known }) != scan.high.to_i8() { fail Fault.Damaged }
+            frame.components[id].missing[k] = scan.low.to_i8()
+        }
+    }
+    scan
+}
+
+/// Whether libjpeg would decode the finished progressive image without smoothing blocks: all DC
+/// values are there, and the first AC coefficients are exact.
+pub fn Frame.is_exact(frame: view Frame) -> bool {
+    for c in frame.components {
+        if c.missing[0] < 0 { return false }
+        for k in 1..10u64 { if c.missing[k] != 0 { return false } }
+    }
+    true
+}
+
+/// Skips the restart marker that must stand at `at`.
+pub fn restart_marker(data: [u8], at: u64, number: u64) -> u64 fails { Fault } {
+    if at + 2 > data.len() || data[at] != 255 || data[at + 1].to_u64() != 0xd0 + (number & 7) { fail Fault.Damaged }
+    at + 2
+}

@@ -1,0 +1,65 @@
+/// A set of byte strings, each with a number.
+namespace shadowroom.ingest
+
+priv const ABSENT: u64 = 0xffff_ffff_ffff_ffff
+
+@derive(Copy) priv struct Entry { hash: u64, from: u64, len: u64, value: u64 }
+
+/// The strings come from files, so the hash is keyed: `seed` must not be predictable.
+pub struct KeyTable { bytes: Vec<u8>, entries: Vec<Entry>, slots: Vec<u32>, seed: u64 }
+
+pub fn KeyTable.new(room: u64, seed: u64) -> KeyTable {
+    let size: u64 = 64
+    while size < room * 2 { size *= 2 }
+    KeyTable { bytes: Vec.with_capacity_u8(room * 48), entries: Vec.with_capacity(room), slots: Vec.filled<u32>(size, 0u32), seed }
+}
+
+@inline(always)
+pub fn KeyTable.digest(t: KeyTable, key: [u8]) -> u64 { std.crypto.siphash13(t.seed, 0x9e37_79b9_7f4a_7c15, key) }
+
+/// The entry of `key`, or `ABSENT`.
+pub fn KeyTable.find(t: KeyTable, key: [u8], hash: u64) -> u64 {
+    let mask = t.slots.len() - 1
+    let at = hash & mask
+    loop {
+        let slot = t.slots[at]
+        if slot == 0 { return ABSENT }
+        let entry = t.entries[slot.to_u64() - 1]
+        if entry.hash == hash && entry.len == key.len() && std.slice.eq(t.bytes.view_of()[entry.from..entry.from + entry.len], key) { return slot.to_u64() - 1 }
+        at = (at + 1) & mask
+    }
+    ABSENT
+}
+
+/// Adds a key that is not in the table yet. Returns its entry.
+pub fn KeyTable.add(mut t: KeyTable, key: [u8], hash: u64, value: u64) -> u64 {
+    if (t.entries.len() + 1) * 2 > t.slots.len() {
+        t.slots = Vec.filled<u32>(t.slots.len() * 2, 0u32)
+        for i in 0..t.entries.len() { place_slot(mut t.slots, t.entries[i].hash, i) }
+    }
+    let index = t.entries.len()
+    let from = t.bytes.len()
+    t.bytes.push_bytes(key)
+    t.entries.push(Entry { hash, from, len: key.len(), value })
+    place_slot(mut t.slots, hash, index)
+    index
+}
+
+priv fn place_slot(mut slots: Vec<u32>, hash: u64, index: u64) {
+    let mask = slots.len() - 1
+    let at = hash & mask
+    while slots[at] != 0 { at = (at + 1) & mask }
+    slots[at] = index.to_u32() + 1
+}
+
+/// The number of `key`, or `other` when it is absent.
+pub fn KeyTable.value(t: KeyTable, key: [u8], other: u64) -> u64 {
+    let found = t.find(key, t.digest(key))
+    if found == ABSENT { other } else { t.entries[found].value }
+}
+
+pub fn KeyTable.set(mut t: KeyTable, key: [u8], value: u64) {
+    let hash = t.digest(key)
+    let found = t.find(key, hash)
+    if found == ABSENT { let _ = t.add(key, hash, value) } else { t.entries[found].value = value }
+}

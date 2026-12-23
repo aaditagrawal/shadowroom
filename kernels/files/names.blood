@@ -1,0 +1,222 @@
+/// Picks the names of a batch rename. A photo's files share one number, `IMG-2.CR3` with
+/// `IMG-2.xmp`, and it is the smallest one free for all of them. The rules are those of
+/// `ReservedNames` in `src/rename.rs`.
+///
+/// The caller owns the memory of the table, so it can live as long as the batch, and looks at the
+/// disk itself. For every photo it asks `next_name` for a number, checks those names on disk,
+/// reports a name it found taken, and finally claims the number.
+namespace shadowroom.files
+
+/// Whole names this batch already gives out, in lower case.
+priv const CLAIMED: u32 = 0
+/// Numbers this batch gave out for a name, in lower case.
+priv const NUMBERED: u32 = 0x4000_0000
+/// Numbers found on disk for a name, as written there: disks can tell cases apart.
+priv const BLOCKED: u32 = 0x8000_0000
+
+priv const KEY: u64 = 5
+priv const RUN: u64 = 3
+priv const NONE: u32 = 0xffff_ffff
+
+/// A key is its hash, kind and folder, start and length in the text, and first run of numbers.
+/// A run is its first number, the number behind its last, and the next run. Runs are sorted and
+/// never touch. `used` counts text bytes, keys and runs.
+///
+/// `parts` has five texts for each file: its whole lower-case name without a number, the lower-case
+/// text before and after a number, and both of those as written.
+///
+/// `verdict` is 0 to begin with `number`, 1 when that number was taken, or 2 more than the position
+/// of the file whose name belongs to something outside the batch. `chosen` receives the number,
+/// 0 for none. Returns 2 when none is left below 10,000.
+@export("sr_rename_next")
+pub fn next_name(mut text: [u8], mut keys: [u32], mut slots: [u32], mut runs: [u32], mut used: [u32], seed: u64,
+    parts: [u8], ends: [u32], folder: u32, exact_folder: u32, start: u32, verdict: u32, mut chosen: [u32]) -> i32 {
+    let files = ends.len() / 5
+    if ends.len() != files * 5 || files == 0 || used.len() != 3 || chosen.len() != 1 || !valid_list(parts, ends)
+        || !is_power_of_two(slots.len()) || folder >= NUMBERED || exact_folder >= NUMBERED { return 0 }
+    let name: Vec<u8> = Vec.with_capacity(256)
+    let number = start
+    if verdict > 1 && number > 0 {
+        let file = (verdict - 2).to_u64()
+        if file >= files { return 0 }
+        split_name(parts, ends, file, 3, mut name)
+        let key = insert(mut text, mut keys, mut slots, mut used, seed, BLOCKED | exact_folder, name)
+        claim(mut keys, mut runs, mut used, key, number)
+    }
+    if verdict > 0 { number += 1 }
+    if number == 0 {
+        let taken = false
+        for file in 0..files {
+            if find(text, keys, slots, seed, CLAIMED | folder, item(parts, ends, file * 5)) != NONE { taken = true }
+        }
+        if !taken { chosen[0] = 0; return 1 }
+        number = 1
+    }
+    // The next run to look at for every file's own and blocked numbers.
+    let cursors: Vec<u32> = Vec.with_capacity(files * 2)
+    for file in 0..files {
+        split_name(parts, ends, file, 1, mut name)
+        let mine = find(text, keys, slots, seed, NUMBERED | folder, name)
+        cursors.push(if mine == NONE { NONE } else { keys[mine.to_u64() * KEY + 4] })
+        split_name(parts, ends, file, 3, mut name)
+        let other = find(text, keys, slots, seed, BLOCKED | exact_folder, name)
+        cursors.push(if other == NONE { NONE } else { keys[other.to_u64() * KEY + 4] })
+    }
+    loop {
+        // Leaving one run can end up in another one.
+        let before = number
+        for c in 0..cursors.len() {
+            let run = cursors[c]
+            while run != NONE && runs[run.to_u64() * RUN + 1] <= number { run = runs[run.to_u64() * RUN + 2] }
+            cursors[c] = run
+            if run != NONE && runs[run.to_u64() * RUN] <= number { number = runs[run.to_u64() * RUN + 1] }
+        }
+        if number != before { continue }
+        if number > 9999 { return 2 }
+        let taken = false
+        for file in 0..files {
+            if taken { break }
+            full_name(parts, ends, file, number, mut name)
+            taken = find(text, keys, slots, seed, CLAIMED | folder, name) != NONE
+        }
+        if !taken { chosen[0] = number; return 1 }
+        number += 1
+    }
+    0
+}
+
+/// Gives `number` to this photo. The names count as taken from now on.
+@export("sr_rename_claim")
+pub fn claim_name(mut text: [u8], mut keys: [u32], mut slots: [u32], mut runs: [u32], mut used: [u32], seed: u64,
+    parts: [u8], ends: [u32], folder: u32, number: u32) -> i32 {
+    let files = ends.len() / 5
+    if ends.len() != files * 5 || used.len() != 3 || !valid_list(parts, ends)
+        || !is_power_of_two(slots.len()) || folder >= NUMBERED { return 0 }
+    if number == 0 {
+        for file in 0..files {
+            let _ = insert(mut text, mut keys, mut slots, mut used, seed, CLAIMED | folder, item(parts, ends, file * 5))
+        }
+        return 1
+    }
+    let name: Vec<u8> = Vec.with_capacity(256)
+    for file in 0..files {
+        full_name(parts, ends, file, number, mut name)
+        let _ = insert(mut text, mut keys, mut slots, mut used, seed, CLAIMED | folder, name)
+        split_name(parts, ends, file, 1, mut name)
+        let key = insert(mut text, mut keys, mut slots, mut used, seed, NUMBERED | folder, name)
+        claim(mut keys, mut runs, mut used, key, number)
+    }
+    1
+}
+
+@inline(always)
+priv fn is_power_of_two(n: u64) -> bool { n > 0 && n & (n - 1) == 0 }
+
+priv fn append(mut name: Vec<u8>, text: [u8]) { for i in 0..text.len() { name.push(text[i]) } }
+
+/// The text around a number, with a zero byte in its place: `a-1.b` and `a.b-1` differ.
+priv fn split_name(parts: [u8], ends: [u32], file: u64, from: u64, mut name: Vec<u8>) {
+    name.clear()
+    append(mut name, item(parts, ends, file * 5 + from))
+    name.push(0)
+    append(mut name, item(parts, ends, file * 5 + from + 1))
+}
+
+priv fn full_name(parts: [u8], ends: [u32], file: u64, number: u32, mut name: Vec<u8>) {
+    name.clear()
+    append(mut name, item(parts, ends, file * 5 + 1))
+    name.push('-')
+    let digits = [0u8; 20]
+    let size = std.text.write_decimal(mut digits, 0, number.to_u64())
+    append(mut name, digits[0..size])
+    append(mut name, item(parts, ends, file * 5 + 2))
+}
+
+@overflow(wrap)
+priv fn hash_of(seed: u64, owner: u32, name: [u8]) -> u64 {
+    let n = name.len()
+    let h = (seed ^ owner.to_u64()) * 0x9e37_79b9_7f4a_7c15 + n
+    let i: u64 = 0
+    while i + 8 <= n {
+        h = (h ^ std.bytes.load_u64_le(name, i)) * 0xff51_afd7_ed55_8ccd
+        h ^= h >> 29
+        i += 8
+    }
+    let rest: u64 = 0
+    while i < n { rest = rest << 8 | name[i].to_u64(); i += 1 }
+    h = (h ^ rest) * 0xc4ce_b9fe_1a85_ec53
+    h ^ (h >> 32)
+}
+
+/// The key's position, or `NONE`.
+priv fn find(text: [u8], keys: [u32], slots: [u32], seed: u64, owner: u32, name: [u8]) -> u32 {
+    let h = hash_of(seed, owner, name)
+    let mark = (h & 0xffff_ffff).to_u32()
+    let mask = slots.len() - 1
+    let at = h & mask
+    loop {
+        let slot = slots[at]
+        if slot == 0 { return NONE }
+        let k = (slot - 1).to_u64() * KEY
+        if keys[k] == mark && keys[k + 1] == owner && keys[k + 3].to_u64() == name.len() {
+            let from = keys[k + 2].to_u64()
+            if std.bytes.eq(text[from..from + name.len()], name) { return slot - 1 }
+        }
+        at = (at + 1) & mask
+    }
+    NONE
+}
+
+priv fn insert(mut text: [u8], mut keys: [u32], mut slots: [u32], mut used: [u32], seed: u64, owner: u32, name: [u8]) -> u32 {
+    let known = find(text, keys, slots, seed, owner, name)
+    if known != NONE { return known }
+    let h = hash_of(seed, owner, name)
+    let mask = slots.len() - 1
+    let at = h & mask
+    while slots[at] != 0 { at = (at + 1) & mask }
+    let from = used[0].to_u64()
+    let _ = std.slice.copy_from<u8>(mut text[from..from + name.len()], name)
+    let key = used[1]
+    let k = key.to_u64() * KEY
+    keys[k] = (h & 0xffff_ffff).to_u32()
+    keys[k + 1] = owner
+    keys[k + 2] = used[0]
+    keys[k + 3] = name.len().to_u32()
+    keys[k + 4] = NONE
+    slots[at] = key + 1
+    used[0] = (from + name.len()).to_u32()
+    used[1] = key + 1
+    key
+}
+
+/// Adds one number to the runs of a key.
+priv fn claim(mut keys: [u32], mut runs: [u32], mut used: [u32], key: u32, number: u32) {
+    let head = key.to_u64() * KEY + 4
+    let before = NONE
+    let run = keys[head]
+    while run != NONE && runs[run.to_u64() * RUN + 1] < number {
+        before = run
+        run = runs[run.to_u64() * RUN + 2]
+    }
+    if run != NONE {
+        let r = run.to_u64() * RUN
+        if runs[r + 1] == number {
+            runs[r + 1] = number + 1
+            let after = runs[r + 2]
+            if after != NONE && runs[after.to_u64() * RUN] == number + 1 {
+                runs[r + 1] = runs[after.to_u64() * RUN + 1]
+                runs[r + 2] = runs[after.to_u64() * RUN + 2]
+            }
+            return
+        }
+        if runs[r] <= number { return }
+        if runs[r] == number + 1 { runs[r] = number; return }
+    }
+    let new = used[2]
+    let r = new.to_u64() * RUN
+    runs[r] = number
+    runs[r + 1] = number + 1
+    runs[r + 2] = run
+    used[2] = new + 1
+    if before == NONE { keys[head] = new } else { runs[before.to_u64() * RUN + 2] = new }
+}

@@ -3,8 +3,10 @@ use shadowroom::ingest::{
     self, IngestGroup, IngestOptions, Progress, Scan,
     worker::{Event, PlanSummary, QueuedJob},
 };
+use shadowroom::kernels::desktop::SessionCounts;
 use std::time::Instant;
 
+mod captures;
 mod deep_check;
 mod loupe;
 mod video;
@@ -311,12 +313,10 @@ pub(super) struct ImportUi {
     /// seen state changes, so the grid never clones a group or formats per frame.
     cells: Vec<IngestCell>,
     pub visible: Vec<usize>,
-    /// Every session of the scan, whatever is shown.
-    timeline_full: Vec<ingest::TimeGroup>,
+    /// What the filters and counts read of `items`, in the same order.
+    captures: captures::Captures,
     /// The visible members of those sessions, grouped under their day.
     pub timeline_days: Vec<ingest::TimelineDay>,
-    /// Listed id → (day, session) in `timeline_days`.
-    pub timeline_lookup: HashMap<usize, (usize, usize)>,
     /// Checked photos per day, and per session, parallel to `timeline_days`.
     pub timeline_selected: Vec<(usize, Vec<usize>)>,
     /// Visible videos, independent of check marks. Compute once per timeline,
@@ -560,9 +560,8 @@ impl ImportUi {
             previews: Vec::new(),
             cells: Vec::new(),
             visible: Vec::new(),
-            timeline_full: Vec::new(),
+            captures: Default::default(),
             timeline_days: Vec::new(),
-            timeline_lookup: HashMap::new(),
             timeline_selected: Vec::new(),
             timeline_videos: HashMap::new(),
             timeline_rows: Vec::new(),
@@ -669,10 +668,13 @@ impl ImportUi {
             }
         }
         self.photo_lookup.insert(photo.id, index);
-        self.cells.push(IngestCell::new(&group, &photo));
+        let cell = IngestCell::new(&group, &photo);
         self.previews.push(photo);
         self.lookup.insert(group.id, index);
-        if self.shown(&group) {
+        let shown = self.shown(&group);
+        self.captures.push(&group, cell.wall_time, shown);
+        self.cells.push(cell);
+        if shown {
             self.visible.push(index);
         }
         let selected = group.selected.then_some(group.id);
@@ -680,6 +682,7 @@ impl ImportUi {
         if let Some(id) = selected {
             self.select_count(index, true);
             self.selected.insert(id);
+            self.captures.set_checked(index, true);
         }
     }
     fn clear_items(&mut self) {
@@ -695,9 +698,8 @@ impl ImportUi {
         self.previews.clear();
         self.cells.clear();
         self.visible.clear();
-        self.timeline_full.clear();
+        self.captures.clear();
         self.timeline_days.clear();
-        self.timeline_lookup.clear();
         self.timeline_selected.clear();
         self.timeline_videos.clear();
         self.timeline_rows.clear();
@@ -732,8 +734,8 @@ impl ImportUi {
         ids.extend(
             self.visible
                 .iter()
-                .map(|&index| self.cells[index].id)
-                .filter(|id| self.selected.contains(id)),
+                .filter(|&&index| self.captures.checked(index))
+                .map(|&index| self.captures.ids[index]),
         );
         ids
     }
@@ -750,14 +752,13 @@ impl ImportUi {
         self.videos = 0;
         self.bytes = 0;
         for &index in &self.visible {
-            let group = &self.items[index];
-            if self.selected.contains(&group.id) {
-                if group.kind == "video" {
+            if self.captures.checked(index) {
+                if self.captures.video(index) {
                     self.videos += 1;
                 } else {
                     self.photos += 1;
                 }
-                self.bytes += group.bytes();
+                self.bytes += self.captures.bytes[index];
             }
         }
     }
@@ -768,30 +769,38 @@ impl ImportUi {
     }
     /// Recluster only when the gap or effective day boundary changes.
     fn refresh_timeline(&mut self, gap_minutes: u32) {
-        if self.scan.is_some() {
+        if self.scan.is_none() {
+            return;
+        }
+        let day_start = self.options.grouping_hour();
+        if self.captures.split_sessions(gap_minutes, day_start) {
+            self.reshow();
+        } else {
             self.set_timeline(ingest::timeline_from_times(
                 self.cells.iter().map(|cell| (cell.id, cell.wall_time)),
                 gap_minutes,
-                self.options.grouping_hour(),
+                day_start,
             ));
         }
     }
     pub fn set_timeline(&mut self, timeline: Vec<ingest::TimeGroup>) {
-        self.timeline_full = timeline;
+        self.captures.set_sessions(&timeline, &self.lookup);
         self.reshow();
     }
     /// The grid and the sessions follow both filters: hidden groups leave the
     /// grid, sessions keep only shown groups, and a session with none left
     /// is not listed.
     fn reshow(&mut self) {
-        self.visible = (0..self.items.len())
-            .filter(|&index| self.shown(&self.items[index]))
-            .collect();
+        let exact = self.deep.exact_ids();
+        let exact = exact.filter_map(|id| self.lookup.get(&id).copied());
+        let sessions = self
+            .captures
+            .show(self.media, self.new_only, exact, &mut self.visible);
         // A running job can remove the displayed photo from New.
         if self.loupe.is_some() && self.focused_position().is_none() {
             self.loupe = None;
         }
-        self.timeline_counts();
+        self.timeline_counts(&sessions);
     }
     /// The two independent filters apply to the grid, timeline and import plan.
     pub fn set_new_only(&mut self, new_only: bool) {
@@ -836,42 +845,53 @@ impl ImportUi {
         self.clear_highlight_range();
         self.checks_changed();
     }
-    /// Sessions and the visible indices both follow scan order. Walk them
-    /// together so filters never clone sessions, reparse times or split a
-    /// session when a photo in the middle is hidden. IDs need not be sorted.
-    fn timeline_counts(&mut self) {
-        let (items, lookup) = (&self.items, &self.lookup);
-        let mut visible = self.visible.iter().copied().peekable();
-        self.timeline_days = ingest::timeline_days(&self.timeline_full, |id| {
-            let cell = &self.cells[*visible.peek()?];
-            if cell.id != id {
-                return None;
-            }
-            visible.next();
-            Some(cell.wall_time)
-        });
-        self.timeline_lookup.clear();
+    /// Lists the sessions that show anything under one header per day, in the
+    /// order the days first appear.
+    fn timeline_counts(&mut self, sessions: &[SessionCounts]) {
+        self.timeline_days.clear();
         self.timeline_selected.clear();
         self.timeline_videos.clear();
-        for (d, day) in self.timeline_days.iter().enumerate() {
-            let mut checked = (0, Vec::with_capacity(day.sessions.len()));
-            for (s, session) in day.sessions.iter().enumerate() {
-                let mut selected = 0;
-                let mut videos = 0;
-                for &id in &session.ids {
-                    self.timeline_lookup.insert(id, (d, s));
-                    selected += usize::from(self.selected.contains(&id));
-                    videos += usize::from(items[lookup[&id]].kind == "video");
-                }
-                checked.0 += selected;
-                checked.1.push(selected);
-                if videos > 0 {
-                    self.timeline_videos
-                        .insert(TimelineRow::Session(d, s), videos);
-                    *self.timeline_videos.entry(TimelineRow::Day(d)).or_default() += videos;
-                }
+        let mut headers = vec![None; self.captures.days.len()];
+        let mut rows = Vec::with_capacity(sessions.len());
+        for (session, found) in sessions.iter().enumerate() {
+            if found.shown == 0 {
+                rows.push(None);
+                continue;
             }
-            self.timeline_selected.push(checked);
+            let day = self.captures.session_day(session);
+            let d = *headers[day].get_or_insert_with(|| {
+                self.timeline_days.push(ingest::TimelineDay {
+                    day: self.captures.days[day].clone(),
+                    sessions: Vec::new(),
+                });
+                self.timeline_selected.push((0, Vec::new()));
+                self.timeline_days.len() - 1
+            });
+            let s = self.timeline_days[d].sessions.len();
+            rows.push(Some((d, s)));
+            self.timeline_days[d]
+                .sessions
+                .push(ingest::TimelineSession {
+                    start: self.cells[found.first as usize].wall_time,
+                    end: self.cells[found.last as usize].wall_time,
+                    ids: Vec::with_capacity(found.shown as usize),
+                });
+            let checked = &mut self.timeline_selected[d];
+            checked.0 += found.checked as usize;
+            checked.1.push(found.checked as usize);
+            if found.videos > 0 {
+                let videos = found.videos as usize;
+                self.timeline_videos
+                    .insert(TimelineRow::Session(d, s), videos);
+                *self.timeline_videos.entry(TimelineRow::Day(d)).or_default() += videos;
+            }
+        }
+        self.captures.list_sessions(rows);
+        for &index in &self.visible {
+            if let Some((d, s)) = self.captures.row(index) {
+                let ids = &mut self.timeline_days[d].sessions[s].ids;
+                ids.push(self.captures.ids[index]);
+            }
         }
         self.timeline_rows();
     }
@@ -1056,8 +1076,9 @@ impl ImportUi {
         if !changed {
             return false;
         }
+        self.captures.set_checked(index, check);
         self.select_count(index, check);
-        if let Some(&(d, s)) = self.timeline_lookup.get(&id) {
+        if let Some((d, s)) = self.captures.row(index) {
             let (day, sessions) = &mut self.timeline_selected[d];
             if check {
                 *day += 1;
@@ -1275,14 +1296,17 @@ impl ImportUi {
                     self.new_count += 1;
                     self.new_videos += video;
                     self.selected.insert(id);
+                    self.captures.set_checked(index, true);
                 } else {
                     if !was_exact {
                         self.new_count -= 1;
                     }
                     self.new_videos -= video;
                     self.selected.remove(&id);
+                    self.captures.set_checked(index, false);
                 }
             }
+            self.captures.set_seen(index, seen.is_some());
             group.seen = seen;
             self.cells[index] = IngestCell::new(group, &self.previews[index]);
         }
@@ -1325,6 +1349,7 @@ impl ImportUi {
                 self.set_checked(index, false);
                 self.deep.forget(id);
                 self.items[index].seen = Some(seen);
+                self.captures.set_seen(index, true);
                 self.cells[index] = IngestCell::new(&self.items[index], &self.previews[index]);
             }
         }
@@ -1358,6 +1383,7 @@ impl ImportUi {
                 self.items.swap(index, from);
                 self.previews.swap(index, from);
                 self.cells.swap(index, from);
+                self.captures.swap(index, from);
                 for i in [index, from] {
                     self.lookup.insert(self.items[i].id, i);
                     self.photo_lookup.insert(self.previews[i].id, i);
@@ -1366,6 +1392,7 @@ impl ImportUi {
             if self.items[index].capture_ms != group.capture_ms {
                 self.items[index].capture_ms = group.capture_ms;
                 self.cells[index].wall_time = ingest::naming::wall_time(group);
+                self.captures.set_time(index, self.cells[index].wall_time);
             }
             self.items[index].selected = self.selected.contains(&group.id);
         }
@@ -1737,6 +1764,7 @@ impl ImportUi {
         // An explicit retry must include failures hidden by a later filter.
         self.set_filters(false, ImportMedia::All);
         self.selected.clear();
+        self.captures.uncheck_all();
         self.photos = 0;
         self.videos = 0;
         self.bytes = 0;
@@ -7340,6 +7368,10 @@ mod responsive_tests {
         use shadowroom::settings::Settings;
         use std::{hint::black_box, sync::Arc, time::Instant};
 
+        let listed = |page: &ImportUi| {
+            let days = black_box(&page.timeline_days);
+            days.iter().map(ingest::TimelineDay::total).sum::<usize>()
+        };
         let base = import_fixture();
         let start = chrono::DateTime::parse_from_rfc3339("2026-01-01T23:45:00+05:30")
             .unwrap()
@@ -7374,14 +7406,14 @@ mod responsive_tests {
                     let now = Instant::now();
                     page.set_filters(false, media);
                     micros.push(now.elapsed().as_micros());
-                    assert_eq!(black_box(page.timeline_lookup.len()), size);
+                    assert_eq!(listed(&page), size);
                     assert_eq!(page.import_len(), size);
                 }
                 for (from, to) in [(&short, &long), (&long, &short)] {
                     let now = Instant::now();
                     page.update_defaults(from, to);
                     micros.push(now.elapsed().as_micros());
-                    assert_eq!(black_box(page.timeline_lookup.len()), count);
+                    assert_eq!(listed(&page), count);
                 }
                 assert_eq!(page.timeline_rows.len(), sessions);
                 if trial >= 2 {

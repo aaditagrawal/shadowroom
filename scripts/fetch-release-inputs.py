@@ -19,14 +19,18 @@ def digest(path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--kind", choices=("codecs", "appimage", "all"), default="all")
+    parser.add_argument("--kind", choices=("codecs", "appimage", "blood-linux-x86_64", "all"),
+                        default="all", help="all leaves out the Blood compiler, which nothing ships")
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     manifest = json.loads((root / "packaging/release-inputs.json").read_text())
     args.output.mkdir(parents=True, exist_ok=True)
     for entry in manifest["inputs"]:
-        if args.kind != "all" and entry["kind"] != args.kind:
+        if args.kind == "all":
+            if entry["kind"].startswith("blood-"):
+                continue
+        elif entry["kind"] != args.kind:
             continue
         target = args.output / entry["name"]
         if target.is_file() and digest(target) == entry["sha256"]:

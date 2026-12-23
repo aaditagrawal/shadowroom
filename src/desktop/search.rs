@@ -84,9 +84,42 @@ fn photo_matches(
 pub(super) struct CompleteMatches {
     needle: Vec<u8>,
     indices: Vec<usize>,
+    /// The filenames joined, and where each ends; empty for photos in Trash.
+    names: Vec<u8>,
+    ends: Vec<u32>,
 }
 
 impl CompleteMatches {
+    fn clear(&mut self) {
+        self.needle.clear();
+        self.indices.clear();
+    }
+
+    /// [`photo_matches`] over the joined filenames.
+    fn search_names(
+        &mut self,
+        photos: &[Photo],
+        needle: &[u8],
+        limit: usize,
+    ) -> Option<(Vec<(bool, usize, usize)>, usize)> {
+        if self.ends.len() != photos.len() {
+            // One letter is found before the names are joined.
+            if needle.len() < 2 || !shadowroom::kernels::available() {
+                return None;
+            }
+            self.names.clear();
+            self.ends.clear();
+            self.ends.reserve_exact(photos.len());
+            for photo in photos {
+                if !photo.trashed {
+                    self.names.extend_from_slice(photo.filename.as_bytes());
+                }
+                self.ends.push(u32::try_from(self.names.len()).ok()?);
+            }
+        }
+        shadowroom::kernels::desktop::search_names(&self.names, &self.ends, needle, limit)
+    }
+
     fn search(
         &mut self,
         photos: &[Photo],
@@ -101,10 +134,10 @@ impl CompleteMatches {
                 limit,
             )
         } else {
-            photo_matches(photos, needle, limit)
+            self.search_names(photos, needle, limit)
+                .unwrap_or_else(|| photo_matches(photos, needle, limit))
         };
-        self.needle.clear();
-        self.indices.clear();
+        self.clear();
         if result.0.len() == result.1 {
             self.needle.extend_from_slice(needle);
             self.indices.extend(result.0.iter().map(|m| m.2));
@@ -180,7 +213,7 @@ fn search_catalog(
     let needle = query.trim().as_bytes();
     // A single ASCII byte matches nearly every file in the mixed palette.
     if needle.is_empty() || (needle.len() < 2 && !photos_only) {
-        *matches = CompleteMatches::default();
+        matches.clear();
         return Vec::new();
     }
     let limit = if photos_only {
@@ -581,6 +614,41 @@ mod tests {
     }
 
     #[test]
+    fn joined_filenames_find_what_the_photo_records_do() {
+        let mut random = super::random_numbers(8);
+        let parts = [
+            "IMG", "img", "_", "0", "1", "00", "é", "É", ".JPG", ".nef", "a", "A", "@", "[", "{",
+        ];
+        for round in 0..600 {
+            let mut text = |most: usize| {
+                let count = random(most + 1);
+                (0..count)
+                    .map(|_| parts[random(parts.len())])
+                    .collect::<String>()
+            };
+            let count = [0, 1, 5, 80, 400][round % 5];
+            let photos: Vec<_> = (0..count)
+                .map(|i| Photo {
+                    filename: text(if i % 50 == 0 { 60 } else { 6 }),
+                    trashed: i % 7 == 3,
+                    ..Photo::default()
+                })
+                .collect();
+            let mut joined = super::CompleteMatches::default();
+            for limit in [1, GROUP_ROWS, PHOTO_MODE_ROWS] {
+                let needle = text(4);
+                if let Some(found) = joined.search_names(&photos, needle.as_bytes(), limit) {
+                    assert_eq!(
+                        found,
+                        photo_matches(&photos, needle.as_bytes(), limit),
+                        "round {round}, {needle:?}, limit {limit}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn only_complete_photo_results_can_be_narrowed() {
         let mut photos: Vec<_> = (0..60)
             .map(|i| Photo {
@@ -697,21 +765,32 @@ mod tests {
             let needle = query.as_bytes();
             let expected = full_sort(&photos, needle, limit);
             assert_eq!(photo_matches(&photos, needle, limit), expected);
-            let mut samples = [Vec::new(), Vec::new()];
+            let mut joined = super::CompleteMatches::default();
+            let _ = joined.search_names(&photos, b"join the names", limit);
+            let mut from_names = |photos: &[Photo], needle: &[u8], limit| {
+                let found = joined.search_names(photos, needle, limit);
+                found.unwrap_or_else(|| photo_matches(photos, needle, limit))
+            };
+            assert_eq!(from_names(&photos, needle, limit), expected);
+            let mut samples = [Vec::new(), Vec::new(), Vec::new()];
             for pass in 0..11 {
-                for slot in [pass % 2, 1 - pass % 2] {
+                for slot in (0..3).map(|i| (pass + i) % 3) {
                     let start = Instant::now();
-                    let search = [full_sort, photo_matches][slot];
-                    black_box(search(black_box(&photos), black_box(needle), limit));
+                    let photos = black_box(&photos);
+                    black_box(match slot {
+                        0 => full_sort(photos, black_box(needle), limit),
+                        1 => photo_matches(photos, black_box(needle), limit),
+                        _ => from_names(photos, black_box(needle), limit),
+                    });
                     samples[slot].push(start.elapsed());
                 }
             }
-            let [before, after] = samples.map(|mut times| {
+            let [before, after, names] = samples.map(|mut times| {
                 times.sort_unstable();
                 times[times.len() / 2]
             });
             println!(
-                "50k photos, {query:?}, {} hits, top {limit}: full {before:?}, bounded {after:?}",
+                "50k photos, {query:?}, {} hits, top {limit}: full {before:?}, bounded {after:?}, joined {names:?}",
                 expected.1
             );
         }

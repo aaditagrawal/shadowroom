@@ -1,0 +1,58 @@
+/// Heights of the inspector's histogram curves, as `Prepared::new` in `src/histogram.rs` has them.
+namespace shadowroom.desktop
+
+/// `bins` joins equally long channels of counts: red, green, blue and optionally luma. `heights`
+/// takes the same layout, scaled to the tallest red, green or blue bin that is not an end bin.
+/// `smooth` averages each inner bin with its neighbours, weighted 1-2-1. Returns 2 for counts of
+/// 2^52 or more.
+@export("sr_histogram_heights")
+pub fn histogram_heights(bins: [u64], channels: u32, smooth: u32, mut heights: [f32]) -> i32 {
+    let count = channels.to_u64()
+    if count != 3 && count != 4 { return 0 }
+    let n = bins.len() / count
+    if n < 5 || bins.len() != n * count || heights.len() != bins.len() { return 0 }
+    let values: Vec<f64> = Vec.filled(n + 8, 0.0)
+    let averages: Vec<f64> = Vec.filled(bins.len(), 0.0)
+    let raw = values.slice_mut(0, n + 8)
+    let out = averages.slice_mut(0, bins.len())
+    let two = std.simd.f64x4.splat(2.0); let four = std.simd.f64x4.splat(4.0)
+    let tallest: f64 = 1.0
+    for c in 0..count {
+        let from = c * n
+        if !floats(bins[from..from + n], mut raw) { return 2 }
+        if smooth == 0 {
+            for i in 0..n { out[from + i] = raw[i] }
+        } else {
+            out[from] = raw[0]; out[from + n - 1] = raw[n - 1]
+            // Neighbours stay within the inner bins, so a clipped end never leaks into them.
+            raw[0] = raw[1]; raw[n - 1] = raw[n - 2]
+            let i: u64 = 1
+            while i + 5 <= n {
+                let near = std.simd.f64x4.load_slice(raw, i - 1) + two * std.simd.f64x4.load_slice(raw, i)
+                ((near + std.simd.f64x4.load_slice(raw, i + 1)) / four).store_slice(mut out, from + i)
+                i += 4
+            }
+            while i + 1 < n { out[from + i] = (raw[i - 1] + 2.0 * raw[i] + raw[i + 1]) / 4.0; i += 1 }
+        }
+        if c < 3 { for i in 1..n - 1 { tallest = std.num.max<f64>(tallest, out[from + i]) } }
+    }
+    let i: u64 = 0
+    let one = std.simd.f64x4.splat(1.0); let top = std.simd.f64x4.splat(tallest)
+    while i + 4 <= heights.len() {
+        let h = std.simd.f64x4.min(std.simd.f64x4.load_slice(out, i) / top, one).to_array()
+        for k in 0..4 { heights[i + k] = h[k].to_f32() }
+        i += 4
+    }
+    while i < heights.len() { heights[i] = std.num.min<f64>(out[i] / tallest, 1.0).to_f32(); i += 1 }
+    1
+}
+
+/// Counts below 2^52 fit the mantissa of 2^52 as they are; subtracting it leaves the value.
+priv fn floats(bins: [u64], mut out: [f64]) -> bool {
+    let seen: u64 = 0
+    for i in 0..bins.len() {
+        seen |= bins[i]
+        out[i] = std.f64.from_bits((bins[i] & 0xf_ffff_ffff_ffff) | 0x4330_0000_0000_0000) - 4503599627370496.0
+    }
+    seen < (1u64 << 52)
+}

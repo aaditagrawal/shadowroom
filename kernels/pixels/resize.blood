@@ -1,0 +1,234 @@
+/// Opaque byte resize with a triangle filter: vertical pass first, one float row live at a time.
+/// Same weights, summation order and rounding as `resize_triangle_u8` in `src/media.rs`.
+namespace shadowroom.pixels
+
+/// The source samples one output sample reads, and where its weights start.
+@derive(Copy)
+priv struct Span { first: u64, count: u64, at: u64 }
+
+priv struct Plan { spans: Vec<Span>, weights: Vec<f32>, longest: u64 }
+
+/// Triangle weights for each output position. The support can end on a zero-weight sample at
+/// either side. Those never contribute, so they are left out.
+priv fn plan(source: u32, target: u32) -> Plan {
+    let spans: Vec<Span> = Vec.with_capacity(target.to_u64())
+    let weights: Vec<f32> = []
+    let longest: u64 = 0
+    let ratio = source.to_f32() / target.to_f32()
+    let support = if ratio > 1.0f32 { ratio } else { 1.0f32 }
+    for position in 0..target {
+        let center = (position.to_f32() + 0.5f32) * ratio
+        let last = source.to_i64() - 1
+        let first = std.num.clamp<i64>((center - support).floor().to_i64(), 0, last)
+        let end = std.num.clamp<i64>((center + support).ceil().to_i64(), first + 1, last + 1)
+        let middle = center - 0.5f32
+        let at = weights.len()
+        let sum: f32 = 0.0f32
+        for i in first..end {
+            let distance = ((i.to_f32() - middle) / support).abs()
+            let weight = if distance < 1.0f32 { 1.0f32 - distance } else { 0.0f32 }
+            weights.push(weight)
+            sum += weight
+        }
+        for i in at..weights.len() { weights[i] = weights[i] / sum }
+        let count = weights.len() - at
+        let span = Span { first: first.to_u64(), count, at }
+        if weights[at] == 0.0f32 {
+            span = Span { first: span.first + 1, count: span.count - 1, at: at + 1 }
+        }
+        if span.count > 0 && weights[span.at + span.count - 1] == 0.0f32 {
+            span = Span { first: span.first, count: span.count - 1, at: span.at }
+        }
+        longest = std.num.max<u64>(longest, span.count)
+        spans.push(span)
+    }
+    Plan { spans: move spans, weights: move weights, longest }
+}
+
+/// `row[i] += a[i] * wa + b[i] * wb + ...`, in source-row order. `start` begins from zero.
+@inline(always)
+priv fn add_rows4(mut row: [f32], a: [u8], b: [u8], c: [u8], d: [u8], w: [f32; 4], start: bool) {
+    let n = row.len()
+    if a.len() < n || b.len() < n || c.len() < n || d.len() < n { return }
+    let wa = std.simd.f32x8.splat(w[0]); let wb = std.simd.f32x8.splat(w[1])
+    let wc = std.simd.f32x8.splat(w[2]); let wd = std.simd.f32x8.splat(w[3])
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let i: u64 = 0
+    while i + 8 <= n {
+        let sum = if start { zero } else { std.simd.f32x8.load_slice(row, i) }
+        sum = sum + floats8(a, i) * wa
+        sum = sum + floats8(b, i) * wb
+        sum = sum + floats8(c, i) * wc
+        sum = sum + floats8(d, i) * wd
+        sum.store_slice(mut row, i)
+        i += 8
+    }
+    while i < n {
+        let sum = if start { 0.0f32 } else { row[i] }
+        row[i] = sum + a[i].to_f32() * w[0] + b[i].to_f32() * w[1] + c[i].to_f32() * w[2] + d[i].to_f32() * w[3]
+        i += 1
+    }
+}
+
+@inline(always)
+priv fn add_row(mut row: [f32], a: [u8], w: f32, start: bool) {
+    let n = row.len()
+    if a.len() < n { return }
+    let wa = std.simd.f32x8.splat(w)
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let i: u64 = 0
+    while i + 8 <= n {
+        let sum = if start { zero } else { std.simd.f32x8.load_slice(row, i) }
+        (sum + floats8(a, i) * wa).store_slice(mut row, i)
+        i += 8
+    }
+    while i < n {
+        row[i] = (if start { 0.0f32 } else { row[i] }) + a[i].to_f32() * w
+        i += 1
+    }
+}
+
+priv fn vertical(src: [u8], stride: u64, span: Span, weights: [f32], mut row: [f32]) {
+    let k: u64 = 0
+    while k + 4 <= span.count {
+        let y = (span.first + k) * stride
+        let w = [weights[k], weights[k + 1], weights[k + 2], weights[k + 3]]
+        let a = src[y..y + stride]
+        let b = src[y + stride..y + stride * 2]
+        let c = src[y + stride * 2..y + stride * 3]
+        let d = src[y + stride * 3..y + stride * 4]
+        if k == 0 { add_rows4(mut row, a, b, c, d, w, true) }
+        else { add_rows4(mut row, a, b, c, d, w, false) }
+        k += 4
+    }
+    while k < span.count {
+        let y = (span.first + k) * stride
+        add_row(mut row, src[y..y + stride], weights[k], k == 0)
+        k += 1
+    }
+}
+
+/// Exact saturating round-to-nearest for nonnegative channels, one byte in the low bits of each
+/// word. Doubling keeps every half, truncation drops the rest, and an odd result rounds up.
+/// Adding 2^23 leaves the integer in the low mantissa bits, rounded to nearest, so a value that
+/// went up comes back down by one. A lane-wise float cast would compile to eight scalar casts.
+@inline(always)
+priv fn round_low8(v: simd<f32, 8>) -> simd<i32, 8> {
+    let bias = std.simd.f32x8.splat(8_388_608.0f32)
+    let doubled = std.simd.f32x8.min(v + v, std.simd.f32x8.splat(510.0f32))
+    let near = doubled + bias
+    let whole = std.simd.f32x8.select(near - bias > doubled, near - std.simd.f32x8.splat(1.0f32), near)
+    let buf = [0u8; 32]
+    whole.store(mut buf, 0)
+    let bits = std.simd.i32x8.load(buf, 0)
+    add8(bits, std.simd.i32x8.splat(1)) >> std.simd.i32x8.splat(1)
+}
+
+@inline(always)
+priv fn pair(lo: simd<f32, 4>, hi: simd<f32, 4>) -> simd<f32, 8> {
+    let a = lo.to_array(); let b = hi.to_array()
+    std.simd.f32x8.from_array([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]])
+}
+
+/// Low byte of each lane, packed as two little-endian words.
+@inline(always)
+priv fn words(v: simd<i32, 8>) -> (u32, u32) {
+    let buf = [0u8; 32]
+    v.store(mut buf, 0)
+    let pick = std.simd.u8x32.from_array([
+        0, 4, 8, 12, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+        0, 4, 8, 12, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+    ])
+    std.simd.u8x32.load(buf, 0).swizzle(pick).store(mut buf, 0)
+    let packed = std.simd.u32x8.load(buf, 0)
+    (packed.lane(0), packed.lane(4))
+}
+
+/// Two float rows to two byte rows, `step` channels a pixel (3 or 4). Both rows share the
+/// weights, so one eight-lane sum carries both. The rows have one spare lane at the end and
+/// go to `out` at `at0` and `at1`.
+@inline(always)
+priv fn horizontal2(top: [f32], bottom: [f32], plan: view Plan, step: u64, mut out: [u8], at0: u64, at1: u64) {
+    let weights = plan.weights.view_of()
+    let spans = plan.spans.view_of()
+    let last = spans.len() - 1
+    for x in 0..spans.len() {
+        let s = spans[x]
+        let w = weights[s.at..s.at + s.count]
+        let begin = s.first * step
+        let a = top[begin..begin + s.count * step + 4 - step]
+        let b = bottom[begin..begin + s.count * step + 4 - step]
+        let sum = std.simd.f32x8.splat(0.0f32)
+        for i in 0..s.count {
+            let v = pair(std.simd.f32x4.load_slice(a, i * step), std.simd.f32x4.load_slice(b, i * step))
+            sum = sum + v * std.simd.f32x8.splat(w[i])
+        }
+        let (p, q) = words(round_low8(sum))
+        let at = x * step
+        if step == 4 || x < last {
+            std.bytes.store_u32_le_slice(mut out, at0 + at, p)
+            std.bytes.store_u32_le_slice(mut out, at1 + at, q)
+        } else {
+            for c in 0..step {
+                out[at0 + at + c] = ((p >> (c.to_u32() * 8)) & 255).to_u8()
+                out[at1 + at + c] = ((q >> (c.to_u32() * 8)) & 255).to_u8()
+            }
+        }
+    }
+}
+
+priv fn horizontal_gray(row: [f32], plan: view Plan, mut out: [u8], at: u64) {
+    let weights = plan.weights.view_of()
+    let spans = plan.spans.view_of()
+    for x in 0..spans.len() {
+        let s = spans[x]
+        let sum = 0.0f32
+        let w = weights[s.at..s.at + s.count]
+        let r = row[s.first..s.first + s.count]
+        for i in 0..s.count { sum += r[i] * w[i] }
+        let doubled = std.num.min<i32>((sum * 2.0f32).to_i32(), 510)
+        out[at + x] = ((doubled + 1) >> 1).to_u8()
+    }
+}
+
+/// Resize tightly packed opaque bytes with 1, 3 or 4 channels. Returns 1 when `out` is complete.
+/// Any other value means the caller must ignore `out`.
+@export("sr_resize_u8")
+pub fn resize_u8(src: [u8], sw: u32, sh: u32, channels: u32, dw: u32, dh: u32, mut out: [u8]) -> i32 {
+    let step = channels.to_u64()
+    if step != 1 && step != 3 && step != 4 { return 0 }
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 { return 0 }
+    let stride = sw.to_u64() * step
+    let pitch = dw.to_u64() * step
+    if src.len() != stride * sh.to_u64() || out.len() != pitch * dh.to_u64() { return 0 }
+    let across = plan(sw, dw)
+    let down = plan(sh, dh)
+    // One spare lane lets a three-channel pixel be read as four.
+    let top_row: Vec<f32> = Vec.filled(stride + 1, 0.0f32)
+    let bottom_row: Vec<f32> = Vec.filled(stride + 1, 0.0f32)
+    let height = dh.to_u64()
+    let y: u64 = 0
+    while y < height {
+        let s = down.spans[y]
+        {
+            let top = top_row.slice_mut(0, stride)
+            vertical(src, stride, s, down.weights.view_of()[s.at..s.at + s.count], mut top)
+        }
+        if step == 1 {
+            horizontal_gray(top_row.view_of(), across, mut out, y * pitch)
+            y += 1
+            continue
+        }
+        // An odd last row is paired with itself and written twice to the same place.
+        let next = if y + 1 < height { y + 1 } else { y }
+        let t = down.spans[next]
+        {
+            let bottom = bottom_row.slice_mut(0, stride)
+            vertical(src, stride, t, down.weights.view_of()[t.at..t.at + t.count], mut bottom)
+        }
+        if step == 3 { horizontal2(top_row.view_of(), bottom_row.view_of(), across, 3, mut out, y * pitch, next * pitch) }
+        else { horizontal2(top_row.view_of(), bottom_row.view_of(), across, 4, mut out, y * pitch, next * pitch) }
+        y += 2
+    }
+    1
+}

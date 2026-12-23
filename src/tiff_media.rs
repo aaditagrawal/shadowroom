@@ -4,6 +4,7 @@
 //! RGB/gray samples are explicitly assumed linear sRGB, clipped to SDR, then
 //! encoded with the sRGB transfer function. CMYK requires an embedded profile.
 //! ICC conversion consumes native u8/u16/f32 samples before display quantization.
+use crate::kernels::codecs;
 use anyhow::{Context, Result, bail};
 use image::{DynamicImage, RgbaImage};
 #[cfg(feature = "native-color")]
@@ -25,8 +26,15 @@ use std::{
     fs::File,
     io::{Cursor, Read, Seek, SeekFrom},
     path::Path,
+    sync::OnceLock,
 };
-use tiff::decoder::{Decoder, DecodingResult, Limits};
+use tiff::{
+    decoder::{Decoder, DecodingResult, Limits},
+    tags::Tag,
+};
+
+#[cfg(feature = "native-color")]
+mod profile_tables;
 
 const MAX_SOURCE: u64 = 512 * 1024 * 1024;
 const MAX_HEADER: usize = 4 * 1024 * 1024;
@@ -34,8 +42,10 @@ const MAX_PROFILE: usize = 4 * 1024 * 1024;
 const MAX_PIXELS: u64 = 160_000_000;
 const MAX_ENTRIES: usize = 4096;
 const MAX_CHUNKS: usize = 200_000;
+const READ_AHEAD: u64 = 1024;
 
 #[derive(Clone, Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub struct TiffInfo {
     /// Stored dimensions; swap for display when orientation is 5..=8.
     pub width: u32,
@@ -179,7 +189,84 @@ fn valid_dimensions(w: u64, h: u64) -> Result<()> {
     Ok(())
 }
 
-fn parse<R: Read + Seek>(
+fn info_from_facts(facts: &[u64; 22]) -> TiffInfo {
+    let &[
+        width,
+        height,
+        orientation,
+        depth,
+        format,
+        samples,
+        photometric,
+        compression,
+        flags,
+        metadata_bytes,
+        profile_bytes,
+        chunk_pixels,
+        ..,
+    ] = facts;
+    TiffInfo {
+        width: width as u32,
+        height: height as u32,
+        orientation: orientation as u16,
+        bit_depth: depth as u8,
+        sample_format: format as u16,
+        samples_per_pixel: samples as u16,
+        photometric: photometric as u16,
+        compression: compression as u16,
+        has_icc: profile_bytes != 0,
+        big_tiff: flags & 1 != 0,
+        has_more_images: flags & 2 != 0,
+        planar: flags & 4 != 0,
+        associated_alpha: flags & 8 != 0,
+        metadata_bytes: metadata_bytes as usize,
+        profile_bytes: profile_bytes as usize,
+        chunk_pixels,
+    }
+}
+
+/// `parse` for a file in memory, or `None` to use Rust. That includes refused files, so that
+/// Rust words the reason.
+pub(crate) fn parse_blood(bytes: &[u8], load_icc: bool) -> Option<(TiffInfo, Option<Vec<u8>>)> {
+    let len = bytes.len() as u64;
+    match codecs::tiff_inspect(bytes, &[0, len, 0], len, load_icc)? {
+        codecs::Header::Facts(facts) => {
+            let (at, size) = (facts[12] as usize, facts[10] as usize);
+            let icc = (load_icc && size > 0).then(|| bytes[at..at + size].to_vec());
+            Some((info_from_facts(&facts), icc))
+        }
+        _ => None,
+    }
+}
+
+/// `parse` without the profile for a seekable file, reading only the ranges it needs.
+pub(crate) fn parse_file_blood(input: &mut (impl Read + Seek), len: u64) -> Option<TiffInfo> {
+    let (mut data, mut parts) = (Vec::new(), Vec::new());
+    loop {
+        match codecs::tiff_inspect(&data, &parts, len, false)? {
+            codecs::Header::Facts(facts) => return Some(info_from_facts(&facts)),
+            codecs::Header::Missing(offset, size) => {
+                let at = data.len();
+                // Tables and values often follow one another, so one read can serve several.
+                let size = size.max(READ_AHEAD.min(len - offset) as usize);
+                parts.extend([offset, size as u64, at as u64]);
+                data.resize(at + size, 0);
+                input.seek(SeekFrom::Start(offset)).ok()?;
+                input.read_exact(&mut data[at..]).ok()?;
+            }
+            codecs::Header::Refused => return None,
+        }
+    }
+}
+
+fn parse_slice(bytes: &[u8], load_icc: bool) -> Result<(TiffInfo, Option<Vec<u8>>)> {
+    match parse_blood(bytes, load_icc) {
+        Some(parsed) => Ok(parsed),
+        None => parse(Cursor::new(bytes), bytes.len() as u64, load_icc),
+    }
+}
+
+pub(crate) fn parse<R: Read + Seek>(
     input: R,
     len: u64,
     load_icc: bool,
@@ -424,15 +511,43 @@ fn parse<R: Read + Seek>(
     ))
 }
 
+#[cfg(test)]
+impl TiffInfo {
+    /// Interleaved or planar gray or RGB for tests of the pixel conversion.
+    pub(crate) fn for_test(size: (u32, u32), depth: u8, colors: u16, extra: u16) -> Self {
+        Self {
+            width: size.0,
+            height: size.1,
+            orientation: 1,
+            bit_depth: depth,
+            sample_format: if depth == 32 { 3 } else { 1 },
+            samples_per_pixel: colors + extra,
+            photometric: if colors == 3 { 2 } else { 1 },
+            compression: 1,
+            has_icc: false,
+            big_tiff: false,
+            has_more_images: false,
+            planar: false,
+            associated_alpha: false,
+            metadata_bytes: 0,
+            profile_bytes: 0,
+            chunk_pixels: 0,
+        }
+    }
+}
+
 /// Inspect bounded first-IFD metadata without invoking a pixel decoder.
 pub fn inspect(bytes: &[u8]) -> Result<TiffInfo> {
-    Ok(parse(Cursor::new(bytes), bytes.len() as u64, false)?.0)
+    Ok(parse_slice(bytes, false)?.0)
 }
 
 /// Seek directly to header/IFD/tag arrays. Does not read strips, tiles or ICC data.
 pub fn inspect_file(path: &Path) -> Result<TiffInfo> {
-    let file = File::open(path)?;
+    let mut file = File::open(path)?;
     let len = file.metadata()?.len();
+    if let Some(info) = parse_file_blood(&mut file, len) {
+        return Ok(info);
+    }
     Ok(parse(file, len, false)?.0)
 }
 
@@ -525,6 +640,19 @@ fn linear_srgb(v: f32) -> f32 {
     } else {
         1.055 * v.powf(1.0 / 2.4) - 0.055
     }
+}
+
+/// The linear values from which `code` gives each nonzero display byte.
+fn byte_steps(code: impl Fn(f64) -> u8) -> Vec<f64> {
+    let guess = |code: u32| {
+        let encoded = (f64::from(code) - 0.5) / 255.0;
+        if encoded <= 0.04045 {
+            encoded / 12.92
+        } else {
+            ((encoded + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    codecs::steps(255, guess, |linear| code(linear).into())
 }
 
 #[cfg(not(feature = "native-color"))]
@@ -752,7 +880,7 @@ where
     }
 }
 
-fn orient(image: RgbaImage, orientation: u16) -> RgbaImage {
+pub(crate) fn orient(image: RgbaImage, orientation: u16) -> RgbaImage {
     use image::imageops::{flip_horizontal, flip_vertical, rotate90, rotate180, rotate270};
     match orientation {
         2 => flip_horizontal(&image),
@@ -766,10 +894,190 @@ fn orient(image: RgbaImage, orientation: u16) -> RgbaImage {
     }
 }
 
+/// `render` and `orient` in one pass over native samples, or `None` to use Rust.
+pub(crate) fn display_blood(
+    samples: &[u8],
+    info: &TiffInfo,
+    profile: Option<&Profile>,
+) -> Option<Result<RgbaImage>> {
+    if !crate::kernels::available() || info.photometric == 5 {
+        return None;
+    }
+    let gray = info.photometric != 2;
+    let colors = if gray { 1 } else { 3 };
+    let mut request = codecs::TiffRequest {
+        samples,
+        size: (info.width, info.height),
+        depth: info.bit_depth.into(),
+        colors,
+        alpha: match u32::from(info.samples_per_pixel) > colors {
+            true if info.associated_alpha => 2,
+            true => 1,
+            false => 0,
+        },
+        planar: info.planar,
+        orientation: info.orientation.into(),
+        codes: &[],
+        levels: &[],
+        matrix: &[],
+        steps: &[],
+    };
+    #[cfg(feature = "native-color")]
+    let tables;
+    if let Some(profile) = profile {
+        #[cfg(not(feature = "native-color"))]
+        {
+            let _ = profile;
+            return None;
+        }
+        #[cfg(feature = "native-color")]
+        {
+            if info.associated_alpha {
+                return None;
+            }
+            let pixels = info.width as usize * info.height as usize;
+            tables = match info.bit_depth {
+                8 => profile_tables::Tables::matching::<u8>(profile, gray, pixels)?,
+                16 => profile_tables::Tables::matching::<u16>(profile, gray, pixels)?,
+                _ => return None,
+            };
+            request.codes = &tables.codes;
+            request.levels = &tables.levels;
+            request.matrix = &tables.matrix;
+            request.steps = tables.steps;
+        }
+    } else if info.sample_format == 3 {
+        static STEPS: OnceLock<Vec<f64>> = OnceLock::new();
+        request.steps =
+            STEPS.get_or_init(|| byte_steps(|v| byte(linear_srgb((v as f32).clamp(0.0, 1.0)))));
+    }
+    let (width, height) = if info.orientation >= 5 {
+        (info.height, info.width)
+    } else {
+        (info.width, info.height)
+    };
+    let mut output = vec![0; width as usize * height as usize * 4];
+    Some(match codecs::tiff_rgba(&request, &mut output)? {
+        2 => Err(anyhow::anyhow!("TIFF alpha contains a nonfinite sample")),
+        3 => Err(anyhow::anyhow!("TIFF contains a nonfinite color sample")),
+        _ => RgbaImage::from_raw(width, height, output).context("Invalid TIFF output length"),
+    })
+}
+
+/// Decoded samples as oriented sRGB.
+fn display(
+    mut samples: DecodingResult,
+    info: &TiffInfo,
+    profile: Option<&Profile>,
+) -> Result<RgbaImage> {
+    if !matches!(
+        (&samples, info.sample_format, info.bit_depth),
+        (DecodingResult::U8(_), 1, 8)
+            | (DecodingResult::U16(_), 1, 16)
+            | (DecodingResult::F32(_), 3, 32)
+    ) {
+        bail!("TIFF decoder sample type differs from inspected header");
+    }
+    if let Some(image) = display_blood(samples.as_buffer(0).as_bytes(), info, profile) {
+        return image;
+    }
+    let image = render_samples(&samples, info, profile)?;
+    // Turning the image makes a copy.
+    drop(samples);
+    Ok(orient(image, info.orientation))
+}
+
+pub(crate) fn render_samples(
+    samples: &DecodingResult,
+    info: &TiffInfo,
+    profile: Option<&Profile>,
+) -> Result<RgbaImage> {
+    match samples {
+        DecodingResult::U8(v) => render(v, info, profile),
+        DecodingResult::U16(v) => render(v, info, profile),
+        DecodingResult::F32(v) => render(v, info, profile),
+        _ => bail!("TIFF decoder sample type differs from inspected header"),
+    }
+}
+
 /// First page only. Admission is checked before constructing the pixel decoder.
 /// Pixels returned here are oriented and sRGB, including the unprofiled assumption.
+/// The samples, if the file holds them the way the decoder would return them: uncompressed,
+/// without gaps and in the byte order of this machine.
+pub(crate) fn stored_samples<'a>(
+    bytes: &'a [u8],
+    info: &TiffInfo,
+    decoder: &mut Decoder<Cursor<&[u8]>>,
+    native_bytes: usize,
+) -> Option<&'a [u8]> {
+    let native_order =
+        info.bit_depth == 8 || bytes.starts_with(b"II") == cfg!(target_endian = "little");
+    // The decoder inverts samples that count from white.
+    if info.compression != 1 || info.photometric == 0 || !native_order {
+        return None;
+    }
+    if decoder
+        .find_tag_unsigned::<u16>(Tag::Predictor)
+        .ok()?
+        .unwrap_or(1)
+        != 1
+    {
+        return None;
+    }
+    let offsets = decoder.get_tag_u64_vec(Tag::StripOffsets).ok()?;
+    let sizes = decoder.get_tag_u64_vec(Tag::StripByteCounts).ok()?;
+    let mut end = *offsets.first()?;
+    for (&offset, size) in offsets.iter().zip(sizes) {
+        if offset != end {
+            return None;
+        }
+        end = offset.checked_add(size)?;
+    }
+    // Every strip has at least its rows, so an exact sum leaves no room for padding.
+    bytes
+        .get(offsets[0] as usize..end as usize)
+        .filter(|samples| samples.len() == native_bytes)
+}
+
+/// `read_samples` in one pass, or `None` to use the decoder. That includes damaged files, so
+/// that the decoder words the reason.
+pub(crate) fn read_samples_blood(
+    bytes: &[u8],
+    info: &TiffInfo,
+    native_bytes: usize,
+) -> Option<DecodingResult> {
+    if !crate::kernels::available() {
+        return None;
+    }
+    let mut samples = match info.bit_depth {
+        8 => DecodingResult::U8(vec![0; native_bytes]),
+        16 => DecodingResult::U16(vec![0; native_bytes / 2]),
+        _ => DecodingResult::F32(vec![0.0; native_bytes / 4]),
+    };
+    codecs::tiff_samples(bytes, samples.as_buffer(0).as_bytes_mut())?.then_some(samples)
+}
+
+fn read_samples(
+    bytes: &[u8],
+    info: &TiffInfo,
+    decoder: &mut Decoder<Cursor<&[u8]>>,
+    native_bytes: usize,
+) -> Result<DecodingResult> {
+    if let Some(samples) = read_samples_blood(bytes, info, native_bytes) {
+        return Ok(samples);
+    }
+    let mut samples = DecodingResult::U8(Vec::new());
+    let layout = decoder
+        .read_image_to_buffer(&mut samples)
+        .context("Unsupported or corrupt TIFF pixel data")?;
+    if layout.complete_len != native_bytes || samples.as_buffer(0).byte_len() != native_bytes {
+        bail!("TIFF decoder did not return the complete admitted sample layout");
+    }
+    Ok(samples)
+}
+
 pub fn decode(bytes: &[u8], max_edge: Option<u32>, admitted_bytes: usize) -> Result<DecodedTiff> {
-    let (info, icc) = parse(Cursor::new(bytes), bytes.len() as u64, true)?;
+    let (info, icc) = parse_slice(bytes, true)?;
     if estimate(&info, bytes.len(), max_edge)? > admitted_bytes {
         bail!("TIFF decode exceeds admitted working memory");
     }
@@ -825,28 +1133,16 @@ pub fn decode(bytes: &[u8], max_edge: Option<u32>, admitted_bytes: usize) -> Res
     if decoder.dimensions()? != (info.width, info.height) {
         bail!("TIFF decoder dimensions differ from inspected header");
     }
-    let mut samples = DecodingResult::U8(Vec::new());
-    let layout = decoder
-        .read_image_to_buffer(&mut samples)
-        .context("Unsupported or corrupt TIFF pixel data")?;
-    if layout.complete_len != native_bytes || samples.as_buffer(0).byte_len() != native_bytes {
-        bail!("TIFF decoder did not return the complete admitted sample layout");
-    }
-    let image = match &samples {
-        DecodingResult::U8(v) if info.sample_format == 1 && info.bit_depth == 8 => {
-            render(v, &info, profile.as_ref())?
+    let stored = stored_samples(bytes, &info, &mut decoder, native_bytes);
+    let image = match stored.and_then(|samples| display_blood(samples, &info, profile.as_ref())) {
+        Some(image) => image?,
+        None => {
+            let samples = read_samples(bytes, &info, &mut decoder, native_bytes)?;
+            display(samples, &info, profile.as_ref())?
         }
-        DecodingResult::U16(v) if info.sample_format == 1 && info.bit_depth == 16 => {
-            render(v, &info, profile.as_ref())?
-        }
-        DecodingResult::F32(v) if info.sample_format == 3 && info.bit_depth == 32 => {
-            render(v, &info, profile.as_ref())?
-        }
-        _ => bail!("TIFF decoder sample type differs from inspected header"),
     };
-    drop(samples);
     drop(decoder);
-    let image = DynamicImage::ImageRgba8(orient(image, info.orientation));
+    let image = DynamicImage::ImageRgba8(image);
     let image = match max_edge {
         Some(edge) if image.width().max(image.height()) > edge => {
             crate::media::resize_triangle_edge(&image, edge)
@@ -1123,6 +1419,51 @@ mod tests {
         let image = display(cursor.get_ref()).image.to_rgba8();
         assert_eq!(image.get_pixel(0, 0).0, [255; 4]);
         assert_eq!(image.get_pixel(1, 0).0, [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn planar_tiles_hanging_over_the_bottom_edge_are_decoded_correctly() {
+        // The `tiff` crate panics on these.
+        if !crate::kernels::available() {
+            return;
+        }
+        let value = |plane: u32, x: u32, y: u32| (plane * 80 + x + y * 2) as u8;
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut encoder = TiffEncoder::new(&mut cursor).unwrap();
+            let mut directory = encoder.image_directory().unwrap();
+            let mut offsets = Vec::new();
+            for plane in 0..3 {
+                for (left, top) in [(0, 0), (16, 0), (0, 16), (16, 16)] {
+                    let tile: Vec<u8> = (0..256)
+                        .map(|i| value(plane, left + i % 16, top + i / 16))
+                        .collect();
+                    offsets.push(directory.write_data(&tile[..]).unwrap() as u32);
+                }
+            }
+            for (tag, value) in [
+                (Tag::ImageWidth, 20u32),
+                (Tag::ImageLength, 20),
+                (Tag::BitsPerSample, 8),
+                (Tag::PhotometricInterpretation, 2),
+                (Tag::SamplesPerPixel, 3),
+                (Tag::PlanarConfiguration, 2),
+                (Tag::TileWidth, 16),
+                (Tag::TileLength, 16),
+            ] {
+                directory.write_tag(tag, value).unwrap();
+            }
+            directory.write_tag(Tag::TileOffsets, &offsets[..]).unwrap();
+            directory
+                .write_tag(Tag::TileByteCounts, &[256u32; 12][..])
+                .unwrap();
+            directory.finish().unwrap();
+        }
+        let image = display(cursor.get_ref()).image.to_rgba8();
+        for (x, y, pixel) in image.enumerate_pixels() {
+            let [red, green, blue] = [0, 1, 2].map(|plane| value(plane, x, y));
+            assert_eq!(pixel.0, [red, green, blue, 255]);
+        }
     }
 
     #[test]

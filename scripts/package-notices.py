@@ -30,6 +30,10 @@ def collect(project: Path, destination: Path, cargo: str, features: str,
     target.mkdir()
     for name in ("README.md", "LICENSE-YuNet-MIT.txt", "LICENSE-MediaPipe-Apache-2.0.txt"):
         shutil.copy2(project / "assets/models" / name, target / name)
+    target = legal / "blood"
+    target.mkdir()
+    for source in sorted((project / "kernels/licenses").iterdir()):
+        shutil.copy2(source, target / source.name)
     target = legal / "xattr"
     target.mkdir()
     for name in ("LICENSE-MIT", "LICENSE-APACHE", "SHADOWROOM-PATCH.md"):

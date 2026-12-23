@@ -1,0 +1,202 @@
+/// Decoded HEIF rows to tightly packed RGBA, with the colour conversion of `convert_nclx` in
+/// `src/heif.rs`.
+namespace shadowroom.codecs
+
+/// `plane` holds `height` rows of interleaved RGBA, `stride` bytes apart: one byte a sample when
+/// `bits` is 8, otherwise little-endian words with `bits` significant bits. `out` gets the same
+/// layout without padding, with words stretched to 16 bits.
+///
+/// An empty `levels` leaves colour alone. Otherwise it holds the linear value of each of the
+/// `2^bits` samples. `matrix` has nine row-major factors to sRGB primaries, or none if the
+/// primaries match. `steps` is described in `steps.blood`, one entry a nonzero output code.
+///
+/// Returns 1 when `out` is complete and 2 when a sample does not fit in `bits`.
+@export("sr_heif_rgba")
+pub fn heif_rgba(plane: [u8], stride: u64, width: u32, height: u32, bits: u32, levels: [f64], matrix: [f64], steps: [f64], mut out: [u8]) -> i32 {
+    if bits < 8 || bits > 16 || width == 0 || height == 0 { return 0 }
+    let wide = bits > 8
+    let row = width.to_u64() * (if wide { 8 } else { 4 })
+    let rows = height.to_u64()
+    if stride < row || stride > 0x1_0000_0000 || out.len() != row * rows { return 0 }
+    if plane.len() < stride * (rows - 1) + row { return 0 }
+    let convert = levels.len() > 0
+    if convert && levels.len() != 1u64 << bits.to_u64() { return 0 }
+    if convert && steps.len() != (if wide { 65535 } else { 255 }) { return 0 }
+    if matrix.len() != 0 && matrix.len() != 9 { return 0 }
+    if wide {
+        for y in 0..rows {
+            if !fits(plane[y * stride..y * stride + row], bits) { return 2 }
+        }
+    }
+    if !convert {
+        for y in 0..rows {
+            let source = plane[y * stride..y * stride + row]
+            if wide && bits < 16 { stretch(source, bits, mut out, y * row) }
+            else { copy(source, mut out, y * row) }
+        }
+        return 1
+    }
+    if wide {
+        let guesses = word_guesses(steps)
+        if guesses.len() == 0 { return 0 }
+        if matrix.len() == 0 {
+            let codes: Vec<u16> = Vec.with_capacity(levels.len())
+            for level in levels { codes.push(word_code(steps, guesses, held(level, 0.0)).to_u16()) }
+            for y in 0..rows { map_words(plane[y * stride..y * stride + row], bits, codes, mut out, y * row) }
+        } else {
+            let to_srgb = columns(matrix)
+            for y in 0..rows {
+                convert_words(plane[y * stride..y * stride + row], bits, levels, to_srgb, steps, guesses, mut out, y * row)
+            }
+        }
+    } else {
+        let .Some(table) = byte_codes(steps) else { return 0 }
+        if matrix.len() == 0 {
+            let codes: Vec<u8> = Vec.with_capacity(256)
+            for level in levels { codes.push(byte_code(table, held(level, BYTE_FLOOR)).to_u8()) }
+            for y in 0..rows { map_bytes(plane[y * stride..y * stride + row], codes, mut out, y * row) }
+        } else {
+            let to_srgb = columns(matrix)
+            for y in 0..rows {
+                convert_bytes(plane[y * stride..y * stride + row], levels, to_srgb, table, mut out, y * row)
+            }
+        }
+    }
+    1
+}
+
+/// Whether every word is below `2^bits`.
+priv fn fits(row: [u8], bits: u32) -> bool {
+    let seen = std.simd.u32x8.splat(0)
+    let at: u64 = 0
+    while at + 32 <= row.len() {
+        seen = seen | std.simd.u32x8.load(row, at)
+        at += 32
+    }
+    let rest: u32 = 0
+    while at + 4 <= row.len() {
+        rest = rest | std.bytes.load_u32_le(row, at)
+        at += 4
+    }
+    for word in seen.to_array() { rest = rest | word }
+    (rest | (rest >> 16)) & 0xffff & ~((1u32 << bits) - 1) == 0
+}
+
+@inline(always)
+priv fn copy(row: [u8], mut out: [u8], to: u64) {
+    let at: u64 = 0
+    while at + 32 <= row.len() {
+        std.simd.u8x32.load(row, at).store(mut out, to + at)
+        at += 32
+    }
+    while at < row.len() {
+        out[to + at] = row[at]
+        at += 1
+    }
+}
+
+/// `(v * 65535 + max / 2) / max` for `max = 2^bits - 1` and `bits` from 9 to 15. The quotient is
+/// `v << (16 - bits)` plus a small one whose dividend fits in 16 bits, which needs no division.
+@inline(always)
+@overflow(wrap)
+priv fn stretched(v: simd<u32, 8>, bits: u32) -> simd<u32, 8> {
+    let b = std.simd.u32x8.splat(bits)
+    let s = std.simd.u32x8.splat(16 - bits)
+    let half = std.simd.u32x8.splat(((1u32 << bits) - 1) >> 1)
+    let n = (v << s) - v + half
+    (v << s) + ((n + (n >> b) + std.simd.u32x8.splat(1)) >> b)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn stretched_word(v: u32, bits: u32) -> u32 {
+    let n = (v << (16 - bits)) - v + (((1u32 << bits) - 1) >> 1)
+    (v << (16 - bits)) + ((n + (n >> bits) + 1) >> bits)
+}
+
+priv fn stretch(row: [u8], bits: u32, mut out: [u8], to: u64) {
+    let low = std.simd.u32x8.splat(0xffff)
+    let sixteen = std.simd.u32x8.splat(16)
+    let at: u64 = 0
+    while at + 32 <= row.len() {
+        let pair = std.simd.u32x8.load(row, at);
+        (stretched(pair & low, bits) | (stretched(pair >> sixteen, bits) << sixteen)).store(mut out, to + at)
+        at += 32
+    }
+    while at + 4 <= row.len() {
+        let pair = std.bytes.load_u32_le(row, at)
+        std.bytes.store_u32_le_slice(mut out, to + at, stretched_word(pair & 0xffff, bits) | (stretched_word(pair >> 16, bits) << 16))
+        at += 4
+    }
+}
+
+@inline(always)
+priv fn held(level: f64, low: f64) -> f64 { clamped(std.simd.f64x4.splat(level), low).lane(0) }
+
+priv struct Columns { red: simd<f64, 4>, green: simd<f64, 4>, blue: simd<f64, 4> }
+
+/// Three row-major rows as columns, so one vector sum gives all three outputs.
+priv fn columns(m: [f64]) -> Columns {
+    Columns {
+        red: std.simd.f64x4.from_array([m[0], m[3], m[6], 0.0]),
+        green: std.simd.f64x4.from_array([m[1], m[4], m[7], 0.0]),
+        blue: std.simd.f64x4.from_array([m[2], m[5], m[8], 0.0]),
+    }
+}
+
+/// The matrix product in the order `row[0] * r + row[1] * g + row[2] * b`, ready for a code.
+@inline(always)
+priv fn mixed(m: view Columns, r: f64, g: f64, b: f64, low: f64) -> [f64; 4] {
+    clamped(m.red * std.simd.f64x4.splat(r) + m.green * std.simd.f64x4.splat(g) + m.blue * std.simd.f64x4.splat(b), low).to_array()
+}
+
+priv fn map_bytes(row: [u8], codes: [u8], mut out: [u8], to: u64) {
+    let at: u64 = 0
+    while at + 4 <= row.len() {
+        out[to + at] = codes[row[at].to_u64()]
+        out[to + at + 1] = codes[row[at + 1].to_u64()]
+        out[to + at + 2] = codes[row[at + 2].to_u64()]
+        out[to + at + 3] = row[at + 3]
+        at += 4
+    }
+}
+
+priv fn convert_bytes(row: [u8], levels: [f64], m: view Columns, table: [u64], mut out: [u8], to: u64) {
+    let at: u64 = 0
+    while at + 4 <= row.len() {
+        let pixel = std.bytes.load_u32_le(row, at)
+        let linear = mixed(m, levels[(pixel & 255).to_u64()], levels[((pixel >> 8) & 255).to_u64()], levels[((pixel >> 16) & 255).to_u64()], BYTE_FLOOR)
+        let word = byte_code(table, linear[0]) | (byte_code(table, linear[1]) << 8) | (byte_code(table, linear[2]) << 16)
+        std.bytes.store_u32_le_slice(mut out, to + at, word | (pixel & 0xff00_0000))
+        at += 4
+    }
+}
+
+@inline(always)
+priv fn alpha_word(pixel: u64, bits: u32) -> u64 {
+    let v = (pixel >> 48).to_u32();
+    (if bits == 16 { v } else { stretched_word(v, bits) }).to_u64() << 48
+}
+
+priv fn map_words(row: [u8], bits: u32, codes: [u16], mut out: [u8], to: u64) {
+    let at: u64 = 0
+    while at + 8 <= row.len() {
+        let pixel = std.bytes.load_u64_le(row, at)
+        let word = codes[pixel & 0xffff].to_u64() | (codes[(pixel >> 16) & 0xffff].to_u64() << 16) | (codes[(pixel >> 32) & 0xffff].to_u64() << 32)
+        std.bytes.store_u64_le_slice(mut out, to + at, word | alpha_word(pixel, bits))
+        at += 8
+    }
+}
+
+priv fn convert_words(row: [u8], bits: u32, levels: [f64], m: view Columns, steps: [f64], guesses: [f64], mut out: [u8], to: u64) {
+    let at: u64 = 0
+    while at + 8 <= row.len() {
+        let pixel = std.bytes.load_u64_le(row, at)
+        let linear = mixed(m, levels[pixel & 0xffff], levels[(pixel >> 16) & 0xffff], levels[(pixel >> 32) & 0xffff], 0.0)
+        let word = word_code(steps, guesses, linear[0]).to_u64()
+            | (word_code(steps, guesses, linear[1]).to_u64() << 16)
+            | (word_code(steps, guesses, linear[2]).to_u64() << 32)
+        std.bytes.store_u64_le_slice(mut out, to + at, word | alpha_word(pixel, bits))
+        at += 8
+    }
+}

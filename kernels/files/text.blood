@@ -1,0 +1,76 @@
+/// Byte helpers shared by the file kernels. Names are raw bytes: Linux allows any, not only UTF-8.
+namespace shadowroom.files
+
+@inline(always)
+priv fn lower(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+/// Item `i` of a list stored as one text and the end of each item.
+@inline(always)
+priv fn item(text: [u8], ends: [u32], i: u64) -> [u8] {
+    let from: u64 = if i == 0 { 0 } else { ends[i - 1].to_u64() }
+    text[from..ends[i].to_u64()]
+}
+
+/// Whether `ends` describes consecutive items inside `text`.
+priv fn valid_list(text: [u8], ends: [u32]) -> bool {
+    let from: u32 = 0
+    for i in 0..ends.len() {
+        if ends[i] < from { return false }
+        from = ends[i]
+    }
+    from.to_u64() <= text.len()
+}
+
+priv fn equal_folded(a: [u8], b: [u8]) -> bool {
+    let n = a.len()
+    if b.len() != n { return false }
+    for i in 0..n { if lower(a[i]) != lower(b[i]) { return false } }
+    true
+}
+
+/// The end of the stem of a file name, its last dot. A leading dot starts a name, not an
+/// extension. Without an extension this is the length of the name.
+@inline(always)
+priv fn stem_end(name: [u8]) -> u64 {
+    let i = name.len()
+    while i > 1 {
+        i -= 1
+        if name[i] == '.' { return i }
+    }
+    name.len()
+}
+
+/// Whether `Path` would see exactly the parts between the slashes of this absolute path: no empty
+/// parts, no `.` and no slash at the end. The kernels refuse other paths and leave them to Rust.
+priv fn is_plain(p: [u8]) -> bool {
+    let n = p.len()
+    if n == 0 || p[0] != '/' { return false }
+    if n == 1 { return true }
+    if p[n - 1] == '/' { return false }
+    let i: u64 = 0
+    while i + 1 < n {
+        i = std.bytes.find_byte(p, i, n, '/')
+        if i + 1 >= n { break }
+        let next = p[i + 1]
+        if next == '/' || (next == '.' && (i + 2 == n || p[i + 2] == '/')) { return false }
+        i += 1
+    }
+    true
+}
+
+/// The offset of the last slash of a plain path.
+priv fn last_slash(p: [u8]) -> u64 {
+    let i = p.len()
+    while i > 0 {
+        i -= 1
+        if p[i] == '/' { return i }
+    }
+    0
+}
+
+/// Whether `path` is `folder` or lies in it. Both are plain.
+priv fn is_within(path: [u8], folder: [u8]) -> bool {
+    let n = folder.len()
+    if n == 1 { return true }
+    path.len() >= n && (path.len() == n || path[n] == '/') && std.bytes.eq(path[0..n], folder)
+}

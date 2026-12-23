@@ -48,11 +48,12 @@ fn camera_name(model: &str) -> &str {
 
 /// The first visible frame of the next burst worth deciding: no pick, at least
 /// two frames in the view and one of them undecided (a burst rejected outright
-/// is finished). `later` lists the photos after the current
-/// one in view order, so this never wraps around. A burst that already began
-/// at or before the current photo is skipped rather than entered midway.
+/// is finished). `later` lists the photos after the current one in view order
+/// (view position, catalog position, ID), so this never wraps around. A burst
+/// that already began at or before the current photo is skipped rather than
+/// entered midway.
 fn next_unresolved_burst(
-    later: impl Iterator<Item = (usize, i64)>,
+    later: impl Iterator<Item = (usize, usize, i64)>,
     bursts: &BurstIndex,
     groups: &[Vec<i64>],
     visible_position: impl Fn(i64) -> Option<usize>,
@@ -60,9 +61,9 @@ fn next_unresolved_burst(
 ) -> Option<i64> {
     let mut seen = HashSet::new();
     later
-        .filter(|(_, id)| bursts.unresolved.contains(id))
-        .find_map(|(position, id)| {
-            let &(group, ..) = bursts.slots.get(&id)?;
+        .filter(|&(_, i, _)| bursts.unresolved(i))
+        .find_map(|(position, i, id)| {
+            let (group, ..) = bursts.slot(i)?;
             // One look at each burst keeps this linear in the view.
             if !seen.insert(group) {
                 return None;
@@ -559,7 +560,7 @@ impl Workspace {
             survey = self.survey_members()?;
             &survey
         } else {
-            self.groups.get(*self.group_lookup.get(&winner)?)?
+            self.groups.get(self.group_of(winner)?)?
         };
         let mut visible = 0;
         let mut targets = HashSet::new();
@@ -600,7 +601,7 @@ impl Workspace {
         let this = &*self;
         let later = || {
             let view = this.filtered.iter().enumerate().skip(this.selected + 1);
-            view.map(move |(position, &i)| (position, this.photos[i].id))
+            view.map(move |(position, &i)| (position, i, this.photos[i].id))
         };
         let burst = next_unresolved_burst(
             later(),
@@ -609,10 +610,12 @@ impl Workspace {
             |id| this.visible_position(id),
             |id| Filter::Unrated.accepts(&this.photos[this.photo_index[&id]]),
         );
-        let group = this.group_lookup.get(&winner);
-        let photo = later().map(|(_, id)| id).find(|id| {
-            !targets.contains(id) && !(this.bursts_only && this.group_lookup.get(id) == group)
-        });
+        let group = this.group_of(winner);
+        let photo = later()
+            .find(|(_, i, id)| {
+                !targets.contains(id) && !(this.bursts_only && this.bursts.group(*i) == group)
+            })
+            .map(|(_, _, id)| id);
         [burst, photo]
     }
 
@@ -1627,7 +1630,8 @@ mod tests {
         let bursts = BurstIndex::new(groups, &photos, &index);
         let position = |id: i64| view.iter().position(|&other| other == id);
         let after = position(current).unwrap() + 1;
-        let later = view.iter().copied().enumerate().skip(after);
+        let later = view.iter().enumerate().skip(after);
+        let later = later.map(|(position, id)| (position, index[id], *id));
         next_unresolved_burst(later, &bursts, groups, position, |id| {
             !picks.contains(&id) && !rejects.contains(&id)
         })

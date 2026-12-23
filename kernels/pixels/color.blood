@@ -1,0 +1,81 @@
+/// 8-bit RGB matrix-shaper colour conversion, with the arithmetic of LittleCMS's `MatShaperEval16`:
+/// an input curve and matrix in 1.14 fixed point, a clamp, then an output curve.
+namespace shadowroom.pixels
+
+const ROWS: u64 = 1024
+const CURVE: u64 = 16385
+
+/// Convert packed RGB or RGBA bytes. Alpha is copied.
+///
+/// `rows` holds three tables, for red, green and blue input. Entry `v` of each is four words: the
+/// curve's value for `v` times that channel's matrix column, then a zero. The red table also
+/// carries the rounding term. `curves` holds the three output curves, 16,385 bytes each.
+/// Returns 1 when `out` is complete.
+@export("sr_matrix_shaper")
+pub fn matrix_shaper(src: [u8], channels: u32, rows: [i32], curves: [u8], mut out: [u8]) -> i32 {
+    let step = channels.to_u64()
+    if step != 3 && step != 4 { return 0 }
+    if src.len() % step != 0 || out.len() != src.len() { return 0 }
+    if rows.len() != ROWS * 3 || curves.len() != CURVE * 3 { return 0 }
+    if step == 3 { shape(src, 3, rows, curves, mut out) } else { shape(src, 4, rows, curves, mut out) }
+    1
+}
+
+@inline(always)
+priv fn shape(src: [u8], step: u64, rows: [i32], curves: [u8], mut out: [u8]) {
+    let red = rows[0..ROWS]
+    let green = rows[ROWS..ROWS * 2]
+    let blue = rows[ROWS * 2..ROWS * 3]
+    let out_red = curves[0..CURVE]
+    let out_green = curves[CURVE..CURVE * 2]
+    let out_blue = curves[CURVE * 2..CURVE * 3]
+    let fraction = std.simd.i32x4.splat(14)
+    let zero = std.simd.i32x4.splat(0)
+    let one = std.simd.i32x4.splat(16384)
+    let n = src.len()
+    if out.len() != n { return }
+    let at: u64 = 0
+    while at + step <= n {
+        let r = std.simd.i32x4.load_slice(red, src[at].to_u64() * 4)
+        let g = std.simd.i32x4.load_slice(green, src[at + 1].to_u64() * 4)
+        let b = std.simd.i32x4.load_slice(blue, src[at + 2].to_u64() * 4)
+        let v = add4(add4(r, g), b) >> fraction
+        let low = std.simd.i32x4.select(v > zero, v, zero)
+        let c = std.simd.i32x4.select(low < one, low, one).to_array()
+        out[at] = out_red[c[0].to_u64()]
+        out[at + 1] = out_green[c[1].to_u64()]
+        out[at + 2] = out_blue[c[2].to_u64()]
+        if step == 4 { out[at + 3] = src[at + 3] }
+        at += step
+    }
+}
+
+/// Convert grey bytes, or grey and alpha pairs, with a table of RGB words. Grey becomes packed RGB;
+/// pairs become RGBA with their own alpha.
+@export("sr_gray_table")
+pub fn gray_table(src: [u8], channels: u32, table: [u32], mut out: [u8]) -> i32 {
+    if table.len() != 256 { return 0 }
+    let colors = table[0..256]
+    let n = src.len()
+    if channels == 2 {
+        if n % 2 != 0 || out.len() != n * 2 { return 0 }
+        let at: u64 = 0
+        while at + 2 <= n {
+            let color = colors[src[at].to_u64()] & 0xff_ffff
+            std.bytes.store_u32_le_slice(mut out, at * 2, color | (src[at + 1].to_u32() << 24))
+            at += 2
+        }
+        return 1
+    }
+    if channels != 1 || out.len() != n * 3 { return 0 }
+    let at: u64 = 0
+    // Each word spills into the next pixel, so the last one is stored by itself.
+    while at + 1 < n { std.bytes.store_u32_le_slice(mut out, at * 3, colors[src[at].to_u64()]); at += 1 }
+    if n > 0 {
+        let color = colors[src[at].to_u64()]
+        out[at * 3] = (color & 255).to_u8()
+        out[at * 3 + 1] = ((color >> 8) & 255).to_u8()
+        out[at * 3 + 2] = ((color >> 16) & 255).to_u8()
+    }
+    1
+}

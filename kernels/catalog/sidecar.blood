@@ -1,0 +1,218 @@
+/// The text of XMP sidecars and the rule that keeps them in step with the catalog. The rules are
+/// those of `src/sidecar.rs` and `src/catalog/library.rs`.
+namespace shadowroom.catalog
+
+/// Reads the decision fields of `xml`, which must be valid UTF-8. `out` receives whether
+/// Shadowroom wrote it, then rating, flag, label and trashed, each -1 when absent.
+@export("sr_xmp_parse")
+pub fn xmp_parse(xml: [u8], mut out: [i32]) -> i32 {
+    if out.len() != 5 { return 0 }
+    let from: u64 = 0
+    let to: u64 = 0
+    let creator = field(xml, b"xmp:CreatorTool", mut from, mut to) && xml[from..to] == b"Shadowroom"
+    out[0] = if creator && contains(xml, b"https://shadowroom.app/ns/1.0/") { 1 } else { 0 }
+
+    // An entity never spells a digit or letter, so no field needs unescaping before a comparison.
+    let rating: i64 = if field(xml, b"xmp:Rating", mut from, mut to) { number(xml[from..to], true) } else { NONE }
+    let prior: i64 = if field(xml, b"shadowroom:PriorRating", mut from, mut to) { number(xml[from..to], false) } else { NONE }
+    // Adobe's -1 means rejected. The rating it replaced is kept separately and may be invalid.
+    let stars = if prior >= 0 && prior <= 255 { prior } else { rating }
+    out[1] = if stars >= 0 && stars <= 5 { stars.to_i32() } else { -1 }
+
+    out[2] = if field(xml, b"shadowroom:Flag", mut from, mut to) {
+        let flag = xml[from..to]
+        if flag == b"pick" { 1 } else if flag == b"reject" { 2 } else { 0 }
+    } else if rating == -1 { 2 } else { -1 }
+
+    out[3] = if field(xml, b"xmp:Label", mut from, mut to) {
+        trim(xml, mut from, mut to)
+        label_index(xml, from, to)
+    } else { -1 }
+
+    out[4] = if field(xml, b"shadowroom:Trashed", mut from, mut to) {
+        if std.bytes.eq_ignore_ascii_case(xml, from, to, "true") { 1 } else { 0 }
+    } else { -1 }
+    1
+}
+
+priv const NONE: i64 = -1000
+
+priv fn contains(xml: [u8], needle: [u8]) -> bool {
+    std.bytes.find(xml, 0, xml.len(), needle) < xml.len()
+}
+
+priv fn label_index(xml: [u8], from: u64, to: u64) -> i32 {
+    if std.bytes.eq_ignore_ascii_case(xml, from, to, "red") { 1 }
+    else if std.bytes.eq_ignore_ascii_case(xml, from, to, "yellow") { 2 }
+    else if std.bytes.eq_ignore_ascii_case(xml, from, to, "green") { 3 }
+    else if std.bytes.eq_ignore_ascii_case(xml, from, to, "blue") { 4 }
+    else if std.bytes.eq_ignore_ascii_case(xml, from, to, "purple") { 5 }
+    else { 0 }
+}
+
+/// Finds an attribute (`name="value"`) or simple element (`<name>value</name>`).
+priv fn field(xml: [u8], name: [u8], mut from: u64, mut to: u64) -> bool {
+    let n = xml.len()
+    let rest: u64 = 0
+    while rest < n {
+        let at = std.bytes.find(xml, rest, n, name)
+        if at == n { return false }
+        // The name must not be the tail of a longer one. Text before the last match is spent.
+        let opened = at > rest && xml[at - 1] == '<'
+        let bounded = at == rest || opened || space_before(xml, rest, at) > 0
+        rest = at + name.len()
+        if !bounded { continue }
+        let i = skip_space(xml, rest)
+        if i == n { continue }
+        if xml[i] == '=' {
+            i = skip_space(xml, i + 1)
+            if i == n { return false }
+            let quote = xml[i]
+            if quote != '"' && quote != '\'' { continue }
+            let end = std.bytes.find_byte(xml, i + 1, n, quote)
+            if end == n { return false }
+            from = i + 1
+            to = end
+            return true
+        }
+        if opened && xml[i] == '>' {
+            let end = std.bytes.find_byte(xml, i + 1, n, '<')
+            if end == n { return false }
+            from = i + 1
+            to = end
+            trim(xml, mut from, mut to)
+            return true
+        }
+    }
+    false
+}
+
+/// A whole number as Rust parses it: digits after an optional plus, or a minus when `signed`.
+/// Large values only have to stay large.
+priv fn number(s: [u8], signed: bool) -> i64 {
+    if s.len() == 0 { return NONE }
+    let negative = signed && s[0] == '-'
+    let i: u64 = if negative || s[0] == '+' { 1 } else { 0 }
+    if i == s.len() { return NONE }
+    let sum: i64 = 0
+    while i < s.len() {
+        if s[i] < '0' || s[i] > '9' { return NONE }
+        sum = std.num.min<i64>(sum * 10 + (s[i] - '0').to_i64(), 1_000_000)
+        i += 1
+    }
+    if !negative { sum } else if sum == 1 { -1 } else if sum == 0 { 0 } else { NONE }
+}
+
+priv fn trim(s: [u8], mut from: u64, mut to: u64) {
+    from = std.num.min<u64>(skip_space(s, from), to)
+    loop {
+        let n = space_before(s, from, to)
+        if n == 0 { break }
+        to -= n
+    }
+}
+
+priv fn skip_space(s: [u8], start: u64) -> u64 {
+    let at = start
+    loop {
+        let n = space_at(s, at)
+        if n == 0 { break }
+        at += n
+    }
+    at
+}
+
+/// The length of the Unicode white space character at `at`, or 0.
+@inline(always)
+priv fn space_at(s: [u8], at: u64) -> u64 {
+    if at >= s.len() { return 0 }
+    let c = s[at]
+    if c < 0x80 { return if c == ' ' || (c >= 9 && c <= 13) { 1 } else { 0 } }
+    wide_space(s, at)
+}
+
+priv fn wide_space(s: [u8], at: u64) -> u64 {
+    if at + 1 >= s.len() { return 0 }
+    let b = s[at + 1]
+    if s[at] == 0xc2 { return if b == 0x85 || b == 0xa0 { 2 } else { 0 } }
+    if at + 2 >= s.len() { return 0 }
+    let c = s[at + 2]
+    let space = match s[at] {
+        0xe1 => b == 0x9a && c == 0x80,
+        0xe2 => (b == 0x80 && (c <= 0x8a || c == 0xa8 || c == 0xa9 || c == 0xaf)) || (b == 0x81 && c == 0x9f),
+        0xe3 => b == 0x80 && c == 0x80,
+        _ => false,
+    }
+    if space { 3 } else { 0 }
+}
+
+/// The length of the white space character that ends at `at` and starts at `from` or later.
+@inline(always)
+priv fn space_before(s: [u8], from: u64, at: u64) -> u64 {
+    if at <= from { return 0 }
+    if s[at - 1] < 0x80 { return space_at(s, at - 1) }
+    if at >= from + 2 && wide_space(s, at - 2) == 2 { return 2 }
+    if at >= from + 3 && wide_space(s, at - 3) == 3 { return 3 }
+    0
+}
+
+/// Appends `s` at `at` and returns the new end.
+@inline(always)
+priv fn put(mut out: [u8], at: u64, s: [u8]) -> u64 {
+    for i in 0..s.len() { out[at + i] = s[i] }
+    at + s.len()
+}
+
+priv fn label_name(label: u32) -> [u8] {
+    match label { 1 => b"Red", 2 => b"Yellow", 3 => b"Green", 4 => b"Blue", 5 => b"Purple", _ => b"" }
+}
+
+priv fn flag_name(flag: u32) -> [u8] {
+    match flag { 1 => b"pick", 2 => b"reject", _ => b"none" }
+}
+
+/// `rating` in decimal. It can exceed five in a damaged catalog.
+@inline(always)
+priv fn put_rating(mut out: [u8], start: u64, rating: u32) -> u64 {
+    let at = start
+    if rating >= 100 { out[at] = '0' + (rating / 100 % 10).to_u8(); at += 1 }
+    if rating >= 10 { out[at] = '0' + (rating / 10 % 10).to_u8(); at += 1 }
+    out[at] = '0' + (rating % 10).to_u8()
+    at + 1
+}
+
+/// Bytes `sr_xmp_render` may need.
+priv const RENDERED: u64 = 768
+
+/// Writes the sidecar of a decision and returns its length. These bytes also decide later
+/// whether a sidecar is ours, so they must not change.
+@export("sr_xmp_render")
+pub fn xmp_render(rating: u32, flag: u32, label: u32, trashed: u32, mut out: [u8]) -> i32 {
+    if rating > 255 || flag > 2 || label > 5 || trashed > 1 || out.len() < RENDERED { return 0 }
+    let at = put(mut out, 0, b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n  <rdf:Description rdf:about=\"\"\n    xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\"\n    xmlns:shadowroom=\"https://shadowroom.app/ns/1.0/\"\n    xmp:CreatorTool=\"Shadowroom\"\n    xmp:Rating=\"")
+    at = if flag == 2 { put(mut out, at, b"-1") } else { put_rating(mut out, at, rating) }
+    at = put(mut out, at, b"\"\n    xmp:Label=\"")
+    at = put(mut out, at, label_name(label))
+    at = put(mut out, at, b"\"\n    shadowroom:Flag=\"")
+    at = put(mut out, at, flag_name(flag))
+    at = put(mut out, at, b"\"\n    shadowroom:PriorRating=\"")
+    at = put_rating(mut out, at, rating)
+    at = put(mut out, at, b"\"\n    shadowroom:Trashed=\"")
+    at = if trashed == 1 { put(mut out, at, b"True") } else { put(mut out, at, b"False") }
+    at = put(mut out, at, b"\"/>\n </rdf:RDF>\n</x:xmpmeta>\n")
+    at.to_i32()
+}
+
+/// Writes `rating|flag|label|trashed`, the form `xmp_state` stores, and returns its length.
+@export("sr_decision_text")
+pub fn decision_text(rating: u32, flag: u32, label: u32, trashed: u32, mut out: [u8]) -> i32 {
+    if rating > 255 || flag > 2 || label > 5 || trashed > 1 || out.len() < 32 { return 0 }
+    let at = put_rating(mut out, 0, rating)
+    out[at] = '|'
+    at = put(mut out, at + 1, flag_name(flag))
+    out[at] = '|'
+    at = put(mut out, at + 1, label_name(label))
+    out[at] = '|'
+    out[at + 1] = if trashed == 1 { '1' } else { '0' }
+    (at + 2).to_i32()
+}

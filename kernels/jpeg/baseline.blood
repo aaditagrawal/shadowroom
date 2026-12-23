@@ -1,0 +1,97 @@
+/// Block decoding for sequential scans.
+namespace shadowroom.jpeg
+
+/// Reads the DC difference. Leaves at least 25 valid bits.
+@inline(always)
+@overflow(wrap)
+pub fn dc_difference(win: [u8], mut bits: Bits, table: view Table) -> i32 fails { Fault } {
+    refill(win, mut bits)
+    let entry = table.one[bits.buffer >> 53].to_u32()
+    let size = (entry & 15).to_u64()
+    if entry == 0 {
+        size = (long_symbol(mut bits, table)? & 15).to_u64()
+    } else {
+        drop_bits(mut bits, (entry >> 8).to_u64())
+    }
+    let value = top_value(bits.buffer, size)
+    drop_bits(mut bits, size)
+    value
+}
+
+/// One AC symbol, for the rare cases the lookups leave: a long code, or a second symbol that
+/// belongs to the next block. Returns the new index in the encoding of `Table.pair`.
+@cold
+@overflow(wrap)
+priv fn ac_symbol(win: [u8], mut bits: Bits, table: view Table, mut block: [i16; 256], k: u32) -> u32 fails { Fault } {
+    refill(win, mut bits)
+    let entry = table.one[bits.buffer >> 53].to_u32()
+    let symbol = entry & 255
+    if entry == 0 { symbol = long_symbol(mut bits, table)? }
+    else { drop_bits(mut bits, (entry >> 8).to_u64()) }
+    let size = symbol & 15
+    if size == 0 {
+        if symbol != 0xf0 { return k + END_OF_BLOCK }
+        if k + 16 > 64 { fail Fault.Damaged }
+        return k + 16
+    }
+    let at = k + (symbol >> 4)
+    if at > 63 { fail Fault.Damaged }
+    block[PLACE[at.to_u64() & 255]] = top_value(bits.buffer, size.to_u64()).to_i16()
+    drop_bits(mut bits, size.to_u64())
+    at + 1
+}
+
+/// `top_value` for a size of at least one. Size 0 gives any number.
+@inline(always)
+@overflow(wrap)
+priv fn last_value(buffer: u64, size: u64) -> i32 {
+    let low = ((buffer.to_i64() >> 63i64) ^ -1i64) & (1i64 - (1i64 << size.to_i64()))
+    ((buffer >> ((0 - size) & 63)).to_i64() + low).to_i32()
+}
+
+/// Adds the AC coefficients to a cleared `block`. Returns the zigzag index after the last one.
+@inline(always)
+@overflow(wrap)
+pub fn ac_store(win: [u8], mut bits: Bits, table: view Table, mut block: [i16; 256]) -> u32 fails { Fault } {
+    // A copy, so that the compiler can keep the bit buffer in registers.
+    let b = bits
+    let k: u32 = 1
+    loop {
+        refill(win, mut b)
+        let entry = table.pair[b.buffer >> 53]
+        let used = (entry & 63).to_u64()
+        let head = ((entry >> 14) & 15).to_u64()
+        let next = k + ((entry >> 6) & 255)
+        let value = last_value(b.buffer << head, used - head)
+        block[PLACE[(k + ((entry >> 18) & 15)).to_u64() & 255]] = (entry.to_i32() >> 22).to_i16()
+        block[PLACE[(next - 1).to_u64() & 255]] = value.to_i16()
+        if next < 64 { drop_bits(mut b, used); k = next; continue }
+        if next == 64 || next - 129 <= 62 { drop_bits(mut b, used); k = next; break }
+        let slow = b
+        k = ac_symbol(win, mut slow, table, mut block, k)?
+        b = slow
+        if k >= 64 { break }
+    }
+    bits = b
+    k & 127
+}
+
+/// Reads past the AC coefficients.
+@inline(always)
+@overflow(wrap)
+pub fn ac_skip(win: [u8], mut bits: Bits, table: view Table, mut unused: [i16; 256]) fails { Fault } {
+    let b = bits
+    let k: u32 = 1
+    loop {
+        refill(win, mut b)
+        let entry = table.skip[b.buffer >> 52].to_u32()
+        let next = k + (entry >> 6)
+        if next < 64 { drop_bits(mut b, (entry & 63).to_u64()); k = next; continue }
+        if next == 64 || next - 129 <= 62 { drop_bits(mut b, (entry & 63).to_u64()); break }
+        let slow = b
+        k = ac_symbol(win, mut slow, table, mut unused, k)?
+        b = slow
+        if k >= 64 { break }
+    }
+    bits = b
+}

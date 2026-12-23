@@ -1,0 +1,402 @@
+/// The preview disk cache's lossless pixel format. `src/media/packed.rs` describes it and holds the
+/// Rust version, which reads and writes the same bytes.
+///
+/// One vector covers a group of eight RGBA pixels. In its planar form lanes 0 to 3 hold green, red,
+/// blue and alpha of the first four pixels, lanes 4 to 7 those of the last four.
+namespace shadowroom.cachepng
+
+const TRAILER: u64 = 32
+
+@inline(always)
+priv fn as_bytes(v: simd<u32, 8>) -> simd<u8, 32> {
+    let buf = [0u8; 32]
+    v.store(mut buf, 0)
+    std.simd.u8x32.load(buf, 0)
+}
+
+@inline(always)
+priv fn as_words(v: simd<u8, 32>) -> simd<u32, 8> {
+    let buf = [0u8; 32]
+    v.store(mut buf, 0)
+    std.simd.u32x8.load(buf, 0)
+}
+
+/// Shifts by amounts below 32, so masking the count never changes it.
+@inline(always)
+@overflow(wrap)
+priv fn up(v: simd<u32, 8>, by: simd<u32, 8>) -> simd<u32, 8> { v << by }
+
+@inline(always)
+@overflow(wrap)
+priv fn down(v: simd<u32, 8>, by: simd<u32, 8>) -> simd<u32, 8> { v >> by }
+
+@inline(always)
+priv fn every(x: u32) -> simd<u32, 8> { std.simd.u32x8.splat(x) }
+
+/// The last pixel of `before` followed by the first seven of `v`.
+@inline(always)
+priv fn shift_in(before: simd<u32, 8>, v: simd<u32, 8>) -> simd<u32, 8> {
+    let a = before.to_array(); let b = v.to_array()
+    std.simd.u32x8.from_array([a[7], b[0], b[1], b[2], b[3], b[4], b[5], b[6]])
+}
+
+/// Swaps between interleaved and planar order within four pixels. RGBA to GRBA and back differ.
+@inline(always)
+priv fn to_planar(v: simd<u32, 8>) -> simd<u8, 32> {
+    as_bytes(v).swizzle(std.simd.u8x32.from_array([
+        1, 5, 9, 13, 0, 4, 8, 12, 2, 6, 10, 14, 3, 7, 11, 15,
+        1, 5, 9, 13, 0, 4, 8, 12, 2, 6, 10, 14, 3, 7, 11, 15,
+    ]))
+}
+
+@inline(always)
+priv fn to_pixels(v: simd<u8, 32>) -> simd<u8, 32> {
+    v.swizzle(std.simd.u8x32.from_array([
+        4, 0, 8, 12, 5, 1, 9, 13, 6, 2, 10, 14, 7, 3, 11, 15,
+        4, 0, 8, 12, 5, 1, 9, 13, 6, 2, 10, 14, 7, 3, 11, 15,
+    ]))
+}
+
+/// Green's bytes in the red and blue lanes, zeros elsewhere.
+@inline(always)
+priv fn green_beside(v: simd<u8, 32>) -> simd<u8, 32> {
+    v.swizzle(std.simd.u8x32.from_array([
+        16, 16, 16, 16, 0, 1, 2, 3, 0, 1, 2, 3, 16, 16, 16, 16,
+        16, 16, 16, 16, 0, 1, 2, 3, 0, 1, 2, 3, 16, 16, 16, 16,
+    ]))
+}
+
+/// Maps the signed bytes 0, -1, 1, -2, ... to 0, 1, 2, 3, ...
+@inline(always)
+priv fn fold(v: simd<u8, 32>) -> simd<u8, 32> {
+    let sign = std.simd.u8x32.select(v > std.simd.u8x32.splat(127), std.simd.u8x32.splat(255), std.simd.u8x32.splat(0))
+    v.wrapping_add(v) ^ sign
+}
+
+@inline(always)
+priv fn unfold(v: simd<u32, 8>) -> simd<u8, 32> {
+    let half = as_bytes(down(v, every(1)) & every(0x7f7f_7f7f))
+    let odd = as_bytes(v & every(0x0101_0101))
+    half ^ std.simd.u8x32.splat(0).wrapping_sub(odd)
+}
+
+/// Bits the largest byte of each channel needs, across both halves of a group.
+@inline(always)
+priv fn widths(v: simd<u8, 32>) -> simd<u8, 16> {
+    let w = as_words(v).to_array()
+    let both = std.simd.u32x4.from_array([w[0], w[1], w[2], w[3]]) | std.simd.u32x4.from_array([w[4], w[5], w[6], w[7]])
+    let half = both | (both >> std.simd.u32x4.splat(16))
+    let folded = (half | (half >> std.simd.u32x4.splat(8))) & std.simd.u32x4.splat(255)
+    let buf = [0u8; 16]
+    folded.store(mut buf, 0)
+    let low = std.simd.u8x16.load(buf, 0) & std.simd.u8x16.splat(15)
+    (folded >> std.simd.u32x4.splat(4)).store(mut buf, 0)
+    let high = std.simd.u8x16.load(buf, 0)
+    std.simd.u8x16.max(
+        std.simd.u8x16.from_array([0, 1, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4]).swizzle(low),
+        std.simd.u8x16.from_array([0, 5, 6, 6, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8, 8]).swizzle(high),
+    )
+}
+
+/// The same four words in both halves.
+@inline(always)
+priv fn twice(v: simd<u8, 16>) -> simd<u32, 8> {
+    let buf = [0u8; 16]
+    v.store(mut buf, 0)
+    let w = std.simd.u32x4.load(buf, 0).to_array()
+    std.simd.u32x8.from_array([w[0], w[1], w[2], w[3], w[0], w[1], w[2], w[3]])
+}
+
+/// Four bytes, one from each word.
+@inline(always)
+priv fn gather(v: simd<u8, 16>) -> u32 {
+    let buf = [0u8; 16]
+    v.swizzle(std.simd.u8x16.from_array([0, 4, 8, 12, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16])).store(mut buf, 0)
+    std.simd.u32x4.load(buf, 0).lane(0)
+}
+
+/// Writes one group's channels at `at` and returns its codes, a byte each, and its bits, a byte each.
+/// `out` must have 32 bytes left there.
+@inline(always)
+priv fn put_group(e: simd<u32, 8>, mut out: [u8], at: u64, channels: u64) -> (u32, u32) {
+    let plain = to_planar(e)
+    let related = plain.wrapping_sub(green_beside(plain))
+    let a = fold(plain); let b = fold(related)
+    let bits_a = widths(a); let bits_b = widths(b)
+    let seven = std.simd.u8x16.splat(7)
+    let eight = std.simd.u8x16.splat(8)
+    let better = (bits_b < bits_a) & (bits_b < seven)
+    let bits = std.simd.u8x16.select(better, bits_b, bits_a)
+    let plain_code = std.simd.u8x16.select(bits_a == eight, std.simd.u8x16.splat(15), bits_a)
+    let code = gather(std.simd.u8x16.select(better, bits_b | eight, plain_code))
+    let flag = twice(std.simd.u8x16.select(better, std.simd.u8x16.splat(255), std.simd.u8x16.splat(0)))
+    let width = twice(bits)
+    let chosen = std.simd.u32x8.select((flag & every(255)) != every(0), as_words(b), as_words(a))
+    // Fields of `bits` bits, eight bits apart, then sixteen, become adjacent.
+    let pairs = (chosen & every(0x00ff_00ff)) | up(down(chosen, every(8)) & every(0x00ff_00ff), width)
+    let fours = (pairs & every(0xffff)) | up(down(pairs, every(16)), width.wrapping_add(width))
+    let w = fours.to_array()
+    let size = gather(bits)
+    let g = (size & 255).to_u64(); let r = ((size >> 8) & 255).to_u64(); let l = ((size >> 16) & 255).to_u64()
+    std.bytes.store_u64_le_slice(mut out, at, join(w[0], w[4], g))
+    std.bytes.store_u64_le_slice(mut out, at + g, join(w[1], w[5], r))
+    std.bytes.store_u64_le_slice(mut out, at + g + r, join(w[2], w[6], l))
+    if channels == 4 {
+        std.bytes.store_u64_le_slice(mut out, at + g + r + l, join(w[3], w[7], (size >> 24).to_u64()))
+    }
+    (code, size)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn join(low: u32, high: u32, bits: u64) -> u64 { low.to_u64() | (high.to_u64() << (bits * 4)) }
+
+/// Sum of four bytes that are at most 8.
+@inline(always)
+@overflow(wrap)
+priv fn total(bytes: u32) -> u64 { ((bytes * 0x0101_0101) >> 24).to_u64() }
+
+/// Pack RGBA rows into `out`, which needs the size `packed_bound` gives. `alpha` is 0 to store
+/// three channels. Returns 1 with the length in `size`, or 2 when `alpha` is 0 and a pixel is not
+/// opaque.
+@export("sr_pack_pixels")
+pub fn pack_pixels(src: [u8], width: u32, alpha: u32, mut out: [u8], mut size: [u64]) -> i32 {
+    let w = width.to_u64()
+    if w == 0 || size.len() != 1 || src.len() == 0 || src.len() % (w * 4) != 0 { return 0 }
+    if alpha == 0 { pack(src, w, 3, mut out, mut size) } else { pack(src, w, 4, mut out, mut size) }
+}
+
+/// The change of each pixel from the one above, for the `n` bytes from `from` on. Zeros after those.
+priv fn last_change(row: [u8], above: [u8], from: u64, mut mask: [u8]) -> simd<u32, 8> {
+    let part = [0u8; 32]
+    for i in from..row.len() { part[i - from] = less(row[i], above[i]); mask[i - from] = 255 }
+    std.simd.u32x8.load(part, 0)
+}
+
+@inline(always)
+priv fn change_at(row: [u8], above: [u8], at: u64) -> simd<u32, 8> {
+    as_words(std.simd.u8x32.load(row, at).wrapping_sub(std.simd.u8x32.load(above, at)))
+}
+
+/// The change from the pixel to the left.
+@inline(always)
+priv fn across(before: simd<u32, 8>, change: simd<u32, 8>) -> simd<u32, 8> {
+    as_words(as_bytes(change).wrapping_sub(as_bytes(shift_in(before, change))))
+}
+
+@inline(always)
+priv fn put_codes(mut out: [u8], at: u64, pair: u32, channels: u64) {
+    out[at] = (pair & 255).to_u8()
+    out[at + 1] = ((pair >> 8) & 255).to_u8()
+    out[at + 2] = ((pair >> 16) & 255).to_u8()
+    if channels == 4 { out[at + 3] = (pair >> 24).to_u8() }
+}
+
+@inline(always)
+priv fn pack(src: [u8], w: u64, channels: u64, mut out: [u8], mut size: [u64]) -> i32 {
+    let stride = w * 4
+    let h = src.len() / stride
+    let pairs = (w + 15) / 16
+    if out.len() < 1 + h * (pairs * 4 + (w + 7) / 8 * 32) + TRAILER { return 0 }
+    let blank = opaque_row(w)
+    // A three-channel group only has alpha bits when some pixel is not opaque.
+    let counted: u32 = if channels == 4 { 0xffff_ffff } else { 0xff_ffff }
+    out[0] = channels.to_u8()
+    let at: u64 = 1
+    for y in 0..h {
+        let row = src[y * stride..(y + 1) * stride]
+        let above = if y == 0 { blank.view_of() } else { src[(y - 1) * stride..y * stride] }
+        let codes = at
+        at += pairs * channels
+        let before = every(0)
+        let hidden: u32 = 0
+        for pair in 0..w / 16 {
+            let first = change_at(row, above, pair * 64)
+            let (low, bits) = put_group(across(before, first), mut out, at, channels)
+            at += total(bits & counted)
+            before = change_at(row, above, pair * 64 + 32)
+            let (high, more) = put_group(across(first, before), mut out, at, channels)
+            at += total(more & counted)
+            hidden |= bits | more
+            put_codes(mut out, codes + pair * channels, low | (high << 4), channels)
+        }
+        let left = w % 16
+        if left > 0 {
+            let from = w / 16 * 64
+            let pair: u32 = 0
+            if left >= 8 {
+                let change = change_at(row, above, from)
+                let (low, bits) = put_group(across(before, change), mut out, at, channels)
+                at += total(bits & counted)
+                hidden |= bits
+                pair = low
+                before = change
+                from += 32
+            }
+            if left != 8 {
+                let mask = [0u8; 32]
+                let change = last_change(row, above, from, mut mask)
+                let (code, bits) = put_group(across(before, change) & std.simd.u32x8.load(mask, 0), mut out, at, channels)
+                at += total(bits & counted)
+                hidden |= bits
+                pair |= if left > 8 { code << 4 } else { code }
+            }
+            put_codes(mut out, codes + w / 16 * channels, pair, channels)
+        }
+        if hidden & ~counted != 0 { return 2 }
+    }
+    for i in at..at + TRAILER { out[i] = 0 }
+    size[0] = at + TRAILER
+    1
+}
+
+/// Stands in for the row above the first one.
+priv fn opaque_row(w: u64) -> Vec<u8> {
+    let row: Vec<u8> = Vec.filled(w * 4, 0u8)
+    for x in 0..w { row[x * 4 + 3] = 255 }
+    row
+}
+
+/// Bits for each code, a nibble each.
+const BITS: u64 = 0x8654_3210_7654_3210
+
+@inline(always)
+@overflow(wrap)
+priv fn bits_of(codes: u32, channel: u32) -> u64 {
+    let code = (codes >> (channel * 8)) & 15
+    (BITS >> (code * 4).to_u64()) & 15
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn low_word(v: u64) -> u32 { (v & 0xffff_ffff).to_u32() }
+
+@inline(always)
+@overflow(wrap)
+priv fn after(v: u64, bits: u64) -> u32 { ((v >> (bits * 4)) & 0xffff_ffff).to_u32() }
+
+/// Unpack exactly `width` x `height` pixels into `out`. Returns 1, or 2 when `src` describes
+/// anything else.
+@export("sr_unpack_pixels")
+pub fn unpack_pixels(src: [u8], width: u32, height: u32, mut out: [u8]) -> i32 {
+    let w = width.to_u64(); let h = height.to_u64()
+    if w == 0 || h == 0 || out.len() != w * h * 4 { return 0 }
+    if src.len() < 1 + TRAILER { return 2 }
+    if src[0] == 3 { unpack(src, w, h, 3, mut out) }
+    else if src[0] == 4 { unpack(src, w, h, 4, mut out) }
+    else { 2 }
+}
+
+/// The last byte of each lane, four times.
+@inline(always)
+priv fn last_bytes(v: simd<u8, 32>) -> [u32; 8] {
+    as_words(v.swizzle(std.simd.u8x32.from_array([
+        3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15,
+        3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15,
+    ]))).to_array()
+}
+
+/// Reads the group at `at`, which needs 32 readable bytes. Returns its planar changes from the row
+/// above, given the last pixel's in `carry`, and where the next group starts.
+@inline(always)
+priv fn take_group(src: [u8], at: u64, codes: u32, channels: u64, carry: simd<u8, 32>) -> (simd<u8, 32>, u64) {
+    let g = bits_of(codes, 0); let r = bits_of(codes, 1); let b = bits_of(codes, 2)
+    let green = std.bytes.load_u64_le(src, at)
+    let red = std.bytes.load_u64_le(src, at + g)
+    let blue = std.bytes.load_u64_le(src, at + g + r)
+    let next = at + g + r + b
+    let a: u64 = 0
+    let alpha: u64 = 0
+    if channels == 4 {
+        a = bits_of(codes, 3)
+        alpha = std.bytes.load_u64_le(src, next)
+        next += a
+    }
+    let fields = std.simd.u32x8.from_array([
+        low_word(green), low_word(red), low_word(blue), low_word(alpha),
+        after(green, g), after(red, r), after(blue, b), after(alpha, a),
+    ])
+    // Lane `c` of each half takes byte `c` of the codes.
+    let lanes = as_words(as_bytes(every(codes)).swizzle(std.simd.u8x32.from_array([
+        0, 16, 16, 16, 1, 16, 16, 16, 2, 16, 16, 16, 3, 16, 16, 16,
+        0, 16, 16, 16, 1, 16, 16, 16, 2, 16, 16, 16, 3, 16, 16, 16,
+    ])))
+    let bits = as_words(std.simd.u8x32.from_array([
+        0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 8,
+        0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 8,
+    ]).swizzle(as_bytes(lanes))) & every(15)
+    let two = bits.wrapping_add(bits)
+    let mask2 = up(every(1), two).wrapping_sub(every(1))
+    let mask1 = up(every(0x1_0001), bits).wrapping_sub(every(0x1_0001))
+    let halves = (fields & mask2) | up(down(fields, two) & mask2, every(16))
+    let plain = unfold((halves & mask1) | up(down(halves, bits) & mask1, every(8)))
+    // Codes 8 to 14 add green's differences.
+    let related = (lanes > every(7)) & (lanes != every(15))
+    let extra = std.simd.u32x8.select(related, as_words(green_beside(plain)), every(0))
+    let e = as_words(plain.wrapping_add(as_bytes(extra)))
+    // Running sums along the row: within a lane, then from the lower half, then the carry.
+    let s = as_words(as_bytes(e).wrapping_add(as_bytes(up(e, every(8)))))
+    let sums = as_bytes(s).wrapping_add(as_bytes(up(s, every(16))))
+    let ends = last_bytes(sums)
+    let bridge = std.simd.u32x8.from_array([0, 0, 0, 0, ends[0], ends[1], ends[2], ends[3]])
+    (sums.wrapping_add(as_bytes(bridge)).wrapping_add(carry), next)
+}
+
+/// The last pixel's changes, for every pixel of the next group.
+@inline(always)
+priv fn carried(change: simd<u8, 32>) -> simd<u8, 32> {
+    let ends = last_bytes(change)
+    as_bytes(std.simd.u32x8.from_array([ends[4], ends[5], ends[6], ends[7], ends[4], ends[5], ends[6], ends[7]]))
+}
+
+@inline(always)
+priv fn unpack(src: [u8], w: u64, h: u64, channels: u64, mut out: [u8]) -> i32 {
+    let stride = w * 4
+    let limit = src.len()
+    if out.len() != h * stride { return 0 }
+    let known: u32 = if channels == 4 { 0x0f0f_0f0f } else { 0x000f_0f0f }
+    let at: u64 = 1
+    let above = opaque_row(w)
+    for y in 0..h {
+        let codes_at = at
+        at += (w + 15) / 16 * channels
+        let base = y * stride
+        let carry = std.simd.u8x32.splat(0)
+        let x: u64 = 0
+        while x + 8 <= w {
+            // Every load below stays inside the trailer. This also covers the row's codes.
+            if at + TRAILER > limit { return 2 }
+            let pair = std.bytes.load_u32_le(src, codes_at + x / 16 * channels)
+            let codes = if x & 8 == 0 { pair & known } else { (pair >> 4) & known }
+            let (change, next) = take_group(src, at, codes, channels, carry)
+            carry = carried(change)
+            at = next
+            let to = base + x * 4
+            let top = if y == 0 { std.simd.u8x32.load(above.view_of(), x * 4) } else { std.simd.u8x32.load(out, to - stride) }
+            to_pixels(change).wrapping_add(top).store(mut out, to)
+            x += 8
+        }
+        if x < w {
+            if at + TRAILER > limit { return 2 }
+            let pair = std.bytes.load_u32_le(src, codes_at + x / 16 * channels)
+            let codes = if x & 8 == 0 { pair & known } else { (pair >> 4) & known }
+            let (change, next) = take_group(src, at, codes, channels, carry)
+            at = next
+            let part = [0u8; 32]
+            to_pixels(change).store(mut part, 0)
+            for i in x * 4..stride {
+                let top = if y == 0 { above[i] } else { out[base + i - stride] }
+                out[base + i] = plus(part[i - x * 4], top)
+            }
+        }
+    }
+    if at + TRAILER == limit { 1 } else { 2 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn plus(a: u8, b: u8) -> u8 { a + b }
+
+@inline(always)
+@overflow(wrap)
+priv fn less(a: u8, b: u8) -> u8 { a - b }

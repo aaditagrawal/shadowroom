@@ -1,0 +1,48 @@
+/// The sessions of an import, as in `timeline_from_times` of `src/ingest.rs`.
+namespace shadowroom.ingest
+
+/// Starts a session where the day changes, or where more than `gap` milliseconds lie between
+/// neighbours. `times` holds camera clock times in milliseconds, in scan order. A time before
+/// `day_start` counts for the day before.
+///
+/// `starts` receives the index of each first photo, `labels` its day and time of 15 bytes as
+/// `2026-01-3123:59`, and `count[0]` the number of sessions.
+/// Returns 2 for a year without four digits and for an hour past 23, 3 when the outputs are too small for `count[0]`.
+@export("sr_timeline")
+pub fn timeline(times: [i64], gap: i64, day_start: u32, mut starts: [u64], mut labels: [u8], mut count: [u64]) -> i32 {
+    if count.len() != 1 || gap < 0 || labels.len() / 15 < starts.len() { return 0 }
+    if day_start > 23 { return 2 }
+    let first_time = FIRST_DAY * DAY_MS
+    let end_time = (LAST_DAY + 1) * DAY_MS
+    let shift = day_start.to_i64() * 3_600_000
+    let sessions: u64 = 0
+    let before: i64 = 0
+    // Where the day of the last photo starts and ends.
+    let from: i64 = 0
+    let to: i64 = 0
+    let text: Vec<u8> = Vec.new()
+    for i in 0..times.len() {
+        let time = times[i]
+        if time < first_time || time >= end_time { return 2 }
+        let apart = if time > before { time - before } else { before - time }
+        if time < from || time >= to || apart > gap {
+            let day = floor_div(time - shift, DAY_MS)
+            from = day * DAY_MS + shift
+            to = from + DAY_MS
+            if sessions < starts.len() {
+                starts[sessions] = i
+                text.clear()
+                date_text(mut text, day)
+                let minutes = floor_div(time, 60_000) - floor_div(time, DAY_MS) * 1440
+                padded(mut text, (minutes / 60).to_u64(), 2)
+                text.push(':')
+                padded(mut text, (minutes % 60).to_u64(), 2)
+                for at in 0..15 { labels[sessions * 15 + at] = text[at] }
+            }
+            sessions += 1
+        }
+        before = time
+    }
+    count[0] = sessions
+    if sessions > starts.len() { 3 } else { 1 }
+}

@@ -2,7 +2,10 @@
 //! Receipts and cached fingerprints can narrow the search, but a match always
 //! requires reading a distinct, complete, currently available copy.
 use super::{CHUNK, SAMPLE, Source, fingerprint, stopped};
-use crate::ingest::{IngestGroup, Scan, SourceFile};
+use crate::{
+    ingest::{IngestGroup, Scan, SourceFile},
+    kernels::files as kernel,
+};
 use anyhow::{Context, Result, ensure};
 use blake3::Hash;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -233,15 +236,39 @@ impl Work<'_> {
         }))
     }
 
-    fn source<'g>(&mut self, group: &'g IngestGroup) -> Result<Wanted<'g>> {
+    /// `None` when no known copy has the size of the original. Its files are
+    /// opened, and known to be on the card, but not read.
+    fn source<'g>(
+        &mut self,
+        group: &'g IngestGroup,
+        sizes: Option<&HashSet<u64>>,
+    ) -> Result<Option<Wanted<'g>>> {
         group.photo.require_local("Import duplicate check")?;
+        let unknown = sizes.is_some_and(|sizes| !sizes.contains(&group.primary.size));
         let mut files = Vec::with_capacity(2 + group.sidecars.len());
         for member in group.files() {
             let (file, _) = self.snapshot(&member.path, Some(member))?;
-            files.push(self.read(file, None)?.context("Incomplete source")?);
+            if unknown {
+                // A damaged card or missing permission shows here.
+                file.open()?;
+            } else {
+                files.push(self.read(file, None)?.context("Incomplete source")?);
+            }
         }
-        Ok(Wanted { group, files })
+        Ok((!unknown).then_some(Wanted { group, files }))
     }
+}
+
+/// Every size a copy can have: catalogued photos in any state, and imports
+/// with a hash. A photo of another size has no match and no import history,
+/// so its card files need not be read.
+fn known_sizes(db: &Connection) -> rusqlite::Result<HashSet<u64>> {
+    db.prepare(
+        "SELECT size_bytes FROM photos WHERE source_device IS NULL
+         UNION SELECT size FROM ingest_log WHERE content_hash IS NOT NULL",
+    )?
+    .query_map([], |row| row.get(0))?
+    .collect()
 }
 
 struct Target {
@@ -253,17 +280,22 @@ struct Target {
 }
 
 fn eligible(path: &Path, work: &Work<'_>) -> bool {
-    path.is_absolute()
-        && !work.on_card(path)
-        && !path.components().any(|part| match part {
-            Component::ParentDir => true,
-            Component::Normal(name) => {
-                let bytes = name.as_encoded_bytes();
-                bytes.starts_with(b".Trash") || bytes.eq_ignore_ascii_case(b"$RECYCLE.BIN")
-            }
-            _ => false,
-        })
-        && !path.ancestors().any(|dir| dir.ends_with("Trash/files"))
+    path.is_absolute() && kept_place(path) && !work.on_card(path)
+}
+
+/// Whether an absolute path avoids every Trash folder. Never trust `..`.
+fn kept_place(path: &Path) -> bool {
+    if let Some(kept) = kernel::kept_place(path) {
+        return kept;
+    }
+    !path.components().any(|part| match part {
+        Component::ParentDir => true,
+        Component::Normal(name) => {
+            let bytes = name.as_encoded_bytes();
+            bytes.starts_with(b".Trash") || bytes.eq_ignore_ascii_case(b"$RECYCLE.BIN")
+        }
+        _ => false,
+    }) && !path.ancestors().any(|dir| dir.ends_with("Trash/files"))
 }
 
 fn current_row(db: &Connection, path: &Path) -> Result<Option<(i64, Option<PathBuf>)>> {
@@ -330,8 +362,14 @@ fn moved_primary(
     relative: Option<&str>,
     moved: Option<String>,
 ) -> Option<PathBuf> {
-    let path = PathBuf::from(moved?);
-    let relative = Path::new(relative?);
+    let (moved, relative) = (moved?, relative?);
+    match kernel::moved_primary(original, relative, &moved) {
+        Some(true) => return Some(moved.into()),
+        Some(false) => return None,
+        None => {}
+    }
+    let path = PathBuf::from(moved);
+    let relative = Path::new(relative);
     if relative.as_os_str().is_empty()
         || !original.ends_with(relative)
         || !relative
@@ -449,13 +487,35 @@ fn candidates(
     let mut targets: Vec<_> = paths.into_values().collect();
     // Receipts tend to succeed on the first try. Keep equal candidates in a
     // deterministic order, including catalogs with multiple identical copies.
-    targets.sort_unstable_by(|a, b| {
-        b.receipt
-            .is_some()
-            .cmp(&a.receipt.is_some())
-            .then_with(|| a.path.cmp(&b.path))
-    });
+    if let Some(order) = target_order(&targets) {
+        let mut found: Vec<_> = targets.into_iter().map(Some).collect();
+        return Ok(order
+            .into_iter()
+            .filter_map(|i| found[i as usize].take())
+            .collect());
+    }
+    targets.sort_unstable_by(by_receipt_and_path);
     Ok(targets)
+}
+
+fn by_receipt_and_path(a: &Target, b: &Target) -> std::cmp::Ordering {
+    b.receipt
+        .is_some()
+        .cmp(&a.receipt.is_some())
+        .then_with(|| a.path.cmp(&b.path))
+}
+
+/// Positions in the order of [`by_receipt_and_path`].
+fn target_order(targets: &[Target]) -> Option<Vec<u32>> {
+    if targets.len() < 2 || !kernel::available() {
+        return None;
+    }
+    let mut keys = kernel::List::with_capacity(targets.len(), targets.len() * 64);
+    for target in targets {
+        let class = 1 + u8::from(target.receipt.is_none());
+        keys.push(&[&[class], target.path.as_os_str().as_encoded_bytes()]);
+    }
+    kernel::order_paths(keys)
 }
 
 fn key(path: &Path) -> String {
@@ -864,12 +924,26 @@ pub fn check(
     work.tick(true)?;
     let mut wanted = HashMap::<Hash, Originals<'_>>::new();
     let mut ids = HashSet::new();
-    for group in scan.groups.iter().filter(|g| g.kind == "photo") {
-        ensure!(ids.insert(group.id), "Repeated photo ID in import scan");
-        match work.source(group) {
-            Ok(item) => {
+    let open = || -> Result<Connection> {
+        let db = Connection::open_with_flags(
+            database,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .context("Open catalog for the Import duplicate check")?;
+        db.busy_timeout(Duration::from_millis(100))?;
+        Ok(db)
+    };
+    // Without the sizes every source is read.
+    let known = || known_sizes(&open().ok()?).ok();
+    let mut add = |work: &mut Work<'_>,
+                   report: &mut Report,
+                   group,
+                   sizes: Option<&HashSet<u64>>|
+     -> Result<bool> {
+        match work.source(group, sizes) {
+            Ok(Some(item)) => {
                 let primary = &item.files[0];
-                let pair = group.companion.as_ref().map(|_| item.files[1].hash);
+                let pair = item.group.companion.as_ref().map(|_| item.files[1].hash);
                 let original = wanted.entry(primary.hash).or_insert_with(|| Originals {
                     prefix: primary.prefix,
                     by_companion: HashMap::new(),
@@ -878,6 +952,7 @@ pub fn check(
                 });
                 original.by_companion.entry(pair).or_default().push(item);
             }
+            Ok(None) => return Ok(false),
             Err(error) => {
                 checkpoint(cancelled)?;
                 report
@@ -885,18 +960,29 @@ pub fn check(
                     .insert(group.id, format!("Cannot verify the source. {error}"));
             }
         }
+        Ok(true)
+    };
+    let sizes = known();
+    let mut unread = Vec::new();
+    for group in scan.groups.iter().filter(|g| g.kind == "photo") {
+        ensure!(ids.insert(group.id), "Repeated photo ID in import scan");
+        if !add(&mut work, &mut report, group, sizes.as_ref())? {
+            unread.push(group);
+        }
         work.progress.checked += 1;
         work.tick(false)?;
     }
     report.checked = work.progress.checked;
     work.tick(true)?;
+    // Reading a card takes minutes. Look again for copies that arrived since.
+    let sizes = (!unread.is_empty()).then(known).flatten();
+    for group in unread {
+        if !add(&mut work, &mut report, group, sizes.as_ref())? && group.seen.is_some() {
+            report.uncertain.insert(group.id, HISTORY.into());
+        }
+    }
     if !wanted.is_empty() {
-        let db = Connection::open_with_flags(
-            database,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .context("Open catalog for the Import duplicate check")?;
-        db.busy_timeout(Duration::from_millis(100))?;
+        let db = open()?;
         let targets = candidates(&db, &work, &mut wanted)?;
         let hits = compare(&db, &mut work, targets, wanted, &mut report)?;
         finish(scan, &db, &work, hits, &mut report)?;
@@ -914,6 +1000,215 @@ mod tests {
         model::Photo,
     };
     use std::sync::atomic::Ordering;
+
+    use crate::kernels::files::testing;
+
+    #[test]
+    fn import_paths_match_the_rust_rules() {
+        let mut rng = testing::random(14);
+        let parts = [
+            "/",
+            "/",
+            "/",
+            ".",
+            "..",
+            "Trash",
+            "files",
+            ".Trash",
+            ".Trash-1",
+            ".trash",
+            "$recycle.BIN",
+            "$RECYCLE.BIN",
+            "a",
+            "Trash/files",
+        ];
+        for _ in 0..40_000 {
+            let path = PathBuf::from(format!("/{}", testing::join(&mut rng, &parts, 8)));
+            testing::same(|| kept_place(&path));
+        }
+        let parts = ["/", "/", "lib", "job", "a.jpg", "a.jpg", ".", ".."];
+        let mut found = 0;
+        for i in 0..60_000 {
+            let relative = testing::join(&mut rng, &parts, 4);
+            let root = ["", "/lib", "/lib/sub", "/"][i % 4];
+            let original = match i % 3 {
+                0 => format!("{root}/{}", testing::join(&mut rng, &parts, 6)),
+                _ => format!("{root}/{relative}"),
+            };
+            let moved = match i % 5 {
+                0 => testing::join(&mut rng, &parts, 6),
+                1 => format!("{root}a.jpg"),
+                _ => format!("{root}/{}/a.jpg", testing::join(&mut rng, &parts, 2)),
+            };
+            let result = testing::same(|| {
+                moved_primary(Path::new(&original), Some(&relative), Some(moved.clone()))
+            });
+            found += usize::from(result.is_some());
+        }
+        assert!(found > 300, "{found}");
+    }
+
+    fn targets(rng: &mut rand::rngs::StdRng, count: usize) -> Vec<Target> {
+        (0..count)
+            .map(|i| Target {
+                path: format!(
+                    "/photos/{}/{}{i}.jpg",
+                    ["2026", "2026-05", "2026 05", "2026.05", "é"]
+                        [rand::Rng::random_range(rng, 0..5)],
+                    testing::join(rng, &["a/", "a-/", "a b/", "A/"], 3)
+                )
+                .into(),
+                size: 1,
+                companion: None,
+                catalog_id: None,
+                receipt: rand::Rng::random_bool(rng, 0.2).then(|| (1, blake3::hash(b""))),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn candidate_order_matches_the_rust_order() {
+        let mut rng = testing::random(15);
+        for count in 0..200 {
+            let mut targets = targets(&mut rng, count);
+            let order = target_order(&targets);
+            assert_eq!(order.is_some(), kernel::available() && count > 1);
+            let Some(order) = order else { continue };
+            let sorted: Vec<_> = order
+                .iter()
+                .map(|&i| targets[i as usize].path.clone())
+                .collect();
+            targets.sort_unstable_by(by_receipt_and_path);
+            assert!(targets.iter().map(|t| &t.path).eq(&sorted));
+            targets[count / 2].path = "/photos//unusual/./name".into();
+            assert_eq!(target_order(&targets), None);
+        }
+    }
+
+    #[test]
+    #[ignore = "compare the kernels with Rust using --release --ignored --nocapture"]
+    fn benchmark_import_kernels() {
+        let path = Path::new("/home/me/Pictures/2026/2026-05-28 Harbour walk/IMG_1234.CR3");
+        testing::time("kept place x1000", 500, || {
+            for _ in 0..1000 {
+                assert!(kept_place(std::hint::black_box(path)));
+            }
+        });
+        let moved = "/home/me/Pictures/2026/Harbour/IMG_1234.CR3".to_owned();
+        testing::time("moved primary x1000", 500, || {
+            for _ in 0..1000 {
+                let relative = Some("2026-05-28 Harbour walk/IMG_1234.CR3");
+                std::hint::black_box(moved_primary(path, relative, Some(moved.clone()))).unwrap();
+            }
+        });
+        for count in [1000, 100_000] {
+            let mut rng = testing::random(16);
+            let targets = std::cell::RefCell::new(targets(&mut rng, count));
+            // Both sides include moving the candidates into place.
+            testing::time(&format!("order {count} candidates"), 15, || {
+                let mut all = targets.borrow_mut();
+                let shuffle = all.len() / 3 + 1;
+                all.rotate_left(shuffle);
+                if let Some(order) = target_order(&all) {
+                    let mut found: Vec<_> =
+                        std::mem::take(&mut *all).into_iter().map(Some).collect();
+                    all.extend(order.into_iter().filter_map(|i| found[i as usize].take()));
+                } else {
+                    all.sort_unstable_by(by_receipt_and_path);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn sources_of_an_unknown_size_are_checked_but_not_read() {
+        let f = Fixture::new();
+        fs::write(f.card.join("new.jpg"), b"never seen before").unwrap();
+        fs::write(f.card.join("old.jpg"), b"photo").unwrap();
+        fs::write(f.card.join("gone.jpg"), b"will disappear").unwrap();
+        let copy = f.copy("copy.jpg", b"photo");
+        let mut scan = f.scan();
+        let id = |scan: &Scan, name: &str| {
+            let group = scan.groups.iter().find(|g| g.primary.path.ends_with(name));
+            group.unwrap().id
+        };
+        let report = f.check(&scan);
+        assert_eq!(report.checked, 3);
+        assert_eq!(report.bytes_read, 2 * 5);
+        assert_eq!(
+            report.matches,
+            HashMap::from([(id(&scan, "old.jpg"), copy)])
+        );
+        assert!(report.uncertain.is_empty());
+
+        // Import history and unreadable sources keep their explanations.
+        let new = id(&scan, "new.jpg");
+        for group in scan.groups.iter_mut().filter(|g| g.id == new) {
+            group.seen = Some(crate::ingest::store::SeenRecord {
+                record_id: 1,
+                imported_at: 1,
+                destination: None,
+                job_id: String::new(),
+                matched_by: "capture".into(),
+            });
+        }
+        fs::remove_file(f.card.join("gone.jpg")).unwrap();
+        let report = f.check(&scan);
+        assert_eq!(report.uncertain[&new], HISTORY);
+        assert!(report.uncertain[&id(&scan, "gone.jpg")].starts_with("Cannot verify the source."));
+        assert_eq!(report.bytes_read, 2 * 5);
+
+        // A file that cannot be opened is reported too. Root opens any file.
+        use std::os::unix::fs::PermissionsExt;
+        let locked = f.card.join("locked.jpg");
+        fs::write(&locked, b"another size altogether").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::File::open(&locked).is_err() {
+            let scan = f.scan();
+            let report = f.check(&scan);
+            let locked = &report.uncertain[&id(&scan, "locked.jpg")];
+            assert!(locked.starts_with("Cannot verify the source."));
+        }
+    }
+
+    #[test]
+    fn a_copy_that_arrives_during_the_check_is_still_found() {
+        let f = Fixture::new();
+        for i in 0..3 {
+            fs::write(f.card.join(format!("{i}.jpg")), format!("photo {i}")).unwrap();
+        }
+        fs::write(f.card.join("late.jpg"), b"a photo that arrives late").unwrap();
+        let scan = f.scan();
+        let mut copy = None;
+        let mut updates = 0;
+        let report = check(&scan, f.catalog.path(), &AtomicBool::new(false), |_| {
+            // The second update follows the last source.
+            updates += 1;
+            if updates == 2 {
+                copy = Some(f.copy("late.jpg", b"a photo that arrives late"));
+            }
+        })
+        .unwrap();
+        assert!(copy.is_some());
+        assert_eq!(report.matches.into_values().next(), copy);
+    }
+
+    #[test]
+    fn a_hard_link_to_an_unread_source_is_not_a_copy() {
+        let f = Fixture::new();
+        // The companion has a known size, the original does not.
+        fs::write(f.card.join("a.CR3"), b"unknown original").unwrap();
+        fs::write(f.card.join("b.jpg"), b"known").unwrap();
+        let link = f.library.join("link.jpg");
+        fs::hard_link(f.card.join("b.jpg"), &link).unwrap();
+        f.index(&link, None);
+        let report = f.check(&f.scan());
+        assert!(report.matches.is_empty());
+        assert_eq!(
+            report.skipped[&link].reason,
+            "Same file as the import source"
+        );
+    }
 
     struct Fixture {
         _temp: tempfile::TempDir,
@@ -1006,7 +1301,8 @@ mod tests {
                 _ => assert_eq!(report.matches.get(&item.id), Some(&copy)),
             }
         }
-        assert_eq!(report.bytes_read, 3 * 5 + 14);
+        // No copy has the size of three.JPG, so it is not read.
+        assert_eq!(report.bytes_read, 3 * 5);
         assert_eq!(updates.first().unwrap().total, 3);
         assert!(updates.iter().any(|p| !p.comparing && p.checked == 3));
         let end = updates.last().unwrap();
@@ -1436,6 +1732,33 @@ mod tests {
                 }
             });
             assert!(result.unwrap_err().to_string().contains("cancelled"));
+        }
+    }
+
+    #[test]
+    #[ignore = "time a card of new photos with --release --ignored --nocapture"]
+    fn benchmark_card_of_new_photos() {
+        let f = Fixture::new();
+        for i in 0..64usize {
+            fs::write(
+                f.card.join(format!("{i}.CR3")),
+                vec![i as u8; (8 << 20) + i],
+            )
+            .unwrap();
+        }
+        for i in 0..100 {
+            f.copy(&format!("{i}.jpg"), format!("copy {i}").as_bytes());
+        }
+        let scan = f.scan();
+        for _ in 0..4 {
+            let start = Instant::now();
+            let report = f.check(&scan);
+            assert!(report.matches.is_empty() && report.uncertain.is_empty());
+            eprintln!(
+                "64 new photos of 8 MiB: {} bytes read, {:?}",
+                report.bytes_read,
+                start.elapsed()
+            );
         }
     }
 

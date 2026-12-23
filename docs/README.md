@@ -34,6 +34,7 @@
 | Guide | Contents |
 | --- | --- |
 | [Build from source](BUILD.md) | Linux/macOS prerequisites, packages, and codecs |
+| [Blood kernels](BLOOD.md) | What is written in Blood, what stays in Rust, and how to build it |
 | [Linux portability](PORTABILITY.md) | Bundled features, Rust backends, software frontend, and ABI checks |
 | [darktable comparison](DARKTABLE.md) | Design reference for review, Trash, preferences and XMP |
 | [Catalog](CATALOG.md) | Schema, metadata, pairing, and indexing |

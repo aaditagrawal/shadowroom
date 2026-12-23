@@ -109,6 +109,14 @@ jobs:
         run: cargo test --locked --no-default-features
       - name: Native media backends
         run: cargo test --locked --no-default-features --features native-color,native-codecs
+      - name: Build Blood kernels
+        if: runner.os == 'Linux'
+        run: |
+          uv run --no-project python scripts/fetch-release-inputs.py --kind blood-linux-x86_64 --output .local/release-inputs
+          scripts/build-kernels.sh
+      - name: Native media backends with Blood kernels
+        if: runner.os == 'Linux'
+        run: cargo test --locked --no-default-features --features native-color,native-codecs,blood
       - name: Experimental Rust media backends
         if: runner.os == 'Linux'
         run: cargo test --locked --no-default-features --features rust-color,rust-heif
@@ -183,6 +191,10 @@ jobs:
         run: uv run --no-project python scripts/release-metadata.py
       - name: Fetch verified public codec and AppImage sources
         run: uv run --no-project python scripts/fetch-release-inputs.py --output .local/release-inputs
+      - name: Build Blood kernels
+        run: |
+          uv run --no-project python scripts/fetch-release-inputs.py --kind blood-linux-x86_64 --output .local/release-inputs
+          scripts/build-kernels.sh
       - name: Build native desktop and codecs on EL8
         run: scripts/ci-linux-build.sh
       - name: Package Linux and AppImage

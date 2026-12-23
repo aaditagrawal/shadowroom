@@ -1,0 +1,271 @@
+/// The flat form of a network that the loaders write and `net.blood` runs. Rust keeps both
+/// parts, a word table and packed weights, and passes them back for every photo.
+///
+/// Word table: `HEADER` words, two words per output (value, role), `STEP` words per operator.
+namespace shadowroom.eyes
+
+/// The model uses something the interpreter does not know. The Rust loader words the error.
+@derive(Copy) priv struct Refused { why: u32 }
+
+priv const HEADER: u64 = 8
+priv const STEP: u64 = 28
+/// Marks the one dimension of a reshape that follows from the others.
+priv const FREE: u64 = 0xffff_ffff
+/// Largest accepted dimension, count or attribute. Keeps every product below 2^64.
+priv const LIMIT: u64 = 1 << 20
+
+@derive(Copy, Eq) priv enum Kind { Dense, Depthwise, MaxPool, Add, Relu, Sigmoid, PRelu, Pad, Upsample, Reshape }
+@derive(Copy, Eq) priv enum Act { None, Relu, Relu6, PRelu }
+
+@derive(Copy)
+priv struct Window {
+    kh: u64 = 1, kw: u64 = 1, sh: u64 = 1, sw: u64 = 1, dh: u64 = 1, dw: u64 = 1
+    /// TFLite's SAME rule: the padding follows from the input size.
+    same: bool = false
+    top: u64 = 0, left: u64 = 0, bottom: u64 = 0, right: u64 = 0
+    /// A partial last window still produces output.
+    ceil: bool = false
+}
+
+/// One operator over numbered values. Weight fields are offsets into the packed weights.
+@derive(Copy)
+priv struct Step {
+    kind: Kind
+    act: Act = .None
+    a: u64 = 0
+    b: u64 = 0
+    out: u64 = 0
+    window: Window = Window {}
+    in_c: u64 = 0
+    out_c: u64 = 0
+    weights: u64 = 0
+    bias: u64 = 0
+    /// PReLU slopes, one per output channel.
+    slope: u64 = 0
+    /// Reshape target, or upsampling factor, or padding before and after each axis.
+    shape: [u64; 6] = [0u64; 6]
+}
+
+@derive(Copy) priv struct Output { value: u64, role: u64 }
+
+/// Roles of named outputs: 1 to 12 are the detector's cls, obj, bbox and kps at strides
+/// 8, 16 and 32. The face mesh names its presence output `Identity_1`.
+priv const PRESENCE: u64 = 13
+
+priv fn kind_code(kind: Kind) -> u32 {
+    match kind {
+        .Dense => 0, .Depthwise => 1, .MaxPool => 2, .Add => 3, .Relu => 4
+        .Sigmoid => 5, .PRelu => 6, .Pad => 7, .Upsample => 8, .Reshape => 9
+    }
+}
+priv fn flag(x: bool) -> u64 { if x { 1 } else { 0 } }
+priv fn act_code(act: Act) -> u32 { match act { .None => 0, .Relu => 1, .Relu6 => 2, .PRelu => 3 } }
+
+priv fn kind_of(code: u32) -> Kind fails { Refused } {
+    match code {
+        0 => .Dense, 1 => .Depthwise, 2 => .MaxPool, 3 => .Add, 4 => .Relu
+        5 => .Sigmoid, 6 => .PRelu, 7 => .Pad, 8 => .Upsample, 9 => .Reshape
+        _ => fail Refused { why: 1 }
+    }
+}
+priv fn act_of(code: u32) -> Act fails { Refused } {
+    match code { 0 => .None, 1 => .Relu, 2 => .Relu6, 3 => .PRelu, _ => fail Refused { why: 2 } }
+}
+
+/// A loaded graph before it is written out.
+priv struct Graph {
+    values: u64
+    input: u64
+    /// Height, width and channels of the image input when the model states them.
+    size: [u64; 3]
+    steps: Vec<Step>
+    outputs: Vec<Output>
+}
+
+priv fn words_needed(graph: view Graph) -> u64 {
+    HEADER + graph.outputs.len() * 2 + graph.steps.len() * STEP
+}
+
+/// Writes the word table. `out` holds at least `words_needed`.
+priv fn write_program(graph: view Graph, mut out: [u32]) {
+    let head = [graph.values, graph.input, graph.steps.len(), graph.outputs.len(), graph.size[0], graph.size[1], graph.size[2], 0]
+    for i in 0..HEADER { out[i] = head[i].to_u32() }
+    let at = HEADER
+    for o in graph.outputs {
+        out[at] = o.value.to_u32()
+        out[at + 1] = o.role.to_u32()
+        at += 2
+    }
+    for s in graph.steps {
+        let w = s.window
+        out[at] = kind_code(s.kind)
+        out[at + 1] = act_code(s.act)
+        let rest = [
+            s.a, s.b, s.out, w.kh, w.kw, w.sh, w.sw, w.dh, w.dw, flag(w.same), w.top, w.left, w.bottom, w.right,
+            flag(w.ceil), s.in_c, s.out_c, s.weights, s.bias, s.slope,
+            s.shape[0], s.shape[1], s.shape[2], s.shape[3], s.shape[4], s.shape[5],
+        ]
+        for i in 0..STEP - 2 { out[at + 2 + i] = rest[i].to_u32() }
+        at += STEP
+    }
+}
+
+/// The header of a word table whose length matches it.
+@derive(Copy)
+priv struct Head { values: u64, input: u64, steps: u64, outputs: u64, h: u64, w: u64, c: u64 }
+
+priv fn read_head(plan: [u32]) -> Head fails { Refused } {
+    if plan.len() < HEADER { fail Refused { why: 3 } }
+    let head = Head {
+        values: plan[0].to_u64(), input: plan[1].to_u64(), steps: plan[2].to_u64(), outputs: plan[3].to_u64()
+        h: plan[4].to_u64(), w: plan[5].to_u64(), c: plan[6].to_u64()
+    }
+    if plan.len() != HEADER + head.outputs * 2 + head.steps * STEP { fail Refused { why: 3 } }
+    if head.values > LIMIT || head.input >= head.values { fail Refused { why: 3 } }
+    head
+}
+
+priv fn read_output(plan: [u32], i: u64) -> Output {
+    Output { value: plan[HEADER + i * 2].to_u64(), role: plan[HEADER + i * 2 + 1].to_u64() }
+}
+
+priv fn read_step(plan: [u32], head: Head, i: u64) -> Step fails { Refused } {
+    let at = HEADER + head.outputs * 2 + i * STEP
+    let p = plan[at..at + STEP]
+    Step {
+        kind: kind_of(p[0])?, act: act_of(p[1])?, a: p[2].to_u64(), b: p[3].to_u64(), out: p[4].to_u64()
+        window: Window {
+            kh: p[5].to_u64(), kw: p[6].to_u64(), sh: p[7].to_u64(), sw: p[8].to_u64(), dh: p[9].to_u64(), dw: p[10].to_u64()
+            same: p[11] != 0, top: p[12].to_u64(), left: p[13].to_u64(), bottom: p[14].to_u64(), right: p[15].to_u64()
+            ceil: p[16] != 0
+        }
+        in_c: p[17].to_u64(), out_c: p[18].to_u64(), weights: p[19].to_u64(), bias: p[20].to_u64(), slope: p[21].to_u64()
+        shape: [p[22].to_u64(), p[23].to_u64(), p[24].to_u64(), p[25].to_u64(), p[26].to_u64(), p[27].to_u64()]
+    }
+}
+
+/// Folds a ReLU or PReLU into the convolution or addition right before it when nothing else
+/// reads that result.
+priv fn fuse_activations(mut graph: Graph) {
+    let uses: Vec<u32> = Vec.filled(graph.values, 0u32)
+    for s in graph.steps {
+        uses[s.a] = uses[s.a] + 1
+        if s.kind == .Add { uses[s.b] = uses[s.b] + 1 }
+    }
+    for o in graph.outputs { uses[o.value] = uses[o.value] + 1 }
+    let kept: Vec<Step> = Vec.with_capacity(graph.steps.len())
+    for s in graph.steps {
+        if kept.len() > 0 && (s.kind == .Relu || s.kind == .PRelu) {
+            let last = kept[kept.len() - 1]
+            let open = last.act == .None && (last.kind == .Dense || last.kind == .Depthwise || last.kind == .Add)
+            // Slopes are packed for one channel count, which an addition does not state.
+            let fits = s.kind == .Relu || last.kind == .Add || last.out_c == s.out_c
+            if open && fits && s.a == last.out && uses[last.out] == 1 {
+                let act: Act = if s.kind == .Relu { .Relu } else { .PRelu }
+                let top = kept.len() - 1
+                kept[top] = Step { act, slope: s.slope, out: s.out, out_c: if last.kind == .Add { s.out_c } else { last.out_c }, ..last }
+                continue
+            }
+        }
+        kept.push(s)
+    }
+    graph.steps = move kept
+}
+
+// ---------------------------------------------------------------- packed weights
+
+/// Constant floats inside the model file, 16 or 32 bits each.
+@derive(Copy) priv struct Floats { at: u64 = 0, count: u64 = 0, half: bool = false }
+
+priv fn float_at(file: [u8], f: Floats, i: u64) -> f32 {
+    if f.half { std.f16.from_bits(std.bytes.load_u16_le(file, f.at + i * 2)).to_f32() }
+    else { std.f32.from_bits(std.bytes.load_u32_le(file, f.at + i * 4)) }
+}
+
+/// Lanes the last block of `channels` outputs is padded to. Earlier blocks have 64.
+priv fn block_lanes(left: u64) -> u64 {
+    if left > 32 { 64 } else if left > 16 { 32 } else if left > 8 { 16 } else { 8 }
+}
+
+priv fn padded(channels: u64) -> u64 {
+    let whole = channels / 64 * 64
+    if whole == channels { whole } else { whole + block_lanes(channels - whole) }
+}
+
+/// Packed weights under construction. `used` keeps counting when `out` is full, so the caller
+/// learns the size it needs.
+@inline(always)
+priv fn put(mut out: [f32], used: u64, x: f32) {
+    if used < out.len() { out[used] = x }
+}
+
+/// Copies `f` and pads it with zeros. Starts on a 16-lane boundary.
+priv fn pack_vector(file: [u8], f: Option<Floats>, count: u64, mut out: [f32], mut used: u64) -> u64 {
+    let start = (used + 15) / 16 * 16
+    let lanes = padded(count)
+    for i in 0..lanes {
+        put(mut out, start + i, if i < count { if f is .Some(f) { float_at(file, f, i) } else { 0.0f32 } } else { 0.0f32 })
+    }
+    used = start + lanes
+    start
+}
+
+/// Where a source weight lies: `o * output + tap * tap + i * input`.
+@derive(Copy) priv struct Strides { output: u64, tap: u64, input: u64 }
+
+/// Dense weights by blocks of output lanes, then tap, then input channel. A kernel reads each
+/// block front to back and keeps one block of sums in registers.
+priv fn pack_dense(file: [u8], f: Floats, s: Strides, taps: u64, in_c: u64, out_c: u64, mut out: [f32], mut used: u64) -> u64 {
+    let start = (used + 15) / 16 * 16
+    let at = start
+    let first: u64 = 0
+    while first < out_c {
+        let lanes = if out_c - first >= 64 { 64u64 } else { block_lanes(out_c - first) }
+        let real = std.num.min<u64>(lanes, out_c - first)
+        for t in 0..taps {
+            for i in 0..in_c {
+                let from = first * s.output + t * s.tap + i * s.input
+                for lane in 0..lanes {
+                    put(mut out, at + lane, if lane < real { float_at(file, f, from + lane * s.output) } else { 0.0f32 })
+                }
+                at += lanes
+            }
+        }
+        first += lanes
+    }
+    used = at
+    start
+}
+
+/// Depthwise weights by tap, then channel, each tap padded like a vector.
+priv fn pack_depthwise(file: [u8], f: Floats, output: u64, tap: u64, taps: u64, channels: u64, mut out: [f32], mut used: u64) -> u64 {
+    let start = (used + 15) / 16 * 16
+    let lanes = padded(channels)
+    for t in 0..taps {
+        for c in 0..lanes {
+            put(mut out, start + t * lanes + c, if c < channels { float_at(file, f, c * output + t * tap) } else { 0.0f32 })
+        }
+    }
+    used = start + taps * lanes
+    start
+}
+
+/// Reads a model (`format` 1 is ONNX, 2 is TFLite) into the caller's buffers. `need` receives
+/// the word and weight counts. Returns 1 when both parts are complete, 2 when the model is
+/// malformed or uses an unknown operator, and 3 when a buffer is too small.
+@export("sr_eyes_model")
+pub fn model(file: [u8], format: u32, mut plan: [u32], mut weights: [f32], mut need: [u64]) -> i32 {
+    if need.len() < 2 || (format != 1 && format != 2) { return 0 }
+    let used: u64 = 0
+    let graph = try {
+        if format == 1 { load_onnx(file, mut weights, mut used)? } else { load_tflite(file, mut weights, mut used)? }
+    } catch { Refused { .. } => return 2 }
+    fuse_activations(mut graph)
+    // Sizes and offsets are stored in 32 bits.
+    if used > 0xffff_ffff { return 2 }
+    need[0] = words_needed(graph)
+    need[1] = used
+    if need[0] > plan.len() || used > weights.len() { return 3 }
+    write_program(graph, mut plan)
+    1
+}

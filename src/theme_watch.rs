@@ -8,8 +8,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
     collections::{HashMap, HashSet},
+    ffi::{OsStr, OsString},
     fs,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -125,7 +127,8 @@ pub struct ThemeWatcher {
     stop: Sender<()>,
 }
 impl ThemeWatcher {
-    /// Default polls are two seconds; fixtures may request a shorter interval.
+    /// The file system reports changes. `interval` is how often to look where it
+    /// cannot: two seconds by default; fixtures may request a shorter one.
     pub fn start_with_paths(
         paths: ThemeWatchPaths,
         interval: Duration,
@@ -138,6 +141,9 @@ impl ThemeWatcher {
             .name("shadowroom-themes".into())
             .spawn(move || {
                 let mut engine = ThemeEngine::new(paths);
+                let (changed, changes) = bounded(1);
+                // This sender outlives a failed watcher, whose own is dropped.
+                let mut folders = FolderWatch::new(changed.clone());
                 loop {
                     let began = Instant::now();
                     if let Some(update) = engine.poll() {
@@ -150,15 +156,30 @@ impl ThemeWatcher {
                             Err(TrySendError::Disconnected(_)) => break,
                         }
                     }
-                    match stopped.recv_timeout(
-                        interval
+                    let wait = match folders.follow(&engine) {
+                        // Look again: a change may have come before the watch.
+                        Watched::More => Duration::ZERO,
+                        Watched::Same => UNREPORTED,
+                        Watched::Unavailable => interval
                             .saturating_sub(began.elapsed())
                             .max(Duration::from_millis(20)),
-                    ) {
-                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-                        _ => break,
+                    };
+                    crossbeam_channel::select! {
+                        recv(stopped) -> _ => break,
+                        recv(changes) -> _ => {
+                            // Read a burst of changes once.
+                            let settle = interval.min(Duration::from_millis(100));
+                            if stopped.recv_timeout(settle)
+                                != Err(crossbeam_channel::RecvTimeoutError::Timeout)
+                            {
+                                break;
+                            }
+                            let _ = changes.try_recv();
+                        }
+                        default(wait) => {}
                     }
                 }
+                drop(changed);
             })
             .expect("Start theme watcher");
         (Self { stop }, updates)
@@ -176,6 +197,170 @@ pub fn start_theme_watch() -> (ThemeWatcher, Receiver<ThemeUpdate>) {
     ThemeWatcher::start_with_paths(ThemeWatchPaths::default(), Duration::from_secs(2))
 }
 
+/// How often to look for what a watch does not report: a link that points
+/// elsewhere, an edit on a network drive, on macOS a first Zed installation.
+const UNREPORTED: Duration = Duration::from_secs(60);
+
+enum Watched {
+    Same,
+    More,
+    Unavailable,
+}
+/// Reports changes in the folders that hold themes and Zed settings, or would
+/// hold them. Where such a folder is missing, Linux watches the nearest one
+/// above it. macOS reports whole trees, and those are too busy.
+struct FolderWatch {
+    watcher: Option<notify::RecommendedWatcher>,
+    folders: HashMap<PathBuf, (u64, u64)>,
+    relevant: Arc<Mutex<Relevant>>,
+}
+#[derive(Default)]
+struct Relevant {
+    /// Every entry of these folders matters.
+    themes: HashSet<PathBuf>,
+    names: HashSet<OsString>,
+    /// The watched folders, and those deleted or moved since the last look.
+    /// The system drops their watches, even if they return unchanged.
+    folders: HashSet<PathBuf>,
+    gone: HashSet<PathBuf>,
+}
+impl FolderWatch {
+    fn new(changed: Sender<()>) -> Self {
+        let relevant = Arc::new(Mutex::new(Relevant::default()));
+        let filter = relevant.clone();
+        let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+            let matters = event.map_or(true, |event| {
+                if matches!(event.kind, notify::EventKind::Access(_)) {
+                    return false;
+                }
+                let mut filter = filter.lock().unwrap_or_else(|e| e.into_inner());
+                let mut gone = false;
+                if matches!(
+                    event.kind,
+                    notify::EventKind::Remove(_)
+                        | notify::EventKind::Modify(notify::event::ModifyKind::Name(_))
+                ) {
+                    for path in &event.paths {
+                        if filter.folders.contains(path) {
+                            filter.gone.insert(path.clone());
+                            gone = true;
+                        }
+                    }
+                }
+                gone || event.need_rescan()
+                    || event.paths.iter().any(|path| {
+                        filter.themes.contains(path)
+                            || path.parent().is_some_and(|p| filter.themes.contains(p))
+                            || path.file_name().is_some_and(|n| filter.names.contains(n))
+                    })
+            });
+            if matters {
+                let _ = changed.try_send(());
+            }
+        })
+        .ok();
+        Self {
+            watcher,
+            folders: HashMap::new(),
+            relevant,
+        }
+    }
+    /// Watches what the last poll of `engine` looked at.
+    fn follow(&mut self, engine: &ThemeEngine) -> Watched {
+        use notify::Watcher as _;
+        let Some(watcher) = &mut self.watcher else {
+            return Watched::Unavailable;
+        };
+        let paths = &engine.paths;
+        let themes: HashSet<_> = engine
+            .directories
+            .directories
+            .iter()
+            .filter(|(_, folder)| folder.stamp.is_directory())
+            .map(|(path, _)| path.clone())
+            .collect();
+        // An edit through a link happens in the folder of its target.
+        let targets = paths
+            .zed_settings
+            .iter()
+            .filter_map(|path| fs::canonicalize(path).ok())
+            .chain(engine.themes.values().map(|theme| theme.canonical.clone()));
+        let mut files: Vec<_> = paths
+            .theme_roots
+            .iter()
+            .chain(&paths.zed_settings)
+            .cloned()
+            .chain(targets)
+            .collect();
+        if cfg!(target_os = "linux") {
+            // Wait for the first missing folder instead of what it will hold.
+            for path in &mut files {
+                while let Some(parent) = path.parent()
+                    && !parent.as_os_str().is_empty()
+                    && !parent.exists()
+                {
+                    *path = parent.to_path_buf();
+                }
+            }
+        }
+        let mut folders: Vec<_> = themes
+            .iter()
+            .map(PathBuf::as_path)
+            .chain(files.iter().filter_map(|path| path.parent()))
+            .collect();
+        folders.sort_unstable_by_key(|path| (!themes.contains(*path), *path));
+        folders.dedup();
+        let gone = {
+            let mut relevant = self.relevant.lock().unwrap_or_else(|e| e.into_inner());
+            relevant.themes.clone_from(&themes);
+            relevant.names = files
+                .iter()
+                .filter_map(|path| path.file_name())
+                .map(OsStr::to_os_string)
+                .collect();
+            std::mem::take(&mut relevant.gone)
+        };
+        // The system watches a folder once, however many paths lead there.
+        let mut ids = HashSet::new();
+        let wanted: HashMap<_, _> = folders
+            .into_iter()
+            .filter_map(|path| Some((path.to_path_buf(), folder_id(path)?)))
+            .filter(|(_, id)| ids.insert(*id))
+            .collect();
+        self.relevant
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .folders = wanted.keys().cloned().collect();
+        self.folders.retain(|path, id| {
+            let keep = wanted.get(path) == Some(id) && !gone.contains(path);
+            if !keep {
+                let _ = watcher.unwatch(path);
+            }
+            keep
+        });
+        let mut added = false;
+        for (path, id) in wanted {
+            if self.folders.contains_key(&path) {
+                continue;
+            }
+            if watcher
+                .watch(&path, notify::RecursiveMode::NonRecursive)
+                .is_err()
+            {
+                return Watched::Unavailable;
+            }
+            self.folders.insert(path, id);
+            added = true;
+        }
+        if added { Watched::More } else { Watched::Same }
+    }
+}
+fn folder_id(path: &Path) -> Option<(u64, u64)> {
+    let metadata = fs::metadata(path).ok().filter(|m| m.is_dir())?;
+    use std::os::unix::fs::MetadataExt;
+    Some((metadata.dev(), metadata.ino()))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Stamp {
     Missing,
@@ -187,6 +372,17 @@ enum Stamp {
         #[cfg(unix)]
         identity: (u64, u64, i64, i64),
     },
+}
+impl Stamp {
+    fn is_directory(&self) -> bool {
+        matches!(
+            self,
+            Self::Present {
+                directory: true,
+                ..
+            }
+        )
+    }
 }
 fn stamp(path: &Path) -> Stamp {
     match fs::metadata(path) {
@@ -680,5 +876,111 @@ mod tests {
             updates.recv_timeout(Duration::from_secs(3)),
             Err(crossbeam_channel::RecvTimeoutError::Disconnected)
         ));
+    }
+    #[test]
+    fn changes_are_reported_without_waiting_for_the_next_look() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (real, zed) = (root.join("dotfiles"), root.join("zed"));
+        fs::create_dir_all(&real).unwrap();
+        fs::create_dir_all(&zed).unwrap();
+        fs::write(real.join("zed.json"), r#"{"theme":"A"}"#).unwrap();
+        std::os::unix::fs::symlink(real.join("zed.json"), zed.join("settings.json")).unwrap();
+        let paths = ThemeWatchPaths {
+            theme_roots: vec![zed.join("themes")],
+            zed_settings: vec![zed.join("settings.json")],
+        };
+        let (_watcher, updates) = ThemeWatcher::start_with_paths(paths, Duration::from_secs(2));
+        let next = |matches: &dyn Fn(&ThemeUpdate) -> bool| {
+            // Less than one interval, so polling cannot be what found it.
+            let deadline = Instant::now() + Duration::from_millis(1800);
+            loop {
+                let update = updates.recv_deadline(deadline).expect("no update in time");
+                if matches(&update) {
+                    break;
+                }
+            }
+        };
+        let selected = |name: &'static str| {
+            move |update: &ThemeUpdate| {
+                update.zed_theme.as_ref().and_then(|z| z.name.as_deref()) == Some(name)
+            }
+        };
+        let theme = |name: &'static str| {
+            move |update: &ThemeUpdate| update.themes.iter().any(|t| t.name == name)
+        };
+        next(&selected("A"));
+        thread::sleep(Duration::from_millis(100));
+        // Through the link, in place and by replacing the file.
+        fs::write(real.join("zed.json"), r#"{"theme":"B"}"#).unwrap();
+        next(&selected("B"));
+        fs::write(real.join("new"), r#"{"theme":"C"}"#).unwrap();
+        fs::rename(real.join("new"), real.join("zed.json")).unwrap();
+        next(&selected("C"));
+        // A theme folder that did not exist, then one inside it, twice.
+        for name in ["One", "Two"] {
+            fs::create_dir_all(zed.join("themes/more")).unwrap();
+            thread::sleep(Duration::from_millis(300));
+            let json = format!(r##"{{"name":"{name}","style":{{"text":"#fff"}}}}"##);
+            fs::write(zed.join("themes/more/x.json"), json).unwrap();
+            next(&theme(name));
+            fs::remove_dir_all(zed.join("themes")).unwrap();
+            next(&|update| !theme(name)(update));
+        }
+        // A folder that leaves and comes back as it was.
+        let write = |name: &str| {
+            let json = format!(r##"{{"name":"{name}","style":{{"text":"#fff"}}}}"##);
+            fs::write(zed.join("themes/x.json"), json).unwrap();
+        };
+        fs::create_dir_all(zed.join("themes")).unwrap();
+        write("Three");
+        next(&theme("Three"));
+        for name in ["Four", "Five"] {
+            fs::rename(zed.join("themes"), root.join("away")).unwrap();
+            fs::rename(root.join("away"), zed.join("themes")).unwrap();
+            thread::sleep(Duration::from_millis(500));
+            write(name);
+            next(&theme(name));
+        }
+        fs::rename(&zed, root.join("away")).unwrap();
+        fs::rename(root.join("away"), &zed).unwrap();
+        thread::sleep(Duration::from_millis(500));
+        fs::create_dir(zed.join("other")).unwrap();
+        fs::rename(zed.join("themes"), zed.join("other/themes")).unwrap();
+        next(&|update| !theme("Five")(update));
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_first_installation_is_reported_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let installed = root.join("share/zed/extensions/installed");
+        let paths = ThemeWatchPaths {
+            theme_roots: vec![installed.clone()],
+            zed_settings: vec![root.join("config/zed/settings.json")],
+        };
+        let (_watcher, updates) = ThemeWatcher::start_with_paths(paths, Duration::from_secs(2));
+        updates.recv_timeout(Duration::from_secs(3)).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        let next = |matches: &dyn Fn(&ThemeUpdate) -> bool| {
+            let deadline = Instant::now() + Duration::from_millis(1800);
+            while !matches(&updates.recv_deadline(deadline).expect("no update in time")) {}
+        };
+        fs::create_dir_all(installed.join("x/themes")).unwrap();
+        fs::write(
+            installed.join("x/themes/x.json"),
+            r##"{"name":"First","style":{"text":"#fff"}}"##,
+        )
+        .unwrap();
+        next(&|update| update.themes.iter().any(|t| t.name == "First"));
+        fs::create_dir_all(root.join("config")).unwrap();
+        thread::sleep(Duration::from_millis(300));
+        fs::create_dir_all(root.join("config/zed")).unwrap();
+        fs::write(
+            root.join("config/zed/settings.json"),
+            r#"{"theme":"First"}"#,
+        )
+        .unwrap();
+        next(&|update| update.zed_theme.is_some());
     }
 }

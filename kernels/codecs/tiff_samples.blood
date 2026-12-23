@@ -1,0 +1,282 @@
+/// Decompresses the samples of a TIFF's first image.
+///
+/// Only files that are sure to decode the same way as with the `tiff` crate are accepted. For the
+/// rest, damaged files included, the caller uses the crate, which also words the reason.
+namespace shadowroom.codecs
+
+/// Writes the samples of the TIFF in `data` to `out`: in the byte order of this machine, whole
+/// planes after one another in a planar file, and with 0 as black.
+///
+/// Returns 1 when done and 2 for a file the caller has to decode.
+@export("sr_tiff_samples")
+pub fn tiff_samples(data: [u8], mut out: [u8]) -> i32 {
+    let facts: Vec<u64> = Vec.filled(TIFF_FACTS, 0)
+    let len = data.len()
+    try { read_directory(data, [0, len, 0], len, false, mut facts)? } catch { HeaderStop.Missing { .. } => return 2, HeaderStop.Refused => return 2 }
+    let width = facts[0]; let height = facts[1]; let depth = facts[3]
+    let compression = facts[7]
+    let planar = facts[8] & 4 != 0
+    let predictor = facts[16]
+    // Predictor 3 is for floats.
+    if predictor < 1 || predictor > 3 || (predictor == 3 && depth != 32) { return 2 }
+    let planes = if planar { facts[5] } else { 1 }
+    let channels = if planar { 1 } else { facts[5] }
+    let bytes = depth / 8
+    let row = width * channels * bytes
+    if out.len() != row * height * planes { return 0 }
+    let chunk_w = facts[13]; let chunk_h = facts[14]
+    let chunk_row = chunk_w * channels * bytes
+    let across = ceil_div(width, chunk_w)
+    let per_plane = facts[15] / planes
+    let little = data[0] == 'I'
+    let rule = RowRule { channels, bytes, swap: !little && bytes > 1, predictor, invert: facts[6] == 0 }
+
+    let table = LzwTable.new(compression == 5)
+    let shuffled: Vec<u8> = if predictor == 3 { Vec.filled(chunk_row, 0) } else { [] }
+    // Tiles that are narrower than the image or hang over an edge are unpacked here first.
+    let spare: Vec<u8> = []
+    let inflated: Vec<u8> = []
+    for i in 0..facts[15] {
+        let offset = sized(data[facts[18] + i * facts[19]..facts[18] + (i + 1) * facts[19]], little)
+        let size = sized(data[facts[20] + i * facts[21]..facts[20] + (i + 1) * facts[21]], little)
+        let source = data[offset..offset + size]
+        let place = i % per_plane
+        let x = place % across * chunk_w
+        let y = place / across * chunk_h
+        let start = i / per_plane * row * height + y * row + x * channels * bytes
+        let rows = std.num.min<u64>(chunk_h, height - y)
+        let used = std.num.min<u64>(chunk_w, width - x) * channels * bytes
+        if chunk_row == row && (rows == chunk_h || facts[17] == 0) {
+            if !unpack(source, compression, mut table, mut inflated, mut out[start..start + rows * row]) { return 2 }
+            for r in 0..rows { finish_row(rule, mut out[start + r * row..start + (r + 1) * row], mut shuffled) }
+        } else if compression == 1 && predictor != 3 {
+            for r in 0..rows {
+                let to = start + r * row
+                copy(source[r * chunk_row..r * chunk_row + used], mut out, to)
+                finish_row(rule, mut out[to..to + used], mut shuffled)
+            }
+        } else {
+            if spare.len() == 0 { spare = Vec.filled(chunk_row * chunk_h, 0) }
+            if !unpack(source, compression, mut table, mut inflated, mut spare) { return 2 }
+            for r in 0..rows {
+                // Predictor 3 mixes in the part that hangs over the edge.
+                finish_row(rule, mut spare[r * chunk_row..(r + 1) * chunk_row], mut shuffled)
+                copy(spare[r * chunk_row..r * chunk_row + used], mut out, start + r * row)
+            }
+        }
+    }
+    1
+}
+
+/// Fills `out` from one chunk. False if the chunk is damaged or too short.
+priv fn unpack(source: [u8], compression: u64, mut table: LzwTable, mut inflated: Vec<u8>, mut out: [u8]) -> bool {
+    match compression {
+        1 => {
+            if source.len() < out.len() { return false }
+            copy(source[0..out.len()], mut out, 0)
+            true
+        },
+        5 => unpack_lzw(source, mut table, mut out),
+        32773 => unpack_runs(source, mut out),
+        8 | 32946 => unpack_deflate(source, mut inflated, mut out),
+        _ => false,
+    }
+}
+
+/// Accepts only a stream of exactly the expected length, so that its checksum is always checked.
+priv fn unpack_deflate(source: [u8], mut held: Vec<u8>, mut out: [u8]) -> bool {
+    held.clear()
+    let options = std.compress.deflate.Options { max_out: out.len() + 1, max_blocks: std.u64.MAX }
+    let end = try { std.compress.deflate.inflate_zlib_prefix_into(source, options, mut held)? } catch { _ => return false }
+    match end { .Complete { .. } => {}, _ => return false }
+    if held.len() != out.len() { return false }
+    copy(held, mut out, 0)
+    true
+}
+
+/// PackBits: runs of literals and of one repeated byte.
+priv fn unpack_runs(source: [u8], mut out: [u8]) -> bool {
+    let at: u64 = 0
+    let from: u64 = 0
+    while at < out.len() {
+        if from >= source.len() { return false }
+        let head = source[from].to_u64()
+        from += 1
+        if head == 128 { continue }
+        let left = out.len() - at
+        if head < 128 {
+            let n = std.num.min<u64>(head + 1, left)
+            if n > source.len() - from { return false }
+            copy(source[from..from + n], mut out, at)
+            from += head + 1
+            at += n
+        } else {
+            if from >= source.len() { return false }
+            let n = std.num.min<u64>(257 - head, left)
+            for i in 0..n { out[at + i] = source[from] }
+            from += 1
+            at += n
+        }
+    }
+    true
+}
+
+/// Each code stands for bytes that are already in the output, at `place` for `size` bytes.
+priv struct LzwTable { place: Vec<u32>, size: Vec<u32> }
+
+priv fn LzwTable.new(used: bool) -> LzwTable {
+    let n: u64 = if used { 4097 } else { 0 }
+    LzwTable { place: Vec.filled(n, 0), size: Vec.filled(n, 0) }
+}
+
+/// LZW as TIFF stores it: high bits first, and one code earlier to a longer code than in GIF.
+@overflow(wrap)
+priv fn unpack_lzw(source: [u8], mut table: LzwTable, mut out: [u8]) -> bool {
+    let end = out.len()
+    let bits = source.len() * 8
+    let from: u64 = 0
+    let at: u64 = 0
+    let width: u64 = 9
+    // The first free code, and where the previous string lies. A size of 0 means there is none.
+    let next: u64 = 258
+    let last: u64 = 0
+    let last_size: u64 = 0
+    while at < end {
+        if from + width > bits { return false }
+        let code = (window(source, from) >> (64 - width)) & 4095
+        from += width
+        if code == 256 {
+            next = 258; width = 9; last_size = 0
+            continue
+        }
+        if code == 257 { return false }
+        // The new string is the previous one and the first byte of this one, so it is in the
+        // output as soon as this code is unpacked.
+        if last_size > 0 && next < 4096 {
+            table.place[next] = last.to_u32()
+            table.size[next] = (last_size + 1).to_u32()
+            next += 1
+            if next == (1 << width) - 1 && width < 12 { width += 1 }
+        }
+        let size: u64 = 1
+        if code < 256 {
+            out[at] = code.to_u8()
+        } else {
+            if code >= next || last_size == 0 { return false }
+            let place = table.place[code].to_u64()
+            size = table.size[code].to_u64()
+            if at + size + 16 <= end && size <= 16 {
+                std.simd.u8x16.load(out, place).store(mut out, at)
+            } else {
+                let n = std.num.min<u64>(size, end - at)
+                let i: u64 = 0
+                while i + 16 <= n && place + i + 16 <= at + i && at + i + 16 <= end {
+                    std.simd.u8x16.load(out, place + i).store(mut out, at + i)
+                    i += 16
+                }
+                while i < n { out[at + i] = out[place + i]; i += 1 }
+            }
+            // A string that ends in the byte being written starts with that byte.
+            if place + size > at && at + size <= end { out[at + size - 1] = out[place] }
+        }
+        last = at
+        last_size = size
+        at += size
+    }
+    true
+}
+
+/// At least 57 bits from bit `from` on, with zeros after the end.
+@inline(always) @overflow(wrap)
+priv fn window(source: [u8], from: u64) -> u64 {
+    let byte = from >> 3
+    if byte + 8 <= source.len() { return std.bytes.load_u64_be(source, byte) << (from & 7) }
+    let v: u64 = 0
+    for i in 0..8u64 { v = v << 8 | (if byte + i < source.len() { source[byte + i].to_u64() } else { 0 }) }
+    v << (from & 7)
+}
+
+@derive(Copy) priv struct RowRule { channels: u64, bytes: u64, swap: bool, predictor: u64, invert: bool }
+
+/// Turns one stored row into samples: byte order, then predictor, then black.
+@overflow(wrap)
+priv fn finish_row(rule: RowRule, mut row: [u8], mut shuffled: [u8]) {
+    let n = row.len()
+    let lag = rule.channels
+    if rule.predictor == 3 {
+        // Bytes are differences, in four planes from high to low.
+        copy(row, mut shuffled, 0)
+        for i in lag..n { shuffled[i] = shuffled[i] + shuffled[i - lag] }
+        let quarter = n / 4
+        for i in 0..quarter {
+            row[i * 4] = shuffled[quarter * 3 + i]
+            row[i * 4 + 1] = shuffled[quarter * 2 + i]
+            row[i * 4 + 2] = shuffled[quarter + i]
+            row[i * 4 + 3] = shuffled[i]
+        }
+    } else {
+        if rule.swap { swap_bytes(mut row, rule.bytes) }
+        if rule.predictor == 2 { undo_differences(mut row, rule.bytes, lag) }
+    }
+    if rule.invert { invert(mut row, rule.bytes) }
+}
+
+@overflow(wrap)
+priv fn undo_differences(mut row: [u8], bytes: u64, lag: u64) {
+    let n = row.len()
+    if bytes == 1 && lag == 3 {
+        // Sums in registers are quicker than reading back what was just written.
+        let r: u8 = 0; let g: u8 = 0; let b: u8 = 0
+        let i: u64 = 0
+        while i + 3 <= n {
+            r += row[i]; g += row[i + 1]; b += row[i + 2]
+            row[i] = r; row[i + 1] = g; row[i + 2] = b
+            i += 3
+        }
+    } else if bytes == 1 {
+        for i in lag..n { row[i] = row[i] + row[i - lag] }
+    } else if bytes == 2 {
+        let i = lag * 2
+        while i < n {
+            std.bytes.store_u16_le_slice(mut row, i, std.bytes.load_u16_le(row, i) + std.bytes.load_u16_le(row, i - lag * 2))
+            i += 2
+        }
+    } else {
+        let i = lag * 4
+        while i < n {
+            std.bytes.store_u32_le_slice(mut row, i, std.bytes.load_u32_le(row, i) + std.bytes.load_u32_le(row, i - lag * 4))
+            i += 4
+        }
+    }
+}
+
+priv fn swap_bytes(mut row: [u8], bytes: u64) {
+    let pick = std.simd.u8x32.from_array(if bytes == 2 {
+        [1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14, 1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14]
+    } else {
+        [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12]
+    })
+    let i: u64 = 0
+    while i + 32 <= row.len() {
+        std.simd.u8x32.load(row, i).swizzle(pick).store(mut row, i)
+        i += 32
+    }
+    while i < row.len() {
+        if bytes == 2 { std.bytes.store_u16_le_slice(mut row, i, std.bytes.load_u16_be(row, i)) }
+        else { std.bytes.store_u32_le_slice(mut row, i, std.bytes.load_u32_be(row, i)) }
+        i += bytes
+    }
+}
+
+priv fn invert(mut row: [u8], bytes: u64) {
+    if bytes == 4 {
+        let i: u64 = 0
+        while i < row.len() {
+            std.bytes.store_u32_le_slice(mut row, i, (1.0f32 - std.f32.from_bits(std.bytes.load_u32_le(row, i))).to_bits())
+            i += 4
+        }
+    } else {
+        // The same for bytes and words.
+        for i in 0..row.len() { row[i] = ~row[i] }
+    }
+}

@@ -1,0 +1,217 @@
+/// The eight EXIF orientations for packed 1, 3 or 4 channel bytes.
+namespace shadowroom.pixels
+
+/// Rows and columns handled together. A turned image reads down columns, so without tiles every
+/// pixel would touch another cache line and memory page.
+const TILE: u64 = 32
+
+/// Four pixels as words. Three-channel pixels leave the top byte zero and need 16 readable bytes.
+@inline(always)
+priv fn four(src: [u8], at: u64, step: u64) -> simd<u32, 4> {
+    if step == 4 { return std.simd.u32x4.load(src, at) }
+    let buf = [0u8; 16]
+    std.simd.u8x16.load(src, at).swizzle(std.simd.u8x16.from_array([0, 1, 2, 16, 3, 4, 5, 16, 6, 7, 8, 16, 9, 10, 11, 16])).store(mut buf, 0)
+    std.simd.u32x4.load(buf, 0)
+}
+
+/// Stores four pixels. Without `spill`, a three-channel store writes nothing past them.
+@inline(always)
+priv fn put_four(v: simd<u32, 4>, mut out: [u8], at: u64, step: u64, spill: bool) {
+    if step == 4 { v.store(mut out, at); return }
+    let buf = [0u8; 16]
+    v.store(mut buf, 0)
+    let packed = std.simd.u8x16.load(buf, 0).swizzle(std.simd.u8x16.from_array([0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 16, 16, 16]))
+    if spill { packed.store(mut out, at); return }
+    packed.store(mut buf, 0)
+    let w = std.simd.u32x4.load(buf, 0)
+    std.bytes.store_u32_le_slice(mut out, at, w.lane(0))
+    std.bytes.store_u32_le_slice(mut out, at + 4, w.lane(1))
+    std.bytes.store_u32_le_slice(mut out, at + 8, w.lane(2))
+}
+
+@inline(always)
+priv fn one(src: [u8], from: u64, mut out: [u8], to: u64, step: u64) {
+    for c in 0..step { out[to + c] = src[from + c] }
+}
+
+/// Four by four grey pixels as four output rows.
+@inline(always)
+priv fn grey_quad(src: [u8], first: u64, stride: u64, up: bool) -> simd<u32, 4> {
+    let buf = [0u8; 16]
+    for i in 0..4 {
+        let at = if up { first - i * stride } else { first + i * stride }
+        std.bytes.store_u32_le_slice(mut buf, i * 4, std.bytes.load_u32_le(src, at))
+    }
+    std.simd.u8x16.load(buf, 0).swizzle(std.simd.u8x16.from_array([0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15])).store(mut buf, 0)
+    std.simd.u32x4.load(buf, 0)
+}
+
+/// Orientations 5 to 8: output column `x` is source row `x`, from the bottom when `up`; output row
+/// `y` is source column `y`, from the right when `left`.
+@inline(always)
+priv fn turn(src: [u8], w: u64, h: u64, step: u64, up: bool, left: bool, mut out: [u8]) {
+    let stride = w * step
+    let pitch = h * step
+    let band: u64 = 0
+    while band < w {
+        let band_end = std.num.min<u64>(band + TILE, w)
+        let tile: u64 = 0
+        while tile < h {
+            let tile_end = std.num.min<u64>(tile + TILE, h)
+            let y = band
+            while y < band_end {
+                // Four source columns, unless too few are left.
+                let quad = y + 4 <= band_end
+                let column = if !left { y } else if quad { w - 4 - y } else { w - 1 - y }
+                let x = tile
+                while x < tile_end {
+                    let row = if up { h - 1 - x } else { x }
+                    let first = row * stride + column * step
+                    let highest = if up { first } else { first + 3 * stride }
+                    if step == 1 && quad && x + 4 <= tile_end {
+                        let turned = grey_quad(src, first, stride, up).to_array()
+                        for i in 0..4 { std.bytes.store_u32_le_slice(mut out, (y + i) * pitch + x, turned[if left { 3 - i } else { i }]) }
+                        x += 4
+                        continue
+                    }
+                    if step != 1 && quad && x + 4 <= tile_end && highest + 16 <= src.len() {
+                        let a = four(src, first, step).to_array()
+                        let b = four(src, if up { first - stride } else { first + stride }, step).to_array()
+                        let c = four(src, if up { first - stride * 2 } else { first + stride * 2 }, step).to_array()
+                        let d = four(src, if up { first - stride * 3 } else { first + stride * 3 }, step).to_array()
+                        let spill = x + 8 <= h
+                        let to = y * pitch + x * step
+                        let p = std.simd.u32x4.from_array([a[0], b[0], c[0], d[0]])
+                        let q = std.simd.u32x4.from_array([a[1], b[1], c[1], d[1]])
+                        let r = std.simd.u32x4.from_array([a[2], b[2], c[2], d[2]])
+                        let s = std.simd.u32x4.from_array([a[3], b[3], c[3], d[3]])
+                        put_four(if left { s } else { p }, mut out, to, step, spill)
+                        put_four(if left { r } else { q }, mut out, to + pitch, step, spill)
+                        put_four(if left { q } else { r }, mut out, to + pitch * 2, step, spill)
+                        put_four(if left { p } else { s }, mut out, to + pitch * 3, step, spill)
+                        x += 4
+                        continue
+                    }
+                    let count: u64 = if quad { 4 } else { 1 }
+                    for i in 0..count {
+                        let from = first + (if left { count - 1 - i } else { i }) * step
+                        one(src, from, mut out, (y + i) * pitch + x * step, step)
+                    }
+                    x += 1
+                }
+                y += if quad { 4 } else { 1 }
+            }
+            tile = tile_end
+        }
+        band = band_end
+    }
+}
+
+/// Reverses the `n` pixels from `base` on.
+@inline(always)
+priv fn reverse(mut px: [u8], base: u64, n: u64, step: u64) {
+    let half = n / 2
+    let i: u64 = 0
+    if step == 1 {
+        let back = std.simd.u8x16.from_array([15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0])
+        while i + 16 <= half {
+            let a = std.simd.u8x16.load(px, base + i).swizzle(back)
+            let b = std.simd.u8x16.load(px, base + n - 16 - i).swizzle(back)
+            b.store(mut px, base + i)
+            a.store(mut px, base + n - 16 - i)
+            i += 16
+        }
+    } else if step == 4 {
+        while i + 8 <= half {
+            let end = base + (n - 8 - i) * 4
+            let a = std.simd.u32x8.load(px, base + i * 4).to_array()
+            let b = std.simd.u32x8.load(px, end).to_array()
+            std.simd.u32x8.from_array([b[7], b[6], b[5], b[4], b[3], b[2], b[1], b[0]]).store(mut px, base + i * 4)
+            std.simd.u32x8.from_array([a[7], a[6], a[5], a[4], a[3], a[2], a[1], a[0]]).store(mut px, end)
+            i += 8
+        }
+    } else {
+        // The right block's vector ends with the block, so it never reads past the image.
+        let tail = std.simd.u8x16.from_array([4, 5, 6, 16, 7, 8, 9, 16, 10, 11, 12, 16, 13, 14, 15, 16])
+        while i + 4 <= half {
+            let end = base + (n - 4 - i) * 3
+            let a = four(px, base + i * 3, 3).to_array()
+            let buf = [0u8; 16]
+            std.simd.u8x16.load(px, end - 4).swizzle(tail).store(mut buf, 0)
+            let b = std.simd.u32x4.load(buf, 0).to_array()
+            put_four(std.simd.u32x4.from_array([b[3], b[2], b[1], b[0]]), mut px, base + i * 3, 3, false)
+            put_four(std.simd.u32x4.from_array([a[3], a[2], a[1], a[0]]), mut px, end, 3, false)
+            i += 4
+        }
+    }
+    while i < half {
+        for c in 0..step {
+            let l = base + i * step + c; let r = base + (n - 1 - i) * step + c
+            let held = px[l]
+            px[l] = px[r]
+            px[r] = held
+        }
+        i += 1
+    }
+}
+
+priv fn swap_rows(mut px: [u8], stride: u64, h: u64) {
+    for y in 0..h / 2 {
+        let a = y * stride; let b = (h - 1 - y) * stride
+        let x: u64 = 0
+        while x + 32 <= stride {
+            let top = std.simd.u8x32.load(px, a + x); let bottom = std.simd.u8x32.load(px, b + x)
+            bottom.store(mut px, a + x)
+            top.store(mut px, b + x)
+            x += 32
+        }
+        while x < stride {
+            let held = px[a + x]
+            px[a + x] = px[b + x]
+            px[b + x] = held
+            x += 1
+        }
+    }
+}
+
+@inline(always)
+priv fn mirror_step(mut px: [u8], w: u64, h: u64, step: u64, orientation: u32) {
+    // Turning by 180 degrees reverses the pixels of the whole image.
+    if orientation == 3 { reverse(mut px, 0, w * h, step) }
+    else { for y in 0..h { reverse(mut px, y * w * step, w, step) } }
+}
+
+/// Applies EXIF orientation 2, 3 or 4 in place: mirrored, turned by 180 degrees, or flipped.
+@export("sr_mirror")
+pub fn mirror(mut px: [u8], width: u32, height: u32, channels: u32, orientation: u32) -> i32 {
+    let w = width.to_u64(); let h = height.to_u64(); let step = channels.to_u64()
+    if w == 0 || h == 0 || px.len() != w * h * step { return 0 }
+    if step != 1 && step != 3 && step != 4 { return 0 }
+    if orientation == 4 { swap_rows(mut px, w * step, h); return 1 }
+    if orientation != 2 && orientation != 3 { return 0 }
+    if step == 1 { mirror_step(mut px, w, h, 1, orientation) }
+    else if step == 3 { mirror_step(mut px, w, h, 3, orientation) }
+    else { mirror_step(mut px, w, h, 4, orientation) }
+    1
+}
+
+@inline(always)
+priv fn turn_step(src: [u8], w: u64, h: u64, step: u64, orientation: u32, mut out: [u8]) -> i32 {
+    if orientation == 5 { turn(src, w, h, step, false, false, mut out) }
+    else if orientation == 6 { turn(src, w, h, step, true, false, mut out) }
+    else if orientation == 7 { turn(src, w, h, step, true, true, mut out) }
+    else if orientation == 8 { turn(src, w, h, step, false, true, mut out) }
+    else { return 0 }
+    1
+}
+
+/// Applies EXIF orientation 5 to 8. `out` is `height` wide and `width` high.
+@export("sr_turn")
+pub fn turn_pixels(src: [u8], width: u32, height: u32, channels: u32, orientation: u32, mut out: [u8]) -> i32 {
+    let w = width.to_u64(); let h = height.to_u64()
+    if w == 0 || h == 0 || src.len() != w * h * channels.to_u64() || out.len() != src.len() { return 0 }
+    if channels == 1 { turn_step(src, w, h, 1, orientation, mut out) }
+    else if channels == 3 { turn_step(src, w, h, 3, orientation, mut out) }
+    else if channels == 4 { turn_step(src, w, h, 4, orientation, mut out) }
+    else { 0 }
+}

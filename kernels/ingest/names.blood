@@ -1,0 +1,75 @@
+/// The files of one folder: their order, and which RAW and JPEG belong together.
+namespace shadowroom.ingest
+
+priv const RAW: u8 = 1
+priv const JPEG: u8 = 2
+priv const HEIF: u8 = 3
+priv const ALONE: u32 = 0xffff_ffff
+
+@derive(Copy) priv struct SortKey { head: u64, index: u64 }
+
+/// Sorts the files of a folder by the bytes of their names, which `ends` marks in `names`.
+/// `kinds` is 1 for RAW, 2 for JPEG, 3 for HEIF and 0 for other files. `lower` is as in
+/// [[plan_names]] and `seed` is a random number.
+///
+/// `order` receives the index of each file in sorted order. `partners` receives for each RAW, at
+/// its sorted place, the place of the first JPEG with the same name apart from case and
+/// extension, else that of the first HEIF, else 2^32 - 1.
+@export("sr_pair_names")
+pub fn pair_names(names: [u8], ends: [u64], kinds: [u8], lower: [u32], seed: u64, mut order: [u32], mut partners: [u32]) -> i32 {
+    let n = ends.len()
+    if kinds.len() != n || order.len() != n || partners.len() != n || n > 0x7fff_ffff || lower.len() % 2 != 0 { return 0 }
+    let before: u64 = 0
+    let shared: u64 = names.len()
+    for i in 0..n {
+        if ends[i] < before || ends[i] > names.len() { return 0 }
+        // Cameras start every name alike. Compare from the first byte that differs.
+        let name = names[before..ends[i]]
+        let first = names[0..ends[0]]
+        let same: u64 = 0
+        while same < shared && same < name.len() && same < first.len() && name[same] == first[same] { same += 1 }
+        shared = same
+        before = ends[i]
+    }
+    let keys: Vec<SortKey> = Vec.with_capacity(n)
+    for i in 0..n {
+        let name = name_at(names, ends, i)
+        let head: u64 = 0
+        for at in shared..shared + 8 { head = head << 8 | (if at < name.len() { name[at].to_u64() } else { 0 }) }
+        keys.push(SortKey { head, index: i })
+    }
+    keys.sort_unstable_by(|a, b| {
+        if a.head != b.head { if a.head < b.head { .Less } else { .Greater } }
+        else { std.slice.cmp(name_at(names, ends, a.index), name_at(names, ends, b.index)) }
+    })
+    for i in 0..n { order[i] = keys[i].index.to_u32() }
+    partners.fill(ALONE)
+
+    let table = KeyTable.new(n, seed)
+    let key: Vec<u8> = Vec.new()
+    for kind in JPEG..HEIF + 1 {
+        for i in 0..n {
+            let index = keys[i].index
+            if kinds[index] != kind { continue }
+            stem_key(names, ends, index, lower, mut key)
+            let hash = table.digest(key.view_of())
+            if table.find(key.view_of(), hash) == ABSENT { let _ = table.add(key.view_of(), hash, i) }
+        }
+    }
+    for i in 0..n {
+        let index = keys[i].index
+        if kinds[index] != RAW { continue }
+        stem_key(names, ends, index, lower, mut key)
+        partners[i] = table.value(key.view_of(), ALONE.to_u64()).to_u32()
+    }
+    1
+}
+
+@inline(always)
+priv fn name_at(names: [u8], ends: [u64], i: u64) -> [u8] { names[(if i > 0 { ends[i - 1] } else { 0 })..ends[i]] }
+
+priv fn stem_key(names: [u8], ends: [u64], i: u64, lower: [u32], mut key: Vec<u8>) {
+    let name = name_at(names, ends, i)
+    key.clear()
+    fold(name[0..split_name(name).0], lower, mut key)
+}

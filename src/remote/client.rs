@@ -1,4 +1,7 @@
-use super::{protocol::*, server::atomic_write};
+use super::{
+    protocol::*,
+    server::{atomic_write, replace},
+};
 use crate::media::PreviewKind;
 use anyhow::{Context, Result, bail, ensure};
 use crossbeam_channel::{Receiver, Sender};
@@ -237,7 +240,7 @@ impl Closed {
     }
 }
 struct Session {
-    hello: OnceLock<Hello>,
+    hello: OnceLock<Arc<Hello>>,
     writer: Mutex<Option<Sender<(u64, Request)>>>,
     pending: Pending,
     closed: Arc<Closed>,
@@ -254,7 +257,8 @@ impl Session {
         counters: Arc<Counters>,
     ) -> Arc<Self> {
         let mut reader = CountingReader {
-            reader,
+            // Buffered beneath the counter, which must count whole frames only.
+            reader: std::io::BufReader::with_capacity(64 * 1024, reader),
             counters: counters.clone(),
         };
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
@@ -724,6 +728,10 @@ impl PreviewCache {
     pub fn set_budget(&self, bytes: u64) -> Result<()> {
         self.lru.set_budget(bytes)
     }
+    /// Like `set_budget`, but only enforced once the cache is used.
+    pub(crate) fn defer_budget(&self, bytes: u64) {
+        self.lru.defer_budget(bytes)
+    }
     /// A device's renderer namespace, shared rather than copied, with no
     /// hashing after the first lookup of a device (called per tile per frame).
     pub(crate) fn rendering_namespace(&self, device_id: &str) -> Option<Arc<str>> {
@@ -787,26 +795,30 @@ impl PreviewCache {
         kind: PreviewKind,
         namespace: Option<&str>,
     ) -> Result<String> {
-        let bytes = match namespace {
-            Some(namespace) => serde_json::to_vec(&(
-                PROTOCOL_VERSION,
-                PREVIEW_CACHE_VERSION,
-                device_id,
-                key,
-                kind,
-                namespace,
-            ))?,
-            // Preserve v4 sidecars from legacy agents that cannot advertise a
-            // renderer. New agents always use the namespaced form above.
-            None => serde_json::to_vec(&(
-                PROTOCOL_VERSION,
-                PREVIEW_CACHE_VERSION,
-                device_id,
-                key,
-                kind,
-            ))?,
-        };
-        Ok(blake3::hash(&bytes).to_hex().to_string())
+        let mut text = Self::key_text(device_id, key)?;
+        // Preserve v4 sidecars from legacy agents that cannot advertise a
+        // renderer. New agents always add their namespace.
+        text.push(b',');
+        serde_json::to_writer(&mut text, &kind)?;
+        if let Some(namespace) = namespace {
+            text.push(b',');
+            serde_json::to_writer(&mut text, namespace)?;
+        }
+        text.push(b']');
+        Ok(blake3::hash(&text).to_hex().to_string())
+    }
+    /// The JSON array hashed by [`Self::key`], up to its preview kind.
+    fn key_text(device_id: &str, key: &PhotoKey) -> Result<Vec<u8>> {
+        let head = format!("[{PROTOCOL_VERSION},{PREVIEW_CACHE_VERSION},");
+        if let Some(text) =
+            crate::kernels::services::photo_key_json(head.as_bytes(), device_id, key)
+        {
+            return Ok(text);
+        }
+        let mut text =
+            serde_json::to_vec(&(PROTOCOL_VERSION, PREVIEW_CACHE_VERSION, device_id, key))?;
+        text.pop();
+        Ok(text)
     }
     pub fn get(
         &self,
@@ -855,7 +867,7 @@ impl PreviewCache {
                     preview.jpeg.len() <= max_bytes,
                     "Cached preview exceeds max_bytes"
                 );
-                self.lru.update(&[&path, &meta_path])?;
+                self.lru.touch(&[&path, &meta_path])?;
                 Ok(Some(preview))
             }
             Err(_) => Ok(None), // A partial or corrupt entry is a cache miss.
@@ -890,22 +902,19 @@ impl PreviewCache {
             embedded_raw: preview.embedded_raw,
             rendering_note: preview.rendering_note.clone(),
         };
-        atomic_write(&self.dir.join(format!("{hash}.jpg")), &preview.jpeg)?;
-        atomic_write(
-            &self.dir.join(format!("{hash}.json")),
-            &serde_json::to_vec(&meta)?,
-        )?;
-        self.lru.update(&[
-            &self.dir.join(format!("{hash}.jpg")),
-            &self.dir.join(format!("{hash}.json")),
-        ])
+        let path = self.dir.join(format!("{hash}.jpg"));
+        let meta_path = self.dir.join(format!("{hash}.json"));
+        // The checksum turns a file lost to a power failure into a miss.
+        replace(&path, &preview.jpeg, false)?;
+        replace(&meta_path, &serde_json::to_vec(&meta)?, false)?;
+        self.lru.update(&[&path, &meta_path])
     }
 }
 struct Inner {
     spec: Option<ConnectionSpec>,
     session: Mutex<Option<Arc<Session>>>,
     reconnecting: Mutex<()>,
-    hello: Mutex<Option<Hello>>,
+    hello: Mutex<Option<Arc<Hello>>>,
     counters: Arc<Counters>,
     cache: PreviewCache,
     timeout: Duration,
@@ -1037,6 +1046,7 @@ impl RemoteHost {
         {
             session.enable_flow()?;
         }
+        let hello = Arc::new(hello);
         session
             .hello
             .set(hello.clone())
@@ -1045,6 +1055,9 @@ impl RemoteHost {
         Ok(())
     }
     pub fn hello(&self) -> Hello {
+        Hello::clone(&self.shared_hello())
+    }
+    pub(crate) fn shared_hello(&self) -> Arc<Hello> {
         self.inner
             .hello
             .lock()
@@ -1182,8 +1195,8 @@ impl RemoteHost {
         max_bytes: usize,
         cancelled: impl Fn() -> bool,
     ) -> Result<PreviewResult> {
-        let namespace = self.hello().rendering_namespace().map(str::to_owned);
-        self.preview_for_renderer(key, kind, max_bytes, namespace.as_deref(), cancelled)
+        let hello = self.shared_hello();
+        self.preview_for_renderer(key, kind, max_bytes, hello.rendering_namespace(), cancelled)
     }
     pub(crate) fn preview_for_renderer(
         &self,
@@ -1204,17 +1217,17 @@ impl RemoteHost {
                 .get()
                 .cloned()
                 .context("Remote negotiation is incomplete")?,
-            None => self.hello(),
+            None => self.shared_hello(),
         };
         ensure!(
             hello.rendering_namespace() == namespace,
             "Remote rendering configuration changed; request the preview again"
         );
-        let device = hello.device_id;
+        let device = &hello.device_id;
         if let Some(preview) = self
             .inner
             .cache
-            .get_for_renderer(&device, key, kind, max_bytes, namespace)?
+            .get_for_renderer(device, key, kind, max_bytes, namespace)?
         {
             return Ok(preview);
         }
@@ -1285,7 +1298,7 @@ impl RemoteHost {
         // reconnect negotiated another renderer while this request completed.
         self.inner
             .cache
-            .put_for_renderer(&device, key, kind, &preview, namespace)?;
+            .put_for_renderer(device, key, kind, &preview, namespace)?;
         Ok(preview)
     }
     pub fn read_range(&self, root: &str, path: &Path, offset: u64, len: u32) -> Result<Vec<u8>> {
@@ -1332,6 +1345,36 @@ impl RemoteHost {
 #[cfg(test)]
 mod mailbox_tests {
     use super::*;
+
+    #[test]
+    fn preview_cache_names_stay_those_of_earlier_versions() {
+        let key = |relative: &str, companion: Option<&str>| PhotoKey {
+            root_id: "root".into(),
+            volume_id: "uuid:1".into(),
+            relative_path: relative.into(),
+            size_bytes: 10,
+            modified_at: -5,
+            companion_path: companion.map(PathBuf::from),
+            companion_size_bytes: 3,
+            companion_modified_at: 4,
+        };
+        let name = |key: &PhotoKey, kind, namespace| {
+            PreviewCache::key("device", key, kind, namespace).unwrap()
+        };
+        for key in [key("a/b.jpg", None), key("ü \"\n.nef", Some("ü.jpg"))] {
+            for kind in [PreviewKind::Thumbnail, PreviewKind::Fit, PreviewKind::Full] {
+                let hash = |json: Vec<u8>| blake3::hash(&json).to_hex().to_string();
+                assert_eq!(
+                    name(&key, kind, None),
+                    hash(serde_json::to_vec(&(1, 4, "device", &key, kind)).unwrap())
+                );
+                assert_eq!(
+                    name(&key, kind, Some("v1 \"x\"")),
+                    hash(serde_json::to_vec(&(1, 4, "device", &key, kind, "v1 \"x\"")).unwrap())
+                );
+            }
+        }
+    }
 
     fn frame() -> Frame<Response> {
         Frame::new(1, false, Response::Pong, vec![])

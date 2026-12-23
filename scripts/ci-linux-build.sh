@@ -14,6 +14,9 @@ cargo_cache=$(cd "$cargo_cache" && pwd)
 [[ -f .local/release-inputs/release-inputs.json ]] || {
     printf '%s\n' 'Run fetch-release-inputs.py before building.' >&2; exit 1;
 }
+[[ -f .local/kernels/x86_64-unknown-linux-gnu/libshadowroom_kernels.a ]] || {
+    printf '%s\n' 'Run build-kernels.sh before building.' >&2; exit 1;
+}
 "$engine" run --rm "${engine_options[@]}" --security-opt label=disable --user "$(id -u):$(id -g)" \
     -v "$project_root:/src:ro" -v "$rust_sysroot:/opt/rust:ro" \
     -v "$cargo_cache:/cargo" -v "$project_root/.local/ci-linux:/output" \
@@ -23,8 +26,8 @@ cargo_cache=$(cd "$cargo_cache" && pwd)
     -e CARGO_INCREMENTAL=0 -e CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$(getconf _NPROCESSORS_ONLN)}" \
     -e CARGO_PROFILE_DEV_DEBUG=0 -e CARGO_PROFILE_TEST_DEBUG=0 -e RUST_TEST_THREADS=2 \
     "$image" bash -euo pipefail -c '
-        cargo build --config packaging/linux/release.toml --locked --release --features desktop --bins --timings
-        cargo test --config packaging/linux/release.toml --release --locked --bin shadowroom
+        cargo build --config packaging/linux/release.toml --locked --release --features desktop,blood --bins --timings
+        cargo test --config packaging/linux/release.toml --release --locked --features desktop,blood --bin shadowroom
         if [[ ! -f /output/codecs/provenance.json ]]; then
             rm -rf /output/codec-work /output/codecs
             scripts/build-release-codecs.sh /inputs /output/codec-work /output/codecs

@@ -133,6 +133,8 @@ impl AutomationRequest {
 pub struct AutomationServer {
     pub requests: Receiver<AutomationRequest>,
     stop: Arc<AtomicBool>,
+    /// Dropped to wake workers that wait for the desktop.
+    open: Option<Sender<()>>,
     manifest_path: PathBuf,
     token: String,
     listener: Option<JoinHandle<()>>,
@@ -143,6 +145,7 @@ pub struct AutomationServer {
 impl Drop for AutomationServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        self.open = None;
         // Never unlink a manifest belonging to a replacement process.
         if read_manifest(&self.manifest_path).is_ok_and(|m| constant_time_eq(&m.token, &self.token))
         {
@@ -271,12 +274,14 @@ fn start_server_at(path: PathBuf) -> Result<AutomationServer> {
         return Err(error);
     }
     let stop = Arc::new(AtomicBool::new(false));
+    let (open, closed) = bounded(0);
     let (request_tx, requests) = bounded(64);
     let (connection_tx, connections) = bounded::<AcceptedConnection>(16);
     let handler_diagnostics = Arc::new(Mutex::new(DiagnosticLimiter::default()));
     let mut server = AutomationServer {
         requests,
         stop: stop.clone(),
+        open: Some(open),
         manifest_path: path,
         token: token.clone(),
         listener: None,
@@ -288,33 +293,28 @@ fn start_server_at(path: PathBuf) -> Result<AutomationServer> {
         let connections = connections.clone();
         let requests = request_tx.clone();
         let stop = stop.clone();
+        let closed = closed.clone();
         let token = token.clone();
         let diagnostics = handler_diagnostics.clone();
         server.workers.push(
             thread::Builder::new()
                 .name(format!("shadowroom-ipc-{index}"))
                 .spawn(move || {
-                    while !stop.load(Ordering::Acquire) {
-                        match connections.recv_timeout(Duration::from_millis(100)) {
-                            Ok(connection) => {
-                                if let Err(error) =
-                                    handle_connection(connection, &token, &requests, &stop)
-                                {
-                                    let kind =
-                                        error.downcast_ref::<io::Error>().map(io::Error::kind);
-                                    let class = if error
-                                        .to_string()
-                                        .starts_with("JSON response exceeds ")
-                                    {
-                                        "response frame too large"
-                                    } else {
-                                        "connection handler failed"
-                                    };
-                                    bridge_diagnostic(&diagnostics, class, kind);
-                                }
-                            }
-                            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-                            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                    // The listener owns the other end, so its exit ends this.
+                    while let Ok(connection) = connections.recv() {
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if let Err(error) =
+                            handle_connection(connection, &token, &requests, &closed)
+                        {
+                            let kind = error.downcast_ref::<io::Error>().map(io::Error::kind);
+                            let class = if error.to_string().starts_with("JSON response exceeds ") {
+                                "response frame too large"
+                            } else {
+                                "connection handler failed"
+                            };
+                            bridge_diagnostic(&diagnostics, class, kind);
                         }
                     }
                 })?,
@@ -450,13 +450,13 @@ fn handle_connection(
     connection: AcceptedConnection,
     token: &str,
     requests: &Sender<AutomationRequest>,
-    stop: &AtomicBool,
+    closed: &Receiver<()>,
 ) -> Result<()> {
     handle_connection_at(
         connection.stream,
         token,
         requests,
-        stop,
+        closed,
         connection.accepted_at,
         REQUEST_TIMEOUT,
     )
@@ -466,14 +466,14 @@ fn handle_connection_with_timeout(
     stream: TcpStream,
     token: &str,
     requests: &Sender<AutomationRequest>,
-    stop: &AtomicBool,
+    closed: &Receiver<()>,
     request_timeout: Duration,
 ) -> Result<()> {
     handle_connection_at(
         stream,
         token,
         requests,
-        stop,
+        closed,
         Instant::now(),
         request_timeout,
     )
@@ -483,7 +483,7 @@ fn handle_connection_at(
     stream: TcpStream,
     token: &str,
     requests: &Sender<AutomationRequest>,
-    stop: &AtomicBool,
+    closed: &Receiver<()>,
     accepted_at: Instant,
     request_timeout: Duration,
 ) -> Result<()> {
@@ -545,23 +545,13 @@ fn handle_connection_at(
                     Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
                         Err("Desktop app is closing".into())
                     }
-                    Ok(()) => loop {
-                        if stop.load(Ordering::Acquire) {
-                            break Err("Desktop app is closing".into());
-                        }
-                        if Instant::now() >= deadline {
-                            break Err("Desktop did not acknowledge within 20 seconds; inspect workspace state before retrying a mutation".into());
-                        }
-                        match reply_rx.recv_timeout(
-                            deadline
-                                .saturating_duration_since(Instant::now())
-                                .min(Duration::from_millis(100)),
-                        ) {
-                            Ok(result) => break result,
-                            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-                            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
-                                break Err("Desktop dropped the automation request".into());
-                            }
+                    Ok(()) => crossbeam_channel::select_biased! {
+                        recv(closed) -> _ => Err("Desktop app is closing".into()),
+                        recv(reply_rx) -> reply => reply.unwrap_or_else(|_| {
+                            Err("Desktop dropped the automation request".into())
+                        }),
+                        recv(crossbeam_channel::at(deadline)) -> _ => {
+                            Err("Desktop did not acknowledge within 20 seconds; inspect workspace state before retrying a mutation".into())
                         }
                     },
                 }
@@ -1740,7 +1730,7 @@ mod tests {
                 stream,
                 "test-token",
                 &tx,
-                &AtomicBool::new(false),
+                &crossbeam_channel::never(),
                 Duration::from_secs(2),
             )
         });
@@ -1883,14 +1873,12 @@ mod tests {
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (stream, _) = listener.accept().unwrap();
         let (tx, rx) = bounded(1);
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopped = stop.clone();
         let worker = thread::spawn(move || {
             handle_connection_with_timeout(
                 stream,
                 "test-token",
                 &tx,
-                &stopped,
+                &crossbeam_channel::never(),
                 Duration::from_millis(20),
             )
             .unwrap()
@@ -1922,6 +1910,23 @@ mod tests {
         worker.join().unwrap();
     }
     #[test]
+    fn closing_the_server_answers_a_request_the_desktop_never_took() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("automation.json");
+        let server = start_server_at(path.clone()).unwrap();
+        let requests = server.requests.clone();
+        let client = thread::spawn(move || forward_at(&path, "library_list", json!({})));
+        let pending = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        let started = Instant::now();
+        drop(server);
+        assert_eq!(
+            client.join().unwrap().unwrap_err(),
+            "Desktop app is closing"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(pending);
+    }
+    #[test]
     fn expired_accepted_connection_cannot_enqueue_a_buffered_mutation() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -1930,7 +1935,6 @@ mod tests {
         // not acquire a fresh deadline after spending too long in admission.
         write_json(&mut client,&json!({"token":"test-token","method":"rate","params":{"rating":5},"request_id":"expired-before-worker"}),INPUT_LIMIT).unwrap();
         let (requests, received) = bounded(1);
-        let stop = AtomicBool::new(false);
         let accepted_at = Instant::now() - FRAME_TIMEOUT - Duration::from_millis(1);
         let started = Instant::now();
         // An unread expired socket may reset during its bounded error response;
@@ -1939,7 +1943,7 @@ mod tests {
             stream,
             "test-token",
             &requests,
-            &stop,
+            &crossbeam_channel::never(),
             accepted_at,
             Duration::from_millis(20),
         );

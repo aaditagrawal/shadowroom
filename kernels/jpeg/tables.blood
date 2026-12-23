@@ -1,0 +1,162 @@
+/// Huffman tables for the JPEG decoder.
+///
+/// The parser, the progressive scans and the colour arithmetic in this folder come from the
+/// JPEG decoder in Blood's `pkg/image` (https://github.com/anomalyco/blood), used under the MIT
+/// License. Copyright (c) 2026 Anomaly. The full text is in
+/// THIRD_PARTY_NOTICES.md.
+namespace shadowroom.jpeg
+
+/// `Unsupported` images are valid but belong to another decoder. `Damaged` covers everything
+/// libjpeg would warn about, so the caller can let its other decoders judge the file.
+@derive(Copy, Eq)
+pub enum Fault { Unsupported, Damaged }
+
+/// Where each zigzag index is kept in a block. The transforms combine rows 0 with 4, 2 with 6,
+/// 7 with 1 and 5 with 3, so each group of 16 holds two such rows, a coefficient of each in turn.
+/// The columns stand in that order too, 0 4 2 6 7 1 5 3, for the pass along the rows.
+/// An index past 63 lands outside the block, so a run that is too long writes nothing that is
+/// read back.
+pub const PLACE: [u8; 256] = [
+    0, 10, 33, 16, 43, 4, 14, 37, 26, 49, 1, 59, 20, 47, 2, 12,
+    35, 30, 53, 11, 48, 17, 58, 5, 63, 18, 45, 6, 8, 39, 28, 51,
+    15, 52, 27, 32, 42, 21, 62, 3, 61, 22, 41, 24, 55, 13, 50, 31,
+    36, 46, 19, 60, 7, 57, 9, 54, 29, 34, 44, 23, 56, 25, 38, 40,
+    64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64,
+    64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64,
+    64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64,
+    64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64,
+    64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64,
+    64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64,
+    64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64,
+    64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64,
+    64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64,
+    64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64,
+    64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64,
+    64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64,
+]
+
+/// How far a lookup moves the zigzag index at the end of a block, and for a code that is longer
+/// than the lookup window. Added to an index of at most 63 the three outcomes stay apart, and the
+/// sum still fits `PLACE` without reaching a real position.
+pub const END_OF_BLOCK: u32 = 128
+pub const LONG_CODE: u32 = 192
+
+/// One Huffman table. Every lookup is indexed by the next bits of the stream.
+///
+/// `one` (11 bits): symbol in bits 0-7, code length in bits 8-11. Zero for longer codes.
+///
+/// `pair` (11 bits): decodes up to two coefficients. When the first one lies in the window with
+/// its value, that value is stored here and the second symbol follows. The value of the last
+/// symbol is always read from the stream. An end of block has none, and what is read then
+/// goes to a place past the block.
+///   bits 0-5   all bits consumed
+///   bits 6-13  distance the zigzag index moves, see END_OF_BLOCK
+///   bits 14-17 bits before the last symbol's value
+///   bits 18-21 run in front of the stored value
+///   bits 22-31 stored value, signed
+///
+/// `skip` (12 bits): as many whole symbols as start in the window, for blocks whose AC
+/// coefficients are not needed. Bits 0-5 and 6-13 as in `pair`.
+pub struct Table {
+    present: bool,
+    one: [u16; 2048],
+    pair: [u32; 2048],
+    skip: [u16; 4096],
+    last: [i32; 17],
+    shift: [i32; 17],
+    symbols: [u8; 256],
+}
+
+pub fn Table.empty() -> Table {
+    Table { present: false, one: [0; 2048], pair: [0; 2048], skip: [0; 4096], last: [-1; 17], shift: [0; 17], symbols: [0; 256] }
+}
+
+/// The JPEG EXTEND rule: the upper half of `size` bits is positive, the lower half negative.
+@inline(always)
+@overflow(wrap)
+pub fn extend(raw: i32, size: u32) -> i32 {
+    let full = (1i32 << size.to_i32()) - 1
+    if size == 0 { 0 } else if (raw >> (size - 1).to_i32()) != 0 { raw } else { raw - full }
+}
+
+/// Fills `one` and the bounds for longer codes from a DHT segment. `at` is the first count byte.
+pub fn Table.read(mut table: Table, data: [u8], at: u64, end: u64) -> u64 fails { Fault } {
+    if end > data.len() || at > end || end - at < 16 { fail Fault.Damaged }
+    let from = at + 16
+    let total: u64 = 0
+    let code: u32 = 0
+    table.present = false
+    for i in 0..2048u64 { table.one[i] = 0 }
+    for size in 1..17u64 {
+        let count = data[at + size - 1].to_u32()
+        if code + count >= 1u32 << size.to_u32() && count > 0 { fail Fault.Damaged }
+        if total + count.to_u64() > 256 || total + count.to_u64() > end - from { fail Fault.Damaged }
+        table.last[size] = if count == 0 { -1 } else { (code + count).to_i32() - 1 }
+        table.shift[size] = total.to_i32() - code.to_i32()
+        for i in 0..count {
+            let symbol = data[from + total]
+            table.symbols[total] = symbol
+            if size <= 11 {
+                let entry = (size.to_u16() << 8u16) | symbol.to_u16()
+                let first = (code + i).to_u64() << (11 - size)
+                for w in first..first + (1u64 << (11 - size)) { table.one[w] = entry }
+            }
+            total += 1
+        }
+        code = (code + count) << 1
+    }
+    table.present = true
+    from + total
+}
+
+@inline
+priv fn advance(symbol: u32) -> u32 {
+    if (symbol & 15) != 0 { (symbol >> 4) + 1 } else if symbol == 0xf0 { 16 } else { END_OF_BLOCK }
+}
+
+/// Builds `pair` for blocks whose coefficients are kept.
+pub fn Table.build_pairs(mut table: Table) {
+    for w in 0..2048u64 {
+        let first = table.one[w].to_u32()
+        // A run of 16 zeros has no value either. Both are rare enough for the slow way.
+        if first == 0 || (first & 255) == 0xf0 { table.pair[w] = LONG_CODE << 6; continue }
+        let size = first & 15
+        let head = first >> 8
+        let used = head + size
+        let entry = used | (advance(first & 255) << 6) | (head << 14)
+        if size != 0 && used < 11 {
+            let next = table.one[(w << used.to_u64()) & 2047].to_u32()
+            if next != 0 && (next & 255) != 0xf0 && (next >> 8) <= 11 - used {
+                let raw = ((w >> (11 - used).to_u64()) & ((1u64 << size.to_u64()) - 1)).to_i32()
+                let value = (extend(raw, size) + 1024).to_u32() & 1023
+                let run = (first >> 4) & 15
+                let prefix = used + (next >> 8)
+                entry = (prefix + (next & 15)) | ((run + 1 + advance(next & 255)) << 6) | (prefix << 14)
+                    | (run << 18) | (value << 22)
+            }
+        }
+        table.pair[w] = entry
+    }
+}
+
+/// Builds `skip`. It never moves the index by more than 63 without an end of block, so a caller
+/// can tell a run past the block from its end.
+pub fn Table.build_skips(mut table: Table) {
+    for w in 0..4096u64 {
+        let used: u32 = 0
+        let total: u32 = 0
+        let moved: u32 = 0
+        while used < 12 {
+            let next = table.one[((w << used.to_u64()) & 4095) >> 1].to_u32()
+            let head = next >> 8
+            if next == 0 || head > 12 - used { break }
+            let step = advance(next & 255)
+            if step < END_OF_BLOCK && moved + step > 63 { break }
+            moved += step
+            used += head + (next & 15)
+            total = used
+            if step == END_OF_BLOCK { break }
+        }
+        table.skip[w] = (if total == 0 { LONG_CODE << 6 } else { total | (moved << 6) }).to_u16()
+    }
+}

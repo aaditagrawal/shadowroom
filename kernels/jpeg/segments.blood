@@ -1,0 +1,67 @@
+/// The marker segments of a JPEG, without decoding it.
+namespace shadowroom.jpeg
+
+/// Lists every segment with a length up to the end of the image, including those between and
+/// after the scans. `out[0]` is their number, then follow marker, offset of the content and its
+/// length for each. Stops quietly where the structure breaks off, as the decoders do.
+///
+/// 1: done. 2: `out` is too small, or the file too large for 32-bit offsets.
+@export("sr_jpeg_segments")
+pub fn jpeg_segments(bytes: [u8], mut out: [u32]) -> i32 {
+    if out.len() < 1 { return 0 }
+    let len = bytes.len()
+    if len > 0xffff_ffff { return 2 }
+    let count: u64 = 0
+    let at: u64 = 2
+    while at + 1 < len {
+        // Decoders tolerate padding between segments.
+        while at + 1 < len && bytes[at] != 255 { at += 1 }
+        if at + 1 >= len { break }
+        while at < len && bytes[at] == 255 { at += 1 }
+        if at >= len { break }
+        let code = bytes[at]
+        at += 1
+        if code == 0xd9 || code == 0xd8 { break }
+        if code <= 1 || is_restart(code) { continue }
+        if at + 2 > len { break }
+        let size = (bytes[at].to_u64() << 8) | bytes[at + 1].to_u64()
+        if size < 2 || at + size > len { break }
+        let slot = 1 + count * 3
+        if slot + 3 > out.len() { return 2 }
+        out[slot] = code.to_u32()
+        out[slot + 1] = (at + 2).to_u32()
+        out[slot + 2] = (size - 2).to_u32()
+        count += 1
+        at += size
+        if code == 0xda { at = entropy_end(bytes, at) }
+    }
+    out[0] = count.to_u32()
+    1
+}
+
+@inline(always)
+priv fn is_restart(code: u8) -> bool { code >= 0xd0 && code <= 0xd7 }
+
+/// The next marker after entropy-coded data: a 255 followed by anything but a stuffed zero, a
+/// restart marker or another 255. The end of `bytes` if there is none.
+priv fn entropy_end(bytes: [u8], from: u64) -> u64 {
+    let len = bytes.len()
+    let at = from
+    let full = std.simd.u8x32.splat(255u8)
+    while at + 33 <= len {
+        let ends = std.simd.boolx32.bitmask(std.simd.u8x32.load(bytes, at) == full)
+        if ends != 0 {
+            let next = std.simd.u8x32.load(bytes, at + 1)
+            let plain = (next == std.simd.u8x32.splat(0u8)) | (next == full)
+                | ((next & std.simd.u8x32.splat(0xf8u8)) == std.simd.u8x32.splat(0xd0u8))
+            let found = ends & ~std.simd.boolx32.bitmask(plain)
+            if found != 0 { return at + found.trailing_zeros().to_u64() }
+        }
+        at += 32
+    }
+    while at + 1 < len {
+        if bytes[at] == 255 && bytes[at + 1] != 0 && bytes[at + 1] != 255 && !is_restart(bytes[at + 1]) { return at }
+        at += 1
+    }
+    len
+}

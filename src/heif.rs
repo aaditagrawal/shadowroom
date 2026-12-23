@@ -29,6 +29,7 @@ mod rust_backend;
 const MIN_CODED_EDGE: u32 = 256;
 
 #[derive(Clone, Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub struct HeifInfo {
     /// Display dimensions after container rotation and clean aperture.
     pub width: u32,
@@ -138,6 +139,45 @@ fn validate_size(width: u32, height: u32) -> Result<()> {
 
 /// Parse only bounded container metadata. No native library or pixel decoder runs.
 pub fn inspect(bytes: &[u8]) -> Result<HeifInfo> {
+    inspect_blood(bytes).map_or_else(|| inspect_rust(bytes), Ok)
+}
+
+pub(crate) fn inspect_blood(bytes: &[u8]) -> Option<HeifInfo> {
+    let padding = if cfg!(all(target_os = "linux", feature = "rust-heif")) {
+        64
+    } else {
+        1
+    };
+    let crate::kernels::codecs::Header::Facts(
+        [
+            width,
+            height,
+            coded_width,
+            coded_height,
+            allocation_pixels,
+            depth,
+            primaries,
+            transfer,
+            icc,
+        ],
+    ) = crate::kernels::codecs::heif_inspect(bytes, padding)?
+    else {
+        return None;
+    };
+    Some(HeifInfo {
+        width: width as u32,
+        height: height as u32,
+        coded_width: coded_width as u32,
+        coded_height: coded_height as u32,
+        allocation_pixels,
+        bit_depth: depth as u8,
+        color_primaries: primaries.checked_sub(1).map(|v| v as u16),
+        transfer_characteristics: transfer.checked_sub(1).map(|v| v as u16),
+        has_icc: icc != 0,
+    })
+}
+
+pub(crate) fn inspect_rust(bytes: &[u8]) -> Result<HeifInfo> {
     let top = boxes(bytes)?;
     let ftyp = unique_box(&top, *b"ftyp")?;
     if ftyp.data.len() < 8
@@ -456,8 +496,10 @@ pub fn decode(bytes: &[u8], max_edge: Option<u32>, admitted_bytes: usize) -> Res
     target_os = "linux",
     any(feature = "native-codecs", feature = "rust-heif")
 ))]
-mod sdr_color {
+pub(crate) mod sdr_color {
     use super::*;
+    use crate::kernels::codecs;
+    use std::sync::OnceLock;
     pub(super) trait SdrSample: image::Primitive {
         fn normalized(self) -> f64;
         fn from_normalized(value: f64) -> Self;
@@ -478,6 +520,74 @@ mod sdr_color {
             (value * 65535.).round() as u16
         }
     }
+    /// What NCLX says about the decoded samples.
+    enum Nclx {
+        Unspecified,
+        Srgb,
+        /// A transfer function and the matrix from its primaries to sRGB's.
+        Other(u16, Matrix),
+    }
+    type Matrix = [[f64; 3]; 3];
+    const SAME_PRIMARIES: Matrix = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+
+    fn nclx(info: &HeifInfo) -> Result<Nclx> {
+        let (Some(primaries), Some(transfer)) =
+            (info.color_primaries, info.transfer_characteristics)
+        else {
+            return Ok(Nclx::Unspecified);
+        };
+        if primaries == 2 || transfer == 2 {
+            return Ok(Nclx::Unspecified);
+        }
+        if primaries == 1 && transfer == 13 {
+            return Ok(Nclx::Srgb);
+        }
+        if !matches!(transfer, 1 | 6 | 8 | 13 | 14 | 15) {
+            bail!("Unsupported HEIF SDR transfer");
+        }
+        let matrix = match primaries {
+            1 => SAME_PRIMARIES,
+            12 => [
+                [1.224745, -0.224904, 0.],
+                [-0.042058, 1.042081, 0.],
+                [-0.019642, -0.078655, 1.098537],
+            ],
+            9 => [
+                [1.660491, -0.587641, -0.072850],
+                [-0.124550, 1.132900, -0.008350],
+                [-0.018151, -0.100579, 1.118730],
+            ],
+            _ => bail!("Unsupported HEIF SDR primaries"),
+        };
+        Ok(Nclx::Other(transfer, matrix))
+    }
+    fn to_linear(encoded: f64, transfer: u16) -> f64 {
+        match transfer {
+            13 => {
+                if encoded <= 0.04045 {
+                    encoded / 12.92
+                } else {
+                    ((encoded + 0.055) / 1.055).powf(2.4)
+                }
+            }
+            8 => encoded,
+            _ => {
+                if encoded < 0.081 {
+                    encoded / 4.5
+                } else {
+                    ((encoded + 0.099) / 1.099).powf(1. / 0.45)
+                }
+            }
+        }
+    }
+    fn to_srgb(linear: f64) -> f64 {
+        if linear <= 0.0031308 {
+            linear * 12.92
+        } else {
+            1.055 * linear.powf(1. / 2.4) - 0.055
+        }
+    }
+
     pub(super) fn convert_nclx<T: SdrSample>(
         image: &mut image::ImageBuffer<image::Rgba<T>, Vec<T>>,
         info: &HeifInfo,
@@ -485,71 +595,173 @@ mod sdr_color {
     where
         image::Rgba<T>: image::Pixel<Subpixel = T>,
     {
-        let (Some(primaries), Some(transfer)) =
-            (info.color_primaries, info.transfer_characteristics)
-        else {
-            return Ok(false);
+        let (transfer, matrix) = match nclx(info)? {
+            Nclx::Unspecified => return Ok(false),
+            Nclx::Srgb => return Ok(true),
+            Nclx::Other(transfer, matrix) => (transfer, matrix),
         };
-        if primaries == 2 || transfer == 2 {
-            return Ok(false);
-        }
-        if primaries == 1 && transfer == 13 {
-            return Ok(true);
-        }
         for pixel in image.pixels_mut() {
             let mut rgb = [0.; 3];
             for (out, input) in rgb.iter_mut().zip(pixel.0) {
-                let encoded = input.normalized();
-                *out = match transfer {
-                    13 => {
-                        if encoded <= 0.04045 {
-                            encoded / 12.92
-                        } else {
-                            ((encoded + 0.055) / 1.055).powf(2.4)
-                        }
-                    }
-                    8 => encoded,
-                    1 | 6 | 14 | 15 => {
-                        if encoded < 0.081 {
-                            encoded / 4.5
-                        } else {
-                            ((encoded + 0.099) / 1.099).powf(1. / 0.45)
-                        }
-                    }
-                    _ => bail!("Unsupported HEIF SDR transfer"),
-                };
+                *out = to_linear(input.normalized(), transfer);
             }
-            let matrix = match primaries {
-                1 => [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
-                12 => [
-                    [1.224745, -0.224904, 0.],
-                    [-0.042058, 1.042081, 0.],
-                    [-0.019642, -0.078655, 1.098537],
-                ],
-                9 => [
-                    [1.660491, -0.587641, -0.072850],
-                    [-0.124550, 1.132900, -0.008350],
-                    [-0.018151, -0.100579, 1.118730],
-                ],
-                _ => bail!("Unsupported HEIF SDR primaries"),
-            };
             for (channel, row) in pixel.0[..3].iter_mut().zip(matrix) {
                 let linear = (row[0] * rgb[0] + row[1] * rgb[1] + row[2] * rgb[2]).clamp(0., 1.);
-                let encoded = if linear <= 0.0031308 {
-                    linear * 12.92
-                } else {
-                    1.055 * linear.powf(1. / 2.4) - 0.055
-                };
-                *channel = T::from_normalized(encoded);
+                *channel = T::from_normalized(to_srgb(linear));
             }
         }
         Ok(true)
+    }
+
+    /// Smallest linear values that `to_srgb` rounds to each code from 1 to `maximum`.
+    fn steps(maximum: u32) -> Vec<f64> {
+        let maximum = f64::from(maximum);
+        codecs::steps(
+            maximum as u32,
+            |code| to_linear((f64::from(code) - 0.5) / maximum, 13),
+            |linear| (to_srgb(linear) * maximum).round() as u32,
+        )
+    }
+
+    /// `image_from_rows` in one pass, or `None` to use Rust.
+    pub(crate) fn image_from_rows_blood(
+        plane: &[u8],
+        stride: usize,
+        size: (u32, u32),
+        bits: u32,
+        info: &HeifInfo,
+        has_icc: bool,
+    ) -> Option<Result<(DynamicImage, bool)>> {
+        static STEPS: [OnceLock<Vec<f64>>; 2] = [const { OnceLock::new() }; 2];
+        if !crate::kernels::available() {
+            return None;
+        }
+        let nclx = if has_icc {
+            Nclx::Unspecified
+        } else {
+            nclx(info).ok()?
+        };
+        // Rust copies plain bytes just as fast.
+        if bits == 8 && !matches!(nclx, Nclx::Other(..)) {
+            return None;
+        }
+        let (mut levels, mut matrix, mut steps_table) = (Vec::new(), None, &[][..]);
+        if let Nclx::Other(transfer, to_srgb) = &nclx {
+            let maximum = (1u32 << bits) - 1;
+            levels = (0..=maximum)
+                .map(|value| {
+                    let encoded = if bits == 8 {
+                        (value as u8).normalized()
+                    } else {
+                        (((value * 65535 + maximum / 2) / maximum) as u16).normalized()
+                    };
+                    to_linear(encoded, *transfer)
+                })
+                .collect();
+            matrix = (*to_srgb != SAME_PRIMARIES).then_some(to_srgb);
+            let output = if bits == 8 { 255 } else { 65535 };
+            steps_table = STEPS[usize::from(bits > 8)].get_or_init(|| steps(output));
+        }
+        let matrix = matrix.map_or(&[][..], |matrix| matrix.as_flattened());
+        let rows = codecs::Rows {
+            plane,
+            stride,
+            size,
+            bits,
+        };
+        let image = if bits == 8 {
+            let mut pixels = vec![0u8; size.0 as usize * size.1 as usize * 4];
+            match codecs::heif_rgba(rows, &levels, matrix, steps_table, &mut pixels)? {
+                true => RgbaImage::from_raw(size.0, size.1, pixels).map(DynamicImage::ImageRgba8),
+                false => {
+                    return Some(Err(anyhow::anyhow!(
+                        "Native HEIF sample exceeds output depth"
+                    )));
+                }
+            }
+        } else {
+            let mut pixels = vec![0u16; size.0 as usize * size.1 as usize * 4];
+            let bytes = codecs::word_bytes(&mut pixels);
+            match codecs::heif_rgba(rows, &levels, matrix, steps_table, bytes)? {
+                true => image::ImageBuffer::from_raw(size.0, size.1, pixels)
+                    .map(DynamicImage::ImageRgba16),
+                false => {
+                    return Some(Err(anyhow::anyhow!(
+                        "Native HEIF sample exceeds output depth"
+                    )));
+                }
+            }
+        };
+        Some(
+            image
+                .context("Invalid native HEIF pixel dimensions")
+                .map(|image| (image, !matches!(nclx, Nclx::Unspecified))),
+        )
+    }
+
+    /// Copies decoded RGBA rows, `stride` bytes apart, into an image. Samples are bytes when
+    /// `bits` is 8 and otherwise little-endian words, which are stretched to the full 16 bits.
+    /// Without an ICC profile the colour described by NCLX is converted to sRGB; the second
+    /// result says whether the pixels are sRGB now.
+    pub(super) fn image_from_rows(
+        plane: &[u8],
+        stride: usize,
+        size: (u32, u32),
+        bits: u32,
+        info: &HeifInfo,
+        has_icc: bool,
+    ) -> Result<(DynamicImage, bool)> {
+        image_from_rows_blood(plane, stride, size, bits, info, has_icc)
+            .unwrap_or_else(|| image_from_rows_rust(plane, stride, size, bits, info, has_icc))
+    }
+
+    pub(crate) fn image_from_rows_rust(
+        plane: &[u8],
+        stride: usize,
+        (width, height): (u32, u32),
+        bits: u32,
+        info: &HeifInfo,
+        has_icc: bool,
+    ) -> Result<(DynamicImage, bool)> {
+        let row = width as usize * if bits > 8 { 8 } else { 4 };
+        Ok(if bits > 8 {
+            let maximum = (1u32 << bits) - 1;
+            let mut pixels = vec![0u16; width as usize * height as usize * 4];
+            for y in 0..height as usize {
+                let input = &plane[y * stride..y * stride + row];
+                for (out, input) in pixels[y * width as usize * 4..(y + 1) * width as usize * 4]
+                    .iter_mut()
+                    .zip(input.chunks_exact(2))
+                {
+                    let value = u32::from(u16::from_le_bytes([input[0], input[1]]));
+                    if value > maximum {
+                        bail!("Native HEIF sample exceeds output depth");
+                    }
+                    *out = ((value * 65535 + maximum / 2) / maximum) as u16;
+                }
+            }
+            let mut image =
+                image::ImageBuffer::<image::Rgba<u16>, _>::from_raw(width, height, pixels)
+                    .context("Invalid native HEIF pixel dimensions")?;
+            let converted = !has_icc && convert_nclx(&mut image, info)?;
+            (DynamicImage::ImageRgba16(image), converted)
+        } else {
+            let mut pixels = vec![0; width as usize * height as usize * 4];
+            for y in 0..height as usize {
+                pixels[y * row..(y + 1) * row]
+                    .copy_from_slice(&plane[y * stride..y * stride + row]);
+            }
+            let mut image = RgbaImage::from_raw(width, height, pixels)
+                .context("Invalid native HEIF pixel dimensions")?;
+            let converted = !has_icc && convert_nclx(&mut image, info)?;
+            (DynamicImage::ImageRgba8(image), converted)
+        })
     }
 }
 
 #[cfg(all(target_os = "linux", feature = "native-codecs"))]
 mod platform {
-    use super::sdr_color::convert_nclx;
+    use super::sdr_color::image_from_rows;
     use super::*;
     use libloading::Library;
     use std::{
@@ -782,52 +994,25 @@ mod platform {
             if plane.is_null() || stride < 0 || (stride as usize) < row {
                 bail!("Invalid native HEIF RGBA plane");
             }
-            let (image, converted_to_srgb) = if high_depth {
+            let bits = if high_depth {
                 let bits = (api.image_bits)(decoded.pointer, 10);
                 if !(9..=16).contains(&bits) {
                     bail!("Invalid native HEIF output depth");
                 }
-                let maximum = (1u32 << bits) - 1;
-                let mut pixels = vec![0u16; width as usize * height as usize * 4];
-                for y in 0..height as usize {
-                    let input = std::slice::from_raw_parts(plane.add(y * stride as usize), row);
-                    for (out, input) in pixels[y * width as usize * 4..(y + 1) * width as usize * 4]
-                        .iter_mut()
-                        .zip(input.chunks_exact(2))
-                    {
-                        let value = u32::from(u16::from_le_bytes([input[0], input[1]]));
-                        if value > maximum {
-                            bail!("Native HEIF sample exceeds output depth");
-                        }
-                        *out = ((value * 65535 + maximum / 2) / maximum) as u16;
-                    }
-                }
-                let mut image =
-                    image::ImageBuffer::<image::Rgba<u16>, _>::from_raw(width, height, pixels)
-                        .context("Invalid native HEIF pixel dimensions")?;
-                let converted = if icc.is_none() {
-                    convert_nclx(&mut image, info)?
-                } else {
-                    false
-                };
-                (DynamicImage::ImageRgba16(image), converted)
+                bits as u32
             } else {
-                let mut pixels = vec![0; width as usize * height as usize * 4];
-                for y in 0..height as usize {
-                    pixels[y * row..(y + 1) * row].copy_from_slice(std::slice::from_raw_parts(
-                        plane.add(y * stride as usize),
-                        row,
-                    ));
-                }
-                let mut image = RgbaImage::from_raw(width, height, pixels)
-                    .context("Invalid native HEIF pixel dimensions")?;
-                let converted = if icc.is_none() {
-                    convert_nclx(&mut image, info)?
-                } else {
-                    false
-                };
-                (DynamicImage::ImageRgba8(image), converted)
+                8
             };
+            let rows =
+                std::slice::from_raw_parts(plane, stride as usize * (height as usize - 1) + row);
+            let (image, converted_to_srgb) = image_from_rows(
+                rows,
+                stride as usize,
+                (width, height),
+                bits,
+                info,
+                icc.is_some(),
+            )?;
             Ok(DecodedHeif {
                 image,
                 icc,

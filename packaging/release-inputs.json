@@ -40,6 +40,13 @@
       "name": "appimage-runtime-source.tar.gz",
       "url": "https://github.com/AppImage/type2-runtime/archive/dd6cebedcbddde9c82f89b011e8e1d40b6e43868.tar.gz",
       "sha256": "f5fec23be76e50e2445ed2d018bac49b367490fc483c62c4637e99ec705d27ba"
+    },
+    {
+      "kind": "blood-linux-x86_64",
+      "name": "blood-0.0.19-linux-x86_64.tar.gz",
+      "url": "https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-linux-x86_64.tar.gz",
+      "sha256": "1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8",
+      "license": "MIT"
     }
   ]
 }

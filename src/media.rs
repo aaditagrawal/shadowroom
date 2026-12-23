@@ -1,13 +1,13 @@
 //! Bounded, asynchronous photo decoding. The render thread only touches memory.
 mod import_thumbnail;
-#[cfg(all(target_os = "linux", feature = "native-codecs"))]
+pub(crate) mod packed;
 mod turbojpeg;
 mod video;
 use import_thumbnail::try_camera_thumbnail;
 use std::{
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
     fs::{self, File},
-    io::{BufReader, BufWriter, Cursor, Read, Write},
+    io::{BufReader, Cursor, Read, Write},
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, OnceLock, Weak,
@@ -20,26 +20,25 @@ use std::{
 use anyhow::{Context, Result, bail};
 #[cfg(test)]
 use image::RgbaImage;
-use image::{DynamicImage, GenericImageView, ImageDecoder, ImageEncoder, imageops::FilterType};
+use image::{DynamicImage, GenericImageView, ImageDecoder, imageops::FilterType};
 use serde::{Deserialize, Serialize};
 
 // v10 isolates output from selectable ICC engines. Each backend has its own
 // cache directory: switching builds must never reuse another engine's colors.
 const CACHE_VERSION: u32 = 10;
-const CACHE_MAGIC: &[u8; 8] = b"SHDWRM10";
+/// Changes with the layout of a cache file: this, the metadata's length in four
+/// bytes, the metadata, a BLAKE3 hash of what is around it, [`packed`] pixels.
+/// The directory stays, so its quota still covers files in an older layout.
+const CACHE_MAGIC: &[u8; 8] = b"SHDWRP11";
 
 /// Stable identity for every build choice that can alter preview pixels or
 /// provenance. Bump CACHE_VERSION when changing rendering without a release.
 pub(crate) fn rendering_namespace() -> String {
-    #[cfg(all(target_os = "linux", feature = "native-codecs"))]
-    let turbo = turbojpeg::available();
-    #[cfg(not(all(target_os = "linux", feature = "native-codecs")))]
-    let turbo = false;
     rendering_namespace_for(
         cfg!(feature = "native-color"),
         cfg!(feature = "native-codecs"),
         cfg!(feature = "rust-heif"),
-        turbo,
+        turbojpeg::available(),
     )
 }
 
@@ -1977,7 +1976,7 @@ fn process_source_task(shared: &Arc<Shared>, task: &Task) -> Result<()> {
     if let Some(cache) = open_disk(shared, &task.key) {
         let estimate = (cache.meta.width as usize)
             .saturating_mul(cache.meta.height as usize)
-            .saturating_mul(20)
+            .saturating_mul(4)
             .saturating_add(cache.bytes)
             .saturating_add(256 * 1024);
         let mut permit = reserve(shared, task, estimate)?;
@@ -2441,8 +2440,22 @@ fn inspect_metadata(encoded: &[u8], mut segment: impl FnMut(u8, &[u8])) -> usize
     if !encoded.starts_with(&[0xff, 0xd8]) {
         return 16 * 1024 * 1024;
     }
-    let mut cursor = 2;
     let mut metadata = 0usize;
+    let mut visit = |marker: u8, payload: &[u8]| {
+        if marker == 0xe1 || marker == 0xe2 || marker == 0xed {
+            metadata = metadata.saturating_add(payload.len() + 2);
+        }
+        segment(marker, payload);
+    };
+    if !crate::kernels::jpeg::segments(encoded, &mut visit) {
+        walk_jpeg_segments(encoded, visit);
+    }
+    metadata.saturating_mul(3).saturating_add(256 * 1024)
+}
+
+/// Visits every marker segment of a JPEG that has a length, in file order.
+pub(crate) fn walk_jpeg_segments(encoded: &[u8], mut segment: impl FnMut(u8, &[u8])) {
+    let mut cursor = 2;
     while cursor + 1 < encoded.len() {
         // Match the decoder's tolerance for padding between marker segments.
         let Some(offset) = memchr::memchr(0xff, &encoded[cursor..encoded.len() - 1]) else {
@@ -2469,9 +2482,6 @@ fn inspect_metadata(encoded: &[u8], mut segment: impl FnMut(u8, &[u8])) -> usize
         if length < 2 || cursor + length > encoded.len() {
             break;
         }
-        if marker == 0xe1 || marker == 0xe2 || marker == 0xed {
-            metadata = metadata.saturating_add(length);
-        }
         segment(marker, &encoded[cursor + 2..cursor + length]);
         cursor += length;
         if marker == 0xda {
@@ -2491,7 +2501,6 @@ fn inspect_metadata(encoded: &[u8], mut segment: impl FnMut(u8, &[u8])) -> usize
             }
         }
     }
-    metadata.saturating_mul(3).saturating_add(256 * 1024)
 }
 
 fn enqueue_persist(state: &mut State, task: &Task, key: Key, preview: Arc<Preview>) {
@@ -2576,11 +2585,10 @@ fn persistence_loop(shared: Arc<Shared>) {
         if !live() || cache_path(&shared, &item.task.key).is_file() {
             continue;
         }
-        // The PNG encoder buffers compressed output and may keep a fallback copy;
-        // reserve for worst-case Vec growth plus rows/filter/zlib workspace.
+        // The packed copy at its largest, and rows of scratch.
         let Ok(_permit) = reserve_while(
             &shared,
-            item.preview.rgba.len().saturating_mul(4)
+            packed::packed_bound(item.preview.width as usize, item.preview.height as usize)
                 + item.preview.width as usize * 32
                 + 256 * 1024,
             0,
@@ -2597,6 +2605,9 @@ fn persistence_loop(shared: Arc<Shared>) {
 struct CachedFile {
     file: BufReader<File>,
     meta: DiskMeta,
+    hash: [u8; blake3::OUT_LEN],
+    /// Has the metadata; the pixels follow.
+    hasher: blake3::Hasher,
     bytes: usize,
 }
 
@@ -2619,7 +2630,7 @@ fn open_disk(shared: &Shared, key: &Key) -> Option<CachedFile> {
 
 fn open_disk_header(file: File, key: &Key) -> Option<CachedFile> {
     let bytes = usize::try_from(file.metadata().ok()?.len()).ok()?;
-    // A Fit PNG is at most 2560 squared RGBA pixels. Reject excess data before
+    // A Fit is at most 2560 squared RGBA pixels. Reject excess data before
     // admission so a corrupt/sparse cache cannot block a healthy original.
     if bytes > CACHE_FILE_LIMIT {
         return None;
@@ -2648,9 +2659,22 @@ fn open_disk_header(file: File, key: &Key) -> Option<CachedFile> {
         return None;
     }
     validate_dimensions(meta.source_width, meta.source_height).ok()?;
+    let counts = &meta.histogram;
+    if [&counts.red, &counts.green, &counts.blue, &counts.luminance]
+        .iter()
+        .any(|bins| bins.len() != 256)
+    {
+        return None;
+    }
+    let mut hash = [0; blake3::OUT_LEN];
+    reader.read_exact(&mut hash).ok()?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&data);
     Some(CachedFile {
         file: reader,
         meta,
+        hash,
+        hasher,
         bytes,
     })
 }
@@ -2955,23 +2979,17 @@ fn decode_pixels(
             jpeg_decoder::PixelFormat::RGB24 | jpeg_decoder::PixelFormat::L8
         ) {
             let (width, height) = jpeg_decode_dimensions(&mut decoder, &original, kind)?;
-            #[cfg(all(target_os = "linux", feature = "native-codecs"))]
             let (metadata, native) = turbojpeg::inspect(bytes, original);
-            #[cfg(not(all(target_os = "linux", feature = "native-codecs")))]
-            let metadata = metadata_working_bytes(bytes);
             let working = (width as usize * height as usize * 12)
                 .saturating_add(jpeg_coefficient_bytes(&original))
                 .saturating_add(metadata);
             if working > budget {
                 bail!("JPEG working memory exceeds the configured memory budget");
             }
-            #[cfg(all(target_os = "linux", feature = "native-codecs"))]
             let data = match native.and_then(|source| source.decode(kind, width, height)) {
                 Some(data) => data,
                 None => decoder.decode()?,
             };
-            #[cfg(not(all(target_os = "linux", feature = "native-codecs")))]
-            let data = decoder.decode()?;
             let info = decoder.info().unwrap();
             let image = match info.pixel_format {
                 jpeg_decoder::PixelFormat::RGB24 => DynamicImage::ImageRgb8(
@@ -3093,6 +3111,24 @@ fn tiff_orientation(bytes: &[u8]) -> Option<u32> {
 
 /// All eight EXIF orientations, including transposed and mirrored camera files.
 pub fn apply_orientation(mut image: DynamicImage, orientation: u32) -> DynamicImage {
+    if let Some(turned) = turn_bytes(&image, orientation) {
+        return turned;
+    }
+    let size = image.dimensions();
+    // Copying whole grey rows is what orientation 4 needs; Rust does that well.
+    let mirrored = match &mut image {
+        DynamicImage::ImageLuma8(gray) if orientation != 4 => {
+            crate::kernels::pixels::mirror(gray, size, 1, orientation)
+        }
+        DynamicImage::ImageRgb8(rgb) => crate::kernels::pixels::mirror(rgb, size, 3, orientation),
+        DynamicImage::ImageRgba8(rgba) => {
+            crate::kernels::pixels::mirror(rgba, size, 4, orientation)
+        }
+        _ => false,
+    };
+    if mirrored {
+        return image;
+    }
     if let Ok(value) = u8::try_from(orientation) {
         if let Some(orientation) = image::metadata::Orientation::from_exif(value) {
             // image performs mirrors/180 degrees in place, and the mirror after
@@ -3101,6 +3137,28 @@ pub fn apply_orientation(mut image: DynamicImage, orientation: u32) -> DynamicIm
         }
     }
     image
+}
+
+/// The orientations that swap width and height.
+fn turn_bytes(image: &DynamicImage, orientation: u32) -> Option<DynamicImage> {
+    let size = image.dimensions();
+    let (width, height) = (size.1, size.0);
+    let turned =
+        |pixels: &[u8], channels| crate::kernels::pixels::turn(pixels, size, channels, orientation);
+    match image {
+        DynamicImage::ImageLuma8(gray) => {
+            image::GrayImage::from_raw(width, height, turned(gray, 1)?)
+                .map(DynamicImage::ImageLuma8)
+        }
+        DynamicImage::ImageRgb8(rgb) => {
+            image::RgbImage::from_raw(width, height, turned(rgb, 3)?).map(DynamicImage::ImageRgb8)
+        }
+        DynamicImage::ImageRgba8(rgba) => {
+            image::RgbaImage::from_raw(width, height, turned(rgba, 4)?)
+                .map(DynamicImage::ImageRgba8)
+        }
+        _ => None,
+    }
 }
 
 fn convert_to_srgb(image: &mut DynamicImage, icc: Option<&[u8]>) -> ColorStatus {
@@ -3122,9 +3180,7 @@ fn make_preview(
     color_status: ColorStatus,
     embedded_raw: bool,
 ) -> Preview {
-    let dhash = difference_hash(&image);
-    let histogram = histogram(&image);
-    let rgba = image.into_rgba8();
+    let (dhash, histogram, rgba) = finish_pixels(image);
     Preview {
         width: rgba.width(),
         height: rgba.height(),
@@ -3139,6 +3195,46 @@ fn make_preview(
         rendered_raw: false,
         rendering_note: None,
     }
+}
+
+/// The difference hash, histogram and RGBA pixels of a new preview.
+pub(crate) fn finish_pixels(image: DynamicImage) -> (u64, Histogram, image::RgbaImage) {
+    let (width, height) = image.dimensions();
+    let source: Option<(&[u8], usize)> = match &image {
+        DynamicImage::ImageLuma8(gray) => Some((gray, 1)),
+        DynamicImage::ImageRgb8(rgb) => Some((rgb, 3)),
+        DynamicImage::ImageRgba8(rgba) => Some((rgba, 4)),
+        _ => None,
+    };
+    let finished = source.and_then(|(pixels, channels)| {
+        crate::kernels::pixels::finish_preview(pixels, (width, height), channels)
+    });
+    let Some(finished) = finished else {
+        return (
+            difference_hash(&image),
+            histogram(&image),
+            image.into_rgba8(),
+        );
+    };
+    let small = finished.small;
+    let small = match &image {
+        DynamicImage::ImageLuma8(_) => {
+            image::GrayImage::from_raw(9, 8, small).map(DynamicImage::ImageLuma8)
+        }
+        DynamicImage::ImageRgb8(_) => {
+            image::RgbImage::from_raw(9, 8, small).map(DynamicImage::ImageRgb8)
+        }
+        _ => image::RgbaImage::from_raw(9, 8, small).map(DynamicImage::ImageRgba8),
+    };
+    let rgba = match finished.rgba {
+        Some(rgba) => image::RgbaImage::from_raw(width, height, rgba).unwrap(),
+        None => image.into_rgba8(),
+    };
+    (
+        hash_small(small.unwrap()),
+        kernel_histogram(&finished.counts),
+        rgba,
+    )
 }
 
 // Same separable Triangle weights, vertical-first accumulation, and final
@@ -3199,6 +3295,14 @@ fn resize_triangle_u8<const CHANNELS: usize>(
     if (source_width, source_height) == (width, height) {
         return pixels.to_vec();
     }
+    if let Some(resized) = crate::kernels::pixels::resize_u8(
+        pixels,
+        (source_width, source_height),
+        CHANNELS,
+        (width, height),
+    ) {
+        return resized;
+    }
     let source_stride = source_width as usize * CHANNELS;
     let stride = width as usize * CHANNELS;
     let horizontal: Vec<_> = (0..width)
@@ -3235,6 +3339,13 @@ trait AlphaSample: Copy + PartialEq {
     const MAX: f32;
     fn float(self) -> f32;
     fn quantize(value: f32) -> Self;
+    /// `resize_alpha` in Blood.
+    fn kernel(
+        pixels: &[Self],
+        source: (u32, u32),
+        channels: usize,
+        target: (u32, u32),
+    ) -> Option<Vec<Self>>;
 }
 impl AlphaSample for u8 {
     const MAX: f32 = 255.;
@@ -3243,6 +3354,14 @@ impl AlphaSample for u8 {
     }
     fn quantize(value: f32) -> Self {
         value.clamp(0., 255.).round() as u8
+    }
+    fn kernel(
+        pixels: &[Self],
+        source: (u32, u32),
+        channels: usize,
+        target: (u32, u32),
+    ) -> Option<Vec<Self>> {
+        crate::kernels::pixels::resize_alpha_u8(pixels, source, channels, target)
     }
 }
 impl AlphaSample for u16 {
@@ -3253,6 +3372,14 @@ impl AlphaSample for u16 {
     fn quantize(value: f32) -> Self {
         value.clamp(0., 65535.).round() as u16
     }
+    fn kernel(
+        pixels: &[Self],
+        source: (u32, u32),
+        channels: usize,
+        target: (u32, u32),
+    ) -> Option<Vec<Self>> {
+        crate::kernels::pixels::resize_alpha_u16(pixels, source, channels, target)
+    }
 }
 impl AlphaSample for f32 {
     const MAX: f32 = 1.;
@@ -3261,6 +3388,14 @@ impl AlphaSample for f32 {
     }
     fn quantize(value: f32) -> Self {
         value.clamp(0., 1.)
+    }
+    fn kernel(
+        pixels: &[Self],
+        source: (u32, u32),
+        _: usize,
+        target: (u32, u32),
+    ) -> Option<Vec<Self>> {
+        crate::kernels::pixels::resize_alpha_f32(pixels, source, target)
     }
 }
 
@@ -3276,6 +3411,14 @@ fn resize_alpha<T: AlphaSample, const CHANNELS: usize>(
 ) -> Vec<T> {
     if (source_width, source_height) == (width, height) {
         return pixels.to_vec();
+    }
+    if let Some(resized) = T::kernel(
+        pixels,
+        (source_width, source_height),
+        CHANNELS,
+        (width, height),
+    ) {
+        return resized;
     }
     let stride = width as usize * CHANNELS;
     let source_stride = source_width as usize * CHANNELS;
@@ -3329,7 +3472,7 @@ fn resize_rgba8(pixels: &[u8], w: u32, h: u32, width: u32, height: u32) -> Vec<u
     }
 }
 
-fn resize_triangle(image: &DynamicImage, width: u32, height: u32) -> DynamicImage {
+pub(crate) fn resize_triangle(image: &DynamicImage, width: u32, height: u32) -> DynamicImage {
     let (w, h) = (image.width(), image.height());
     if w == 0 || h == 0 || width == 0 || height == 0 {
         return image.resize_exact(width, height, FilterType::Triangle);
@@ -3438,7 +3581,11 @@ fn derive_preview(preview: &Preview, kind: PreviewKind) -> Preview {
 
 /// Stable 64-bit horizontal dHash on display-oriented sRGB pixels; compare with xor.count_ones().
 pub fn difference_hash(image: &DynamicImage) -> u64 {
-    let small = resize_triangle(image, 9, 8).into_luma8();
+    hash_small(resize_triangle(image, 9, 8))
+}
+
+fn hash_small(small: DynamicImage) -> u64 {
+    let small = small.into_luma8();
     let mut hash = 0;
     for y in 0..8 {
         for x in 0..8 {
@@ -3457,6 +3604,16 @@ pub fn difference_hash(image: &DynamicImage) -> u64 {
 /// choosing a background. This describes the preview, not RAW exposure.
 pub fn histogram(image: &DynamicImage) -> Histogram {
     let (width, height) = image.dimensions();
+    let kernel = match image {
+        DynamicImage::ImageRgb8(rgb) => crate::kernels::pixels::histogram(rgb, (width, height), 3),
+        DynamicImage::ImageRgba8(rgba) => {
+            crate::kernels::pixels::histogram(rgba, (width, height), 4)
+        }
+        _ => None,
+    };
+    if let Some(counts) = kernel {
+        return kernel_histogram(&counts);
+    }
     match image {
         DynamicImage::ImageRgb8(rgb) => sampled_histogram(width, height, |x, y| {
             let p = rgb.get_pixel(x, y).0;
@@ -3468,6 +3625,28 @@ pub fn histogram(image: &DynamicImage) -> Histogram {
         // Convert only sampled pixels, including alpha, rather than allocating
         // an entire quantized copy of a high-bit-depth/float input.
         _ => sampled_histogram(width, height, |x, y| image.get_pixel(x, y).0),
+    }
+}
+
+fn kernel_histogram(counts: &[u32; crate::kernels::pixels::HISTOGRAM_COUNTS]) -> Histogram {
+    let bins = |channel: usize| {
+        counts[channel * 256..(channel + 1) * 256]
+            .iter()
+            .map(|&count| count.into())
+            .collect()
+    };
+    Histogram {
+        red: bins(0),
+        green: bins(1),
+        blue: bins(2),
+        luminance: bins(3),
+        samples: counts[1024].into(),
+        clip: crate::peaking::ClipCounts {
+            samples: counts[1025].into(),
+            shadows: counts[1026].into(),
+            channel: counts[1027].into(),
+            blown: counts[1028].into(),
+        },
     }
 }
 
@@ -3632,6 +3811,8 @@ struct DiskMeta {
     rendered_raw: bool,
     #[serde(default)]
     rendering_note: Option<String>,
+    dhash: u64,
+    histogram: Histogram,
 }
 
 fn cache_path(shared: &Shared, key: &Key) -> PathBuf {
@@ -3672,32 +3853,39 @@ fn read_disk_with_limit(shared: &Shared, key: &Key, budget: usize) -> Option<Pre
 fn read_open_disk(shared: &Shared, key: &Key, cache: CachedFile, budget: usize) -> Option<Preview> {
     let path = cache_path(shared, key);
     let read = (|| -> Result<Preview> {
-        let CachedFile { file, meta, bytes } = cache;
-        let mut encoded = Vec::with_capacity(bytes);
+        let CachedFile {
+            file,
+            meta,
+            hash,
+            mut hasher,
+            bytes,
+        } = cache;
+        let (width, height) = (meta.width as usize, meta.height as usize);
+        if width * height * 4 + bytes > budget {
+            bail!("Cached preview exceeds available memory");
+        }
+        let mut packed = Vec::with_capacity(bytes);
         file.take(CACHE_FILE_LIMIT as u64)
-            .read_to_end(&mut encoded)?;
-        if encoded.len() < 24
-            || !encoded.starts_with(b"\x89PNG\r\n\x1a\n")
-            || u32::from_be_bytes(encoded[16..20].try_into().unwrap()) != meta.width
-            || u32::from_be_bytes(encoded[20..24].try_into().unwrap()) != meta.height
-        {
-            bail!("Cache pixel dimensions do not match header");
+            .read_to_end(&mut packed)?;
+        if *hasher.update(&packed).finalize().as_bytes() != hash {
+            bail!("Cache file is damaged");
         }
-        let (image, _, w, h) = decode_pixels(&encoded, key.kind, budget)?;
-        if w != meta.width || h != meta.height {
-            bail!("Cache dimension mismatch");
-        }
-        let mut preview = make_preview(
-            image,
-            key.kind,
-            meta.source_width,
-            meta.source_height,
-            meta.color_status,
-            meta.embedded_raw,
-        );
-        preview.rendered_raw = meta.rendered_raw;
-        preview.rendering_note = meta.rendering_note;
-        Ok(preview)
+        let rgba = packed::unpack(&packed, width, height)
+            .context("Cache pixels do not match their dimensions")?;
+        Ok(Preview {
+            width: meta.width,
+            height: meta.height,
+            rgba,
+            source_width: meta.source_width,
+            source_height: meta.source_height,
+            kind: key.kind,
+            histogram: meta.histogram,
+            dhash: meta.dhash,
+            color_status: meta.color_status,
+            embedded_raw: meta.embedded_raw,
+            rendered_raw: meta.rendered_raw,
+            rendering_note: meta.rendering_note,
+        })
     })();
     match read {
         Ok(preview) => Some(preview),
@@ -3733,33 +3921,23 @@ fn write_disk(shared: &Shared, key: &Key, preview: &Preview) -> Result<()> {
         embedded_raw: preview.embedded_raw,
         rendered_raw: preview.rendered_raw,
         rendering_note: preview.rendering_note.clone(),
+        dhash: preview.dhash,
+        histogram: preview.histogram.clone(),
     })?;
+    let packed = packed::pack(&preview.rgba, preview.width as usize);
+    let mut hasher = blake3::Hasher::new();
+    let hash = hasher.update(&metadata).update(&packed).finalize();
+    let header = [
+        CACHE_MAGIC,
+        (metadata.len() as u32).to_le_bytes().as_slice(),
+        &metadata,
+        hash.as_bytes(),
+    ]
+    .concat();
     let result = (|| -> Result<()> {
-        let mut file = BufWriter::with_capacity(64 * 1024, File::create(&temp)?);
-        file.write_all(CACHE_MAGIC)?;
-        file.write_all(&(metadata.len() as u32).to_le_bytes())?;
-        file.write_all(&metadata)?;
-        // Photographs are normally opaque. Omitting the redundant alpha plane
-        // remains lossless PNG and reduces both compression work and cache I/O.
-        let opaque = preview.rgba.chunks_exact(4).all(|p| p[3] == 255);
-        let rgb;
-        let (pixels, color) = if opaque {
-            rgb = preview
-                .rgba
-                .chunks_exact(4)
-                .flat_map(|p| p[..3].iter().copied())
-                .collect::<Vec<u8>>();
-            (rgb.as_slice(), image::ExtendedColorType::Rgb8)
-        } else {
-            (preview.rgba.as_slice(), image::ExtendedColorType::Rgba8)
-        };
-        image::codecs::png::PngEncoder::new_with_quality(
-            &mut file,
-            image::codecs::png::CompressionType::Fast,
-            image::codecs::png::FilterType::Adaptive,
-        )
-        .write_image(pixels, preview.width, preview.height, color)?;
-        file.flush()?;
+        let mut file = File::create(&temp)?;
+        file.write_all(&header)?;
+        file.write_all(&packed)?;
         drop(file);
         fs::rename(&temp, &path)?;
         update_and_prune_disk(shared, &mut disk, &path, budget)?;
@@ -5298,6 +5476,7 @@ mod tests {
                     image::ExtendedColorType::Rgb8,
                 ),
             ] {
+                use image::ImageEncoder as _;
                 let mut len = 0;
                 timed(&format!("PNG {channels} {filter:?}"), 3, || {
                     let mut bytes = Vec::new();
@@ -6177,7 +6356,7 @@ mod tests {
     }
 
     #[test]
-    fn forged_small_cache_metadata_cannot_admit_a_large_png_decode() {
+    fn forged_small_cache_metadata_cannot_admit_large_pixels() {
         let temp = tempfile::tempdir().unwrap();
         let pipeline = MediaPipeline::new(temp.path().into(), 8_000_000);
         let source = temp.path().join("disconnected.png");
@@ -6196,15 +6375,51 @@ mod tests {
         let metadata_len = u32::from_le_bytes(cache[8..12].try_into().unwrap()) as usize;
         cache.truncate(12 + metadata_len);
         let large = numbered().resize_exact(1024, 1024, FilterType::Nearest);
-        let mut png = Cursor::new(Vec::new());
-        large.write_to(&mut png, image::ImageFormat::Png).unwrap();
-        cache.extend(png.into_inner());
+        let packed = packed::pack(&large.into_rgba8(), 1024);
+        let hash = blake3::Hasher::new()
+            .update(&cache[12..])
+            .update(&packed)
+            .finalize();
+        cache.extend(hash.as_bytes());
+        cache.extend(packed);
         fs::write(&path, &cache).unwrap();
         assert!(read_disk_with_limit(&pipeline.shared, &key, 512 * 1024).is_none());
         assert!(!path.exists());
         let state = pipeline.shared.state.lock().unwrap();
         assert_eq!(state.stats.decoded, 0);
         assert_eq!(state.stats.disk_hits, 0);
+    }
+
+    #[test]
+    fn cached_previews_keep_their_analysis_and_refuse_damage() {
+        let temp = tempfile::tempdir().unwrap();
+        let pipeline = MediaPipeline::new(temp.path().into(), 8_000_000);
+        let key = make_key(&temp.path().join("a.png"), 1, 123, PreviewKind::Fit);
+        let image = numbered().resize_exact(61, 37, FilterType::Triangle);
+        let mut preview = make_preview(
+            image,
+            PreviewKind::Fit,
+            61,
+            37,
+            ColorStatus::ConvertedToSrgb,
+            true,
+        );
+        // Not what these pixels hash to: a hit must not work it out again.
+        preview.dhash ^= 5;
+        preview.rendering_note = Some("note".into());
+        write_disk(&pipeline.shared, &key, &preview).unwrap();
+        let path = cache_path(&pipeline.shared, &key);
+        let healthy = fs::read(&path).unwrap();
+        let cached = read_disk(&pipeline.shared, &key).unwrap();
+        assert_eq!(format!("{cached:?}"), format!("{preview:?}"));
+        let metadata_len = u32::from_le_bytes(healthy[8..12].try_into().unwrap()) as usize;
+        for at in (12 + metadata_len..healthy.len()).step_by(97) {
+            let mut damaged = healthy.clone();
+            damaged[at] ^= 1;
+            fs::write(&path, damaged).unwrap();
+            assert!(read_disk(&pipeline.shared, &key).is_none(), "byte {at}");
+            assert!(!path.exists());
+        }
     }
 
     #[test]

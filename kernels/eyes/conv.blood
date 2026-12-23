@@ -1,0 +1,410 @@
+/// Convolution kernels. Every output lane adds bias, then the taps in row, column and input
+/// channel order, exactly like `conv2d` in `src/eyes/net.rs`, so results are bit-identical.
+/// Speed comes from keeping eight vectors of sums in registers and from packed weights, never
+/// from another order of additions.
+namespace shadowroom.eyes
+
+@inline(always)
+priv fn activate(v: simd<f32, 8>, act: Act, slopes: [f32], at: u64) -> simd<f32, 8> {
+    let zero = std.simd.f32x8.splat(0.0f32)
+    match act {
+        .None => v
+        .Relu => std.simd.f32x8.max(v, zero)
+        .Relu6 => std.simd.f32x8.min(std.simd.f32x8.max(v, zero), std.simd.f32x8.splat(6.0f32))
+        .PRelu => std.simd.f32x8.select(v < zero, v * std.simd.f32x8.load_slice(slopes, at), v)
+    }
+}
+
+/// The kernel taps that fall inside the image, as first tap and count. (0, 0) without any.
+priv fn inside(out: u64, stride: u64, dilation: u64, before: u64, taps: u64, size: u64) -> (u64, u64) {
+    let first: u64 = 0
+    while first < taps && out * stride + first * dilation < before { first += 1 }
+    let end = first
+    while end < taps && out * stride + end * dilation - before < size { end += 1 }
+    if first == end { (0, 0) } else { (first, end - first) }
+}
+
+/// The output positions whose taps all fall inside the image.
+priv fn interior(count: u64, stride: u64, span: u64, before: u64, size: u64) -> (u64, u64) {
+    let first = std.num.min<u64>((before + stride - 1) / stride, count)
+    let end = if size + before < span { 0 } else { std.num.min<u64>((size + before - span) / stride + 1, count) }
+    (first, std.num.max<u64>(first, end))
+}
+
+/// Where an output pixel reads its input: `rows` rows of `cols` taps, starting with the first
+/// one inside the image. `gap` is the number of weights to skip after each row of taps.
+@derive(Copy)
+priv struct Taps { at: u64, rows: u64, cols: u64, down: u64, right: u64, gap: u64 }
+
+/// Where a run of pixels writes, and how far apart their inputs and outputs are.
+@derive(Copy)
+priv struct Run { out: u64, count: u64, next: u64, out_next: u64 }
+
+/// Eight vectors of sums: `wide` vectors for each of `8 / wide` output pixels. `wide` and `act`
+/// are literals at every call. The arithmetic only forms positions, and each access is still
+/// checked, so a wrapped position traps instead of reading elsewhere.
+@inline(always)
+@overflow(wrap)
+priv fn sums(mut s: [f32], weights: [f32], bias: [f32], slopes: [f32], act: Act, wide: u64, channels: u64, taps: Taps, run: Run) {
+    let lanes = wide * 8
+    let group = 8 / wide
+    let next = run.next
+    let g: u64 = 0
+    while g < run.count {
+        let a0 = std.simd.f32x8.load_slice(bias, 0 % wide * 8); let a1 = std.simd.f32x8.load_slice(bias, 1 % wide * 8)
+        let a2 = std.simd.f32x8.load_slice(bias, 2 % wide * 8); let a3 = std.simd.f32x8.load_slice(bias, 3 % wide * 8)
+        let a4 = std.simd.f32x8.load_slice(bias, 4 % wide * 8); let a5 = std.simd.f32x8.load_slice(bias, 5 % wide * 8)
+        let a6 = std.simd.f32x8.load_slice(bias, 6 % wide * 8); let a7 = std.simd.f32x8.load_slice(bias, 7 % wide * 8)
+        let w: u64 = 0
+        for r in 0..taps.rows {
+            for c in 0..taps.cols {
+                let from = taps.at + g * next + r * taps.down + c * taps.right
+                let x0 = s[from..from + channels]
+                let x1 = s[from + 1 / wide * next..from + 1 / wide * next + channels]
+                let x2 = s[from + 2 / wide * next..from + 2 / wide * next + channels]
+                let x3 = s[from + 3 / wide * next..from + 3 / wide * next + channels]
+                let x4 = s[from + 4 / wide * next..from + 4 / wide * next + channels]
+                let x5 = s[from + 5 / wide * next..from + 5 / wide * next + channels]
+                let x6 = s[from + 6 / wide * next..from + 6 / wide * next + channels]
+                let x7 = s[from + 7 / wide * next..from + 7 / wide * next + channels]
+                // Never true. It lets the compiler drop eight checks per channel.
+                if x0.len() < channels || x1.len() < channels || x2.len() < channels || x3.len() < channels
+                    || x4.len() < channels || x5.len() < channels || x6.len() < channels || x7.len() < channels { return }
+                let i: u64 = 0
+                while i < channels {
+                    let k = weights[w..w + lanes]
+                    a0 = a0 + std.simd.f32x8.splat(x0[i]) * std.simd.f32x8.load_slice(k, 0 % wide * 8)
+                    a1 = a1 + std.simd.f32x8.splat(x1[i]) * std.simd.f32x8.load_slice(k, 1 % wide * 8)
+                    a2 = a2 + std.simd.f32x8.splat(x2[i]) * std.simd.f32x8.load_slice(k, 2 % wide * 8)
+                    a3 = a3 + std.simd.f32x8.splat(x3[i]) * std.simd.f32x8.load_slice(k, 3 % wide * 8)
+                    a4 = a4 + std.simd.f32x8.splat(x4[i]) * std.simd.f32x8.load_slice(k, 4 % wide * 8)
+                    a5 = a5 + std.simd.f32x8.splat(x5[i]) * std.simd.f32x8.load_slice(k, 5 % wide * 8)
+                    a6 = a6 + std.simd.f32x8.splat(x6[i]) * std.simd.f32x8.load_slice(k, 6 % wide * 8)
+                    a7 = a7 + std.simd.f32x8.splat(x7[i]) * std.simd.f32x8.load_slice(k, 7 % wide * 8)
+                    w += lanes
+                    i += 1
+                }
+            }
+            w += taps.gap * lanes
+        }
+        let out = run.out + g * run.out_next
+        activate(a0, act, slopes, 0 % wide * 8).store_slice(mut s, out + 0 / wide * run.out_next + 0 % wide * 8)
+        activate(a1, act, slopes, 1 % wide * 8).store_slice(mut s, out + 1 / wide * run.out_next + 1 % wide * 8)
+        activate(a2, act, slopes, 2 % wide * 8).store_slice(mut s, out + 2 / wide * run.out_next + 2 % wide * 8)
+        activate(a3, act, slopes, 3 % wide * 8).store_slice(mut s, out + 3 / wide * run.out_next + 3 % wide * 8)
+        activate(a4, act, slopes, 4 % wide * 8).store_slice(mut s, out + 4 / wide * run.out_next + 4 % wide * 8)
+        activate(a5, act, slopes, 5 % wide * 8).store_slice(mut s, out + 5 / wide * run.out_next + 5 % wide * 8)
+        activate(a6, act, slopes, 6 % wide * 8).store_slice(mut s, out + 6 / wide * run.out_next + 6 % wide * 8)
+        activate(a7, act, slopes, 7 % wide * 8).store_slice(mut s, out + 7 / wide * run.out_next + 7 % wide * 8)
+        g += group
+    }
+}
+
+@inline(always)
+priv fn sums_act(mut s: [f32], w: [f32], b: [f32], k: [f32], act: Act, wide: u64, channels: u64, taps: Taps, run: Run) {
+    match act {
+        .None => sums(mut s, w, b, k, .None, wide, channels, taps, run)
+        .Relu => sums(mut s, w, b, k, .Relu, wide, channels, taps, run)
+        .Relu6 => sums(mut s, w, b, k, .Relu6, wide, channels, taps, run)
+        .PRelu => sums(mut s, w, b, k, .PRelu, wide, channels, taps, run)
+    }
+}
+@inline(never)
+priv fn sums1(mut s: [f32], w: [f32], b: [f32], k: [f32], act: Act, channels: u64, taps: Taps, run: Run) {
+    sums_act(mut s, w, b, k, act, 1, channels, taps, run)
+}
+@inline(never)
+priv fn sums2(mut s: [f32], w: [f32], b: [f32], k: [f32], act: Act, channels: u64, taps: Taps, run: Run) {
+    sums_act(mut s, w, b, k, act, 2, channels, taps, run)
+}
+@inline(never)
+priv fn sums4(mut s: [f32], w: [f32], b: [f32], k: [f32], act: Act, channels: u64, taps: Taps, run: Run) {
+    sums_act(mut s, w, b, k, act, 4, channels, taps, run)
+}
+@inline(never)
+priv fn sums8(mut s: [f32], w: [f32], b: [f32], k: [f32], act: Act, channels: u64, taps: Taps, run: Run) {
+    sums_act(mut s, w, b, k, act, 8, channels, taps, run)
+}
+
+/// A row of a 1x1 convolution to 64 lanes that skips input channels holding zero. ReLU leaves
+/// many of them, and adding `0 * weight` cannot change a finite sum.
+@inline(never)
+@overflow(wrap)
+priv fn sparse_row(mut s: [f32], weights: [f32], bias: [f32], slopes: [f32], act: Act, channels: u64, at: u64, run: Run) {
+    let zero = std.simd.f32x8.splat(0.0f32)
+    for p in 0..run.count {
+        let a0 = std.simd.f32x8.load_slice(bias, 0); let a1 = std.simd.f32x8.load_slice(bias, 8)
+        let a2 = std.simd.f32x8.load_slice(bias, 16); let a3 = std.simd.f32x8.load_slice(bias, 24)
+        let a4 = std.simd.f32x8.load_slice(bias, 32); let a5 = std.simd.f32x8.load_slice(bias, 40)
+        let a6 = std.simd.f32x8.load_slice(bias, 48); let a7 = std.simd.f32x8.load_slice(bias, 56)
+        let x = s[at + p * run.next..at + p * run.next + channels]
+        let base: u64 = 0
+        while base + 32 <= channels {
+            let live = (std.simd.f32x8.load_slice(x, base) != zero).bitmask()
+                | ((std.simd.f32x8.load_slice(x, base + 8) != zero).bitmask() << 8)
+                | ((std.simd.f32x8.load_slice(x, base + 16) != zero).bitmask() << 16)
+                | ((std.simd.f32x8.load_slice(x, base + 24) != zero).bitmask() << 24)
+            while live != 0 {
+                let i = base + live.trailing_zeros().to_u64()
+                live = live & (live - 1)
+                let v = std.simd.f32x8.splat(x[i])
+                let k = weights[i * 64..i * 64 + 64]
+                a0 = a0 + v * std.simd.f32x8.load_slice(k, 0)
+                a1 = a1 + v * std.simd.f32x8.load_slice(k, 8)
+                a2 = a2 + v * std.simd.f32x8.load_slice(k, 16)
+                a3 = a3 + v * std.simd.f32x8.load_slice(k, 24)
+                a4 = a4 + v * std.simd.f32x8.load_slice(k, 32)
+                a5 = a5 + v * std.simd.f32x8.load_slice(k, 40)
+                a6 = a6 + v * std.simd.f32x8.load_slice(k, 48)
+                a7 = a7 + v * std.simd.f32x8.load_slice(k, 56)
+            }
+            base += 32
+        }
+        let out = run.out + p * run.out_next
+        activate(a0, act, slopes, 0).store_slice(mut s, out)
+        activate(a1, act, slopes, 8).store_slice(mut s, out + 8)
+        activate(a2, act, slopes, 16).store_slice(mut s, out + 16)
+        activate(a3, act, slopes, 24).store_slice(mut s, out + 24)
+        activate(a4, act, slopes, 32).store_slice(mut s, out + 32)
+        activate(a5, act, slopes, 40).store_slice(mut s, out + 40)
+        activate(a6, act, slopes, 48).store_slice(mut s, out + 48)
+        activate(a7, act, slopes, 56).store_slice(mut s, out + 56)
+    }
+}
+
+/// Slopes of one operator, empty when it has none.
+priv fn slopes_of(st: Step, weights: [f32]) -> [f32] {
+    if st.act == .PRelu || st.kind == .PRelu { weights[st.slope..st.slope + padded(st.out_c)] } else { weights[0..0] }
+}
+
+/// Runs `lanes` outputs of one row, from output lane `first`.
+@inline(never)
+priv fn dense_block(
+    mut s: [f32], st: Step, weights: [f32], bias: [f32], slopes: [f32], x: Place, o: Place,
+    lanes: u64, y: u64, first: u64, rows: (u64, u64), top: u64, left: u64, sparse: bool, spare: u64,
+) {
+    let w = st.window
+    let channels = st.in_c
+    let real = std.num.min<u64>(lanes, st.out_c - first)
+    let step = w.sw * channels
+    let row = o.at + y * o.w * o.c + first
+    let (skipped, height) = rows
+    let down = w.dh * x.w * channels
+    let line = if height == 0 { x.at } else { x.at + (y * w.sh + skipped * w.dh - top) * x.w * channels }
+    let below = weights[skipped * w.kw * channels * lanes..weights.len()]
+    if sparse {
+        sparse_row(mut s, weights, bias, slopes, st.act, channels, line, Run { out: row, count: o.w, next: step, out_next: o.c })
+        return
+    }
+    let (inner, inner_end) = interior(o.w, w.sw, (w.kw - 1) * w.dw + 1, left, x.w)
+    let group = 64 / lanes
+    // A padded block would run over its neighbours, so it goes through spare room.
+    let direct = real == lanes
+    let i: u64 = 0
+    while i < o.w {
+        let many = i >= inner && i + group <= inner_end
+        let (col, cols) = if i < inner || i >= inner_end { inside(i, w.sw, w.dw, left, w.kw, x.w) } else { (0u64, w.kw) }
+        let at = if cols == 0 { line } else { line + (i * w.sw + col * w.dw - left) * channels }
+        let count = if !many { 1 } else if direct { (inner_end - i) / group * group } else { group }
+        let run = if !many { Run { out: if direct { row + i * o.c } else { spare }, count: 1, next: 0, out_next: 0 } }
+            else if direct { Run { out: row + i * o.c, count, next: step, out_next: o.c } }
+            else { Run { out: spare, count, next: step, out_next: lanes } }
+        // Neighbouring taps are neighbours in memory too, so a row of them is one long tap.
+        let joined = w.dw == 1
+        let taps = Taps {
+            at, rows: if cols == 0 { 0 } else { height }, cols: if joined { 1 } else { cols }, down, right: w.dw * channels
+            gap: (w.kw - cols) * channels
+        }
+        let reach = if joined { cols * channels } else { channels }
+        let k = below[col * channels * lanes..below.len()]
+        if lanes == 64 { sums8(mut s, k, bias, slopes, st.act, reach, taps, run) }
+        else if lanes == 32 { sums4(mut s, k, bias, slopes, st.act, reach, taps, run) }
+        else if lanes == 16 { sums2(mut s, k, bias, slopes, st.act, reach, taps, run) }
+        else { sums1(mut s, k, bias, slopes, st.act, reach, taps, run) }
+        if !direct {
+            for p in 0..count {
+                let to = row + (i + p) * o.c
+                let from = spare + p * lanes
+                for lane in 0..real { s[to + lane] = s[from + lane] }
+            }
+        }
+        i += count
+    }
+}
+
+/// `spare` is 64 floats of room for padded blocks.
+@inline(never)
+priv fn dense(mut s: [f32], st: Step, weights: [f32], x: Place, o: Place, top: u64, left: u64, spare: u64, zeros: bool) {
+    let w = st.window
+    let bias = weights[st.bias..st.bias + padded(st.out_c)]
+    let slopes = slopes_of(st, weights)
+    let plain = w.kh == 1 && w.kw == 1 && top == 0 && left == 0 && x.w == o.w && w.sw == 1
+    let taps = w.kh * w.kw * st.in_c
+    for y in 0..o.h {
+        let rows = inside(y, w.sh, w.dh, top, w.kh, x.h)
+        let first: u64 = 0
+        while first < st.out_c {
+            let lanes = if st.out_c - first >= 64 { 64u64 } else { block_lanes(st.out_c - first) }
+            let k = weights[st.weights + first * taps..st.weights + (first + lanes) * taps]
+            let b = bias[first..first + lanes]
+            let slope = if slopes.len() == 0 { slopes } else { slopes[first..first + lanes] }
+            let sparse = zeros && plain && lanes == 64 && st.out_c - first >= 64 && st.in_c % 32 == 0
+            dense_block(mut s, st, k, b, slope, x, o, lanes, y, first, rows, top, left, sparse, spare)
+            first += lanes
+        }
+    }
+}
+
+/// One vector of a 3x3 depthwise pixel. `a`, `b` and `d` are its three input rows.
+@inline(always)
+priv fn nine(a: [f32], b: [f32], d: [f32], w: [f32], bias: [f32], lanes: u64, c: u64) -> simd<f32, 8> {
+    let sum = std.simd.f32x8.load_slice(bias, c)
+    sum = sum + std.simd.f32x8.load_slice(a, c) * std.simd.f32x8.load_slice(w, c)
+    sum = sum + std.simd.f32x8.load_slice(a, c + lanes) * std.simd.f32x8.load_slice(w, c + lanes)
+    sum = sum + std.simd.f32x8.load_slice(a, c + lanes * 2) * std.simd.f32x8.load_slice(w, c + lanes * 2)
+    sum = sum + std.simd.f32x8.load_slice(b, c) * std.simd.f32x8.load_slice(w, c + lanes * 3)
+    sum = sum + std.simd.f32x8.load_slice(b, c + lanes) * std.simd.f32x8.load_slice(w, c + lanes * 4)
+    sum = sum + std.simd.f32x8.load_slice(b, c + lanes * 2) * std.simd.f32x8.load_slice(w, c + lanes * 5)
+    sum = sum + std.simd.f32x8.load_slice(d, c) * std.simd.f32x8.load_slice(w, c + lanes * 6)
+    sum = sum + std.simd.f32x8.load_slice(d, c + lanes) * std.simd.f32x8.load_slice(w, c + lanes * 7)
+    sum + std.simd.f32x8.load_slice(d, c + lanes * 2) * std.simd.f32x8.load_slice(w, c + lanes * 8)
+}
+
+/// A run of 3x3 depthwise pixels whose taps all fall inside the image. `lanes` and `act` are
+/// literals at every call, so every address is a row pointer plus a constant.
+@inline(always)
+@overflow(wrap)
+priv fn nine_run(mut s: [f32], weights: [f32], bias: [f32], slopes: [f32], act: Act, lanes: u64, at: u64, down: u64, run: Run) {
+    let w = weights[0..lanes * 9]
+    let first = bias[0..lanes]
+    for i in 0..run.count {
+        let from = at + i * run.next
+        let a = s[from..from + lanes * 3]
+        let b = s[from + down..from + down + lanes * 3]
+        let d = s[from + down * 2..from + down * 2 + lanes * 3]
+        let v0 = nine(a, b, d, w, first, lanes, 0)
+        let v1 = if lanes > 8 { nine(a, b, d, w, first, lanes, 8) } else { v0 }
+        let v2 = if lanes > 16 { nine(a, b, d, w, first, lanes, 16) } else { v0 }
+        let v3 = if lanes > 16 { nine(a, b, d, w, first, lanes, 24) } else { v0 }
+        let v4 = if lanes > 32 { nine(a, b, d, w, first, lanes, 32) } else { v0 }
+        let v5 = if lanes > 32 { nine(a, b, d, w, first, lanes, 40) } else { v0 }
+        let v6 = if lanes > 32 { nine(a, b, d, w, first, lanes, 48) } else { v0 }
+        let v7 = if lanes > 32 { nine(a, b, d, w, first, lanes, 56) } else { v0 }
+        let out = run.out + i * lanes
+        activate(v0, act, slopes, 0).store_slice(mut s, out)
+        if lanes > 8 { activate(v1, act, slopes, 8).store_slice(mut s, out + 8) }
+        if lanes > 16 {
+            activate(v2, act, slopes, 16).store_slice(mut s, out + 16)
+            activate(v3, act, slopes, 24).store_slice(mut s, out + 24)
+        }
+        if lanes > 32 {
+            activate(v4, act, slopes, 32).store_slice(mut s, out + 32)
+            activate(v5, act, slopes, 40).store_slice(mut s, out + 40)
+            activate(v6, act, slopes, 48).store_slice(mut s, out + 48)
+            activate(v7, act, slopes, 56).store_slice(mut s, out + 56)
+        }
+    }
+}
+
+@inline(always)
+priv fn nine_act(mut s: [f32], w: [f32], b: [f32], k: [f32], act: Act, lanes: u64, at: u64, down: u64, run: Run) {
+    match act {
+        .None => nine_run(mut s, w, b, k, .None, lanes, at, down, run)
+        .Relu => nine_run(mut s, w, b, k, .Relu, lanes, at, down, run)
+        .Relu6 => nine_run(mut s, w, b, k, .Relu6, lanes, at, down, run)
+        .PRelu => nine_run(mut s, w, b, k, .PRelu, lanes, at, down, run)
+    }
+}
+
+/// `lanes` is 8, 16, 32 or 64.
+@inline(never)
+priv fn nine_row(mut s: [f32], w: [f32], b: [f32], k: [f32], act: Act, lanes: u64, at: u64, down: u64, run: Run) {
+    if lanes == 8 { nine_act(mut s, w, b, k, act, 8, at, down, run) }
+    else if lanes == 16 { nine_act(mut s, w, b, k, act, 16, at, down, run) }
+    else if lanes == 32 { nine_act(mut s, w, b, k, act, 32, at, down, run) }
+    else { nine_act(mut s, w, b, k, act, 64, at, down, run) }
+}
+
+/// One depthwise pixel with any window.
+priv fn depthwise_pixel(mut s: [f32], w: [f32], bias: [f32], slopes: [f32], act: Act, lanes: u64, taps: Taps, out: u64) {
+    let c: u64 = 0
+    while c + 8 <= lanes {
+        let sum = std.simd.f32x8.load_slice(bias, c)
+        let k = c
+        for r in 0..taps.rows {
+            for q in 0..taps.cols {
+                let v = std.simd.f32x8.load_slice(s, taps.at + r * taps.down + q * taps.right + c)
+                sum = sum + v * std.simd.f32x8.load_slice(w, k)
+                k += lanes
+            }
+            k += taps.gap * lanes
+        }
+        activate(sum, act, slopes, c).store_slice(mut s, out + c)
+        c += 8
+    }
+}
+
+/// Copies the 3x3 window of one output pixel to `spare`, with zeros for taps outside the image
+/// and for padding lanes. Adding `0 * weight` cannot change a finite sum.
+@inline(always)
+@overflow(wrap)
+priv fn window(mut s: [f32], x: Place, y0: i64, x0: i64, lanes: u64, spare: u64) {
+    for r in 0..3u64 {
+        let y = y0 + r.to_i64()
+        for q in 0..3u64 {
+            let col = x0 + q.to_i64()
+            let to = spare + (r * 3 + q) * lanes
+            let some = y >= 0 && y < x.h.to_i64() && col >= 0 && col < x.w.to_i64()
+            let from = if some { x.at + (y.to_u64() * x.w + col.to_u64()) * x.c } else { 0 }
+            let c: u64 = 0
+            while c < lanes {
+                let v = if some { std.simd.f32x8.load_slice(s, from + c) } else { std.simd.f32x8.splat(0.0f32) }
+                v.store_slice(mut s, to + c)
+                c += 8
+            }
+        }
+    }
+}
+
+/// Channels that do not fill a vector are computed in padded lanes. The extra lanes land on the
+/// next pixel, which is written afterwards, or in the slack every value has at its end.
+@inline(never)
+priv fn depthwise(mut s: [f32], st: Step, weights: [f32], x: Place, o: Place, top: u64, left: u64, spare: u64) {
+    let w = st.window
+    let lanes = padded(st.out_c)
+    let bias = weights[st.bias..st.bias + lanes]
+    let slopes = slopes_of(st, weights)
+    let all = weights[st.weights..st.weights + w.kh * w.kw * lanes]
+    let down = w.dh * x.w * x.c
+    let right = w.dw * x.c
+    let step = w.sw * x.c
+    let (inner, inner_end) = interior(o.w, w.sw, (w.kw - 1) * w.dw + 1, left, x.w)
+    let small = w.kh == 3 && w.kw == 3 && w.dw == 1 && w.dh == 1 && lanes <= 64
+    for y in 0..o.h {
+        let (skipped, rows) = inside(y, w.sh, w.dh, top, w.kh, x.h)
+        let line = if rows == 0 { x.at } else { x.at + (y * w.sh + skipped * w.dh - top) * x.w * x.c }
+        let out = o.at + y * o.w * o.c
+        let k = all[skipped * w.kw * lanes..all.len()]
+        let i: u64 = 0
+        while i < o.w {
+            if small && rows == 3 && lanes == x.c && i == inner && inner < inner_end {
+                let at = line + (i * w.sw - left) * x.c
+                let run = Run { out: out + i * o.c, count: inner_end - inner, next: step, out_next: lanes }
+                nine_row(mut s, all, bias, slopes, st.act, lanes, at, down, run)
+                i = inner_end
+                continue
+            }
+            if small {
+                window(mut s, x, (y * w.sh).to_i64() - top.to_i64(), (i * w.sw).to_i64() - left.to_i64(), lanes, spare)
+                nine_row(mut s, all, bias, slopes, st.act, lanes, spare, lanes * 3, Run { out: out + i * o.c, count: 1, next: 0, out_next: 0 })
+                i += 1
+                continue
+            }
+            let (col, cols) = if i < inner || i >= inner_end { inside(i, w.sw, w.dw, left, w.kw, x.w) } else { (0u64, w.kw) }
+            let at = if cols == 0 { line } else { line + (i * w.sw + col * w.dw - left) * x.c }
+            let taps = Taps { at, rows: if cols == 0 { 0 } else { rows }, cols, down, right, gap: w.kw - cols }
+            depthwise_pixel(mut s, k[col * lanes..k.len()], bias, slopes, st.act, lanes, taps, out + i * o.c)
+            i += 1
+        }
+    }
+}

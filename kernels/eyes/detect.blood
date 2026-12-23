@@ -1,0 +1,216 @@
+/// Face detection: shrinks a photo to the detector's input, reads its outputs and drops
+/// overlapping boxes. Same arithmetic as `detector_input`, `detect_pass` and `detect` in
+/// `src/eyes.rs`.
+namespace shadowroom.eyes
+
+/// Longest accepted photo edge. A box sum then stays below 2^24, where `f32` sums are exact.
+priv const LONGEST: u64 = 65536
+
+/// Averages boxes of source pixels, one source row at a time, so one walk over the photo can
+/// feed both detector sizes.
+priv struct Reducer {
+    /// Size without padding, and the padded size the detector sees.
+    w: u64, h: u64, pw: u64, ph: u64
+    scale: f32
+    /// Source rows per output row.
+    fy: f32
+    source_h: u64
+    /// First column of each box and the column after it.
+    from: Vec<u32>, to: Vec<u32>
+    /// Column sums of the rows seen so far for output row `y`: four u16 per pixel.
+    row: Vec<u8>
+    y: u64, y0: u64, y1: u64
+    /// Where the output starts in the scratch buffer.
+    at: u64
+}
+
+priv fn trunc(x: f32) -> u64 { x.to_u64() }
+
+priv fn reducer(width: u64, height: u64, edge: u64, at: u64) -> Reducer {
+    let long = std.num.max<u64>(width, height).to_f32()
+    let scale = edge.to_f32() / long
+    let w = std.num.max<u64>(trunc((width.to_f32() * scale).round()), 1)
+    let h = std.num.max<u64>(trunc((height.to_f32() * scale).round()), 1)
+    let fx = width.to_f32() / w.to_f32()
+    let fy = height.to_f32() / h.to_f32()
+    let from: Vec<u32> = Vec.with_capacity(w)
+    let to: Vec<u32> = Vec.with_capacity(w)
+    for x in 0..w {
+        let (a, b) = box_edges(x, fx, width)
+        from.push(a.to_u32())
+        to.push(b.to_u32())
+    }
+    let (y0, y1) = box_edges(0, fy, height)
+    Reducer {
+        w, h, pw: (w + 31) / 32 * 32, ph: (h + 31) / 32 * 32, scale, fy, source_h: height
+        from: move from, to: move to, row: Vec.filled(width * 8 + 32, 0u8), y: 0, y0, y1, at
+    }
+}
+
+priv fn box_edges(i: u64, ratio: f32, size: u64) -> (u64, u64) {
+    let first = std.num.min<u64>(trunc(i.to_f32() * ratio), size - 1)
+    (first, std.num.clamp<u64>(trunc((i + 1).to_f32() * ratio), first + 1, size))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn add16(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> { a + b }
+
+/// Adds one photo row to the column sums.
+priv fn add_line(mut sums: [u8], line: [u8]) {
+    let n = line.len()
+    if sums.len() < n * 2 + 32 { return }
+    let i: u64 = 0
+    while i + 16 <= n {
+        let v = std.simd.i16x16.widen_u8(std.simd.u8x16.load(line, i))
+        add16(std.simd.i16x16.load(sums, i * 2), v).store(mut sums, i * 2)
+        i += 16
+    }
+    while i < n {
+        std.bytes.store_u16_le_slice(mut sums, i * 2, std.bytes.load_u16_le(sums, i * 2) + line[i].to_u16())
+        i += 1
+    }
+}
+
+/// Four sums packed in one word. No sum reaches 2^16, so nothing carries over.
+@inline(always)
+@overflow(wrap)
+priv fn add_packed(a: u64, b: u64) -> u64 { a + b }
+
+/// Writes output row `y` as blue, green, red in 0 to 255 and clears its column sums.
+priv fn finish_row(mut r: Reducer, mut s: [f32]) {
+    let out = r.at + r.y * r.pw * 3
+    let rows = r.y1 - r.y0
+    let sums = r.row.view_of()
+    // The two bytes of blue, green and red, each widened to four, then zeros.
+    let pick = std.simd.u8x16.from_array([4, 5, 16, 16, 2, 3, 16, 16, 0, 1, 16, 16, 16, 16, 16, 16])
+    let buf = [0u8; 16]
+    let wide: u64 = 0
+    let n = std.simd.f32x4.splat(1.0f32)
+    for x in 0..r.w {
+        let a = r.from[x].to_u64(); let b = r.to[x].to_u64()
+        let total: u64 = 0
+        let box = sums[a * 8..b * 8]
+        let i: u64 = 0
+        while i + 8 <= box.len() { total = add_packed(total, std.bytes.load_u64_le(box, i)); i += 8 }
+        if b - a != wide { wide = b - a; n = std.simd.f32x4.splat((rows * wide).to_f32()) }
+        std.bytes.store_u64_le_slice(mut buf, 0, total)
+        std.simd.u8x16.load(buf, 0).swizzle(pick).store(mut buf, 0)
+        // The fourth lane is the next pixel's first, written after this one.
+        (std.simd.i32x4.load(buf, 0).to_f32() / n).store_slice(mut s, out + x * 3)
+    }
+    for i in out + r.w * 3..out + r.pw * 3 { s[i] = 0.0f32 }
+    let clear = r.row.view_of_mut()
+    clear.fill(0u8)
+}
+
+/// Feeds source row `line`, number `sy`. A row can belong to several output rows when the
+/// photo is smaller than the detector's input.
+priv fn feed(mut r: Reducer, line: [u8], sy: u64, mut s: [f32]) {
+    while r.y < r.h && r.y0 <= sy {
+        {
+            let sums = r.row.view_of_mut()
+            add_line(mut sums, line)
+        }
+        if r.y1 != sy + 1 { return }
+        finish_row(mut r, mut s)
+        r.y += 1
+        if r.y == r.h { return }
+        let (y0, y1) = box_edges(r.y, r.fy, r.source_h)
+        r.y0 = y0
+        r.y1 = y1
+    }
+}
+
+/// Zero rows below the photo.
+priv fn finish(r: view Reducer, mut s: [f32]) {
+    for i in r.at + r.h * r.pw * 3..r.at + r.ph * r.pw * 3 { s[i] = 0.0f32 }
+}
+
+/// The widest box still fits 16-bit sums.
+priv fn fits(r: view Reducer) -> bool {
+    let wide: u64 = 1
+    for x in 0..r.w { wide = std.num.max<u64>(wide, (r.to[x] - r.from[x]).to_u64()) }
+    wide * (trunc(r.fy) + 2) <= 257
+}
+
+/// A face candidate in photo pixels: x, y, width, height, then right eye, left eye, nose and
+/// mouth corners of the subject.
+@derive(Copy)
+priv struct Detection { score: f32, rect: [f32; 4], points: [f32; 10] }
+
+priv const MIN_SCORE: f32 = 0.6f32
+priv const MAX_OVERLAP: f32 = 0.3f32
+priv const MAX_FACES: u64 = 24
+
+@inline(always)
+priv fn least(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+@inline(always)
+priv fn most(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+priv fn unit(x: f32) -> f32 { if x < 0.0f32 { 0.0f32 } else if x > 1.0f32 { 1.0f32 } else { x } }
+
+/// The value with a detector role, last one wins. Its length must be `len`.
+priv fn head_at(plan: [u32], head: Head, places: [Place], role: u64, len: u64) -> u64 fails { Refused } {
+    let i = head.outputs
+    while i > 0 {
+        i -= 1
+        let o = read_output(plan, i)
+        if o.role == role {
+            let p = places[o.value]
+            if p.len() != len { fail Refused { why: 80 } }
+            return p.at
+        }
+    }
+    fail Refused { why: 81 }
+}
+
+/// Collects candidates from the outputs of one detector run.
+priv fn candidates(plan: [u32], head: Head, places: [Place], s: [f32], r: view Reducer, mut out: Vec<Detection>) needs { Libm } fails { Refused } {
+    for level in 0..3u64 {
+        let stride = 8 << level
+        let cols = r.pw / stride
+        let cells = cols * (r.ph / stride)
+        let cls = s[head_at(plan, head, places, 1 + level, cells)?..s.len()]
+        let obj = s[head_at(plan, head, places, 4 + level, cells)?..s.len()]
+        let box = head_at(plan, head, places, 7 + level, cells * 4)?
+        let kps = head_at(plan, head, places, 10 + level, cells * 10)?
+        for i in 0..cells {
+            let score = (unit(cls[i]) * unit(obj[i])).sqrt()
+            if score < MIN_SCORE { continue }
+            let row = (i / cols).to_f32(); let col = (i % cols).to_f32()
+            let n = stride.to_f32()
+            let b = s[box + i * 4..box + i * 4 + 4]
+            let cx = (col + b[0]) * n; let cy = (row + b[1]) * n
+            let w = Libm.expf(b[2]) * n; let h = Libm.expf(b[3]) * n
+            let k = s[kps + i * 10..kps + i * 10 + 10]
+            let points = [0.0f32; 10]
+            for p in 0..5 {
+                points[2 * p] = (k[2 * p] + col) * n / r.scale
+                points[2 * p + 1] = (k[2 * p + 1] + row) * n / r.scale
+            }
+            let rect = [(cx - w / 2.0f32) / r.scale, (cy - h / 2.0f32) / r.scale, w / r.scale, h / r.scale]
+            out.push(Detection { score, rect, points })
+        }
+    }
+}
+
+priv fn overlap(a: [f32; 4], b: [f32; 4]) -> f32 {
+    let w = most(least(a[0] + a[2], b[0] + b[2]) - most(a[0], b[0]), 0.0f32)
+    let h = most(least(a[1] + a[3], b[1] + b[3]) - most(a[1], b[1]), 0.0f32)
+    let shared = w * h
+    // f32::EPSILON
+    shared / most(a[2] * a[3] + b[2] * b[3] - shared, 0.00000011920929f32)
+}
+
+/// The best candidates first, without those that overlap a better one. The sort is stable.
+priv fn suppress(mut all: Vec<Detection>) -> Vec<Detection> {
+    all.sort_by { a, b => b.score.cmp(a.score) }
+    let keep: Vec<Detection> = []
+    for d in all {
+        if keep.len() == MAX_FACES { break }
+        let free = true
+        for k in keep { if !(overlap(k.rect, d.rect) < MAX_OVERLAP) { free = false } }
+        if free { keep.push(d) }
+    }
+    keep
+}

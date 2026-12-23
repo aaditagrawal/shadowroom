@@ -1,0 +1,111 @@
+/// Finds for each edit of a duplicate the file it has to equal before the duplicate may go: the
+/// keeper's file in the same role. The rules are those of `role` and `protect_edits` in
+/// `src/duplicates/cleanup.rs`. Reading and comparing the files stays with the caller.
+namespace shadowroom.files
+
+/// A file kept by its photo, except a decision the caller recognizes, blocks the cleanup.
+priv const KEPT: u32 = 0
+priv const ALONE: u32 = 1
+priv const FIRST: u32 = 2
+
+/// `media` has two paths for each photo, the second one empty without a companion. `keepers` has
+/// the position of each photo's keeper, or 0xffffffff for a photo that stays.
+/// `edits` are the paths of all sidecars, with a 1 in `shared` for one that stays in any case. Edit
+/// `i` belongs to the photos `owners[owner_ends[i - 1]..owner_ends[i]]`.
+///
+/// `answers` receives for each owner 0 when the edit stays where it is, 1 when the keeper has no
+/// file, or several, in that role, or 2 more than the position of the keeper's file.
+/// Returns 2 for paths that are not plain.
+@export("sr_cleanup_roles")
+pub fn cleanup_roles(media: [u8], media_ends: [u32], keepers: [u32], edits: [u8], edit_ends: [u32], shared: [u8],
+    owners: [u32], owner_ends: [u32], mut answers: [u32]) -> i32 {
+    let photos = keepers.len(); let files = edit_ends.len(); let pairs = owners.len()
+    if media_ends.len() != photos * 2 || shared.len() != files || owner_ends.len() != files || answers.len() != pairs { return 0 }
+    if !valid_list(media, media_ends) || !valid_list(edits, edit_ends) { return 0 }
+    for i in 0..photos * 2 {
+        let path = item(media, media_ends, i)
+        if (path.len() > 0 || i & 1 == 0) && !is_plain(path) { return 2 }
+    }
+    // The kept edits of each photo form a list: first by photo, then the next pair.
+    let first: Vec<u32> = Vec.filled(photos, std.u32.MAX)
+    let next: Vec<u32> = Vec.filled(pairs, std.u32.MAX)
+    let file_of: Vec<u32> = Vec.filled(pairs, 0)
+    let roles: Vec<u8> = Vec.filled(pairs, 255)
+    let begin: u64 = 0
+    for i in 0..files {
+        let path = item(edits, edit_ends, i)
+        if !is_plain(path) { return 2 }
+        let end = owner_ends[i].to_u64()
+        if end < begin || end > pairs { return 0 }
+        for k in begin..end {
+            let photo = owners[k].to_u64()
+            if photo >= photos { return 0 }
+            file_of[k] = i.to_u32()
+            roles[k] = role(item(media, media_ends, photo * 2), item(media, media_ends, photo * 2 + 1), path)
+            if keepers[photo] == std.u32.MAX && roles[k] != 255 {
+                next[k] = first[photo]
+                first[photo] = k.to_u32()
+            }
+        }
+        begin = end
+    }
+    if begin != pairs { return 0 }
+    begin = 0
+    for i in 0..files {
+        let path = item(edits, edit_ends, i)
+        let ending = path[path_stem_end(path)..path.len()]
+        let end = owner_ends[i].to_u64()
+        let stays = shared[i] != 0
+        for k in begin..end { if keepers[owners[k].to_u64()] == std.u32.MAX { stays = true } }
+        for k in begin..end {
+            answers[k] = KEPT
+            if stays { continue }
+            answers[k] = ALONE
+            if roles[k] == 255 { continue }
+            let keeper = keepers[owners[k].to_u64()].to_u64()
+            if keeper >= photos { return 0 }
+            let other = first[keeper]
+            let matches: u64 = 0
+            while other != std.u32.MAX {
+                let j = other.to_u64()
+                if roles[j] == roles[k] {
+                    let candidate = item(edits, edit_ends, file_of[j].to_u64())
+                    if equal_folded(candidate[path_stem_end(candidate)..candidate.len()], ending) {
+                        matches += 1
+                        answers[k] = file_of[j] + FIRST
+                    }
+                }
+                other = next[j]
+            }
+            if matches != 1 { answers[k] = ALONE }
+        }
+        begin = end
+    }
+    1
+}
+
+/// The end of the stem as an offset in the path.
+@inline(always)
+priv fn path_stem_end(path: [u8]) -> u64 {
+    let name = last_slash(path) + 1
+    name + stem_end(path[name..path.len()])
+}
+
+/// How `edit` belongs to a photo: 2 more for its companion than for the original, 1 more when it
+/// is named after the whole file name and not after its stem. 255 if it does not, or has no
+/// extension.
+priv fn role(original: [u8], companion: [u8], edit: [u8]) -> u8 {
+    let folder = last_slash(edit)
+    let end = path_stem_end(edit)
+    if end == edit.len() { return 255 }
+    let stem = edit[folder + 1..end]
+    for member in 0..2 {
+        let path = if member == 0 { original } else { companion }
+        if path.len() == 0 { break }
+        let slash = last_slash(path)
+        if slash != folder || !std.bytes.eq(path[0..slash], edit[0..folder]) { continue }
+        if equal_folded(path[slash + 1..path_stem_end(path)], stem) { return (member * 2).to_u8() }
+        if equal_folded(path[slash + 1..path.len()], stem) { return (member * 2 + 1).to_u8() }
+    }
+    255
+}

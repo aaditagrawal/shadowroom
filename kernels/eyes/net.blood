@@ -1,0 +1,328 @@
+/// Runs a network over one image in height x width x channel order inside a caller's scratch
+/// buffer. Every value gets a fixed place before anything runs, so a photo needs no allocation
+/// for tensors and a value's room is reused as soon as nothing reads it any more.
+namespace shadowroom.eyes
+
+/// The platform's own maths library, which Rust calls too. Blood's versions differ in the last
+/// place, and reports are stored by content.
+extern service Libm {
+    fn atan2f(y: f32, x: f32) -> f32 = "atan2f"
+    fn cosf(x: f32) -> f32 = "cosf"
+    fn expf(x: f32) -> f32 = "expf"
+    fn hypotf(x: f32, y: f32) -> f32 = "hypotf"
+    fn sinf(x: f32) -> f32 = "sinf"
+}
+
+/// Shape and position of one value.
+@derive(Copy)
+pub struct Place { h: u64 = 0, w: u64 = 0, c: u64 = 0, at: u64 = 0, ready: bool = false }
+
+pub fn Place.len(p: Place) -> u64 { p.h * p.w * p.c }
+
+/// Vector code may read and write past the end of a value, by less than this.
+priv const SLACK: u64 = 64
+/// Room before the values for padded convolution blocks and padded depthwise windows.
+priv const SPARE: u64 = 9 * 128
+/// Largest accepted value, in floats.
+priv const LARGEST: u64 = 1 << 28
+
+@derive(Copy) priv struct Room { at: u64, len: u64 }
+
+/// Lowest free room of `len` floats. `rooms` stays sorted by position.
+priv fn take_room(mut rooms: Vec<Room>, base: u64, len: u64, mut end: u64) -> u64 {
+    let at = base
+    let i: u64 = 0
+    while i < rooms.len() && at + len > rooms[i].at { at = rooms[i].at + rooms[i].len; i += 1 }
+    // `insert` only fails past the end, which `i` never is.
+    rooms.insert(i, Room { at, len }) ?? ()
+    end = std.num.max<u64>(end, at + len)
+    at
+}
+priv fn drop_room(mut rooms: Vec<Room>, at: u64) { rooms.retain { r => r.at != at } }
+
+/// Output size and leading padding of a window.
+priv fn geometry(w: Window, h: u64, width: u64) -> (u64, u64, u64, u64) fails { Refused } {
+    let span_h = (w.kh - 1) * w.dh + 1
+    let span_w = (w.kw - 1) * w.dw + 1
+    if w.same {
+        let oh = (h + w.sh - 1) / w.sh
+        let ow = (width + w.sw - 1) / w.sw
+        if oh == 0 || ow == 0 { fail Refused { why: 70 } }
+        let total_h = ((oh - 1) * w.sh + span_h).saturating_sub(h)
+        let total_w = ((ow - 1) * w.sw + span_w).saturating_sub(width)
+        return (oh, ow, total_h / 2, total_w / 2)
+    }
+    let ph = h + w.top + w.bottom
+    let pw = width + w.left + w.right
+    if ph < span_h || pw < span_w { fail Refused { why: 70 } }
+    let extra_h = if w.ceil { w.sh - 1 } else { 0 }
+    let extra_w = if w.ceil { w.sw - 1 } else { 0 }
+    ((ph - span_h + extra_h) / w.sh + 1, (pw - span_w + extra_w) / w.sw + 1, w.top, w.left)
+}
+
+priv fn reshaped(x: Place, shape: [u64; 6]) -> (u64, u64, u64) fails { Refused } {
+    let known: u64 = 1
+    let free: u64 = 0
+    for i in 0..3 { if shape[i] == FREE { free += 1 } else { known = known * shape[i] } }
+    let total = x.len()
+    if free > 1 || known == 0 || total % known != 0 { fail Refused { why: 71 } }
+    let fill = total / known
+    if free == 0 && fill != 1 { fail Refused { why: 71 } }
+    (if shape[0] == FREE { fill } else { shape[0] }, if shape[1] == FREE { fill } else { shape[1] }, if shape[2] == FREE { fill } else { shape[2] })
+}
+
+/// Checks every shape and weight range and places all values from `base` on. Returns the end of
+/// the room they need. After this, running the network cannot fail.
+priv fn layout(plan: [u32], head: Head, weights: u64, input: Place, base: u64, mut places: Vec<Place>) -> u64 fails { Refused } {
+    let none = 0xffff_ffff_ffffu64
+    // A reshaped value shares the room of its source, so lifetimes belong to rooms.
+    let owner: Vec<u64> = Vec.with_capacity(head.values)
+    for i in 0..head.values { owner.push(i) }
+    let last: Vec<u64> = Vec.filled(head.values, 0u64)
+    for n in 0..head.steps {
+        let s = read_step(plan, head, n)?
+        if s.a >= head.values || s.b >= head.values || s.out >= head.values { fail Refused { why: 72 } }
+        if s.kind == .Reshape { owner[s.out] = owner[s.a] }
+        last[owner[s.a]] = n
+        if s.kind == .Add { last[owner[s.b]] = n }
+        last[owner[s.out]] = std.num.max<u64>(last[owner[s.out]], n)
+    }
+    for i in 0..head.outputs {
+        let v = read_output(plan, i).value
+        if v >= head.values { fail Refused { why: 72 } }
+        last[owner[v]] = none
+    }
+    places.clear()
+    for _ in 0..head.values { places.push(Place {}) }
+    let rooms: Vec<Room> = []
+    let end = base
+    let first = take_room(mut rooms, base, (input.len() + 15) / 16 * 16 + SLACK, mut end)
+    places[head.input] = Place { at: first, ready: true, ..input }
+    for n in 0..head.steps {
+        let s = read_step(plan, head, n)?
+        let x = places[s.a]
+        let other = places[s.b]
+        if !x.ready || places[s.out].ready || (s.kind == .Add && !other.ready) { fail Refused { why: 73 } }
+        let size: (u64, u64, u64) = (x.h, x.w, x.c)
+        let in_place = false
+        match s.kind {
+            .Dense | .Depthwise => {
+                let (h, w, _, _) = geometry(s.window, x.h, x.w)?
+                if x.c != s.in_c { fail Refused { why: 74 } }
+                let taps = s.window.kh * s.window.kw
+                let lanes = padded(s.out_c)
+                let need = if s.kind == .Dense { taps * s.in_c * lanes } else { taps * lanes }
+                if s.weights + need > weights || s.bias + lanes > weights { fail Refused { why: 75 } }
+                if s.act == .PRelu && s.slope + lanes > weights { fail Refused { why: 75 } }
+                size = (h, w, s.out_c)
+            }
+            .MaxPool => { let (h, w, _, _) = geometry(s.window, x.h, x.w)?; size = (h, w, x.c) }
+            .Add => {
+                if (x.h, x.w, x.c) != (other.h, other.w, other.c) { fail Refused { why: 76 } }
+                if s.act == .PRelu && (s.out_c != x.c || s.slope + padded(s.out_c) > weights) { fail Refused { why: 75 } }
+                in_place = true
+            }
+            .PRelu => {
+                if s.out_c != x.c || s.slope + padded(s.out_c) > weights { fail Refused { why: 75 } }
+                in_place = true
+            }
+            .Relu | .Sigmoid => { in_place = true }
+            .Pad => { size = (x.h + s.shape[0] + s.shape[1], x.w + s.shape[2] + s.shape[3], x.c + s.shape[4] + s.shape[5]) }
+            .Upsample => { size = (x.h * s.shape[0], x.w * s.shape[0], x.c) }
+            .Reshape => { size = reshaped(x, s.shape)?; in_place = true }
+        }
+        let (h, w, c) = size
+        if h > LIMIT || w > LIMIT || c > LIMIT || h * w * c > LARGEST || h * w * c == 0 { fail Refused { why: 77 } }
+        let mine = owner[s.a]
+        let at = if s.kind == .Reshape || (in_place && last[mine] == n) { x.at }
+            else if s.kind == .Add && last[owner[s.b]] == n { other.at }
+            else { take_room(mut rooms, base, (h * w * c + 15) / 16 * 16 + SLACK, mut end) }
+        places[s.out] = Place { h, w, c, at, ready: true }
+        if s.kind == .Reshape { continue }
+        if last[mine] == n && x.at != at { drop_room(mut rooms, x.at) }
+        if s.kind == .Add && last[owner[s.b]] == n && other.at != at && other.at != x.at { drop_room(mut rooms, other.at) }
+        if last[owner[s.out]] == n { drop_room(mut rooms, at) }
+    }
+    for i in 0..head.outputs { if !places[read_output(plan, i).value].ready { fail Refused { why: 78 } } }
+    end
+}
+
+/// The largest value under each window, over blocks of eight channels. Extra lanes go where
+/// the next pixel is written afterwards, as in `depthwise`.
+@inline(never)
+priv fn max_pool(mut s: [f32], w: Window, x: Place, o: Place, top: u64, left: u64) {
+    let low = std.simd.f32x8.splat(-(1.0f32 / 0.0f32))
+    let down = w.dh * x.w * x.c
+    let right = w.dw * x.c
+    for y in 0..o.h {
+        let (skipped, rows) = inside(y, w.sh, w.dh, top, w.kh, x.h)
+        for i in 0..o.w {
+            let (col, cols) = inside(i, w.sw, w.dw, left, w.kw, x.w)
+            let some = rows > 0 && cols > 0
+            let at = if some { x.at + ((y * w.sh + skipped * w.dh - top) * x.w + i * w.sw + col * w.dw - left) * x.c } else { 0 }
+            let out = o.at + (y * o.w + i) * o.c
+            let c: u64 = 0
+            if rows == 2 && cols == 2 {
+                while c < x.c {
+                    let a = std.simd.f32x8.max(std.simd.f32x8.load_slice(s, at + c), std.simd.f32x8.load_slice(s, at + right + c))
+                    let b = std.simd.f32x8.max(std.simd.f32x8.load_slice(s, at + down + c), std.simd.f32x8.load_slice(s, at + down + right + c))
+                    std.simd.f32x8.max(a, b).store_slice(mut s, out + c)
+                    c += 8
+                }
+                continue
+            }
+            while c < x.c {
+                let top_value = low
+                if some {
+                    for r in 0..rows {
+                        for q in 0..cols { top_value = std.simd.f32x8.max(top_value, std.simd.f32x8.load_slice(s, at + r * down + q * right + c)) }
+                    }
+                }
+                top_value.store_slice(mut s, out + c)
+                c += 8
+            }
+        }
+    }
+}
+
+priv fn activate_one(v: f32, act: Act, slope: f32) -> f32 {
+    match act {
+        .None => v
+        .Relu => if v > 0.0f32 { v } else { 0.0f32 }
+        .Relu6 => if v > 6.0f32 { 6.0f32 } else if v > 0.0f32 { v } else { 0.0f32 }
+        .PRelu => if v < 0.0f32 { v * slope } else { v }
+    }
+}
+
+/// `out = activation(a + b)`, or `activation(a)` when `plus` is false. `out` may be either
+/// input. `act` and `plus` are literals at every call.
+@inline(always)
+@overflow(wrap)
+priv fn combine(mut s: [f32], x: Place, b: u64, plus: bool, out: u64, act: Act, slopes: [f32]) {
+    let n = x.c
+    if act == .PRelu && slopes.len() < n { return }
+    let p: u64 = 0
+    let total = x.h * x.w * n
+    while p < total {
+        let c: u64 = 0
+        while c + 8 <= n {
+            let v = std.simd.f32x8.load_slice(s, x.at + p + c)
+            if plus { v = v + std.simd.f32x8.load_slice(s, b + p + c) }
+            activate(v, act, slopes, c).store_slice(mut s, out + p + c)
+            c += 8
+        }
+        while c < n {
+            let v = s[x.at + p + c]
+            if plus { v = v + s[b + p + c] }
+            s[out + p + c] = activate_one(v, act, if act == .PRelu { slopes[c] } else { 0.0f32 })
+            c += 1
+        }
+        p += n
+    }
+}
+
+@inline(never)
+priv fn add(mut s: [f32], x: Place, b: u64, out: u64, act: Act, slopes: [f32]) {
+    match act {
+        .None => combine(mut s, x, b, true, out, .None, slopes)
+        .Relu => combine(mut s, x, b, true, out, .Relu, slopes)
+        .Relu6 => combine(mut s, x, b, true, out, .Relu6, slopes)
+        .PRelu => combine(mut s, x, b, true, out, .PRelu, slopes)
+    }
+}
+@inline(never)
+priv fn activate_all(mut s: [f32], x: Place, out: u64, act: Act, slopes: [f32]) {
+    if act == .PRelu { combine(mut s, x, 0, false, out, .PRelu, slopes) } else { combine(mut s, x, 0, false, out, .Relu, slopes) }
+}
+
+/// Copies `n` floats inside the buffer. The two ranges do not overlap.
+@inline(never)
+priv fn copy_floats(mut s: [f32], to: u64, from: u64, n: u64) {
+    let i: u64 = 0
+    while i + 8 <= n { std.simd.f32x8.load_slice(s, from + i).store_slice(mut s, to + i); i += 8 }
+    while i < n { s[to + i] = s[from + i]; i += 1 }
+}
+
+/// Runs every operator. `places` comes from `layout` for the same plan and weights.
+priv fn run(plan: [u32], head: Head, weights: [f32], places: [Place], spare: u64, mut s: [f32]) needs { Libm } fails { Refused } {
+    // ReLU outputs hold zeros worth skipping. Follow them through layers that keep them.
+    let zeros: Vec<bool> = Vec.filled(head.values, false)
+    for n in 0..head.steps {
+        let st = read_step(plan, head, n)?
+        let x = places[st.a]
+        let o = places[st.out]
+        match st.kind {
+            .Dense => {
+                let (_, _, top, left) = geometry(st.window, x.h, x.w)?
+                dense(mut s, st, weights, x, o, top, left, spare, zeros[st.a])
+                zeros[st.out] = st.act == .Relu
+            }
+            .Depthwise => {
+                let (_, _, top, left) = geometry(st.window, x.h, x.w)?
+                depthwise(mut s, st, weights, x, o, top, left, spare)
+                zeros[st.out] = st.act == .Relu
+            }
+            .MaxPool => {
+                let (_, _, top, left) = geometry(st.window, x.h, x.w)?
+                max_pool(mut s, st.window, x, o, top, left)
+                zeros[st.out] = zeros[st.a]
+            }
+            .Add => {
+                add(mut s, x, places[st.b].at, o.at, st.act, slopes_of(st, weights))
+                zeros[st.out] = zeros[st.a] && zeros[st.b]
+            }
+            .Relu => activate_all(mut s, x, o.at, .Relu, weights[0..0])
+            .PRelu => activate_all(mut s, x, o.at, .PRelu, slopes_of(st, weights))
+            .Sigmoid => for i in 0..x.len() { s[o.at + i] = 1.0f32 / (1.0f32 + Libm.expf(-s[x.at + i])) }
+            .Pad => {
+                for i in o.at..o.at + o.len() { s[i] = 0.0f32 }
+                for y in 0..x.h {
+                    for i in 0..x.w {
+                        let to = o.at + ((y + st.shape[0]) * o.w + i + st.shape[2]) * o.c + st.shape[4]
+                        copy_floats(mut s, to, x.at + (y * x.w + i) * x.c, x.c)
+                    }
+                }
+            }
+            .Upsample => {
+                let f = st.shape[0]
+                let row = o.w * o.c
+                for y in 0..x.h {
+                    let to = o.at + y * f * row
+                    for i in 0..o.w { copy_floats(mut s, to + i * o.c, x.at + (y * x.w + i / f) * x.c, x.c) }
+                    for k in 1..f { copy_floats(mut s, to + k * row, to, row) }
+                }
+                zeros[st.out] = zeros[st.a]
+            }
+            .Reshape => ()
+        }
+    }
+}
+
+/// Runs a network on `input` and packs its named outputs into `out` in declaration order. The
+/// tests compare this with the Rust interpreter; photos go through `sr_eyes_analyze`.
+/// Returns 1 when done, 2 when the network does not fit the input, and 3 when `scratch` or
+/// `out` is too small. `need` receives both sizes.
+@export("sr_eyes_net")
+pub fn network(plan: [u32], weights: [f32], input: [f32], h: u32, w: u32, c: u32, mut scratch: [f32], mut out: [f32], mut need: [u64]) -> i32 needs { Libm } {
+    if need.len() < 2 || input.len() != h.to_u64() * w.to_u64() * c.to_u64() { return 0 }
+    try {
+        let head = read_head(plan)?
+        let places: Vec<Place> = []
+        let end = layout(plan, head, weights.len(), Place { h: h.to_u64(), w: w.to_u64(), c: c.to_u64() }, SPARE, mut places)?
+        let total: u64 = 0
+        for i in 0..head.outputs { total += places[read_output(plan, i).value].len() }
+        need[0] = end
+        need[1] = total
+        if end > scratch.len() || total > out.len() { return 3 }
+        let at = places[head.input].at
+        for i in 0..input.len() { scratch[at + i] = input[i] }
+        run(plan, head, weights, places.view_of(), 0, mut scratch)?
+        let to: u64 = 0
+        for i in 0..head.outputs {
+            let p = places[read_output(plan, i).value]
+            for k in 0..p.len() { out[to + k] = scratch[p.at + k] }
+            to += p.len()
+        }
+        1
+    } catch { Refused { .. } => 2 }
+}

@@ -111,8 +111,13 @@ pub fn read(path: &Path) -> Result<Sidecar> {
 }
 
 pub fn parse(xml: &str) -> Sidecar {
-    let owned = xml.contains(NAMESPACE)
-        && field(xml, "xmp:CreatorTool").is_some_and(|tool| tool == CREATOR);
+    // An owned sidecar may be replaced, so both parsers must agree on that.
+    if let Some(sidecar) = crate::kernels::catalog::xmp_parse(xml)
+        && (!sidecar.owned || is_owned(xml))
+    {
+        return sidecar;
+    }
+    let owned = is_owned(xml);
     let flag = field(xml, "shadowroom:Flag").map(|flag| Flag::from(flag.as_str()));
     let rating = field(xml, "xmp:Rating").and_then(|rating| rating.parse::<i32>().ok());
     let prior = field(xml, "shadowroom:PriorRating").and_then(|rating| rating.parse::<u8>().ok());
@@ -131,6 +136,10 @@ pub fn parse(xml: &str) -> Sidecar {
         trashed: field(xml, "shadowroom:Trashed").map(|value| value.eq_ignore_ascii_case("true")),
     };
     Sidecar { owned, decision }
+}
+
+fn is_owned(xml: &str) -> bool {
+    xml.contains(NAMESPACE) && field(xml, "xmp:CreatorTool").is_some_and(|tool| tool == CREATOR)
 }
 
 /// An attribute (`name="value"`) or simple element (`<name>value</name>`).
@@ -174,6 +183,9 @@ fn unescape(value: &str) -> String {
 }
 
 pub fn render(decision: &PhotoDecision) -> String {
+    if let Some(xml) = crate::kernels::catalog::xmp_render(decision) {
+        return xml;
+    }
     let rating = if decision.flag == Flag::Reject {
         -1
     } else {

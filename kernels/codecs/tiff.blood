@@ -1,0 +1,416 @@
+/// Native TIFF samples to oriented RGBA bytes, with the arithmetic of `color` and `orient` in
+/// `src/tiff_media.rs`.
+namespace shadowroom.codecs
+
+priv const BAND: u64 = 8
+
+/// Where the samples of a pixel lie. Channel `c` of pixel `i` is sample `i * step + c * apart`.
+priv struct Layout { depth: u32, colors: u64, alpha: bool, associated: bool, step: u64, apart: u64 }
+
+/// `samples` is a whole image of 8-bit, 16-bit or 32-bit float samples (`depth` 8, 16 or 32) in
+/// native byte order. `colors` is 1 or 3, and an alpha sample may follow. `alpha` is 0 for none,
+/// 1 for straight and 2 for associated alpha. `planar` is 1 when each channel has its own plane.
+///
+/// Without tables, integers are display codes of a higher depth, and floats are linear light that
+/// `steps` turns into codes. With an ICC profile, integers use one of these:
+/// - `codes`: 3 tables of display codes, if each output depends on one sample.
+/// - `levels`, `matrix` and `steps`: as in `heif.blood`, but `levels` may hold 3 tables.
+///
+/// Returns 1 when `out` is complete, 2 at a nonfinite alpha and 3 at a nonfinite color.
+@export("sr_tiff_rgba")
+pub fn tiff_rgba(samples: [u8], width: u32, height: u32, depth: u32, colors: u32, alpha: u32, planar: u32, orientation: u32, codes: [u8], levels: [f64], matrix: [f64], steps: [f64], mut out: [u8]) -> i32 {
+    if width == 0 || height == 0 || width > 100_000 || height > 100_000 { return 0 }
+    if depth != 8 && depth != 16 && depth != 32 { return 0 }
+    if (colors != 1 && colors != 3) || alpha > 2 || planar > 1 || orientation < 1 || orientation > 8 { return 0 }
+    let w = width.to_u64(); let h = height.to_u64()
+    let spp = colors.to_u64() + (if alpha > 0 { 1 } else { 0 })
+    if samples.len() != w * h * spp * (depth / 8).to_u64() || out.len() != w * h * 4 { return 0 }
+    let values = if depth == 32 { 0u64 } else { 1u64 << depth.to_u64() }
+    if codes.len() > 0 && codes.len() != values * 3 { return 0 }
+    if levels.len() > 0 && (levels.len() != values && levels.len() != values * 3 || matrix.len() != 9 || colors != 3) { return 0 }
+    if (levels.len() > 0 || codes.len() > 0) && (depth == 32 || alpha == 2) { return 0 }
+    let layout = Layout {
+        depth, colors: colors.to_u64(), alpha: alpha > 0, associated: alpha == 2,
+        step: if planar == 1 { 1 } else { spp }, apart: if planar == 1 { w * h } else { 1 },
+    }
+    let table: Vec<u64> = []
+    if depth == 32 || levels.len() > 0 {
+        let .Some(built) = byte_codes(steps) else { return 0 }
+        table = move built
+    }
+    let turned = orientation >= 5
+    let pitch = w * 4
+    // Rows that do not go straight to `out` are collected here first.
+    let band: Vec<u8> = Vec.filled(if turned { pitch * BAND } else { pitch }, 0)
+    let bytes: Vec<u8> = Vec.filled(w * spp + 16, 0)
+    for y in 0..h {
+        let pixel = y * w
+        let direct = orientation == 1 || orientation == 4
+        let to = if orientation == 1 { y * pitch } else { (h - 1 - y) * pitch }
+        let row = if turned { (y % BAND) * pitch } else { 0 }
+        let status: i32 = 1
+        if direct { status = display_row(samples, layout, pixel, w, codes, levels, matrix, table, mut bytes, mut out, to) }
+        else {
+            let whole = band.len()
+            let line = band.slice_mut(0, whole)
+            status = display_row(samples, layout, pixel, w, codes, levels, matrix, table, mut bytes, mut line, row)
+        }
+        if status != 1 { return status }
+        if direct { continue }
+        if !turned {
+            mirror(band, mut out, if orientation == 2 { y * pitch } else { to })
+        } else if y % BAND == BAND - 1 || y == h - 1 {
+            turn(band, w, h, y - y % BAND, y % BAND + 1, orientation, mut out)
+        }
+    }
+    1
+}
+
+priv fn mirror(line: [u8], mut out: [u8], to: u64) {
+    let left: u64 = 0
+    let right = line.len()
+    while right >= 4 {
+        right -= 4
+        std.bytes.store_u32_le_slice(mut out, to + left, std.bytes.load_u32_le(line, right))
+        left += 4
+    }
+}
+
+/// Writes `count` rows from source row `first` as columns of the turned image.
+@inline(never)
+priv fn turn(band: [u8], w: u64, h: u64, first: u64, count: u64, orientation: u32, mut out: [u8]) {
+    let from_right = orientation == 6 || orientation == 7
+    let from_bottom = orientation == 7 || orientation == 8
+    for x in 0..w {
+        let line = (if from_bottom { w - 1 - x } else { x }) * h * 4
+        let from = x * 4
+        let at = line + (if from_right { h - first - count } else { first }) * 4
+        for i in 0..count {
+            let row = if from_right { count - 1 - i } else { i }
+            std.bytes.store_u32_le_slice(mut out, at + i * 4, std.bytes.load_u32_le(band, row * w * 4 + from))
+        }
+    }
+}
+
+/// One row of RGBA at `out[to..]`. `bytes` is scratch space for one byte a sample.
+@inline(never)
+priv fn display_row(samples: [u8], layout: view Layout, pixel: u64, w: u64, codes: [u8], levels: [f64], matrix: [f64], table: [u64], mut bytes: Vec<u8>, mut out: [u8], to: u64) -> i32 {
+    let spp = layout.colors + (if layout.alpha { 1u64 } else { 0u64 })
+    if layout.associated {
+        let status = divide_row(samples, layout, pixel, w, table, mut bytes)
+        if status != 1 { return status }
+        pack(bytes, layout.colors, true, spp, 1, w, mut out, to)
+        return 1
+    }
+    if levels.len() > 0 {
+        if layout.depth == 8 { shape_row(samples, layout, 8, pixel, w, levels, matrix, table, mut out, to) }
+        else { shape_row(samples, layout, 16, pixel, w, levels, matrix, table, mut out, to) }
+        return 1
+    }
+    if codes.len() > 0 {
+        if layout.depth == 8 { map_row(samples, layout, 8, pixel, w, codes, mut out, to) }
+        else { map_row(samples, layout, 16, pixel, w, codes, mut out, to) }
+        return 1
+    }
+    if layout.depth == 8 {
+        // Packing reads whole vectors, which must end inside the image.
+        pack(samples[pixel * layout.step..], layout.colors, layout.alpha, layout.step, layout.apart, w, mut out, to)
+        return 1
+    }
+    if layout.apart == 1 {
+        if layout.depth == 16 { narrow(samples, pixel * spp, w * spp, mut bytes, 0) }
+        else if !encode_row(samples, layout, pixel, w, table, mut bytes) { return first_nonfinite(samples, layout, pixel, w) }
+        pack(bytes, layout.colors, layout.alpha, spp, 1, w, mut out, to)
+    } else {
+        if layout.depth == 16 { for c in 0..spp { narrow(samples, pixel + c * layout.apart, w, mut bytes, c * w) } }
+        else if !encode_row(samples, layout, pixel, w, table, mut bytes) { return first_nonfinite(samples, layout, pixel, w) }
+        pack(bytes, layout.colors, layout.alpha, 1, w, w, mut out, to)
+    }
+    1
+}
+
+/// Sample `at` of 8 or 16 bits.
+@inline(always)
+priv fn whole(samples: [u8], depth: u32, at: u64) -> u64 {
+    if depth == 8 { samples[at].to_u64() } else { std.bytes.load_u16_le(samples, at * 2).to_u64() }
+}
+
+@inline(always)
+priv fn float(samples: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(samples, at * 4)) }
+
+@inline(always)
+priv fn finite(v: f32) -> bool { v.to_bits() & 0x7f80_0000 != 0x7f80_0000 }
+
+/// `round(v / 65535 * 255)`, with no tie possible.
+@inline(always)
+priv fn high_byte(v: u32) -> u32 { (v * 255 + 32895) >> 16 }
+
+/// `clamp(v, 0, 1) * 255` rounded half up. Doubling keeps every half exact.
+@inline(always)
+priv fn unit_byte(v: f32, most: f32) -> u32 {
+    let held = if v > 0.0f32 { if v < 1.0f32 { v } else { 1.0f32 } } else { 0.0f32 }
+    ((held * most * 2.0f32).to_u32() + 1) >> 1
+}
+
+/// 16-bit samples to one byte each.
+@overflow(wrap)
+priv fn narrow(samples: [u8], from: u64, count: u64, mut bytes: [u8], to: u64) {
+    let source = samples[from * 2..(from + count) * 2]
+    let low = std.simd.u32x8.splat(0xffff)
+    let sixteen = std.simd.u32x8.splat(16)
+    let scale = std.simd.u32x8.splat(255)
+    let half = std.simd.u32x8.splat(32895)
+    let high = std.simd.u32x8.splat(0x00ff_0000)
+    // Each word holds two results, in bytes 0 and 2.
+    let pick = std.simd.u8x32.from_array([
+        0, 2, 4, 6, 8, 10, 12, 14, 16, 16, 16, 16, 16, 16, 16, 16,
+        0, 2, 4, 6, 8, 10, 12, 14, 16, 16, 16, 16, 16, 16, 16, 16,
+    ])
+    let buf = [0u8; 32]
+    let i: u64 = 0
+    while i + 16 <= count {
+        let pair = std.simd.u32x8.load(source, i * 2)
+        let even = ((pair & low) * scale + half) >> sixteen
+        let odd = ((pair >> sixteen) * scale + half) & high;
+        (even | odd).store(mut buf, 0)
+        std.simd.u8x32.load(buf, 0).swizzle(pick).store(mut buf, 0)
+        std.bytes.store_u64_le_slice(mut bytes, to + i, std.bytes.load_u64_le(buf, 0))
+        std.bytes.store_u64_le_slice(mut bytes, to + i + 8, std.bytes.load_u64_le(buf, 16))
+        i += 16
+    }
+    while i < count {
+        bytes[to + i] = high_byte(std.bytes.load_u16_le(source, i * 2).to_u32()).to_u8()
+        i += 1
+    }
+}
+
+/// Linear light to one display byte a sample, in the layout of the source. False when a sample
+/// is not finite.
+priv fn encode_row(samples: [u8], layout: view Layout, pixel: u64, w: u64, table: [u64], mut bytes: [u8]) -> bool {
+    let spp = layout.colors + (if layout.alpha { 1 } else { 0 })
+    let good = true
+    if layout.apart == 1 {
+        good = encode_run(samples[pixel * spp * 4..(pixel + w) * spp * 4], table, mut bytes, 0)
+    } else {
+        for c in 0..spp {
+            let from = (pixel + c * layout.apart) * 4
+            if !encode_run(samples[from..from + w * 4], table, mut bytes, c * w) { good = false }
+        }
+    }
+    if layout.alpha {
+        // Alpha is linear in the file and on the display.
+        let first = if layout.apart == 1 { layout.colors } else { layout.colors * w }
+        for x in 0..w {
+            let v = float(samples, (pixel + x) * layout.step + layout.colors * layout.apart)
+            bytes[first + x * layout.step] = unit_byte(v, 255.0f32).to_u8()
+        }
+    }
+    good
+}
+
+priv fn encode_run(values: [u8], table: [u64], mut bytes: [u8], to: u64) -> bool {
+    let low = std.simd.f32x8.splat(LIGHT_FLOOR)
+    let one = std.simd.f32x8.splat(1.0f32)
+    let exponent = std.simd.u32x8.splat(0x7f80_0000)
+    let odd = std.simd.u32x8.splat(0) != std.simd.u32x8.splat(0)
+    let buf = [0u8; 32]
+    let n = values.len() / 4
+    let i: u64 = 0
+    while i + 8 <= n {
+        let raw = std.simd.u32x8.load(values, i * 4)
+        odd = odd | ((raw & exponent) == exponent)
+        let held = std.simd.f32x8.min(std.simd.f32x8.max(std.simd.f32x8.load(values, i * 4), low), one)
+        held.store(mut buf, 0)
+        let bits = std.simd.u32x8.load(buf, 0).to_array()
+        let word: u64 = 0
+        for lane in 0..8u64 { word = word | (light_code(table, bits[lane]) << (lane * 8)) }
+        std.bytes.store_u64_le_slice(mut bytes, to + i, word)
+        i += 8
+    }
+    let good = !odd.any()
+    while i < n {
+        let v = float(values, i)
+        if !finite(v) { good = false }
+        bytes[to + i] = light_byte(table, v)
+        i += 1
+    }
+    good
+}
+
+/// `BYTE_FLOOR` as `f32`, and its bits.
+priv const LIGHT_FLOOR: f32 = 0.0001220703125f32
+priv const LIGHT_FLOOR_BITS: u32 = 0x3900_0000
+
+/// [[byte_code]] for the bits of an `f32` in `LIGHT_FLOOR..=1`. Widening a normal `f32` to `f64`
+/// only moves the exponent and appends zeros, so the table needs no conversion.
+@inline(always)
+priv fn light_code(table: [u64], bits: u32) -> u64 {
+    let above = bits - LIGHT_FLOOR_BITS;
+    (table[(above >> 16).to_u64()] + ((above & 0xffff).to_u64() << 29)) >> SHIFT
+}
+
+@inline(always)
+priv fn light_byte(table: [u64], v: f32) -> u8 {
+    let held = if v > LIGHT_FLOOR { if v < 1.0f32 { v } else { 1.0f32 } } else { LIGHT_FLOOR }
+    light_code(table, held.to_bits()).to_u8()
+}
+
+/// The result for the first nonfinite sample of a row: alpha is looked at before color.
+@cold
+priv fn first_nonfinite(samples: [u8], layout: view Layout, pixel: u64, w: u64) -> i32 {
+    for x in 0..w {
+        let at = (pixel + x) * layout.step
+        if layout.alpha && !finite(float(samples, at + layout.colors * layout.apart)) { return 2 }
+        for c in 0..layout.colors { if !finite(float(samples, at + c * layout.apart)) { return 3 } }
+    }
+    0
+}
+
+/// Associated alpha: divides color by alpha at the depth of the source, then encodes it. The
+/// row in `bytes` is always interleaved.
+priv fn divide_row(samples: [u8], layout: view Layout, pixel: u64, w: u64, table: [u64], mut bytes: [u8]) -> i32 {
+    if layout.colors == 3 && layout.depth != 32 {
+        if layout.depth == 8 { divide_rgb(samples, layout, 8, pixel, w, mut bytes) }
+        else { divide_rgb(samples, layout, 16, pixel, w, mut bytes) }
+        return 1
+    }
+    let most = if layout.depth == 8 { 255.0f32 } else { 65535.0f32 }
+    let spp = layout.colors + 1
+    for x in 0..w {
+        let at = (pixel + x) * layout.step
+        let last = at + layout.colors * layout.apart
+        let alpha = if layout.depth == 32 { float(samples, last) } else { whole(samples, layout.depth, last).to_f32() / most }
+        if !finite(alpha) { return 2 }
+        for c in 0..layout.colors {
+            let from = at + c * layout.apart
+            let v = if layout.depth == 32 { float(samples, from) } else { whole(samples, layout.depth, from).to_f32() / most }
+            if !finite(v) { return 3 }
+            let straight = if alpha > 0.0f32 { v / alpha } else { 0.0f32 }
+            let code = if layout.depth == 32 { light_byte(table, straight).to_u32() }
+                else if layout.depth == 8 { unit_byte(straight, most) }
+                else { high_byte(unit_byte(straight, most)) }
+            bytes[x * spp + c] = code.to_u8()
+        }
+        bytes[x * spp + layout.colors] = unit_byte(alpha, 255.0f32).to_u8()
+    }
+    1
+}
+
+/// [[divide_row]] for integer RGB, a pixel at a time.
+@inline(always)
+@overflow(wrap)
+priv fn divide_rgb(samples: [u8], layout: view Layout, depth: u32, pixel: u64, w: u64, mut bytes: [u8]) {
+    let most = std.simd.f32x4.splat(if depth == 8 { 255.0f32 } else { 65535.0f32 })
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let bias = std.simd.f32x4.splat(8_388_608.0f32)
+    let one = std.simd.f32x4.splat(1.0f32)
+    let buf = [0u8; 16]
+    for x in 0..w {
+        let at = (pixel + x) * layout.step
+        let last = whole(samples, depth, at + layout.apart * 3).to_u32()
+        let color = std.simd.f32x4.from_array([
+            whole(samples, depth, at).to_f32(), whole(samples, depth, at + layout.apart).to_f32(),
+            whole(samples, depth, at + layout.apart * 2).to_f32(), 0.0f32,
+        ])
+        let alpha = std.simd.f32x4.splat(last.to_f32()) / most
+        let straight = std.simd.f32x4.select(alpha > zero, color / most / alpha, zero)
+        let held = std.simd.f32x4.min(straight, one) * most
+        // As in `round_low8` in the resize kernel: twice the value rounded down, then half of
+        // that rounded up.
+        let doubled = held + held
+        let near = doubled + bias
+        let down = std.simd.f32x4.select(near - bias > doubled, near - one, near)
+        down.store(mut buf, 0)
+        let quantized = ((std.simd.u32x4.load(buf, 0) & std.simd.u32x4.splat(0x007f_ffff)) + std.simd.u32x4.splat(1)) >> std.simd.u32x4.splat(1)
+        let code = if depth == 8 { quantized } else {
+            (quantized * std.simd.u32x4.splat(255) + std.simd.u32x4.splat(32895)) >> std.simd.u32x4.splat(16)
+        }
+        let c = code.to_array()
+        let a = if depth == 8 { last } else { high_byte(last) }
+        std.bytes.store_u32_le_slice(mut bytes, x * 4, c[0] | (c[1] << 8) | (c[2] << 16) | (a << 24))
+    }
+}
+
+/// Alpha of pixel `at`, as the top byte of a word.
+@inline(always)
+priv fn top_alpha(samples: [u8], layout: view Layout, depth: u32, at: u64) -> u32 {
+    if !layout.alpha { return 0xff00_0000 }
+    let v = whole(samples, depth, at + layout.colors * layout.apart).to_u32();
+    (if depth == 8 { v } else { high_byte(v) }) << 24
+}
+
+/// Profiles whose output channels each depend on one sample.
+@inline(always)
+priv fn map_row(samples: [u8], layout: view Layout, depth: u32, pixel: u64, w: u64, codes: [u8], mut out: [u8], to: u64) {
+    let values = 1u64 << depth.to_u64()
+    let red = codes[0..values]
+    let green = codes[values..values * 2]
+    let blue = codes[values * 2..values * 3]
+    let next = if layout.colors == 1 { 0u64 } else { layout.apart }
+    for x in 0..w {
+        let at = (pixel + x) * layout.step
+        let color = red[whole(samples, depth, at)].to_u32()
+            | (green[whole(samples, depth, at + next)].to_u32() << 8)
+            | (blue[whole(samples, depth, at + next * 2)].to_u32() << 16)
+        std.bytes.store_u32_le_slice(mut out, to + x * 4, color | top_alpha(samples, layout, depth, at))
+    }
+}
+
+/// Profiles made of three curves and a matrix.
+@inline(always)
+priv fn shape_row(samples: [u8], layout: view Layout, depth: u32, pixel: u64, w: u64, levels: [f64], matrix: [f64], table: [u64], mut out: [u8], to: u64) {
+    let values = 1u64 << depth.to_u64()
+    let own = if levels.len() == values { 0u64 } else { values }
+    let red = levels[0..values]
+    let green = levels[own..own + values]
+    let blue = levels[own * 2..own * 2 + values]
+    let m = columns(matrix)
+    for x in 0..w {
+        let at = (pixel + x) * layout.step
+        let linear = mixed(m, red[whole(samples, depth, at)], green[whole(samples, depth, at + layout.apart)],
+            blue[whole(samples, depth, at + layout.apart * 2)], BYTE_FLOOR)
+        let color = byte_code(table, linear[0]) | (byte_code(table, linear[1]) << 8) | (byte_code(table, linear[2]) << 16)
+        std.bytes.store_u32_le_slice(mut out, to + x * 4, color | top_alpha(samples, layout, depth, at))
+    }
+}
+
+/// `w` pixels of 1 or 3 color bytes, and alpha if there is any, to RGBA. Channel `c` of pixel
+/// `x` is `bytes[x * step + c * apart]`.
+priv fn pack(bytes: [u8], colors: u64, alpha: bool, step: u64, apart: u64, w: u64, mut out: [u8], to: u64) {
+    if apart == 1 && colors == 3 {
+        if alpha { copy(bytes[0..w * 4], mut out, to) } else { opaque(bytes, w, mut out, to) }
+        return
+    }
+    if colors == 1 {
+        for x in 0..w {
+            let gray = bytes[x * step].to_u32() * 0x0001_0101
+            let a = if alpha { bytes[x * step + apart].to_u32() } else { 255 }
+            std.bytes.store_u32_le_slice(mut out, to + x * 4, gray | (a << 24))
+        }
+        return
+    }
+    for x in 0..w {
+        let color = bytes[x * step].to_u32() | (bytes[x * step + apart].to_u32() << 8) | (bytes[x * step + apart * 2].to_u32() << 16)
+        let a = if alpha { bytes[x * step + apart * 3].to_u32() } else { 255 }
+        std.bytes.store_u32_le_slice(mut out, to + x * 4, color | (a << 24))
+    }
+}
+
+/// Packed RGB to opaque RGBA.
+@inline(always)
+priv fn opaque(rgb: [u8], w: u64, mut out: [u8], to: u64) {
+    let spread = std.simd.u8x16.from_array([0, 1, 2, 16, 3, 4, 5, 16, 6, 7, 8, 16, 9, 10, 11, 16])
+    let full = std.simd.u8x16.from_array([0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255])
+    let n = rgb.len()
+    let x: u64 = 0
+    // Each step reads 16 bytes and uses 12.
+    while x + 4 <= w && x * 3 + 16 <= n {
+        (std.simd.u8x16.load(rgb, x * 3).swizzle(spread) | full).store(mut out, to + x * 4)
+        x += 4
+    }
+    while x < w {
+        let at = x * 3
+        std.bytes.store_u32_le_slice(mut out, to + x * 4, rgb[at].to_u32() | (rgb[at + 1].to_u32() << 8) | (rgb[at + 2].to_u32() << 16) | 0xff00_0000)
+        x += 1
+    }
+}

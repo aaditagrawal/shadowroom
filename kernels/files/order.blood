@@ -1,0 +1,70 @@
+/// Sorting and grouping by byte keys: duplicate hashes, picker entries and import candidates.
+namespace shadowroom.files
+
+@derive(Copy) priv struct Keyed { start: u64, index: u32 }
+
+/// Sorts paths like `Path` in Rust, part by part. Key `i` is `text[ends[i - 1]..ends[i]]`, one
+/// byte above zero that sorts first and then the path. `order` receives the positions.
+/// `text` is changed. Returns 2 for paths that are not plain.
+@export("sr_order_paths")
+pub fn order_paths(mut text: [u8], ends: [u32], mut order: [u32]) -> i32 {
+    let n = ends.len()
+    if order.len() != n || !valid_list(text, ends) { return 0 }
+    for i in 0..n {
+        let key = item(text, ends, i)
+        if key.len() < 2 || !is_plain(key[1..key.len()]) { return 2 }
+    }
+    // A shorter part comes first whatever follows, so the slash has to sort below every byte.
+    for i in 0..text.len() {
+        let b = text[i]
+        if b == '/' { text[i] = 0 } else if b == 0 { return 2 }
+    }
+    sort_keys(text, ends, mut order)
+    1
+}
+
+/// Sorts keys by their bytes. Key `i` is `text[ends[i - 1]..ends[i]]`. `order` receives the
+/// positions, equal keys in input order. `groups` receives the end in `order` of each run of
+/// equal keys, and `count` how many runs there are.
+@export("sr_group_keys")
+pub fn group_keys(text: [u8], ends: [u32], mut order: [u32], mut groups: [u32], mut count: [u32]) -> i32 {
+    let n = ends.len()
+    if order.len() != n || groups.len() != n || count.len() != 1 || !valid_list(text, ends) { return 0 }
+    count[0] = 0
+    if n == 0 { return 1 }
+    sort_keys(text, ends, mut order)
+    let runs: u64 = 0
+    for k in 1..n {
+        if !std.bytes.eq(item(text, ends, order[k].to_u64()), item(text, ends, order[k - 1].to_u64())) {
+            groups[runs] = k.to_u32()
+            runs += 1
+        }
+    }
+    groups[runs] = n.to_u32()
+    count[0] = (runs + 1).to_u32()
+    1
+}
+
+/// Fills `order` with the positions of the sorted keys, equal keys in input order.
+priv fn sort_keys(text: [u8], ends: [u32], mut order: [u32]) {
+    let n = ends.len()
+    if n == 0 { return }
+    // Paths share a folder. Skip what all keys have in common and compare the next eight bytes.
+    let shared = item(text, ends, 0)
+    for i in 1..n {
+        if shared.len() == 0 { break }
+        shared = shared[0..std.bytes.common_prefix_len(shared, item(text, ends, i))]
+    }
+    let skip = shared.len()
+    let keys: Vec<Keyed> = Vec.with_capacity(n)
+    for i in 0..n {
+        let key = item(text, ends, i)
+        keys.push(Keyed { start: leading(key[skip..key.len()]), index: i.to_u32() })
+    }
+    std.slice.sort_unstable_by<Keyed>(mut keys) { (a: Keyed, b: Keyed) -> Ordering =>
+        if a.start != b.start { a.start.cmp(b.start) } else {
+            let by_key = std.bytes.cmp(item(text, ends, a.index.to_u64()), item(text, ends, b.index.to_u64()))
+            if by_key == Ordering.Equal { a.index.cmp(b.index) } else { by_key }
+        } }
+    for k in 0..n { order[k] = keys[k].index }
+}

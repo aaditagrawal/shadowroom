@@ -1,0 +1,225 @@
+/// Reads subgraph 0 of a float or float16-weight TFLite flatbuffer. Same acceptance rules as
+/// `load_tflite` in `src/eyes/formats.rs`.
+namespace shadowroom.eyes
+
+priv fn u32_at(file: [u8], at: u64) -> u64 fails { Refused } {
+    if at > file.len() || file.len() - at < 4 { fail Refused { why: 50 } }
+    std.bytes.load_u32_le(file, at).to_u64()
+}
+priv fn u16_at(file: [u8], at: u64) -> u64 fails { Refused } {
+    if at > file.len() || file.len() - at < 2 { fail Refused { why: 50 } }
+    std.bytes.load_u16_le(file, at).to_u64()
+}
+priv fn i32_at(file: [u8], at: u64) -> i64 fails { Refused } {
+    let v = u32_at(file, at)?.to_i64()
+    if v >= 0x8000_0000 { v - 0x1_0000_0000 } else { v }
+}
+
+/// Position of field `id` in the table at `table`, or 0 when the file leaves it out.
+priv fn slot(file: [u8], table: u64, id: u64) -> u64 fails { Refused } {
+    let vtable = table.to_i64() - i32_at(file, table)?
+    if vtable < 0 { fail Refused { why: 51 } }
+    let v = vtable.to_u64()
+    let at = 4 + 2 * id
+    if at + 2 > u16_at(file, v)? { return 0 }
+    let offset = u16_at(file, v + at)?
+    if offset == 0 { 0 } else { table + offset }
+}
+priv fn byte_field(file: [u8], table: u64, id: u64) -> u64 fails { Refused } {
+    let at = slot(file, table, id)?
+    if at == 0 { return 0 }
+    if at >= file.len() { fail Refused { why: 50 } }
+    file[at].to_u64()
+}
+priv fn int_field(file: [u8], table: u64, id: u64, other: i64) -> i64 fails { Refused } {
+    let at = slot(file, table, id)?
+    if at == 0 { other } else { i32_at(file, at)? }
+}
+/// Start and length of a vector field, empty when missing.
+priv fn vector(file: [u8], table: u64, id: u64) -> Span fails { Refused } {
+    let at = slot(file, table, id)?
+    if at == 0 { return Span {} }
+    let v = at + u32_at(file, at)?
+    Span { at: v + 4, len: u32_at(file, v)? }
+}
+priv fn bytes_field(file: [u8], table: u64, id: u64) -> Span fails { Refused } {
+    let s = vector(file, table, id)?
+    if s.end() > file.len() { fail Refused { why: 52 } }
+    s
+}
+/// A vector whose elements take four bytes. All of them lie inside the file.
+priv fn words_field(file: [u8], table: u64, id: u64) -> Span fails { Refused } {
+    let s = vector(file, table, id)?
+    if s.len > file.len() || s.at + s.len * 4 > file.len() && s.len > 0 { fail Refused { why: 52 } }
+    s
+}
+priv fn tables(file: [u8], table: u64, id: u64) -> Vec<u64> fails { Refused } {
+    let s = words_field(file, table, id)?
+    let out: Vec<u64> = Vec.with_capacity(s.len)
+    for i in 0..s.len { let at = s.at + 4 * i; out.push(at + u32_at(file, at)?) }
+    out
+}
+priv fn ints(file: [u8], table: u64, id: u64) -> Vec<i64> fails { Refused } {
+    let s = words_field(file, table, id)?
+    let out: Vec<i64> = Vec.with_capacity(s.len)
+    for i in 0..s.len { out.push(i32_at(file, s.at + 4 * i)?) }
+    out
+}
+
+/// One tensor: its shape, its name, and where its constant data lies.
+priv struct TfTensor { shape: Vec<i64>, name: Span, data: Option<Floats>, ints: Option<Span> }
+
+priv fn tensor(file: [u8], table: u64, buffers: [u64]) -> TfTensor fails { Refused } {
+    let shape = ints(file, table, 0)?
+    let kind = byte_field(file, table, 1)?
+    let buffer = int_field(file, table, 2, 0)?
+    let raw = Span {}
+    if buffer > 0 && buffer < buffers.len().to_i64() { raw = bytes_field(file, buffers[buffer.to_u64()], 0)? }
+    let data: Option<Floats> = .None
+    let whole: Option<Span> = .None
+    if raw.len > 0 {
+        if kind == 0 { data = .Some(Floats { at: raw.at, count: raw.len / 4 }) }
+        else if kind == 1 { data = .Some(Floats { at: raw.at, count: raw.len / 2, half: true }) }
+        else if kind == 2 { whole = .Some(Span { at: raw.at, len: raw.len / 4 }) }
+        else { fail Refused { why: 53 } }
+    }
+    TfTensor { shape: move shape, name: bytes_field(file, table, 3)?, data, ints: whole }
+}
+
+priv fn index_of(v: [i64], k: u64, limit: u64) -> u64 fails { Refused } {
+    if k >= v.len() || v[k] < 0 || v[k] >= limit.to_i64() { fail Refused { why: 54 } }
+    v[k].to_u64()
+}
+priv fn tflite_act(code: u64) -> Act fails { Refused } {
+    match code { 0 => .None, 1 => .Relu, 3 => .Relu6, _ => fail Refused { why: 55 } }
+}
+priv fn floats_of(tensors: [TfTensor], i: u64) -> Floats fails { Refused } {
+    let .Some(f) = tensors[i].data else { fail Refused { why: 56 } }
+    f
+}
+
+/// Options of one operator. A missing table means every option has its default.
+@derive(Copy) priv struct Options { table: Option<u64> }
+priv fn Options.byte(o: Options, file: [u8], id: u64) -> u64 fails { Refused } {
+    if o.table is .Some(t) { byte_field(file, t, id)? } else { 0 }
+}
+/// Strides, dilations and kernel sizes: at least one.
+priv fn Options.size(o: Options, file: [u8], id: u64) -> u64 fails { Refused } {
+    let v = if o.table is .Some(t) { int_field(file, t, id, 1)? } else { 1 }
+    if v < 1 { fail Refused { why: 57 } }
+    count(v)?
+}
+
+priv fn load_tflite(file: [u8], mut weights: [f32], mut used: u64) -> Graph fails { Refused } {
+    let root = u32_at(file, 0)?
+    let codes: Vec<i64> = []
+    for t in tables(file, root, 1)? {
+        codes.push(std.num.max<i64>(int_field(file, t, 3, 0)?, byte_field(file, t, 0)?.to_i64()))
+    }
+    let buffers = tables(file, root, 4)?
+    let graphs = tables(file, root, 2)?
+    if graphs.len() == 0 { fail Refused { why: 58 } }
+    let graph = graphs[0]
+    let tensors: Vec<TfTensor> = []
+    for t in tables(file, graph, 0)? { tensors.push(tensor(file, t, buffers.view_of())?) }
+    let total = tensors.len()
+    if total > LIMIT { fail Refused { why: 58 } }
+    let inputs = ints(file, graph, 1)?
+    if inputs.len() != 1 { fail Refused { why: 58 } }
+    let input = index_of(inputs.view_of(), 0, total)?
+    let steps: Vec<Step> = []
+    for table in tables(file, graph, 3)? {
+        let code = codes[index_of([int_field(file, table, 0, 0)?], 0, codes.len())?]
+        let ins = ints(file, table, 1)?
+        let outs = ints(file, table, 2)?
+        let out = index_of(outs.view_of(), 0, total)?
+        let a = index_of(ins.view_of(), 0, total)?
+        let options_at = slot(file, table, 4)?
+        let options = Options { table: if options_at == 0 { .None } else { .Some(options_at + u32_at(file, options_at)?) } }
+        // DEQUANTIZE of float16 weights: later operators read the constant itself.
+        if code == 6 {
+            tensors[out].data = .Some(floats_of(tensors.view_of(), a)?)
+            continue
+        }
+        let b: u64 = 0
+        let step = Step { kind: .Relu }
+        if code == 3 || code == 4 {
+            let depthwise = code == 4
+            let f = index_of(ins.view_of(), 1, total)?
+            let shape = tensors[f].shape.view_of()
+            if shape.len() != 4 { fail Refused { why: 59 } }
+            let first = count(shape[0])?; let kh = count(shape[1])?; let kw = count(shape[2])?; let last = count(shape[3])?
+            let same = options.byte(file, 0)? == 0
+            let sw = options.size(file, 1)?; let sh = options.size(file, 2)?
+            if depthwise && options.size(file, 3)? != 1 { fail Refused { why: 60 } }
+            let act = tflite_act(options.byte(file, if depthwise { 4 } else { 3 })?)?
+            let dw = options.size(file, if depthwise { 5 } else { 4 })?
+            let dh = options.size(file, if depthwise { 6 } else { 5 })?
+            let in_c = last
+            let out_c = if depthwise { last } else { first }
+            let taps = kh * kw
+            if taps == 0 || taps > LIMIT || in_c == 0 || out_c == 0 { fail Refused { why: 61 } }
+            let data = floats_of(tensors.view_of(), f)?
+            if data.count != (first * last).saturating_mul(taps) || (depthwise && first != 1) { fail Refused { why: 61 } }
+            let bias: Option<Floats> = .None
+            if ins.len() > 2 && ins[2] >= 0 {
+                let values = floats_of(tensors.view_of(), index_of(ins.view_of(), 2, total)?)?
+                if values.count != out_c { fail Refused { why: 61 } }
+                bias = .Some(values)
+            }
+            let bias_at = pack_vector(file, bias, out_c, mut weights, mut used)
+            let at = if depthwise { pack_depthwise(file, data, 1, in_c, taps, out_c, mut weights, mut used) }
+                else { pack_dense(file, data, Strides { output: taps * in_c, tap: in_c, input: 1 }, taps, in_c, out_c, mut weights, mut used) }
+            step = Step {
+                kind: if depthwise { .Depthwise } else { .Dense }, act, in_c, out_c, weights: at, bias: bias_at
+                window: Window { kh, kw, sh, sw, dh, dw, same }
+            }
+        } else if code == 17 {
+            if options.byte(file, 5)? != 0 { fail Refused { why: 62 } }
+            step = Step {
+                kind: .MaxPool
+                window: Window {
+                    sw: options.size(file, 1)?, sh: options.size(file, 2)?, kw: options.size(file, 3)?, kh: options.size(file, 4)?
+                    same: options.byte(file, 0)? == 0
+                }
+            }
+        } else if code == 0 {
+            b = index_of(ins.view_of(), 1, total)?
+            step = Step { kind: .Add, act: tflite_act(options.byte(file, 0)?)? }
+        } else if code == 54 {
+            let slopes = floats_of(tensors.view_of(), index_of(ins.view_of(), 1, total)?)?
+            if slopes.count == 0 || slopes.count > LIMIT { fail Refused { why: 63 } }
+            let at = pack_vector(file, .Some(slopes), slopes.count, mut weights, mut used)
+            step = Step { kind: .PRelu, out_c: slopes.count, slope: at }
+        } else if code == 19 {
+            step = Step { kind: .Relu }
+        } else if code == 14 {
+            step = Step { kind: .Sigmoid }
+        } else if code == 34 {
+            let .Some(p) = tensors[index_of(ins.view_of(), 1, total)?].ints else { fail Refused { why: 64 } }
+            if p.len != 8 { fail Refused { why: 64 } }
+            let v = [0u64; 8]
+            for i in 0..8 { v[i] = count(std.num.max<i64>(i32_at(file, p.at + 4 * i)?, 0))? }
+            if i32_at(file, p.at)? != 0 || i32_at(file, p.at + 4)? != 0 { fail Refused { why: 64 } }
+            step = Step { kind: .Pad, shape: [v[2], v[3], v[4], v[5], v[6], v[7]] }
+        } else if code == 22 {
+            let shape = tensors[out].shape.view_of()
+            if shape.len() == 0 || shape.len() > 4 || (shape.len() == 4 && shape[0] != 1) { fail Refused { why: 65 } }
+            if tensors[a].data is .Some(_) { fail Refused { why: 65 } }
+            let dims = [1u64; 6]
+            let tail = std.num.min<u64>(shape.len(), 3)
+            for i in 0..tail { dims[3 - tail + i] = count(std.num.max<i64>(shape[shape.len() - tail + i], 0))? }
+            step = Step { kind: .Reshape, shape: dims }
+        } else { fail Refused { why: 66 } }
+        steps.push(Step { a, b, out, ..step })
+    }
+    let outputs: Vec<Output> = []
+    for v in ints(file, graph, 2)? {
+        let i = index_of([v], 0, total)?
+        outputs.push(Output { value: i, role: if tensors[i].name.is(file, "Identity_1") { PRESENCE } else { 0 } })
+    }
+    let shape = tensors[input].shape.view_of()
+    if shape.len() != 4 || shape[0] != 1 { fail Refused { why: 67 } }
+    let size = [count(shape[1])?, count(shape[2])?, count(shape[3])?]
+    Graph { values: total, input, size, steps: move steps, outputs: move outputs }
+}

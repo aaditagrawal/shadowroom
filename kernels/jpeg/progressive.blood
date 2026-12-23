@@ -1,0 +1,251 @@
+/// Progressive scans. Each adds bits to the stored coefficients of its components.
+namespace shadowroom.jpeg
+
+/// Where a scan stands: the bit reader, and blocks left before the next restart marker.
+priv struct Walk { reader: Reader, bits: Bits, left: u64, restarts: u64 }
+
+/// Called before each MCU.
+@inline(always)
+priv fn Walk.step(mut w: Walk, data: [u8], interval: u64) -> bool fails { Fault } {
+    let restarted = false
+    if interval != 0 {
+        if w.left == 0 {
+            let at = restart_marker(data, w.reader.finish(data, w.bits)?, w.restarts)?
+            w.bits = w.reader.start(data, at)?
+            w.restarts += 1
+            w.left = interval
+            restarted = true
+        }
+        w.left -= 1
+    }
+    w.reader.ensure(data, mut w.bits)?
+    restarted
+}
+
+pub fn progressive_scan(data: [u8], mut frame: Frame, scan: view Scan) fails { Fault } {
+    let reader = Reader.new()
+    let bits = reader.start(data, scan.data)?
+    let walk = Walk { reader: move reader, bits, left: frame.restart, restarts: 0 }
+    if scan.first == 0 { dc_scan(data, mut frame, scan, mut walk)? }
+    else if scan.high == 0 { ac_first_scan(data, mut frame, scan, mut walk)? }
+    else { ac_refine_scan(data, mut frame, scan, mut walk)? }
+    frame.at = walk.reader.finish(data, walk.bits)?
+}
+
+@overflow(wrap)
+priv fn dc_scan(data: [u8], mut frame: Frame, scan: view Scan, mut walk: Walk) fails { Fault } {
+    let interleaved = scan.components.len() > 1
+    let first = scan.components[0]
+    let columns = if interleaved { frame.mcus_x() } else { frame.components[first].real_x }
+    let rows = if interleaved { frame.mcus_y() } else { frame.components[first].real_y }
+    let sums = [0i32; 3]
+    let interval = frame.restart
+    let bit = 1i32 << scan.low.to_i32()
+    for my in 0..rows {
+        for mx in 0..columns {
+            if walk.step(data, interval)? { sums = [0; 3] }
+            for i in 0..scan.components.len() {
+                let id = scan.components[i]
+                let h = if interleaved { frame.components[id].h } else { 1 }
+                let v = if interleaved { frame.components[id].v } else { 1 }
+                let across = frame.components[id].stored_x
+                for by in my * v..my * v + v {
+                    for bx in mx * h..mx * h + h {
+                        let at = (by * across + bx) * 64
+                        if scan.high == 0 {
+                            sums[i] += dc_difference(walk.reader.window.view_of(), mut walk.bits, frame.dc[scan.dc[i]])?
+                            // More than any image holds, long before the sum can wrap.
+                            if sums[i] > 1 << 28 || sums[i] < -(1 << 28) { fail Fault.Damaged }
+                            frame.components[id].coefs[at] = (sums[i] << scan.low.to_i32()).to_i16()
+                        } else {
+                            refill(walk.reader.window.view_of(), mut walk.bits)
+                            if (walk.bits.buffer >> 63) != 0 {
+                                frame.components[id].coefs[at] = (frame.components[id].coefs[at].to_i32() | bit).to_i16()
+                            }
+                            drop_bits(mut walk.bits, 1)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The next symbol, with at least 40 bits left for its payload.
+@inline(always)
+@overflow(wrap)
+priv fn next_symbol(win: [u8], mut bits: Bits, table: view Table) -> u32 fails { Fault } {
+    refill(win, mut bits)
+    let entry = table.one[bits.buffer >> 53].to_u32()
+    if entry == 0 { return long_symbol(mut bits, table)? }
+    drop_bits(mut bits, (entry >> 8).to_u64())
+    entry & 255
+}
+
+/// Blocks an end-of-band symbol covers, this one included.
+@inline(always)
+@overflow(wrap)
+priv fn band_run(mut bits: Bits, run: u32) -> u32 {
+    let extra = ((bits.buffer >> 1u64) >> (63 - run.to_u64())).to_u32()
+    drop_bits(mut bits, run.to_u64())
+    (1u32 << run) + extra
+}
+
+@overflow(wrap)
+priv fn ac_first_scan(data: [u8], mut frame: Frame, scan: view Scan, mut walk: Walk) fails { Fault } {
+    let c = scan.components[0]
+    let columns = frame.components[c].real_x
+    let rows = frame.components[c].real_y
+    let across = frame.components[c].stored_x
+    let interval = frame.restart
+    let table = frame.ac[scan.ac[0]]
+    let blocks = frame.components[c].coefs.len()
+    let coefs = std.buf.slice_mut<i16>(mut frame.components[c].coefs.items, 0, blocks)
+    let waiting: u32 = 0
+    for by in 0..rows {
+        for bx in 0..columns {
+            if walk.step(data, interval)? { waiting = 0 }
+            if waiting > 0 { waiting -= 1; continue }
+            let base = (by * across + bx) * 64
+            let win = walk.reader.window.view_of()
+            let bits = walk.bits
+            let k = scan.first
+            while k <= scan.last {
+                let symbol = next_symbol(win, mut bits, table)?
+                let run = symbol >> 4
+                let size = (symbol & 15).to_u64()
+                if size != 0 {
+                    k += run.to_u64()
+                    if k > scan.last { fail Fault.Damaged }
+                    coefs[base + PLACE[k & 63].to_u64()] = (top_value(bits.buffer, size) << scan.low.to_i32()).to_i16()
+                    drop_bits(mut bits, size)
+                    k += 1
+                } else if run == 15 { k += 16 } else {
+                    waiting = band_run(mut bits, run) - 1
+                    break
+                }
+            }
+            walk.bits = bits
+        }
+    }
+}
+
+/// `positions[row * 256 + zeros]`: the zigzag indices kept in that row of eight that are not
+/// zero, as bits.
+priv fn zigzag_bits() -> Vec<u64> {
+    let positions: Vec<u64> = Vec.filled<u64>(2048, 0)
+    for k in 1..64u64 {
+        let slot = PLACE[k].to_u64()
+        for zeros in 0..256u64 {
+            if (zeros >> (slot & 7)) & 1 == 0 { positions[(slot >> 3) * 256 + zeros] |= 1u64 << k }
+        }
+    }
+    positions
+}
+
+/// Which bytes of two rows pairs are zero, in the order 0 2 1 3.
+@inline(always)
+@overflow(wrap)
+priv fn zero_mask(lo: simd<i16, 16>, hi: simd<i16, 16>) -> u64 {
+    let z = std.simd.i16x16.splat(0i16)
+    let one = std.simd.i16x16.splat(1i16)
+    let a = std.simd.i16x16.select(lo == z, z, one).to_array()
+    let b = std.simd.i16x16.select(hi == z, z, one).to_array()
+    let packed = std.simd.u8x32.from_array([
+        a[0].to_u8(), a[1].to_u8(), a[2].to_u8(), a[3].to_u8(), a[4].to_u8(), a[5].to_u8(), a[6].to_u8(), a[7].to_u8(),
+        b[0].to_u8(), b[1].to_u8(), b[2].to_u8(), b[3].to_u8(), b[4].to_u8(), b[5].to_u8(), b[6].to_u8(), b[7].to_u8(),
+        a[8].to_u8(), a[9].to_u8(), a[10].to_u8(), a[11].to_u8(), a[12].to_u8(), a[13].to_u8(), a[14].to_u8(), a[15].to_u8(),
+        b[8].to_u8(), b[9].to_u8(), b[10].to_u8(), b[11].to_u8(), b[12].to_u8(), b[13].to_u8(), b[14].to_u8(), b[15].to_u8(),
+    ])
+    std.simd.boolx32.bitmask(packed == std.simd.u8x32.splat(0u8)).to_u64()
+}
+
+/// Zigzag bits of the nonzero AC coefficients of a block.
+@inline(always)
+@overflow(wrap)
+priv fn nonzero(coefs: [i16], base: u64, positions: [u64]) -> u64 {
+    if coefs.len() < 64 || base > coefs.len() - 64 || positions.len() < 2048 { return 0 }
+    let m = zero_mask(std.simd.i16x16.load_slice(coefs, base), std.simd.i16x16.load_slice(coefs, base + 16))
+    let n = zero_mask(std.simd.i16x16.load_slice(coefs, base + 32), std.simd.i16x16.load_slice(coefs, base + 48))
+    if (m | 1) == 0xffff_ffff && n == 0xffff_ffff { return 0 }
+    positions[m & 255] | positions[512 + ((m >> 8) & 255)] | positions[256 + ((m >> 16) & 255)] | positions[768 + (m >> 24)]
+        | positions[1024 + (n & 255)] | positions[1536 + ((n >> 8) & 255)] | positions[1280 + ((n >> 16) & 255)] | positions[1792 + (n >> 24)]
+}
+
+/// Reads one correction bit for each coefficient in `mask`.
+@inline(always)
+@overflow(wrap)
+priv fn correct(win: [u8], mut bits: Bits, mut coefs: [i16], base: u64, mask: u64, bit: i32) {
+    let m = mask
+    while m != 0 {
+        refill(win, mut bits)
+        for _ in 0..56u32 {
+            if m == 0 { break }
+            let at = base + PLACE[m.trailing_zeros() & 63].to_u64()
+            m = m & (m - 1)
+            let v = coefs[at].to_i32()
+            let sign = v >> 31
+            let set = (bits.buffer.to_i64() >> 63i64).to_i32()
+            if (v & bit) == 0 { coefs[at] = (v + (((bit ^ sign) - sign) & set)).to_i16() }
+            drop_bits(mut bits, 1)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn ac_refine_scan(data: [u8], mut frame: Frame, scan: view Scan, mut walk: Walk) fails { Fault } {
+    let c = scan.components[0]
+    let columns = frame.components[c].real_x
+    let rows = frame.components[c].real_y
+    let across = frame.components[c].stored_x
+    let interval = frame.restart
+    let table = frame.ac[scan.ac[0]]
+    let size = frame.components[c].coefs.len()
+    let coefs = std.buf.slice_mut<i16>(mut frame.components[c].coefs.items, 0, size)
+    let table_of_positions = zigzag_bits()
+    let positions = table_of_positions.view_of()
+    let bit = 1i32 << scan.low.to_i32()
+    let band = (0xffff_ffff_ffff_ffffu64 << scan.first) & (0xffff_ffff_ffff_ffffu64 >> (63 - scan.last))
+    let waiting: u32 = 0
+    for by in 0..rows {
+        for bx in 0..columns {
+            if walk.step(data, interval)? { waiting = 0 }
+            let base = (by * across + bx) * 64
+            let win = walk.reader.window.view_of()
+            let bits = walk.bits
+            let old = nonzero(coefs, base, positions) & band
+            let k = scan.first
+            if waiting == 0 {
+                while k <= scan.last {
+                    let symbol = next_symbol(win, mut bits, table)?
+                    let run = symbol >> 4
+                    let value: i32 = 0
+                    if (symbol & 15) != 0 {
+                        if (symbol & 15) != 1 { fail Fault.Damaged }
+                        value = if (bits.buffer >> 63) != 0 { bit } else { -bit }
+                        drop_bits(mut bits, 1)
+                    } else if run != 15 {
+                        waiting = band_run(mut bits, run)
+                        break
+                    }
+                    // The new coefficient goes after `run` zeros; those passed on the way get
+                    // their correction bits.
+                    let ahead = 0xffff_ffff_ffff_ffffu64 << k
+                    let zeros = ~old & band & ahead
+                    for _ in 0..run { zeros = zeros & (zeros - 1) }
+                    let target = if zeros != 0 { zeros.trailing_zeros() } else { scan.last + 1 }
+                    if value != 0 && target > scan.last { fail Fault.Damaged }
+                    let passed = if target < 64 { (1u64 << target) - 1 } else { 0xffff_ffff_ffff_ffffu64 }
+                    correct(win, mut bits, mut coefs, base, old & ahead & passed, bit)
+                    if value != 0 { coefs[base + PLACE[target & 63].to_u64()] = value.to_i16() }
+                    k = target + 1
+                }
+            }
+            if waiting > 0 {
+                if k <= scan.last { correct(win, mut bits, mut coefs, base, old & (0xffff_ffff_ffff_ffffu64 << k), bit) }
+                waiting -= 1
+            }
+            walk.bits = bits
+        }
+    }
+}

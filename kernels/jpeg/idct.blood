@@ -1,0 +1,369 @@
+/// Inverse DCTs with the lane widths, wraps and saturation of libjpeg-turbo's x86 code, so that
+/// even coefficients out of range give the same samples. `coefs` holds blocks of 64 in the order of
+/// `PLACE` starting at `base`, `quant` the matching table. The samples go to `out` from `at` on,
+/// `stride` apart. A name like `c26` stands for rows 2 and 6, one word of each in turn.
+namespace shadowroom.jpeg
+
+/// Turns four columns of four bytes into rows, as pairs of bytes. It follows the quantizers as
+/// data because the compiler replaces a constant shuffle here by a longer sequence of its own.
+pub const BY_ROW: [i16; 16] = [
+    0x0400, 0x0c08, 0x0501, 0x0d09, 0x0602, 0x0e0a, 0x0703, 0x0f0b, 0x0400, 0x0c08, 0x0501, 0x0d09, 0x0602, 0x0e0a, 0x0703, 0x0f0b,
+]
+
+/// The low halves of both vectors, or the high ones.
+@inline(always)
+priv fn lows(p: simd<i16, 16>, q: simd<i16, 16>) -> simd<i16, 16> {
+    let a = p.to_array(); let b = q.to_array()
+    std.simd.i16x16.from_array([
+        a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+    ])
+}
+
+@inline(always)
+priv fn highs(p: simd<i16, 16>, q: simd<i16, 16>) -> simd<i16, 16> {
+    let a = p.to_array(); let b = q.to_array()
+    std.simd.i16x16.from_array([
+        a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15],
+    ])
+}
+
+@inline(always)
+priv fn all8(x: i32) -> simd<i32, 8> { std.simd.i32x8.splat(x) }
+
+/// `madd` weights for interleaved rows.
+@inline(always)
+pub fn pairs(a: i16, b: i16) -> simd<i16, 16> {
+    std.simd.i16x16.from_array([a, b, a, b, a, b, a, b, a, b, a, b, a, b, a, b])
+}
+
+/// Interleaving within each half: pairs of words, then groups of four.
+@inline(always)
+priv fn low32(p: simd<i16, 16>, q: simd<i16, 16>) -> simd<i16, 16> {
+    let a = p.to_array(); let b = q.to_array()
+    std.simd.i16x16.from_array([
+        a[0], a[1], b[0], b[1], a[2], a[3], b[2], b[3], a[8], a[9], b[8], b[9], a[10], a[11], b[10], b[11],
+    ])
+}
+
+@inline(always)
+priv fn high32(p: simd<i16, 16>, q: simd<i16, 16>) -> simd<i16, 16> {
+    let a = p.to_array(); let b = q.to_array()
+    std.simd.i16x16.from_array([
+        a[4], a[5], b[4], b[5], a[6], a[7], b[6], b[7], a[12], a[13], b[12], b[13], a[14], a[15], b[14], b[15],
+    ])
+}
+
+@inline(always)
+priv fn low64(p: simd<i16, 16>, q: simd<i16, 16>) -> simd<i16, 16> {
+    let a = p.to_array(); let b = q.to_array()
+    std.simd.i16x16.from_array([
+        a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], a[8], a[9], a[10], a[11], b[8], b[9], b[10], b[11],
+    ])
+}
+
+@inline(always)
+priv fn high64(p: simd<i16, 16>, q: simd<i16, 16>) -> simd<i16, 16> {
+    let a = p.to_array(); let b = q.to_array()
+    std.simd.i16x16.from_array([
+        a[4], a[5], a[6], a[7], b[4], b[5], b[6], b[7], a[12], a[13], a[14], a[15], b[12], b[13], b[14], b[15],
+    ])
+}
+
+@inline(always)
+priv fn as_i32(v: simd<i16, 16>) -> simd<i32, 8> {
+    let tmp = [0u8; 32]
+    v.store(mut tmp, 0)
+    std.simd.i32x8.load(tmp, 0)
+}
+
+@inline(always)
+priv fn as_bytes(v: simd<i16, 16>) -> simd<u8, 32> {
+    let tmp = [0u8; 32]
+    v.store(mut tmp, 0)
+    std.simd.u8x32.load(tmp, 0)
+}
+
+/// Swaps the two words of every pair.
+@inline(always)
+priv fn swap_pairs(v: simd<i16, 16>) -> simd<i16, 16> {
+    let a = v.to_array()
+    std.simd.i16x16.from_array([a[1], a[0], a[3], a[2], a[5], a[4], a[7], a[6], a[9], a[8], a[11], a[10], a[13], a[12], a[15], a[14]])
+}
+
+/// Narrows to words within each half. The values must already fit.
+@inline(always)
+@overflow(wrap)
+priv fn pack(p: simd<i32, 8>, q: simd<i32, 8>) -> simd<i16, 16> {
+    let a = p.to_array(); let b = q.to_array()
+    std.simd.i16x16.from_array([
+        a[0].to_i16(), a[1].to_i16(), a[2].to_i16(), a[3].to_i16(), b[0].to_i16(), b[1].to_i16(), b[2].to_i16(), b[3].to_i16(),
+        a[4].to_i16(), a[5].to_i16(), a[6].to_i16(), a[7].to_i16(), b[4].to_i16(), b[5].to_i16(), b[6].to_i16(), b[7].to_i16(),
+    ])
+}
+
+@inline(always)
+priv fn saturate(v: simd<i32, 8>) -> simd<i32, 8> {
+    std.simd.i32x8.min(std.simd.i32x8.max(v, all8(-32768)), all8(32767))
+}
+
+@inline(always)
+priv fn none(v: simd<i16, 16>) -> bool { !std.simd.boolx16.any(v != std.simd.i16x16.splat(0i16)) }
+
+/// Eight output columns to bytes around 128. Lanes hold the rows in order.
+@inline(always)
+@overflow(wrap)
+priv fn store8(c: [simd<i32, 8>; 8], by_row: simd<u8, 32>, mut out: [u8], at: u64, stride: u64) {
+    let left = bytes4(c[0], c[1], c[2], c[3], by_row).to_array()
+    let right = bytes4(c[4], c[5], c[6], c[7], by_row).to_array()
+    let tmp = [0u8; 64]
+    std.simd.u32x8.from_array([left[0], right[0], left[1], right[1], left[4], right[4], left[5], right[5]]).store(mut tmp, 0)
+    std.simd.u32x8.from_array([left[2], right[2], left[3], right[3], left[6], right[6], left[7], right[7]]).store(mut tmp, 32)
+    if stride > 1_048_576 || out.len() < stride * 7 + 8 || at > out.len() - stride * 7 - 8 { return }
+    for i in 0..2u64 {
+        std.bytes.store_u64_le_slice(mut out, at + i * stride, std.bytes.load_u64_le(tmp, i * 8))
+        std.bytes.store_u64_le_slice(mut out, at + (i + 4) * stride, std.bytes.load_u64_le(tmp, i * 8 + 16))
+        std.bytes.store_u64_le_slice(mut out, at + (i + 2) * stride, std.bytes.load_u64_le(tmp, i * 8 + 32))
+        std.bytes.store_u64_le_slice(mut out, at + (i + 6) * stride, std.bytes.load_u64_le(tmp, i * 8 + 48))
+    }
+}
+
+/// Four columns as one word of four bytes for each row.
+@inline(always)
+@overflow(wrap)
+priv fn bytes4(c0: simd<i32, 8>, c1: simd<i32, 8>, c2: simd<i32, 8>, c3: simd<i32, 8>, by_row: simd<u8, 32>) -> simd<u32, 8> {
+    let middle = std.simd.i16x16.splat(128i16)
+    let zero = std.simd.i16x16.splat(0i16)
+    let top = std.simd.i16x16.splat(255i16)
+    let p = std.simd.i16x16.min(std.simd.i16x16.max(pack(c0, c1) + middle, zero), top).to_array()
+    let q = std.simd.i16x16.min(std.simd.i16x16.max(pack(c2, c3) + middle, zero), top).to_array()
+    let bytes = std.simd.u8x32.from_array([
+        p[0].to_u8(), p[1].to_u8(), p[2].to_u8(), p[3].to_u8(), p[4].to_u8(), p[5].to_u8(), p[6].to_u8(), p[7].to_u8(),
+        q[0].to_u8(), q[1].to_u8(), q[2].to_u8(), q[3].to_u8(), q[4].to_u8(), q[5].to_u8(), q[6].to_u8(), q[7].to_u8(),
+        p[8].to_u8(), p[9].to_u8(), p[10].to_u8(), p[11].to_u8(), p[12].to_u8(), p[13].to_u8(), p[14].to_u8(), p[15].to_u8(),
+        q[8].to_u8(), q[9].to_u8(), q[10].to_u8(), q[11].to_u8(), q[12].to_u8(), q[13].to_u8(), q[14].to_u8(), q[15].to_u8(),
+    ])
+    let tmp = [0u8; 32]
+    bytes.swizzle(by_row).store(mut tmp, 0)
+    std.simd.u32x8.load(tmp, 0)
+}
+
+/// A block whose only coefficient is the DC, as `size` by `size` equal samples. It wraps where
+/// the full transforms do.
+@inline(always)
+@overflow(wrap)
+pub fn flat(size: u64, dc: i16, q: i16, mut out: [u8], at: u64, stride: u64) {
+    let x = (dc.to_i32() * q.to_i32()).to_i16().to_i32()
+    let value = if size == 2 { ((x << 17) + 524288) >> 20 } else { ((x << 2).to_i16().to_i32() + 16) >> 5 }
+    let sample = clamp128(value)
+    let last = stride * (size - 1) + size
+    if stride > 1_048_576 || out.len() < last || at > out.len() - last { return }
+    if size == 2 {
+        out[at] = sample; out[at + 1] = sample; out[at + stride] = sample; out[at + stride + 1] = sample
+    } else if size == 4 {
+        let word = sample.to_u32() * 0x0101_0101u32
+        for y in 0..4u64 { std.bytes.store_u32_le_slice(mut out, at + y * stride, word) }
+    } else {
+        let word = sample.to_u64() * 0x0101_0101_0101_0101u64
+        for y in 0..8u64 { std.bytes.store_u64_le_slice(mut out, at + y * stride, word) }
+    }
+}
+
+@inline(always)
+priv fn lows32(p: simd<i32, 8>, q: simd<i32, 8>) -> simd<i32, 8> {
+    let a = p.to_array(); let b = q.to_array()
+    std.simd.i32x8.from_array([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]])
+}
+
+@inline(always)
+priv fn highs32(p: simd<i32, 8>, q: simd<i32, 8>) -> simd<i32, 8> {
+    let a = p.to_array(); let b = q.to_array()
+    std.simd.i32x8.from_array([a[4], a[5], a[6], a[7], b[4], b[5], b[6], b[7]])
+}
+
+/// Even or odd lanes of two vectors, in each half.
+@inline(always)
+priv fn evens(p: simd<i32, 8>, q: simd<i32, 8>) -> simd<i32, 8> {
+    let a = p.to_array(); let b = q.to_array()
+    std.simd.i32x8.from_array([a[0], a[2], b[0], b[2], a[4], a[6], b[4], b[6]])
+}
+
+@inline(always)
+priv fn odds(p: simd<i32, 8>, q: simd<i32, 8>) -> simd<i32, 8> {
+    let a = p.to_array(); let b = q.to_array()
+    std.simd.i32x8.from_array([a[1], a[3], b[1], b[3], a[5], a[7], b[5], b[7]])
+}
+
+/// One pass of the 8x8 transform (`jsimd_idct_islow_avx2`): eight columns, or rows, at once.
+/// The words are added in 16 bits as libjpeg-turbo does, everything after in 32.
+@inline(always)
+@overflow(wrap)
+priv fn pass8(c04: simd<i16, 16>, c26: simd<i16, 16>, c71: simd<i16, 16>, c53: simd<i16, 16>, shift: i32) -> [simd<i32, 8>; 8] {
+    let ends = swap_pairs(c04) + c04 * pairs(1, -1)
+    let round = all8(1i32 << (shift - 1))
+    // Each word of a pair times 8192.
+    let sums = as_i32(ends)
+    let t0 = ((sums << all8(16)) >> all8(3)) + round
+    let t1 = ((sums & all8(-65536)) >> all8(3)) + round
+    let t3 = c26.madd(pairs(10703, 4433))
+    let t2 = c26.madd(pairs(4433, -10704))
+    let e0 = t0 + t3; let e3 = t0 - t3; let e1 = t1 + t2; let e2 = t1 - t2
+    let z = c71 + swap_pairs(c53)
+    let z3 = z.madd(pairs(-6436, 9633))
+    let z4 = z.madd(pairs(9633, 6437))
+    let o0 = c71.madd(pairs(-4927, -7373)) + z3
+    let o3 = c71.madd(pairs(-7373, 4926)) + z4
+    let o1 = c53.madd(pairs(-4176, -20995)) + z4
+    let o2 = c53.madd(pairs(-20995, 4177)) + z3
+    let n = all8(shift)
+    [
+        (e0 + o3) >> n, (e1 + o2) >> n, (e2 + o1) >> n, (e3 + o0) >> n,
+        (e3 - o0) >> n, (e2 - o1) >> n, (e1 - o2) >> n, (e0 - o3) >> n,
+    ]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn quantized(coefs: [i16], base: u64, quant: [i16], at: u64) -> simd<i16, 16> {
+    std.simd.i16x16.load_slice(coefs, base + at) * std.simd.i16x16.load_slice(quant, at)
+}
+
+/// Full 8x8 transform.
+@overflow(wrap)
+pub fn idct8(coefs: [i16], base: u64, quant: [i16], mut out: [u8], at: u64, stride: u64) {
+    if coefs.len() < 64 || base > coefs.len() - 64 || quant.len() < 96 { return }
+    let zero = std.simd.i16x16.load_slice(quant, 80)
+    let by_row = as_bytes(std.simd.i16x16.load_slice(quant, 64))
+    let c04 = quantized(coefs, base, quant, 0)
+    let c26 = quantized(coefs, base, quant, 16)
+    let c71 = quantized(coefs, base, quant, 32)
+    let c53 = quantized(coefs, base, quant, 48)
+    if only_first_row(coefs, base) {
+        let row = first_row(c04)
+        rows8(row, row, row, row, by_row, mut out, at, stride)
+        return
+    }
+    let y = pass8(c04, c26, c71, c53, 11)
+    rows8(narrow(y[0], y[2], zero), narrow(y[1], y[3], zero), narrow(y[4], y[6], zero), narrow(y[5], y[7], zero), by_row, mut out, at, stride)
+}
+
+/// Every row after the first pass if only the first has coefficients, which libjpeg-turbo scales
+/// in 16 bits. Two rows, as `narrow` leaves them.
+@inline(always)
+@overflow(wrap)
+priv fn first_row(c04: simd<i16, 16>) -> simd<i16, 16> {
+    let v = (c04 << all16(2)).to_array()
+    std.simd.i16x16.from_array([v[0], v[2], v[4], v[6], v[0], v[2], v[4], v[6], v[8], v[10], v[12], v[14], v[8], v[10], v[12], v[14]])
+}
+
+/// Two rows to words with saturation: columns 0 4 2 6 of both in the low half, 7 1 5 3 above.
+/// `none` is zero, but only at run time: without it the compiler merges this with the shuffles
+/// that follow and no longer finds the instruction that narrows and saturates.
+@inline(always)
+priv fn narrow(p: simd<i32, 8>, q: simd<i32, 8>, none: simd<i16, 16>) -> simd<i16, 16> { pack(saturate(p), saturate(q)) | none }
+
+/// The second pass, on the rows 0 and 2, 1 and 3, 4 and 6, 5 and 7 from `narrow`.
+@inline(always)
+@overflow(wrap)
+priv fn rows8(y02: simd<i16, 16>, y13: simd<i16, 16>, y46: simd<i16, 16>, y57: simd<i16, 16>, by_row: simd<u8, 32>, mut out: [u8], at: u64, stride: u64) {
+    let a = low32(y02, y13); let b = high32(y02, y13); let c = low32(y46, y57); let d = high32(y46, y57)
+    let p = low64(a, b); let q = high64(a, b); let r = low64(c, d); let s = high64(c, d)
+    store8(pass8(lows(p, r), lows(q, s), highs(p, r), highs(q, s), 18), by_row, mut out, at, stride)
+}
+
+@inline(always)
+priv fn only_first_row(coefs: [i16], base: u64) -> bool {
+    let low = std.simd.i16x16.from_array([0, -1, 0, -1, 0, -1, 0, -1, 0, -1, 0, -1, 0, -1, 0, -1])
+    none((std.simd.i16x16.load_slice(coefs, base) & low) | std.simd.i16x16.load_slice(coefs, base + 16)
+        | std.simd.i16x16.load_slice(coefs, base + 32) | std.simd.i16x16.load_slice(coefs, base + 48))
+}
+
+/// Half-size transform to 4x4 (`jsimd_idct_4x4_sse2`). Row and column 4 do not contribute.
+@overflow(wrap)
+pub fn idct4(coefs: [i16], base: u64, quant: [i16], mut out: [u8], at: u64, stride: u64) {
+    if coefs.len() < 64 || base > coefs.len() - 64 || quant.len() < 64 { return }
+    if stride > 1_048_576 || out.len() < stride * 3 + 4 || at > out.len() - stride * 3 - 4 { return }
+    let c04 = quantized(coefs, base, quant, 0)
+    if quant.len() < 96 { return }
+    let zero = std.simd.i16x16.load_slice(quant, 80)
+    let top = zero
+    let bottom = zero
+    if only_first_row_but_4(coefs, base) {
+        top = first_row(c04)
+        bottom = top
+    } else {
+        let c71 = quantized(coefs, base, quant, 32)
+        let c53 = quantized(coefs, base, quant, 48)
+        let ends = c04.madd(pairs(16384, 0)) + all8(2048)
+        let middle = quantized(coefs, base, quant, 16).madd(pairs(15137, -6270))
+        let odd2 = c71.madd(pairs(-4176, 20995)) + c53.madd(pairs(-4926, 7373))
+        let odd0 = c71.madd(pairs(-1730, 8697)) + c53.madd(pairs(11893, -17799))
+        let t10 = ends + middle; let t12 = ends - middle
+        let n = all8(12)
+        top = narrow((t10 + odd2) >> n, (t12 + odd0) >> n, zero)
+        bottom = narrow((t12 - odd0) >> n, (t10 - odd2) >> n, zero)
+    }
+    // Even columns in the low half, odd ones in the high half.
+    let ka = std.simd.i16x16.from_array([16384, 0, 15137, -6270, 16384, 0, 15137, -6270, -4176, 20995, -4926, 7373, -4176, 20995, -4926, 7373])
+    let kb = std.simd.i16x16.from_array([16384, 0, -15137, 6270, 16384, 0, -15137, 6270, -1730, 8697, 11893, -17799, -1730, 8697, 11893, -17799])
+    let pa = top.madd(ka); let qa = bottom.madd(ka); let pb = top.madd(kb); let qb = bottom.madd(kb)
+    let sa = evens(pa, qa) + odds(pa, qa); let sb = evens(pb, qb) + odds(pb, qb)
+    let even = lows32(sa, sb) + all8(262144)
+    let odd = highs32(sa, sb)
+    // Columns 0 3 | 1 2, four rows of each.
+    let bytes = to_bytes(pack((even + odd) >> all8(19), (even - odd) >> all8(19)))
+    let columns = std.simd.u8x16.from_array([0, 8, 12, 4, 1, 9, 13, 5, 2, 10, 14, 6, 3, 11, 15, 7])
+    let tmp = [0u8; 16]
+    std.simd.u8x16.swizzle(bytes, columns).store(mut tmp, 0)
+    for y in 0..4u64 { std.bytes.store_u32_le_slice(mut out, at + y * stride, std.bytes.load_u32_le(tmp, y * 4)) }
+}
+
+@inline(always)
+priv fn only_first_row_but_4(coefs: [i16], base: u64) -> bool {
+    none(std.simd.i16x16.load_slice(coefs, base + 16) | std.simd.i16x16.load_slice(coefs, base + 32) | std.simd.i16x16.load_slice(coefs, base + 48))
+}
+
+/// Words around zero to bytes around 128.
+@inline(always)
+@overflow(wrap)
+priv fn to_bytes(v: simd<i16, 16>) -> simd<u8, 16> {
+    let c = std.simd.i16x16.min(std.simd.i16x16.max(v + all16(128), all16(0)), all16(255)).to_array()
+    std.simd.u8x16.from_array([
+        c[0].to_u8(), c[1].to_u8(), c[2].to_u8(), c[3].to_u8(), c[4].to_u8(), c[5].to_u8(), c[6].to_u8(), c[7].to_u8(),
+        c[8].to_u8(), c[9].to_u8(), c[10].to_u8(), c[11].to_u8(), c[12].to_u8(), c[13].to_u8(), c[14].to_u8(), c[15].to_u8(),
+    ])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn clamp128(v: i32) -> u8 { std.num.min<i32>(std.num.max<i32>(v + 128, 0), 255).to_u8() }
+
+/// Quarter-size transform to 2x2 (`jsimd_idct_2x2_sse2`). Only row and column 0 and the odd ones
+/// contribute. The first column keeps 32 bits between the passes.
+@overflow(wrap)
+pub fn idct2(coefs: [i16], base: u64, quant: [i16], mut out: [u8], at: u64, stride: u64) {
+    if coefs.len() < 64 || base > coefs.len() - 64 || quant.len() < 64 { return }
+    if stride > 1_048_576 || out.len() < stride + 2 || at > out.len() - stride - 2 { return }
+    let even = quantized(coefs, base, quant, 0).madd(pairs(16384, 0))
+    let odd = quantized(coefs, base, quant, 32).madd(pairs(-5906, 29692)) + quantized(coefs, base, quant, 48).madd(pairs(6967, -10426))
+    let twice = even + even + all8(4096)
+    let top = (twice + odd) >> all8(13)
+    let bottom = (twice - odd) >> all8(13)
+    let across = pack(saturate(top), saturate(bottom)).madd(std.simd.i16x16.from_array(
+        [0, 0, 0, 0, 0, 0, 0, 0, -5906, 29692, 6967, -10426, -5906, 29692, 6967, -10426])).to_array()
+    let odd0 = across[4] + across[5]
+    let odd1 = across[6] + across[7]
+    let even0 = (top.lane(0) << 15) + 524288
+    let even1 = (bottom.lane(0) << 15) + 524288
+    out[at] = clamp128((even0 + odd0) >> 20)
+    out[at + 1] = clamp128((even0 - odd0) >> 20)
+    out[at + stride] = clamp128((even1 + odd1) >> 20)
+    out[at + stride + 1] = clamp128((even1 - odd1) >> 20)
+}
+
+/// Eighth-size transform: the mean of the block, folded to ten bits like libjpeg's range table.
+@inline(always)
+@overflow(wrap)
+pub fn idct1(dc: i16, q: i16) -> u8 {
+    let v = ((((dc.to_i32() * q.to_i32()) + 4) >> 3) << 22) >> 22
+    clamp128(v)
+}

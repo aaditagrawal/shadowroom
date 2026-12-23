@@ -1,0 +1,59 @@
+/// The decision strip under the photos: how marks fold into cells and which rectangles paint them.
+/// `src/desktop/ledger.rs` explains the design and holds the same rules.
+///
+/// A cell shows 0 unreviewed, 1 reviewed without a flag, 2 pick or 3 reject.
+namespace shadowroom.desktop
+
+@inline(always)
+priv fn cell_start(cell: u64, frames: u64, cells: u64) -> u64 { cell * frames / cells }
+
+/// Folds the view's marks into `cell.len()` cells. `counts` takes four counts per cell, one for
+/// each kind, and `totals` the picks, rejects and reviewed photos.
+@export("sr_ledger_cells")
+pub fn ledger_cells(rows: [u64], marks: [u16], mut cell: [u8], mut counts: [u32], mut totals: [u32]) -> i32 {
+    let frames = rows.len(); let cells = cell.len()
+    if cells == 0 || cells > frames || frames > 0xffff_ffff || counts.len() != cells * 4 || totals.len() != 3 { return 0 }
+    let kind = [0u8; 512]
+    for mark in 0..MARKS {
+        kind[mark] = if flag_of(mark) == 2 { 3 } else if flag_of(mark) == 1 { 2 } else if undecided(mark) { 0 } else { 1 }
+    }
+    let sum = [0u32; 4]
+    let start: u64 = 0
+    for c in 0..cells {
+        let end = cell_start(c + 1, frames, cells)
+        let here = [0u32; 4]
+        for frame in start..end { here[kind[(marks[rows[frame]] & 511).to_u64()].to_u64()] += 1 }
+        let best: u64 = 0
+        for k in 1..4 { if here[k] >= here[best] { best = k } }
+        cell[c] = best.to_u8()
+        for k in 0..4 { counts[c * 4 + k] = here[k]; sum[k] += here[k] }
+        start = end
+    }
+    totals[0] = sum[2]; totals[1] = sum[3]; totals[2] = sum[1] + sum[2] + sum[3]
+    1
+}
+
+/// Rectangles for cells that share frames: neighbours of one kind merge, and edges are whole
+/// pixels. Each takes an x and a width in `quads` and a kind in `kinds`; `used` counts them.
+@export("sr_ledger_quads")
+pub fn ledger_quads(cell: [u8], width: f32, mut quads: [f32], mut kinds: [u8], mut used: [u32]) -> i32 {
+    let cells = cell.len()
+    if quads.len() < cells * 2 || kinds.len() < cells || used.len() != 1 { return 0 }
+    let count: u64 = 0
+    let left = (width * 0.0 / cells.to_f32()).round()
+    for i in 0..cells {
+        let right = (width * (i + 1).to_f32() / cells.to_f32()).round()
+        if right > left {
+            if count > 0 && kinds[count - 1] == cell[i] && (quads[count * 2 - 2] + quads[count * 2 - 1] - left).abs() < 0.5 {
+                quads[count * 2 - 1] = right - quads[count * 2 - 2]
+            } else {
+                quads[count * 2] = left; quads[count * 2 + 1] = right - left
+                kinds[count] = cell[i]
+                count += 1
+            }
+        }
+        left = right
+    }
+    used[0] = count.to_u32()
+    1
+}

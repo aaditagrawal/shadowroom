@@ -1,4 +1,5 @@
 //! Bounded filesystem listings for the built-in picker. Call from an I/O worker.
+use crate::kernels::files as kernel;
 use anyhow::{Context, Result, ensure};
 use std::{
     fs,
@@ -8,7 +9,7 @@ use std::{
 const MAX_ENTRIES: usize = 512;
 const MAX_SCANNED: usize = 16_384;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Entry {
     pub path: PathBuf,
     pub directory: bool,
@@ -81,12 +82,36 @@ pub fn list(path: &Path, json_files: bool) -> Result<Listing> {
             directory: kind.is_dir(),
         });
     }
-    listing.entries.sort_by(|a, b| {
+    sort(&mut listing.entries);
+    Ok(listing)
+}
+
+/// Folders first, then by name. All entries are in one folder.
+fn sort(entries: &mut Vec<Entry>) {
+    if entries.len() < 2 {
+        return;
+    }
+    if kernel::available() {
+        let mut keys = kernel::List::with_capacity(entries.len(), entries.len() * 32);
+        for entry in entries.iter() {
+            let name = entry.path.file_name().unwrap_or_default();
+            keys.push(&[&[u8::from(!entry.directory)], name.as_encoded_bytes()]);
+        }
+        if let Some((order, _)) = kernel::group_keys(&keys) {
+            let mut old = std::mem::take(entries);
+            entries.extend(
+                order
+                    .into_iter()
+                    .map(|i| std::mem::take(&mut old[i as usize])),
+            );
+            return;
+        }
+    }
+    entries.sort_by(|a, b| {
         b.directory
             .cmp(&a.directory)
             .then_with(|| a.path.cmp(&b.path))
     });
-    Ok(listing)
 }
 
 /// Resolve relative entries against the directory shown, never the process cwd.
@@ -107,6 +132,50 @@ pub fn address(text: &str, directory: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn listing_order_matches_the_rust_order() {
+        use crate::kernels::files::testing;
+        let mut rng = testing::random(13);
+        for _ in 0..500 {
+            let folder = Path::new("/photos/a b");
+            let entries: Vec<_> = (0..rand::Rng::random_range(&mut rng, 0..40))
+                .map(|i| Entry {
+                    path: folder.join(format!(
+                        "{}{}",
+                        testing::join(&mut rng, &["a", "B", "-", ".", "é", "10", "folder-000"], 4),
+                        i % 7
+                    )),
+                    directory: rand::Rng::random(&mut rng),
+                })
+                .collect();
+            testing::same(|| {
+                let mut entries = entries.clone();
+                sort(&mut entries);
+                entries
+                    .into_iter()
+                    .map(|entry| (entry.path, entry.directory))
+                    .collect::<Vec<_>>()
+            });
+        }
+    }
+
+    #[test]
+    #[ignore = "compare the kernel with Rust using --release --ignored --nocapture"]
+    fn benchmark_listing_order() {
+        let mut entries: Vec<_> = (0..MAX_ENTRIES)
+            .map(|i| Entry {
+                path: format!("/home/me/Pictures/2026/Session {:03}", i * 37 % 512).into(),
+                directory: i % 8 != 0,
+            })
+            .collect();
+        crate::kernels::files::testing::time("picker order, 512 entries", 2000, || {
+            entries.rotate_left(1);
+            let mut entries = entries.clone();
+            sort(&mut entries);
+            entries
+        });
+    }
+
     #[test]
     fn directory_and_theme_listings_keep_file_types_separate() {
         let root = tempfile::tempdir().unwrap();

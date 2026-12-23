@@ -1,0 +1,112 @@
+/// Turns linear light into display codes without evaluating a power function for each sample.
+///
+/// The caller supplies `steps`: entry `k` is the smallest value whose code is `k + 1`, measured
+/// with the caller's own transfer function. Comparing with those gives the caller's exact codes.
+namespace shadowroom.codecs
+
+/// Bits of 2^-13. Every supported curve gives code 0 below it.
+priv const FLOOR: u64 = 0x3f20_0000_0000_0000
+/// Buckets keep the exponent and the top 7 mantissa bits. The rest is the position in a bucket.
+priv const SHIFT: u64 = 45
+priv const BUCKETS: u64 = 13 * 128 + 1
+
+/// One word a bucket for at most 255 steps: the code at the bucket's start in the high bits, and
+/// a low part that carries into the code when the position reaches the bucket's step. `None` when
+/// two steps share a bucket or one lies outside 2^-13..=1.
+priv fn byte_codes(steps: [f64]) -> Option<Vec<u64>> {
+    let table: Vec<u64> = Vec.with_capacity(BUCKETS)
+    let size = 1u64 << SHIFT
+    let code: u64 = 0
+    if steps.len() > 255 { return .None }
+    for bucket in 0..BUCKETS {
+        let start = FLOOR + (bucket << SHIFT)
+        if code < steps.len() && steps[code].to_bits() <= start {
+            // Only a step exactly on the boundary may be left for the next bucket.
+            if steps[code].to_bits() < start { return .None }
+            code += 1
+        }
+        let word = code << SHIFT
+        if code < steps.len() && steps[code].to_bits() < start + size {
+            if steps[code].to_bits() <= start { return .None }
+            word += size - (steps[code].to_bits() - start)
+            code += 1
+        }
+        table.push(word)
+    }
+    if code == steps.len() { .Some(move table) } else { .None }
+}
+
+/// Code of a value already clamped to `BYTE_FLOOR..=1`.
+@inline(always)
+priv fn byte_code(table: [u64], value: f64) -> u32 {
+    let bits = value.to_bits() - FLOOR
+    ((table[bits >> SHIFT] + (bits & ((1u64 << SHIFT) - 1))) >> SHIFT).to_u32()
+}
+
+/// The value of `FLOOR`. A byte code can be looked up for anything clamped to `BYTE_FLOOR..=1`.
+priv const BYTE_FLOOR: f64 = 0.0001220703125
+
+@inline(always)
+priv fn clamped(v: simd<f64, 4>, low: f64) -> simd<f64, 4> {
+    std.simd.f64x4.min(std.simd.f64x4.max(v, std.simd.f64x4.splat(low)), std.simd.f64x4.splat(1.0))
+}
+
+/// The end of the straight part of the sRGB curve, and its slope in 16-bit codes.
+priv const KNEE: f64 = 0.0031308
+priv const SLOPE: f64 = 846_712.2
+/// Bits of 2^-9, below the knee.
+priv const CURVE_FLOOR: u64 = 0x3f60_0000_0000_0000
+priv const CURVE_BUCKETS: u64 = 9 * 128 + 1
+/// How far a guess at a 16-bit code may be off.
+priv const DOUBT: f64 = 0.005
+
+/// Three factors of a parabola through the curved part of sRGB in each bucket, in 16-bit codes.
+/// Empty if any of `steps` lies further than `DOUBT` from where the guess puts it.
+priv fn word_guesses(steps: [f64]) -> Vec<f64> {
+    let guesses: Vec<f64> = Vec.with_capacity(CURVE_BUCKETS * 3)
+    for bucket in 0..CURVE_BUCKETS {
+        let start = CURVE_FLOOR + (bucket << SHIFT)
+        let a = curve(start)
+        let middle = curve(start + (1u64 << (SHIFT - 1))) - a
+        let end = curve(start + (1u64 << SHIFT)) - a
+        guesses.push(a)
+        guesses.push(4.0 * middle - end)
+        guesses.push(2.0 * end - 4.0 * middle)
+    }
+    for k in 0..steps.len() {
+        if steps[k] < 0.0 || steps[k] > 1.0 { return [] }
+        if (guessed(guesses, steps[k]) - (k.to_f64() + 0.5)).abs() > DOUBT { return [] }
+    }
+    move guesses
+}
+
+priv fn curve(bits: u64) -> f64 { (1.055 * std.f64.pow(std.f64.from_bits(bits), 1.0 / 2.4) - 0.055) * 65535.0 }
+
+@inline(always)
+priv fn guessed(guesses: [f64], value: f64) -> f64 {
+    if value <= KNEE { return value * SLOPE }
+    let bits = value.to_bits() - CURVE_FLOOR
+    let at = (bits >> SHIFT) * 3
+    let t = (bits & ((1u64 << SHIFT) - 1)).to_i64().to_f64() * 0.000_000_000_000_028_421_709_430_404_007
+    guesses[at] + t * (guesses[at + 1] + t * guesses[at + 2])
+}
+
+/// Code of a value in 0..=1. [[word_guesses]] has shown that each step is within `DOUBT` of its
+/// guess, so only a guess near a step needs a look at the exact one.
+@inline(always)
+priv fn word_code(steps: [f64], guesses: [f64], value: f64) -> u32 {
+    let guess = guessed(guesses, value) + 0.5
+    let code = guess.to_i64()
+    let part = guess - code.to_f64()
+    if part < DOUBT * 2.0 { near_step(steps, value, code) }
+    else if part > 1.0 - DOUBT * 2.0 { near_step(steps, value, code + 1) }
+    else { code.to_u32() }
+}
+
+/// `code`, or one less when `value` has not reached that code's step.
+@inline(never)
+priv fn near_step(steps: [f64], value: f64, code: i64) -> u32 {
+    let k = code.to_u64()
+    if k == 0 { return 0 }
+    if k > steps.len() || value < steps[k - 1] { (k - 1).to_u32() } else { k.to_u32() }
+}

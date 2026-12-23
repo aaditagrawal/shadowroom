@@ -1117,6 +1117,8 @@ impl Workspace {
                 .map(|&i| self.photos[i].filename.clone())
                 .unwrap_or_else(|| "Image actions".into())
         };
+        self.multi
+            .summarise(self.decision_epoch, &self.columns, &self.photo_index);
         let (flag, rating, label) = self.multi.image_menu_checks(
             self.mode,
             menu.photo_id,

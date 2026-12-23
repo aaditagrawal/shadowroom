@@ -25,10 +25,11 @@ else cargo_bin="${HOME}/.cargo/bin/cargo"; fi
 [[ -x "$cargo_bin" ]] || { printf '%s\n' 'A Rust toolchain is required.' >&2; exit 1; }
 cd -- "$project_root"
 if [[ $skip_build -eq 0 ]]; then
+    scripts/build-kernels.sh
     if [[ $profile == release ]]; then
-        LCMS2_STATIC=1 "$cargo_bin" build --config packaging/linux/release.toml --locked --release --features desktop --bins
+        LCMS2_STATIC=1 "$cargo_bin" build --config packaging/linux/release.toml --locked --release --features desktop,blood --bins
     else
-        LCMS2_STATIC=1 "$cargo_bin" build --locked --features desktop --bins
+        LCMS2_STATIC=1 "$cargo_bin" build --locked --features desktop,blood --bins
     fi
 fi
 # Respect Cargo's configured target directory (including relative CARGO_TARGET_DIR).

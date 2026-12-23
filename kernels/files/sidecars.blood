@@ -1,0 +1,152 @@
+/// Which files of a folder belong to a photo: `IMG_1.xmp` and `IMG_1.CR3.xmp` to `IMG_1.CR3`, in
+/// any case. The rules are those of `SidecarCache` in `src/deletion.rs`.
+///
+/// The caller lists the folder once and keeps the index made from it. An index is the lower-case
+/// text of all names and the positions of the useful ones in the order of that text. Names with
+/// the same stem are then next to each other.
+namespace shadowroom.files
+
+priv const PHOTO: u8 = 1
+priv const SIDECAR: u8 = 2
+priv const UNKNOWN: u8 = 4
+
+@derive(Copy) priv struct Entry { start: u64, index: u32 }
+
+/// Builds the index of a folder. `kinds` has a 1 for each photo and receives the kind of every
+/// name. `count` receives the number of positions in `order`. With `inspect_unknown`, files that
+/// are neither photo nor known sidecar stay in the index.
+@export("sr_sidecar_index")
+pub fn sidecar_index(names: [u8], ends: [u32], inspect_unknown: u32, mut kinds: [u8], mut folded: [u8], mut order: [u32], mut count: [u32]) -> i32 {
+    let n = ends.len()
+    if kinds.len() != n || order.len() != n || folded.len() != names.len() || count.len() != 1 { return 0 }
+    if !valid_list(names, ends) { return 0 }
+    for i in 0..names.len() { folded[i] = lower(names[i]) }
+    let entries: Vec<Entry> = Vec.with_capacity(n)
+    for i in 0..n {
+        let name = item(folded, ends, i)
+        let kind = if kinds[i] != 0 { PHOTO } else { 0u8 }
+        let dot = stem_end(name)
+        if dot < name.len() && is_sidecar(name[dot + 1..name.len()]) {
+            kind |= SIDECAR
+        } else if kind == 0 && inspect_unknown != 0 {
+            kind = UNKNOWN
+        }
+        kinds[i] = kind
+        if kind != 0 { entries.push(Entry { start: leading(name), index: i.to_u32() }) }
+    }
+    std.slice.sort_unstable_by<Entry>(mut entries) { (a: Entry, b: Entry) -> Ordering =>
+        if a.start != b.start { a.start.cmp(b.start) } else {
+            let by_name = std.bytes.cmp(item(folded, ends, a.index.to_u64()), item(folded, ends, b.index.to_u64()))
+            if by_name == Ordering.Equal { a.index.cmp(b.index) } else { by_name }
+        } }
+    for k in 0..entries.len() { order[k] = entries[k].index }
+    count[0] = entries.len().to_u32()
+    1
+}
+
+/// The first eight bytes as a number that sorts like the text.
+@inline(always)
+priv fn leading(name: [u8]) -> u64 {
+    if name.len() >= 8 { return std.bytes.load_u64_be(name, 0) }
+    let word: u64 = 0
+    for i in 0..name.len() { word |= name[i].to_u64() << (56 - 8 * i) }
+    word
+}
+
+@inline(always)
+priv fn is_sidecar(ending: [u8]) -> bool {
+    if ending.len() != 3 { return false }
+    let word = ending[0].to_u32() << 16 | ending[1].to_u32() << 8 | ending[2].to_u32()
+    word == 0x786d70 || word == 0x616165 || word == 0x74686d || word == 0x776176
+        || word == 0x6d7033 || word == 0x6c6f67 || word == 0x6c7276
+}
+
+/// Finds the sidecars of the file name `photo`. `found` receives their positions sorted by the
+/// bytes of their names, then the positions of all photos with the same stem. `counts` receives
+/// how many there are of each and, with `inspect_unknown`, whether an unknown file has the name or
+/// stem of the photo.
+///
+/// Bit 31 marks a sidecar named after the stem, which all photos with that stem share.
+/// Returns 2 when `found` is too small. `counts` then says how much is needed.
+@export("sr_sidecar_match")
+pub fn sidecar_match(folded: [u8], ends: [u32], names: [u8], kinds: [u8], order: [u32], photo: [u8], inspect_unknown: u32, mut found: [u32], mut counts: [u32]) -> i32 {
+    let n = ends.len()
+    if kinds.len() != n || order.len() > n || counts.len() != 3 || names.len() != folded.len() { return 0 }
+    let whole = photo.len()
+    let stem = stem_end(photo)
+    let sidecars: u64 = 0
+    let photos: u64 = 0
+    let unknown = false
+    if inspect_unknown != 0 {
+        // A file without an extension is its own stem and sorts apart from the names with a dot.
+        let k = first_at_least(folded, ends, order, photo, stem, false)
+        while k < order.len() {
+            let i = order[k].to_u64()
+            let name = item(folded, ends, i)
+            if name.len() != stem || !starts_folded(name, photo, stem) { break }
+            if kinds[i] == UNKNOWN && stem_end(name) == stem { unknown = true }
+            k += 1
+        }
+    }
+    let k = first_at_least(folded, ends, order, photo, stem, true)
+    while k < order.len() {
+        let i = order[k].to_u64()
+        let name = item(folded, ends, i)
+        if name.len() <= stem || name[stem] != '.' || !starts_folded(name, photo, stem) { break }
+        k += 1
+        let kind = kinds[i]
+        let dot = stem_end(name)
+        let by_stem = dot == stem
+        let by_name = !by_stem && dot == whole && starts_folded(name, photo, whole)
+        if kind == UNKNOWN && (by_stem || by_name) { unknown = true }
+        if kind & PHOTO != 0 && by_stem {
+            if photos + sidecars < found.len() { found[found.len() - 1 - photos] = i.to_u32() }
+            photos += 1
+        }
+        if kind & SIDECAR != 0 && (by_stem || by_name) {
+            if photos + sidecars < found.len() {
+                let value = i.to_u32() | (if by_stem { 0x8000_0000u32 } else { 0u32 })
+                let at = sidecars
+                while at > 0 && std.bytes.cmp(item(names, ends, i), item(names, ends, (found[at - 1] & 0x7fff_ffff).to_u64())) == Ordering.Less {
+                    found[at] = found[at - 1]
+                    at -= 1
+                }
+                found[at] = value
+            }
+            sidecars += 1
+        }
+    }
+    counts[0] = sidecars.to_u32()
+    counts[1] = photos.to_u32()
+    counts[2] = if unknown { 1 } else { 0 }
+    if photos + sidecars > found.len() { return 2 }
+    for i in 0..photos { found[sidecars + i] = found[found.len() - photos + i] }
+    1
+}
+
+/// Position in `order` of the first name that is not below the first `size` bytes of `key`, with a
+/// dot after them if `dotted`.
+priv fn first_at_least(folded: [u8], ends: [u32], order: [u32], key: [u8], size: u64, dotted: bool) -> u64 {
+    let low: u64 = 0
+    let high = order.len()
+    while low < high {
+        let middle = (low + high) / 2
+        let name = item(folded, ends, order[middle].to_u64())
+        let common = std.num.min<u64>(name.len(), size)
+        let i: u64 = 0
+        while i < common && name[i] == lower(key[i]) { i += 1 }
+        let below = if i < common { name[i] < lower(key[i]) }
+            else if name.len() < size { true }
+            else { dotted && (name.len() == size || name[size] < '.') }
+        if below { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// Whether the lower-case `name` starts with the first `size` bytes of `key`.
+@inline(always)
+priv fn starts_folded(name: [u8], key: [u8], size: u64) -> bool {
+    if name.len() < size { return false }
+    for i in 0..size { if name[i] != lower(key[i]) { return false } }
+    true
+}

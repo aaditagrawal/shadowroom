@@ -3,6 +3,7 @@
 use super::{CHUNK, Candidate, Source, fingerprint};
 use crate::{
     deletion::{DeletionFile, DeletionPlan},
+    kernels::files::{self as kernel, EditRole},
     model::{Photo, PhotoDecision},
     sidecar,
 };
@@ -11,7 +12,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     io::Read,
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
     time::UNIX_EPOCH,
 };
@@ -380,55 +381,91 @@ fn decision_only(photo: &Photo, path: &Path) -> Result<bool> {
         && crate::fsutil::read_bounded(path, expected.len())? == expected.as_bytes())
 }
 
+/// How each edit relates to the keeper of each of its photos: one answer per
+/// photo of every edit. Does not look at the disk.
+fn edit_roles(
+    photos: &[Photo],
+    by_id: &HashMap<i64, usize>,
+    edits: &[&DeletionFile],
+    shared: &[PathBuf],
+    keep_for: &HashMap<i64, i64>,
+) -> Vec<EditRole> {
+    // The file stays with a retained sibling; protect_keepers also removes it
+    // from the eventual system Trash operations.
+    let is_shared = |file: &DeletionFile| shared.binary_search(&file.path).is_ok();
+    if kernel::available() {
+        let mut lists = kernel::CleanupLists::default();
+        for photo in photos {
+            let keeper = keep_for.get(&photo.id).map(|id| by_id[id]);
+            lists.photo(&photo.path, photo.companion_path.as_deref(), keeper);
+        }
+        for file in edits {
+            let owners = file.photo_ids.iter().map(|id| by_id[id]);
+            lists.edit(&file.path, is_shared(file), owners);
+        }
+        if let Some(roles) = kernel::cleanup_roles(&lists) {
+            return roles;
+        }
+    }
+    let mut retained = HashMap::<(i64, Role), Option<usize>>::new();
+    for (index, file) in edits.iter().enumerate() {
+        for id in &file.photo_ids {
+            if !keep_for.contains_key(id)
+                && let Some(role) = role(&photos[by_id[id]], &file.path)
+            {
+                retained
+                    .entry((*id, role))
+                    .and_modify(|f| *f = None)
+                    .or_insert(Some(index));
+            }
+        }
+    }
+    let mut roles = Vec::new();
+    for file in edits {
+        let stays = file.photo_ids.iter().any(|id| !keep_for.contains_key(id)) || is_shared(file);
+        roles.extend(file.photo_ids.iter().map(|id| {
+            if stays {
+                return EditRole::Stays;
+            }
+            role(&photos[by_id[id]], &file.path)
+                .and_then(|role| retained.get(&(keep_for[id], role)).copied().flatten())
+                .map_or(EditRole::Alone, EditRole::Counterpart)
+        }));
+    }
+    roles
+}
+
 fn protect_edits(
     photos: &[Photo],
     plan: &DeletionPlan,
     keep_for: &mut HashMap<i64, i64>,
     buffer: &mut [u8],
 ) -> Result<()> {
-    let edits = || plan.files.iter().filter(|file| file.kind == "sidecar");
-    if edits().next().is_none() {
+    let edits: Vec<_> = plan
+        .files
+        .iter()
+        .filter(|file| file.kind == "sidecar")
+        .collect();
+    if edits.is_empty() {
         return Ok(());
     }
-    let by_id: HashMap<_, _> = photos.iter().map(|p| (p.id, p)).collect();
-    let mut retained = HashMap::<(i64, Role), Option<&DeletionFile>>::new();
-    for file in edits() {
-        for id in &file.photo_ids {
-            if !keep_for.contains_key(id)
-                && let Some(role) = role(by_id[id], &file.path)
-            {
-                retained
-                    .entry((*id, role))
-                    .and_modify(|f| *f = None)
-                    .or_insert(Some(file));
-            }
-        }
-    }
+    let by_id: HashMap<_, _> = photos.iter().enumerate().map(|(i, p)| (p.id, i)).collect();
+    let shared = &plan.preserved_shared_sidecars;
+    let mut roles = edit_roles(photos, &by_id, &edits, shared, keep_for).into_iter();
     let mut hashes = HashMap::<&Path, blake3::Hash>::new();
     let mut unsafe_ids = HashSet::new();
-    for file in edits() {
-        if file.photo_ids.iter().any(|id| !keep_for.contains_key(id))
-            || plan
-                .preserved_shared_sidecars
-                .binary_search(&file.path)
-                .is_ok()
-        {
-            // The file stays with a retained sibling; protect_keepers also
-            // removes it from the eventual system Trash operations.
-            continue;
-        }
+    for file in &edits {
         let mut hash = None;
         for id in &file.photo_ids {
-            let photo = by_id[id];
-            if decision_only(photo, &file.path)? {
+            let role = roles.next().context("Missing role of a sidecar")?;
+            if role == EditRole::Stays || decision_only(&photos[by_id[id]], &file.path)? {
                 continue;
             }
-            let counterpart = role(photo, &file.path)
-                .and_then(|role| retained.get(&(keep_for[id], role)).copied().flatten());
-            let Some(other) = counterpart else {
+            let EditRole::Counterpart(other) = role else {
                 unsafe_ids.insert(*id);
                 continue;
             };
+            let other = edits[other];
             let expected = match hashes.entry(&other.path) {
                 std::collections::hash_map::Entry::Occupied(e) => *e.get(),
                 std::collections::hash_map::Entry::Vacant(e) => {
@@ -451,7 +488,107 @@ fn protect_edits(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernels::files::testing;
     use crate::model::{ColorLabel, Flag};
+
+    /// Photos in groups of three with one keeper each, and every sidecar they
+    /// can have in some spelling.
+    fn edit_fixture(
+        rng: &mut rand::rngs::StdRng,
+        dir: &Path,
+        groups: usize,
+    ) -> (Vec<Photo>, HashMap<i64, i64>) {
+        use rand::{Rng, seq::IndexedRandom};
+        let mut photos = Vec::new();
+        let mut keep_for = HashMap::new();
+        for id in 1..=groups as i64 * 3 {
+            let folder = dir.join(["a", "b"].choose(rng).unwrap());
+            fs::create_dir_all(&folder).unwrap();
+            let stem = format!("{}{}", ["IMG", "img", "é.x"].choose(rng).unwrap(), id / 2);
+            let path = folder.join(format!("{stem}.CR3"));
+            fs::write(&path, b"raw").unwrap();
+            let mut photo = Photo {
+                id,
+                path,
+                ..Default::default()
+            };
+            let mut names = vec![stem.clone(), format!("{stem}.CR3"), format!("{stem}.cr3")];
+            if rng.random() {
+                let companion = folder.join(format!("{stem}.JPG"));
+                fs::write(&companion, b"jpeg").unwrap();
+                photo.companion_path = Some(companion);
+                names.push(format!("{stem}.jpg"));
+            }
+            for name in names {
+                for ending in ["xmp", "XMP", "aae"] {
+                    if rng.random_bool(0.3) {
+                        fs::write(folder.join(format!("{name}.{ending}")), b"edit").unwrap();
+                    }
+                }
+            }
+            photos.push(photo);
+            let keeper = (id - 1) / 3 * 3 + 1;
+            if id != keeper {
+                keep_for.insert(id, keeper);
+            }
+        }
+        (photos, keep_for)
+    }
+    fn roles_of(
+        photos: &[Photo],
+        plan: &DeletionPlan,
+        keep_for: &HashMap<i64, i64>,
+    ) -> Vec<EditRole> {
+        let edits: Vec<_> = plan.files.iter().filter(|f| f.kind == "sidecar").collect();
+        let by_id = photos.iter().enumerate().map(|(i, p)| (p.id, i)).collect();
+        edit_roles(
+            photos,
+            &by_id,
+            &edits,
+            &plan.preserved_shared_sidecars,
+            keep_for,
+        )
+    }
+
+    #[test]
+    fn edit_roles_match_the_rust_rules() {
+        let mut rng = testing::random(12);
+        let mut seen = HashMap::new();
+        for _ in 0..60 {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().canonicalize().unwrap();
+            let (photos, keep_for) = edit_fixture(&mut rng, &dir, 6);
+            let plan = DeletionPlan::prepare_duplicates(&photos, &mut HashSet::new()).unwrap();
+            for role in testing::same(|| roles_of(&photos, &plan, &keep_for)) {
+                *seen.entry(std::mem::discriminant(&role)).or_insert(0) += 1;
+            }
+        }
+        assert!(
+            seen.len() == 3 && seen.values().all(|&n| n > 20),
+            "{seen:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "compare the kernel with Rust using --release --ignored --nocapture"]
+    fn benchmark_edit_roles() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().canonicalize().unwrap();
+        for groups in [2, 400] {
+            let (photos, keep_for) = edit_fixture(
+                &mut testing::random(4),
+                &dir.join(groups.to_string()),
+                groups,
+            );
+            let plan = DeletionPlan::prepare_duplicates(&photos, &mut HashSet::new()).unwrap();
+            let answers = roles_of(&photos, &plan, &keep_for).len();
+            testing::time(
+                &format!("roles of {answers} edits of {} photos", photos.len()),
+                300,
+                || roles_of(&photos, &plan, &keep_for),
+            );
+        }
+    }
 
     fn photo(dir: &Path, id: i64, name: &str, bytes: &[u8]) -> Photo {
         let path = dir.join(name);

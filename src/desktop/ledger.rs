@@ -57,6 +57,9 @@ pub(super) enum Mark {
     Reject = 3,
 }
 
+/// By number, as the kernels write them.
+const MARKS: [Mark; 4] = [Mark::Unreviewed, Mark::Reviewed, Mark::Pick, Mark::Reject];
+
 impl Mark {
     /// Rows of the track this mark fills: (top offset, height).
     fn rows(self) -> (f32, f32) {
@@ -299,6 +302,25 @@ fn uniform_buckets(frames: usize, cells: usize, mark: Mark) -> Ledger {
     }
 }
 
+/// [`build`] for cells that share the photos at `rows` of the catalog.
+fn shared_cells(rows: &[usize], marks: &[u16], cells: usize) -> Option<Ledger> {
+    let found = kernels::ledger_cells(rows, marks, cells)?;
+    let [picks, rejects, reviewed] = found.totals.map(|n| n as usize);
+    Some(Ledger {
+        frames: rows.len(),
+        cells: found
+            .kinds
+            .iter()
+            .map(|&kind| MARKS[kind as usize])
+            .collect(),
+        counts: found.counts,
+        picks,
+        rejects,
+        reviewed,
+        ..Ledger::default()
+    })
+}
+
 /// Folds `frames` marks into `cells` cells. `group` is called only while frames
 /// keep their own cell, so bucketed catalogs never look up burst membership.
 pub(super) fn build(
@@ -403,8 +425,20 @@ pub(super) fn quads(ledger: &Ledger, track: Track) -> Vec<(f32, f32, Mark)> {
         }
         return out;
     }
-    let edge = |c: usize| (track.width * c as f32 / cells as f32).round();
-    for (i, &mark) in ledger.cells.iter().enumerate() {
+    let kinds: Vec<u8> = ledger.cells.iter().map(|&mark| mark as u8).collect();
+    let Some((edges, kinds)) = kernels::ledger_quads(&kinds, track.width) else {
+        return shared_quads(&ledger.cells, track.width);
+    };
+    let quads = edges.into_iter().zip(kinds);
+    quads
+        .map(|([x, w], kind)| (x, w, MARKS[kind as usize]))
+        .collect()
+}
+
+fn shared_quads(cells: &[Mark], width: f32) -> Vec<(f32, f32, Mark)> {
+    let mut out: Vec<(f32, f32, Mark)> = Vec::new();
+    let edge = |c: usize| (width * c as f32 / cells.len() as f32).round();
+    for (i, &mark) in cells.iter().enumerate() {
         let (x0, x1) = (edge(i), edge(i + 1));
         if x1 <= x0 {
             continue;
@@ -564,12 +598,16 @@ impl Workspace {
         } else {
             None
         };
+        let shared = cells > 0 && cells < frames;
         let ledger = Rc::new(
             if let Some(mark) = uniform
-                && cells > 0
-                && cells < frames
+                && shared
             {
                 uniform_buckets(frames, cells, mark)
+            } else if shared
+                && let Some(ledger) = shared_cells(&self.filtered, &self.columns.marks, cells)
+            {
+                ledger
             } else {
                 build(
                     frames,
@@ -877,13 +915,46 @@ mod tests {
     // Not `super::*`: that glob brings in gpui's `test` attribute.
     use super::{
         Mark, Track, build, cell_count, cell_of, cell_start, majority, notches, quads,
-        selection_quads, selection_runs,
+        selection_quads, selection_runs, shared_cells, shared_quads,
     };
     use shadowroom::model::{Flag, Photo};
     use std::time::Instant;
 
     fn marks(pattern: &[Mark]) -> impl Fn(usize) -> Mark + '_ {
         move |i| pattern[i % pattern.len()]
+    }
+
+    #[test]
+    fn shared_cells_and_quads_match_the_photo_records() {
+        if !shadowroom::kernels::available() {
+            return;
+        }
+        let mut random = super::random_numbers(6);
+        for round in 0..300 {
+            let count = 2 + random(if round % 10 == 0 { 20_000 } else { 90 });
+            let photos = super::columns::tests::photos(&mut random, count);
+            let columns = super::Columns::new(&photos);
+            let kept = 1 + random(3);
+            let rows: Vec<usize> = (0..count).filter(|_| random(kept) == 0).collect();
+            if rows.len() < 2 {
+                continue;
+            }
+            let cells = 1 + random((rows.len() - 1).min(1_500));
+            let expected = build(
+                rows.len(),
+                cells,
+                |frame| Mark::of(&photos[rows[frame]]),
+                |_| None,
+            );
+            let ledger = shared_cells(&rows, &columns.marks, cells).unwrap();
+            assert_eq!(ledger, expected);
+            for width in [0.5, 1., 7.3, 320., 1_799.6] {
+                let track = Track { width, gap: 0. };
+                if width >= 1. && !track.per_frame(rows.len(), cells) {
+                    assert_eq!(quads(&ledger, track), shared_quads(&ledger.cells, width));
+                }
+            }
+        }
     }
 
     #[test]
@@ -1330,6 +1401,20 @@ mod tests {
             .min()
             .unwrap();
         println!("BENCH ledger 50k photos, 1120 px: rebuild + quads {best:?}");
+        let columns = super::Columns::new(&photos);
+        let cells = cell_count(filtered.len(), track.width);
+        if shadowroom::kernels::available() {
+            let best = (0..9)
+                .map(|_| {
+                    let started = Instant::now();
+                    let ledger = shared_cells(&filtered, &columns.marks, cells).unwrap();
+                    black_box(quads(&ledger, track).len());
+                    started.elapsed()
+                })
+                .min()
+                .unwrap();
+            println!("BENCH ledger 50k photos, 1120 px: from the columns {best:?}");
+        }
         let mut ledger = build(
             filtered.len(),
             cell_count(filtered.len(), track.width),

@@ -1,0 +1,305 @@
+/// Reads the metadata JSON of catalog rows without building strings. The caller copies the text
+/// it keeps. Only the compact form Shadowroom writes is accepted. Everything else, including
+/// malformed text, is refused so that serde stays the one judge of unusual rows.
+namespace shadowroom.catalog
+
+/// Words per row: 1 when the row was read, one per key of `PHOTO`, one per key of `REMOTE` but
+/// the last, then the presence bits.
+priv const ROW: u64 = 40
+priv const REMOTE_BASE: u64 = 29
+/// Bits of the last word below `REMOTE_BIT` tell which optional values of `PHOTO` are not null.
+priv const REMOTE_BIT: u64 = 32
+/// The caller appends this many zero bytes to the JSON, so a fixed-size load never leaves it.
+priv const PADDING: u64 = 32
+
+@derive(Copy) priv enum Kind { Text, MaybeText, U8, U32, MaybeU32, I64, MaybeI64, U64, MaybeU64, MaybeF64, Bool, Flag, Label, Source, Type }
+
+/// A key with its closing quote and colon as three masked words.
+@derive(Copy) priv struct Key { a: u64, b: u64, c: u64, mask_a: u64, mask_b: u64, mask_c: u64, len: u64, kind: Kind }
+
+priv fn key(name: [u8], kind: Kind) -> Key {
+    let words = [0u64; 3]
+    let masks = [0u64; 3]
+    let n = name.len() + 2
+    for i in 0..n {
+        let byte: u8 = if i < name.len() { name[i] } else if i == name.len() { '"' } else { ':' }
+        words[i / 8] |= byte.to_u64() << (i % 8 * 8)
+        masks[i / 8] |= 0xff << (i % 8 * 8)
+    }
+    Key { a: words[0], b: words[1], c: words[2], mask_a: masks[0], mask_b: masks[1], mask_c: masks[2], len: n, kind }
+}
+
+/// Field order of `Photo` in `src/model.rs`.
+priv const PHOTO: [Key; 28] = [
+    key(b"source", .Source), key(b"id", .I64), key(b"path", .Text), key(b"filename", .Text),
+    key(b"folder", .Text), key(b"rating", .U8), key(b"flag", .Flag), key(b"label", .Label),
+    key(b"trashed", .Bool), key(b"width", .U32), key(b"height", .U32), key(b"captured_at", .MaybeI64),
+    key(b"captured_offset", .MaybeText), key(b"capture_time_kind", .Text), key(b"metadata_version", .U32),
+    key(b"camera", .Text), key(b"lens", .Text), key(b"iso", .MaybeU32), key(b"aperture", .MaybeF64),
+    key(b"shutter", .Text), key(b"focal_length", .MaybeF64), key(b"orientation", .U32),
+    key(b"size_bytes", .U64), key(b"modified_at", .I64), key(b"companion_path", .MaybeText),
+    key(b"dhash", .MaybeU64), key(b"companion_size_bytes", .U64), key(b"companion_modified_at", .I64),
+]
+/// Field order of `RemoteSource`, then the enum tag.
+priv const REMOTE: [Key; 11] = [
+    key(b"device_id", .Text), key(b"root_id", .Text), key(b"volume_id", .Text), key(b"relative_path", .Text),
+    key(b"size_bytes", .U64), key(b"modified_at", .I64), key(b"companion_path", .MaybeText),
+    key(b"companion_size_bytes", .U64), key(b"companion_modified_at", .I64), key(b"available", .Bool),
+    key(b"type", .Type),
+]
+/// Every remote key but `companion_path` and `available` must be present.
+priv const REMOTE_NEEDED: u64 = 0b101_1011_1111
+priv const REMOTE_AVAILABLE: u64 = 9
+
+/// Row `i` is `json[ends[i - 1]..ends[i]]`. Text is stored as its offset in `json` plus its
+/// length shifted left by 32.
+@export("sr_photo_rows")
+pub fn photo_rows(json: [u8], ends: [u32], mut rows: [u64]) -> i32 {
+    let n = ends.len()
+    if n > 0xffff_ffff || rows.len() != n * ROW { return 0 }
+    // Rows come from one writer, so a key usually follows the same key as in the row before.
+    let next = [0u8; 40]
+    let from: u64 = 0
+    for i in 0..n {
+        let to = ends[i].to_u64()
+        if to < from || to + PADDING > json.len() { return 0 }
+        let base = i * ROW
+        for w in 0..ROW { rows[base + w] = 0 }
+        if photo(json, from, to, base, mut next, mut rows) { rows[base] = 1 }
+        from = to
+    }
+    1
+}
+
+@inline(always)
+priv fn matches(k: Key, a: u64, b: u64, c: u64) -> bool {
+    ((a & k.mask_a) ^ k.a) | ((b & k.mask_b) ^ k.b) | ((c & k.mask_c) ^ k.c) == 0
+}
+
+/// The index of the key whose name starts at `at`, or the key count when it is unknown.
+@inline(always)
+priv fn find_key(json: [u8], at: u64, keys: [Key], guess: u64) -> u64 {
+    let a = std.bytes.load_u64_le(json, at)
+    let b = std.bytes.load_u64_le(json, at + 8)
+    let c = std.bytes.load_u64_le(json, at + 16)
+    if guess < keys.len() && matches(keys[guess], a, b, c) { return guess }
+    for i in 0..keys.len() { if matches(keys[i], a, b, c) { return i } }
+    keys.len()
+}
+
+priv fn photo(json: [u8], from: u64, to: u64, base: u64, mut next: [u8; 40], mut rows: [u64]) -> bool {
+    if from == to || json[from] != '{' { return false }
+    let at = from + 1
+    if json[at] == '}' { return at + 1 == to }
+    let seen: u64 = 0
+    let present: u64 = 0
+    let last: u64 = 28
+    loop {
+        if at >= to || json[at] != '"' { return false }
+        let k = find_key(json, at + 1, PHOTO, next[last].to_u64())
+        if k == 28 || seen >> k & 1 != 0 { return false }
+        next[last] = k.to_u8()
+        last = k
+        seen |= 1 << k
+        at += 1 + PHOTO[k].len
+        if PHOTO[k].kind is .Source {
+            let local = b"{\"type\":\"local\"}"
+            if std.bytes.load_u64_le(json, at) == std.bytes.load_u64_le(local, 0)
+                && std.bytes.load_u64_le(json, at + 8) == std.bytes.load_u64_le(local, 8) {
+                at += 16
+            } else {
+                at = remote(json, at, to, base, mut rows)
+                if at == 0 { return false }
+                present |= 1 << REMOTE_BIT
+            }
+        } else {
+            let found: u64 = 0
+            at = value(json, at, PHOTO[k].kind, mut found)
+            if at == 0 { return false }
+            if found != ABSENT {
+                present |= 1 << k
+                rows[base + 1 + k] = found
+            } else if ambiguous(json, at) {
+                return false
+            }
+        }
+        if at >= to { return false }
+        if json[at] == '}' { break }
+        if json[at] != ',' { return false }
+        at += 1
+    }
+    rows[base + ROW - 1] = rows[base + ROW - 1] | present
+    at + 1 == to
+}
+
+priv const ABSENT: u64 = 0xffff_ffff_ffff_ffff
+
+/// `u64.MAX` and `-1` are real values with the bits that otherwise mean null. Both end in a digit.
+@inline(always)
+priv fn ambiguous(json: [u8], end: u64) -> bool { json[end - 1] != 'l' }
+
+/// The `remote` variant of `PhotoSource`. Returns where it ends, or 0 when refused.
+priv fn remote(json: [u8], start: u64, to: u64, base: u64, mut rows: [u64]) -> u64 {
+    if json[start] != '{' { return 0 }
+    let at = start + 1
+    let seen: u64 = 0
+    let guess: u64 = 10
+    let present: u64 = 1 << (REMOTE_BIT + 1 + REMOTE_AVAILABLE)
+    loop {
+        if at >= to || json[at] != '"' { return 0 }
+        let k = find_key(json, at + 1, REMOTE, guess)
+        if k == 11 || seen >> k & 1 != 0 { return 0 }
+        guess = (k + 1) % 11
+        seen |= 1 << k
+        at += 1 + REMOTE[k].len
+        let found: u64 = 0
+        at = value(json, at, REMOTE[k].kind, mut found)
+        if at == 0 || at >= to { return 0 }
+        if k == REMOTE_AVAILABLE {
+            if found == 0 { present &= ~(1 << (REMOTE_BIT + 1 + REMOTE_AVAILABLE)) }
+        } else if k < 10 {
+            if found != ABSENT {
+                present |= 1 << (REMOTE_BIT + 1 + k)
+                rows[base + REMOTE_BASE + k] = found
+            } else if ambiguous(json, at) { return 0 }
+        }
+        if json[at] == '}' { break }
+        if json[at] != ',' { return 0 }
+        at += 1
+    }
+    if seen & REMOTE_NEEDED != REMOTE_NEEDED { return 0 }
+    rows[base + ROW - 1] = present
+    at + 1
+}
+
+/// Reads one value and returns where it ends, or 0 when refused. `found` receives its bits, or
+/// `ABSENT` for null.
+@inline(always)
+priv fn value(json: [u8], at: u64, kind: Kind, mut found: u64) -> u64 {
+    match kind {
+        .Text => text(json, at, mut found),
+        .MaybeText => if is_null(json, at) { found = ABSENT; at + 4 } else { text(json, at, mut found) },
+        .U8 => whole(json, at, 0xff, mut found),
+        .U32 => whole(json, at, 0xffff_ffff, mut found),
+        .MaybeU32 => if is_null(json, at) { found = ABSENT; at + 4 } else { whole(json, at, 0xffff_ffff, mut found) },
+        .U64 => whole(json, at, std.u64.MAX, mut found),
+        .MaybeU64 => if is_null(json, at) { found = ABSENT; at + 4 } else { whole(json, at, std.u64.MAX, mut found) },
+        .I64 => signed(json, at, mut found),
+        .MaybeI64 => if is_null(json, at) { found = ABSENT; at + 4 } else { signed(json, at, mut found) },
+        .MaybeF64 => if is_null(json, at) { found = ABSENT; at + 4 } else { decimal(json, at, mut found) },
+        .Bool => {
+            let word = std.bytes.load_u32_le(json, at)
+            if word == 0x65757274 { found = 1; at + 4 }
+            else if word == 0x736c6166 && json[at + 4] == 'e' { found = 0; at + 5 }
+            else { 0 }
+        },
+        .Flag => name(json, at, b"\"None\"", b"\"Pick\"", b"\"Reject\"", mut found),
+        .Label => {
+            let end = name(json, at, b"\"None\"", b"\"Red\"", b"\"Yellow\"", mut found)
+            if end != 0 { end } else { name(json, at, b"\"Green\"", b"\"Blue\"", b"\"Purple\"", mut found) }
+        },
+        .Type => name(json, at, b"\"remote\"", b"\"remote\"", b"\"remote\"", mut found),
+        .Source => 0,
+    }
+}
+
+@inline(always)
+priv fn is_null(json: [u8], at: u64) -> bool { std.bytes.load_u32_le(json, at) == 0x6c6c756e }
+
+/// One of three quoted enum names. The decision columns replace these values, so only their
+/// validity matters.
+priv fn name(json: [u8], at: u64, a: [u8], b: [u8], c: [u8], mut found: u64) -> u64 {
+    found = 0
+    for option in [a, b, c] {
+        let end = at + option.len()
+        if end <= json.len() && json[at..end] == option { return end }
+    }
+    0
+}
+
+/// A string without escapes. Control characters are invalid JSON and also stop the scan.
+@inline(always)
+priv fn text(json: [u8], start: u64, mut found: u64) -> u64 {
+    if json[start] != '"' { return 0 }
+    let from = start + 1
+    let at = from
+    let quote = std.simd.u8x32.splat('"')
+    let escape = std.simd.u8x32.splat('\\')
+    let space = std.simd.u8x32.splat(' ')
+    while at + 32 <= json.len() {
+        let chunk = std.simd.u8x32.load(json, at)
+        let stop = ((chunk == quote) | (chunk == escape) | (chunk < space)).bitmask()
+        if stop != 0 {
+            let end = at + stop.trailing_zeros().to_u64()
+            if json[end] != '"' { return 0 }
+            found = from | (end - from) << 32
+            return end + 1
+        }
+        at += 32
+    }
+    0
+}
+
+/// An unsigned whole number up to `limit`. A fraction or exponent is left for the caller, which
+/// accepts only a comma or brace next.
+@inline(always)
+priv fn whole(json: [u8], start: u64, limit: u64, mut found: u64) -> u64 {
+    let at = start
+    let sum: u64 = 0
+    while at < start + 19 && digit(json[at]) {
+        sum = sum * 10 + (json[at] - '0').to_u64()
+        at += 1
+    }
+    if at == start || (json[start] == '0' && at != start + 1) { return 0 }
+    if digit(json[at]) {
+        // Only a 20-digit number can still fit, and only just.
+        let last = (json[at] - '0').to_u64()
+        if at != start + 19 || sum > 1844674407370955161 || (sum == 1844674407370955161 && last > 5) { return 0 }
+        sum = sum * 10 + last
+        at += 1
+        if digit(json[at]) { return 0 }
+    }
+    if sum > limit { return 0 }
+    found = sum
+    at
+}
+
+@inline(always)
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// serde reads `-0` as a float and then rejects it, so it is refused here.
+@inline(always)
+priv fn signed(json: [u8], start: u64, mut found: u64) -> u64 {
+    if json[start] != '-' { return whole(json, start, 0x7fff_ffff_ffff_ffff, mut found) }
+    let size: u64 = 0
+    let end = whole(json, start + 1, 0x8000_0000_0000_0000, mut size)
+    if size == 0 { return 0 }
+    found = ~(size - 1)
+    end
+}
+
+priv const TENS: [f64; 19] = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18]
+
+/// A decimal number whose digits and power of ten are both exact floats. One division then gives
+/// the correctly rounded value. Longer numbers and exponents are refused.
+priv fn decimal(json: [u8], start: u64, mut found: u64) -> u64 {
+    let negative = json[start] == '-'
+    let first = if negative { start + 1 } else { start }
+    let at = first
+    let sum: u64 = 0
+    let point: u64 = 0
+    while at < first + 19 {
+        let c = json[at]
+        if digit(c) { sum = sum * 10 + (c - '0').to_u64() }
+        else if c == '.' && point == 0 && at > first { point = at }
+        else { break }
+        at += 1
+    }
+    let whole_end = if point == 0 { at } else { point }
+    if whole_end == first || (json[first] == '0' && whole_end != first + 1) { return 0 }
+    if point != 0 && at == point + 1 { return 0 }
+    if sum > 0x20_0000_0000_0000 || digit(json[at]) { return 0 }
+    let size = sum.to_f64() / TENS[if point == 0 { 0 } else { at - point - 1 }]
+    found = (if negative { -size } else { size }).to_bits()
+    at
+}

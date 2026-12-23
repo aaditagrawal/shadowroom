@@ -1,6 +1,7 @@
 //! Read-only, cancellable scanning. EXIF reads headers; image pixels are decoded lazily by media workers.
 use crate::{
     catalog::{Catalog, IndexedFile},
+    kernels::ingest::{ExifExtra, Pairing},
     model::{Photo, parse_capture_offset},
 };
 use anyhow::{Context, Result, bail};
@@ -217,6 +218,7 @@ fn scan(
         }
         let mut paths = Vec::new();
         let mut children = Vec::new();
+        let is_root = directory == root;
         match fs::read_dir(&directory) {
             Ok(entries) => {
                 listed.insert(directory.clone());
@@ -224,7 +226,7 @@ fn scan(
                     if stop.is_set() {
                         break;
                     }
-                    if directory == root {
+                    if is_root {
                         root_entries += 1;
                     }
                     match file {
@@ -238,22 +240,13 @@ fn scan(
                                     let path = file.path();
                                     if let Some(format) = still_format(&path) {
                                         seen.insert(path.clone());
-                                        let raw = format == "RAW";
-                                        let jpeg = format == "JPEG";
-                                        let processed = jpeg || format == "HEIF";
-                                        let stem = if options.pair_raw_jpeg && (raw || processed) {
-                                            stem(&path)
-                                        } else {
-                                            String::new()
+                                        let kind = match format {
+                                            "RAW" => Pairing::Raw,
+                                            "JPEG" => Pairing::Jpeg,
+                                            "HEIF" => Pairing::Heif,
+                                            _ => Pairing::Other,
                                         };
-                                        paths.push(FolderEntry {
-                                            path,
-                                            file,
-                                            raw,
-                                            jpeg,
-                                            processed,
-                                            stem,
-                                        });
+                                        paths.push(FolderEntry { path, file, kind });
                                     } else if extension(&path) == "avif" {
                                         report_error(
                                             sender,
@@ -279,7 +272,7 @@ fn scan(
                     }
                 }
             }
-            Err(error) if directory == root => {
+            Err(error) if is_root => {
                 return Err(error).with_context(|| format!("Read source {}", root.display()));
             }
             Err(error) => report_error(sender, &mut progress, &directory, error.to_string()),
@@ -397,14 +390,41 @@ struct FolderEntry {
     // Pair by name first. A large flat folder can show its first page
     // without stat'ing every remaining file or opening them on cancellation.
     file: fs::DirEntry,
-    raw: bool,
-    jpeg: bool,
-    processed: bool,
-    stem: String,
+    kind: Pairing,
+}
+/// The files of a folder in path order, each with its index in `files`. A RAW file comes with the
+/// place in that order of the first JPEG, or else HEIF, with its stem.
+pub(crate) fn folder_order(files: &[(&Path, Pairing)]) -> Vec<(usize, Option<usize>)> {
+    if let Some(order) = crate::kernels::ingest::pair_names(files) {
+        return order;
+    }
+    let mut sorted: Vec<_> = (files.iter().enumerate())
+        .map(|(index, &(path, kind))| (path, kind, index))
+        .collect();
+    sorted.sort_unstable_by_key(|file| file.0);
+    // Insert JPEGs first, then HEIFs, in native path order.
+    let mut processed = HashMap::new();
+    for wanted in [Pairing::Jpeg, Pairing::Heif] {
+        for (place, &(path, kind, _)) in sorted.iter().enumerate() {
+            if kind == wanted {
+                processed.entry(stem(path)).or_insert(place);
+            }
+        }
+    }
+    sorted
+        .into_iter()
+        .map(|(path, kind, index)| {
+            let raw = kind == Pairing::Raw && !processed.is_empty();
+            (
+                index,
+                raw.then(|| processed.get(&stem(path)).copied()).flatten(),
+            )
+        })
+        .collect()
 }
 fn process_folder(
     catalog: &Catalog,
-    mut paths: Vec<FolderEntry>,
+    paths: Vec<FolderEntry>,
     options: &IndexOptions,
     existing: &HashMap<PathBuf, IndexedFile>,
     stop: Cancel<'_>,
@@ -417,35 +437,30 @@ fn process_folder(
     if stop.is_set() {
         return Ok(());
     }
-    paths.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    let files: Vec<_> = paths.iter().map(|e| (e.path.as_path(), e.kind)).collect();
+    let order = folder_order(&files);
+    let mut entries: Vec<_> = paths.into_iter().map(Some).collect();
+    let (paths, partners): (Vec<_>, Vec<_>) = order
+        .into_iter()
+        .filter_map(|(index, partner)| Some((entries[index].take()?, partner)))
+        .unzip();
     // Each claimed companion is processed only with its owner.
-    let mut jpegs: HashMap<&str, usize> = HashMap::new();
-    if options.pair_raw_jpeg {
-        // Insert JPEGs first, then HEIFs, in native path order. Stems and
-        // classifications are computed once, rather than in sort comparators.
-        for jpeg in [true, false] {
-            for (index, entry) in paths.iter().enumerate() {
-                if entry.processed && entry.jpeg == jpeg {
-                    jpegs.entry(&entry.stem).or_insert(index);
-                }
-            }
-        }
-    }
     let mut pairs = HashMap::new();
     if options.pair_raw_jpeg {
         // Preserve independently cataloged IDs and established companion owners.
         let independent: HashSet<_> = paths
             .iter()
-            .filter(|entry| entry.raw && existing.contains_key(&entry.path))
-            .filter_map(|entry| jpegs.get(entry.stem.as_str()).copied())
+            .zip(&partners)
+            .filter(|(entry, _)| entry.kind == Pairing::Raw && existing.contains_key(&entry.path))
+            .filter_map(|(_, partner)| *partner)
             .filter(|&jpeg| existing.contains_key(&paths[jpeg].path))
             .collect();
         let mut raws: Vec<_> = paths
             .iter()
             .enumerate()
-            .filter(|(_, entry)| entry.raw)
+            .filter(|(_, entry)| entry.kind == Pairing::Raw)
             .map(|(index, entry)| {
-                let companion = jpegs.get(entry.stem.as_str()).copied();
+                let companion = partners[index];
                 let owns = companion.is_some_and(|jpeg| {
                     existing
                         .get(&entry.path)
@@ -454,10 +469,8 @@ fn process_folder(
                 (index, companion, owns)
             })
             .collect();
-        raws.sort_unstable_by(|a, b| {
-            b.2.cmp(&a.2)
-                .then_with(|| paths[a.0].path.cmp(&paths[b.0].path))
-        });
+        // The places already follow the order of the paths.
+        raws.sort_unstable_by_key(|&(place, _, owns)| (!owns, place));
         let mut claimed = HashSet::new();
         for (raw, companion, _) in raws {
             if let Some(jpeg) = companion {
@@ -474,7 +487,7 @@ fn process_folder(
         }
         let path = &entry.path;
         progress.scanned += 1;
-        progress.current_path = path.clone();
+        progress.current_path.clone_from(path);
         if companions.contains(&index) {
             continue;
         }
@@ -744,15 +757,14 @@ fn read_metadata(photo: &mut Photo) -> Result<()> {
     match source
         .as_mut()
         .map_err(|error| anyhow::anyhow!("{error}"))
-        .and_then(|file| read_exif_from(&photo.path, file))
-    {
-        Ok(Some(exif)) => {
-            apply_exif(photo, &exif);
-            if is_raw(&photo.path) {
-                if let Some((width, height)) = raw_sensor_dimensions(exif.buf()) {
-                    photo.width = width;
-                    photo.height = height;
-                }
+        .and_then(|file| {
+            let path = photo.path.clone();
+            exif_into(&path, file, photo, is_raw(&path))
+        }) {
+        Ok(Some(extra)) => {
+            if let Some((width, height)) = extra.sensor {
+                photo.width = width;
+                photo.height = height;
             }
         }
         Ok(None) => {}
@@ -823,10 +835,9 @@ fn read_metadata(photo: &mut Photo) -> Result<()> {
         match source
             .as_mut()
             .map_err(|error| anyhow::anyhow!("{error}"))
-            .and_then(|file| read_exif_from(companion, file))
+            .and_then(|file| exif_into(companion, file, &mut fallback, false))
         {
-            Ok(Some(exif)) => apply_exif(&mut fallback, &exif),
-            Ok(None) => {}
+            Ok(_) => {}
             Err(error) => {
                 if failure.is_none() {
                     failure = Some(error);
@@ -1025,6 +1036,9 @@ pub(crate) fn read_exif_bounded(path: &Path) -> Result<Option<exif::Exif>> {
 // Find the first FF that isn't a stuffed FF 00 in the compressed data.
 // Leave a terminal FF to the caller, which can read across a buffer boundary.
 fn jpeg_marker_offset(bytes: &[u8]) -> Option<usize> {
+    if let Some(offset) = crate::kernels::ingest::jpeg_marker(bytes) {
+        return offset;
+    }
     let first = memchr::memchr(0xff, bytes)?;
     if bytes.get(first + 1) != Some(&0) {
         return Some(first);
@@ -1052,7 +1066,7 @@ fn jpeg_marker_offset(bytes: &[u8]) -> Option<usize> {
 // The caller consumed SOI and capped the reader. Stay on small reads for
 // headers. Only ask for larger blocks once we reach compressed scan data,
 // where APP1 can still occur between scans or before EOI.
-fn jpeg_exif(mut input: impl BufRead) -> Result<exif::Exif, exif::Error> {
+fn jpeg_exif(mut input: impl BufRead) -> Result<Vec<u8>, exif::Error> {
     if let Some(exif) = jpeg_exif_before_scan(&mut input)? {
         return Ok(exif);
     }
@@ -1066,7 +1080,7 @@ fn jpeg_exif(mut input: impl BufRead) -> Result<exif::Exif, exif::Error> {
 
 // None means we consumed a Start of Scan header. EOI and malformed
 // segments still terminate the entire search, even in progressive files.
-fn jpeg_exif_before_scan(input: &mut impl BufRead) -> Result<Option<exif::Exif>, exif::Error> {
+fn jpeg_exif_before_scan(input: &mut impl BufRead) -> Result<Option<Vec<u8>>, exif::Error> {
     use exif::Error;
     fn marker(input: &mut impl BufRead) -> std::io::Result<u8> {
         loop {
@@ -1091,10 +1105,7 @@ fn jpeg_exif_before_scan(input: &mut impl BufRead) -> Result<Option<exif::Exif>,
             input.consume(n);
         }
     }
-    let read_error = |err: std::io::Error| match err.kind() {
-        std::io::ErrorKind::UnexpectedEof => Error::InvalidFormat("Broken JPEG file"),
-        _ => Error::Io(err),
-    };
+    let read_error = jpeg_read_error;
     loop {
         let code = marker(input).map_err(read_error)?;
         match code {
@@ -1115,7 +1126,7 @@ fn jpeg_exif_before_scan(input: &mut impl BufRead) -> Result<Option<exif::Exif>,
             if id == *b"Exif\0\0" {
                 let mut payload = vec![0; usize::from(len)];
                 input.read_exact(&mut payload).map_err(read_error)?;
-                return exif::Reader::new().read_raw(payload).map(Some);
+                return Ok(Some(payload));
             }
         }
         // Read through unrelated segments so they count against the budget.
@@ -1128,10 +1139,110 @@ fn jpeg_exif_before_scan(input: &mut impl BufRead) -> Result<Option<exif::Exif>,
     }
 }
 
+fn jpeg_read_error(err: std::io::Error) -> exif::Error {
+    match err.kind() {
+        std::io::ErrorKind::UnexpectedEof => exif::Error::InvalidFormat("Broken JPEG file"),
+        _ => exif::Error::Io(err),
+    }
+}
+
+/// EXIF data read from a file, before its fields are looked up.
+enum ExifData {
+    /// The start of a TIFF or RAW file. Its readable part counts even when the rest is damaged.
+    Prefix(Vec<u8>),
+    /// A JPEG's record, which must be sound as a whole.
+    Record(Vec<u8>),
+    Parsed(exif::Exif),
+}
+impl ExifData {
+    fn parse(self) -> Result<exif::Exif, exif::Error> {
+        let mut reader = exif::Reader::new();
+        match self {
+            Self::Prefix(bytes) => reader
+                .continue_on_error(true)
+                .read_raw(bytes)
+                .or_else(|e| e.distill_partial_result(|_| {})),
+            Self::Record(bytes) => reader.read_raw(bytes),
+            Self::Parsed(exif) => Ok(exif),
+        }
+    }
+}
+
+/// `None` for a file without EXIF data, or a RAW file with an unknown structure.
+fn known_exif<T>(path: &Path, parsed: Result<T, exif::Error>) -> Result<Option<T>> {
+    match parsed {
+        Ok(exif) => Ok(Some(exif)),
+        Err(exif::Error::NotFound(_)) => Ok(None),
+        Err(exif::Error::InvalidFormat(_)) if is_raw(path) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub(crate) fn read_exif_from(
     path: &Path,
     file: &mut (impl Read + Seek),
 ) -> Result<Option<exif::Exif>> {
+    match read_exif_data(path, file)? {
+        Some(data) => known_exif(path, data.parse()),
+        None => Ok(None),
+    }
+}
+
+/// The metadata version of a row with nothing but the EXIF fields of its own file. The indexer
+/// reads files again unless those are all that it would store.
+pub(crate) fn exif_version(photo: &Photo, sensor: Option<(u32, u32)>) -> u32 {
+    let format = still_format(&photo.path);
+    let complete = matches!(format, Some("JPEG" | "RAW"))
+        && photo.width > 0
+        && photo.height > 0
+        && photo.orientation > 0
+        && sensor.is_none_or(|size| size == (photo.width, photo.height));
+    if complete { METADATA_VERSION } else { 0 }
+}
+
+/// Copies the EXIF fields of a file to `photo`. Returns `None` when it has none.
+pub(crate) fn exif_into(
+    path: &Path,
+    file: &mut (impl Read + Seek),
+    photo: &mut Photo,
+    raw: bool,
+) -> Result<Option<ExifExtra>> {
+    let Some(data) = read_exif_data(path, file)? else {
+        return Ok(None);
+    };
+    let read = match &data {
+        ExifData::Prefix(bytes) => crate::kernels::ingest::apply_exif(photo, bytes, true, raw),
+        ExifData::Record(bytes) => crate::kernels::ingest::apply_exif(photo, bytes, false, raw),
+        ExifData::Parsed(_) => None,
+    };
+    if read.is_some() {
+        return Ok(read);
+    }
+    let Some(exif) = known_exif(path, data.parse())? else {
+        return Ok(None);
+    };
+    apply_exif(photo, &exif);
+    let text = |tag| {
+        exif.get_field(tag, exif::In::PRIMARY)
+            .and_then(|f| match &f.value {
+                exif::Value::Ascii(values) => values.first().map(|s| {
+                    String::from_utf8_lossy(s)
+                        .trim_matches('\0')
+                        .trim()
+                        .to_string()
+                }),
+                _ => None,
+            })
+            .unwrap_or_default()
+    };
+    Ok(Some(ExifExtra {
+        make: text(exif::Tag::Make),
+        serial: text(exif::Tag::BodySerialNumber),
+        sensor: raw.then(|| raw_sensor_dimensions(exif.buf())).flatten(),
+    }))
+}
+
+fn read_exif_data(path: &Path, file: &mut (impl Read + Seek)) -> Result<Option<ExifData>> {
     let ext = extension(path);
     if ext == "bmp" || crate::jxl::is_jxl(path) {
         return Ok(None);
@@ -1156,38 +1267,40 @@ pub(crate) fn read_exif_from(
     if magic == [b'I', b'I', 43, 0] || magic == [b'M', b'M', 0, 43] {
         return Ok(None);
     }
-    let reader = exif::Reader::new();
-    let parsed = if magic == [b'I', b'I', 42, 0] || magic == [b'M', b'M', 0, 42] {
+    let data = if magic == [b'I', b'I', 42, 0] || magic == [b'M', b'M', 0, 42] {
         // Start with one page and extend sequentially only to referenced IFDs
         // and tag values. Keep the old 256 KiB ceiling and partial EXIF behavior.
         // A TIFF with a JPEG extension may already have supplied IFD data.
         let prefix = read_tiff_prefix(&mut prefix[4..].chain(file), magic)?;
-        let mut reader = reader;
-        reader.continue_on_error(true);
-        reader
-            .read_raw(prefix)
-            .or_else(|e| e.distill_partial_result(|_| {}))
+        Ok(ExifData::Prefix(prefix))
     } else if magic.starts_with(&[0xff, 0xd8]) {
         // Retain the first marker from the format probe without reopening or
         // rewinding the file. Include the probe itself in the read budget.
-        let tail = BufReader::new(MetadataReader {
+        let mut tail = MetadataReader {
             file,
             remaining: METADATA_READ_LIMIT - n,
-        });
-        jpeg_exif(prefix[2..].chain(tail))
+        };
+        let start = &prefix[2..];
+        if let Some((from, len)) = crate::kernels::ingest::jpeg_exif_at(start) {
+            let known = &start[from..start.len().min(from + len)];
+            let mut record = vec![0; len];
+            record[..known.len()].copy_from_slice(known);
+            tail.read_exact(&mut record[known.len()..])
+                .map(|()| ExifData::Record(record))
+                .map_err(jpeg_read_error)
+        } else {
+            jpeg_exif(start.chain(BufReader::new(tail))).map(ExifData::Record)
+        }
     } else {
         file.seek(SeekFrom::Start(0))?;
-        reader.read_from_container(&mut BufReader::new(MetadataReader {
-            file,
-            remaining: METADATA_READ_LIMIT,
-        }))
+        exif::Reader::new()
+            .read_from_container(&mut BufReader::new(MetadataReader {
+                file,
+                remaining: METADATA_READ_LIMIT,
+            }))
+            .map(ExifData::Parsed)
     };
-    match parsed {
-        Ok(exif) => Ok(Some(exif)),
-        Err(exif::Error::NotFound(_)) => Ok(None),
-        Err(exif::Error::InvalidFormat(_)) if is_raw(path) => Ok(None),
-        Err(error) => Err(error.into()),
-    }
+    known_exif(path, data)
 }
 const TIFF_PREFIX_LIMIT: usize = 256 * 1024;
 fn extend_tiff_prefix(
@@ -1210,6 +1323,19 @@ fn read_tiff_prefix(file: &mut impl Read, magic: [u8; 4]) -> std::io::Result<Vec
     let mut bytes = Vec::with_capacity(4096);
     bytes.extend_from_slice(&magic);
     extend_tiff_prefix(file, &mut bytes, 4096)?;
+    let mut at_end = bytes.len() < 4096;
+    // The kernel starts over for every page. Cameras need a few; the walk below
+    // keeps its place in a file made to need many.
+    for _ in 0..8 {
+        let Some(need) = crate::kernels::ingest::tiff_prefix(&bytes, at_end) else {
+            break;
+        };
+        let Some(need) = need else {
+            return Ok(bytes);
+        };
+        extend_tiff_prefix(file, &mut bytes, need)?;
+        at_end = bytes.len() < need;
+    }
     let little = magic[0] == b'I';
     let word = |data: &[u8], at: usize| -> Option<usize> {
         let value = data.get(at..at.checked_add(2)?)?.try_into().ok()?;
@@ -1375,7 +1501,10 @@ pub(crate) fn apply_exif(photo: &mut Photo, exif: &exif::Exif) {
     let date = text(Tag::DateTimeOriginal);
     let subsec = text(Tag::SubSecTimeOriginal);
     let offset = text(Tag::OffsetTimeOriginal);
-    if let Some(time) = parse_capture_time(&date, &subsec, &offset) {
+    apply_capture_time(photo, parse_capture_time(&date, &subsec, &offset), offset);
+}
+pub(crate) fn apply_capture_time(photo: &mut Photo, time: Option<i64>, offset: String) {
+    if let Some(time) = time {
         photo.captured_at = Some(time);
         photo.captured_offset = parse_capture_offset(&offset).map(|_| offset);
         photo.capture_time_kind = if photo.captured_offset.is_some() {
@@ -1386,7 +1515,7 @@ pub(crate) fn apply_exif(photo: &mut Photo, exif: &exif::Exif) {
         .into();
     }
 }
-fn parse_capture_time(date: &str, subsec: &str, offset: &str) -> Option<i64> {
+pub(crate) fn parse_capture_time(date: &str, subsec: &str, offset: &str) -> Option<i64> {
     let base = chrono::NaiveDateTime::parse_from_str(date, "%Y:%m:%d %H:%M:%S").ok()?;
     let fraction: String = subsec
         .chars()
@@ -1490,6 +1619,31 @@ pub fn discover_drives() -> Vec<Drive> {
     drives.sort_by(|a, b| a.path.cmp(&b.path));
     drives
 }
+/// Mount ID, device number, source and mount point of the volumes on block devices.
+#[cfg(target_os = "linux")]
+pub(crate) fn block_mounts(mounts: &str) -> Vec<[String; 4]> {
+    if let Some(rows) = crate::kernels::ingest::mounts(mounts) {
+        return rows;
+    }
+    mounts
+        .lines()
+        .filter_map(|line| {
+            let (left, right) = line.split_once(" - ")?;
+            let source = right.split_whitespace().nth(1)?;
+            let mut fields = left.split_whitespace();
+            let (id, device, mount) = (fields.next()?, fields.nth(1)?, fields.nth(1)?);
+            source.starts_with("/dev/").then(|| {
+                let source = unescape_mount(source);
+                [
+                    id.to_owned(),
+                    device.to_owned(),
+                    source,
+                    unescape_mount(mount),
+                ]
+            })
+        })
+        .collect()
+}
 #[cfg(target_os = "linux")]
 fn removable_mounts(
     mounts: &str,
@@ -1498,38 +1652,23 @@ fn removable_mounts(
 ) -> Vec<PathBuf> {
     let mut live = HashSet::new();
     let mut paths = Vec::new();
-    for line in mounts.lines() {
-        let Some((left, right)) = line.split_once(" - ") else {
-            continue;
-        };
-        let Some(source) = right
-            .split_whitespace()
-            .nth(1)
-            .filter(|s| s.starts_with("/dev/"))
-        else {
-            continue;
-        };
-        let mut fields = left.split_whitespace();
-        let (Some(id), Some(device), Some(mount)) = (fields.next(), fields.nth(1), fields.nth(1))
-        else {
-            continue;
-        };
+    for [id, device, source, mount] in block_mounts(mounts) {
         // Internal disks also live under /mnt, /media and /run/media. Only
         // hardware evidence should opt a volume into auto-import and eject.
-        let key = (id.to_owned(), device.to_owned());
+        let key = (id, device);
         if *cached.entry(key.clone()).or_insert_with(|| {
-            let block = sys_block.join(device).canonicalize().or_else(|_| {
+            let block = sys_block.join(&key.1).canonicalize().or_else(|_| {
                 // Filesystems such as Btrfs can report an anonymous device
                 // number in mountinfo. Resolve the source block node instead.
                 use std::os::unix::fs::MetadataExt;
-                let dev = fs::metadata(unescape_mount(source))?.rdev();
+                let dev = fs::metadata(&source)?.rdev();
                 sys_block
                     .join(format!("{}:{}", libc::major(dev), libc::minor(dev)))
                     .canonicalize()
             });
             block.is_ok_and(|path| removable_device(&path))
         }) {
-            paths.push(PathBuf::from(unescape_mount(mount)));
+            paths.push(PathBuf::from(mount));
         }
         live.insert(key);
     }
@@ -2047,7 +2186,7 @@ mod tests {
             for size in [1, 2, 7, 127, 8192] {
                 let input = BufReader::with_capacity(size, &jpeg[2..end]);
                 assert_eq!(
-                    comparable(jpeg_exif(input)),
+                    comparable(jpeg_exif(input).and_then(|b| exif::Reader::new().read_raw(b))),
                     reference,
                     "end {end}, buffer {size}"
                 );
