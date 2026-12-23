@@ -2,8 +2,53 @@
 
 For the current Linux workflow, see [Linux builds](LINUX-BUILDS.md). It traces
 the GitHub jobs and the separate COPR workers and explains how to reproduce
-the measurements. This page records earlier CI changes. Application startup
+the measurements. This page records CI changes. Application startup
 and photo review measurements are in [Performance](PERFORMANCE.md).
+
+## Shorter tests and warm builds after 0.2.26
+
+The Blood kernels in 0.2.26 added a third round of tests: 4,696 instead of 3,576.
+These changes take the time back without dropping a test or changing how the
+shipped programs are compiled. All runs used warm caches; times are m:ss.
+
+| Run | Elapsed | All jobs | Ubuntu core | macOS core | EL8 | Fedora | macOS package |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [0.2.26](https://github.com/aaditagrawal/shadowroom/actions/runs/51435102373) (1) | 9:57 | 33:08 | 8:21 | 4:18 | 5:49 | 4:33 | 9:34 |
+| [After, first](https://github.com/aaditagrawal/shadowroom/actions/runs/51442032088) (1) | 6:26 | 23:49 | 4:45 | 3:36 | 6:09 | 4:37 | 4:13 |
+| [After, second](https://github.com/aaditagrawal/shadowroom/actions/runs/51445909760) (2) | 7:18 | 24:39 | 4:00 | 3:31 | 5:42 | 4:07 | 6:48 |
+| [After, third](https://github.com/aaditagrawal/shadowroom/actions/runs/51447370033) | 6:21 | 24:30 | 4:09 | 3:46 | 4:28 | 5:44 | 5:46 |
+
+1. macOS core failed on the theme watcher test described below. Its later test
+   programs did not run, so its time is slightly low.
+2. Still built the Blood kernels. The third run took them from the cache.
+
+About 3:20 of the macOS package time in the first row came from a damaged cache,
+not from the code. Runners also vary: the macOS build compiled exactly the same
+crates in 3:34, 5:45 and 5:00.
+
+- **Optimized dependencies in tests.** Tests spend their time decoding and
+  comparing photos. Cargo now optimizes the dependencies, and
+  `crates/reference` holds the slow reference versions that the faster code is
+  compared with. Shadowroom itself still compiles without optimization, with
+  overflow and debug checks. Optimizing it too made tests faster but each build
+  took over a minute longer. The main suite with Blood went from 605 to 182 CPU
+  seconds on a four-core laptop.
+- **Every CPU, and memory for temporary files** on Linux. macOS still tests a disk.
+- **One release build per job.** The shipped programs and the desktop tests were
+  built one after the other. `tests/binaries.rs` lets one command build both. The
+  programs are byte-identical. This helps macOS; EL8 was already using every core.
+- **No partial caches.** `cache-on-failure` saved a half-finished cache under its
+  final name when a macOS run was cancelled. GitHub never replaces a cache, so
+  each later run compiled GPUI again. Only complete builds save now.
+- **Narrower cache keys.** A new Blood kernel or an empty Cargo feature no longer
+  rebuilds the codecs or GPUI. The kernels have their own cache.
+- **A watcher fix.** `changes_are_reported_without_waiting_for_the_next_look`
+  failed on macOS because the app missed real theme changes: dropping a watched
+  folder restarts the event stream. The old code failed 7 of 96 runs under load,
+  the new code none of 96.
+
+The [raw timings](benchmarks/actions-0.2.26.json) include every job and step.
+What remains is mostly the optimized release build, which defines what users get.
 
 ## Original failure
 
@@ -111,16 +156,18 @@ commit hashes and job/step durations, without runner logs or private files.
 
 Run a full successful workflow, then repeat the same revision after its caches
 have been saved with `gh run rerun RUN_ID --repo aaditagrawal/shadowroom`.
-Record cache hits from the workflow logs. Export both timelines:
+Record cache hits from the workflow logs. Compare both:
 
 ```sh
-gh run view RUN_ID --repo aaditagrawal/shadowroom --attempt 1 \
-  --json attempt,databaseId,url,headSha,status,conclusion,createdAt,jobs > first.json
-gh run view RUN_ID --repo aaditagrawal/shadowroom --attempt 2 \
-  --json attempt,databaseId,url,headSha,status,conclusion,createdAt,jobs > warm.json
-uv run --no-project python scripts/summarize-actions.py \
-  first=first.json warm=warm.json --output actions.json
+bun scripts/ci-score.ts WARM_RUN_ID --against FIRST_RUN_ID --json actions.json
 ```
+
+It lists the jobs and slow steps, then every test the first run had and the other
+did not, by job and feature set. It fails if one is missing, so a run cannot look
+faster by testing less. A rerun keeps its run ID and only its latest attempt is
+read; to compare two runs of one commit, start the second with
+`gh workflow run ci.yml --ref BRANCH`. Branches other than main do not save Rust
+caches.
 
 Runner elapsed time spans first job start through final job completion and
 includes dependency waits. Summed job time counts parallel jobs separately.
