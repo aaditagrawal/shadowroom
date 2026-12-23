@@ -1,0 +1,11 @@
+[package]
+name = "shadowroom-reference"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Shadowroom's portable Rust pixel and network loops"
+license = "Apache-2.0"
+repository = "https://github.com/aaditagrawal/shadowroom"
+
+[dependencies]
+anyhow = "1"

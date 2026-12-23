@@ -33,7 +33,7 @@ class DependencyIdentity(unittest.TestCase):
             "env.MACOSX_DEPLOYMENT_TARGET",
             "needs.preflight.outputs.dependency_key",
             "vendor/**",
-            "scripts/normalize-xattr-mtimes.py",
+            "scripts/normalize-xattr-mtimes.ts",
         ):
             self.assertIn(part, key)
         self.assertNotIn("Cargo.lock", key)
@@ -62,6 +62,59 @@ class DependencyIdentity(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "does not match"):
                 key("0.2.2", locked="0.2.1")
 
+    def test_only_inputs_of_release_dependencies_change_the_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Cargo.lock").write_text(
+                '[[package]]\nname="shadowroom"\nversion="1.0.0"\n'
+            )
+
+            def key(rest):
+                (root / "Cargo.toml").write_text(
+                    f'[package]\nname="shadowroom"\nversion="1.0.0"\n{rest}'
+                )
+                return planner.dependency_key(root)
+
+            original = key('[features]\ndesktop=["dep:gpui"]\n[profile.release]\nlto="thin"\n')
+            for same in (
+                '[features]\ndesktop=["dep:gpui"]\nblood=[]\n[profile.release]\nlto="thin"\n',
+                '[features]\ndesktop=["dep:gpui"]\n[profile.release]\nlto="thin"\n'
+                "[profile.test]\nopt-level=1\n",
+            ):
+                self.assertEqual(key(same), original)
+            for other in (
+                '[features]\ndesktop=["dep:gpui"]\nx=["dep:y"]\n[profile.release]\nlto="thin"\n',
+                '[features]\ndesktop=["dep:gpui"]\n[profile.release]\nlto="fat"\n',
+            ):
+                self.assertNotEqual(key(other), original)
+
+    def test_codecs_rebuild_only_when_their_own_inputs_change(self):
+        project = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            names = (
+                "packaging/release-inputs.json",
+                "packaging/linux/Containerfile",
+                "scripts/build-release-codecs.sh",
+            )
+            for name in names:
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy(project / name, root / name)
+            original = planner.codecs_key(root)
+            manifest = root / names[0]
+            inputs = json.loads(manifest.read_text())
+            next(i for i in inputs["inputs"] if i["kind"] != "codecs")["sha256"] = "0"
+            manifest.write_text(json.dumps(inputs))
+            self.assertEqual(planner.codecs_key(root), original)
+            next(i for i in inputs["inputs"] if i["kind"] == "codecs")["sha256"] = "0"
+            manifest.write_text(json.dumps(inputs))
+            self.assertNotEqual(planner.codecs_key(root), original)
+            for name in names[1:]:
+                before = planner.codecs_key(root)
+                with (root / name).open("a") as file:
+                    file.write("# changed\n")
+                self.assertNotEqual(planner.codecs_key(root), before)
+
 
 class FedoraCompileIdentity(unittest.TestCase):
     project = Path(__file__).resolve().parents[2]
@@ -77,7 +130,8 @@ class FedoraCompileIdentity(unittest.TestCase):
         for name in (
             self.build,
             "scripts/rpm-build-srpm.sh",
-            "scripts/rpm-prepare.py",
+            "scripts/lib.ts",
+            "scripts/rpm-prepare.ts",
             "packaging/linux/release.toml",
         ):
             path = self.root / name
@@ -124,7 +178,7 @@ class FedoraCompileIdentity(unittest.TestCase):
             ("packaging/linux/release.toml", "opt-level = 2", "opt-level = 3"),
             ("packaging/rpm/Containerfile", "@sha256:", "@sha256:0"),
             ("scripts/rpm-build-srpm.sh", "--versioned-dirs", "--no-delete"),
-            ("scripts/rpm-prepare.py", "RUST_VERSION", "NEW_RUST_VERSION"),
+            ("scripts/rpm-prepare.ts", "RUST_VERSION", "NEW_RUST_VERSION"),
             ("vendor/xattr/src/lib.rs", "\n", "\n// modified\n"),
         ):
             with self.subTest(name=name, change=old):
@@ -320,7 +374,7 @@ class PromotionSafety(unittest.TestCase):
             "docs/guide/import.md",
             "docs/guide/index.html",
             ".github/workflows/ci.yml",
-            "scripts/check-docs.py",
+            "scripts/check-docs.ts",
             "new-file",
         ):
             with self.subTest(path=path):

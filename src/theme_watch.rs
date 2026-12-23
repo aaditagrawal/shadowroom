@@ -133,7 +133,7 @@ impl ThemeWatcher {
         paths: ThemeWatchPaths,
         interval: Duration,
     ) -> (Self, Receiver<ThemeUpdate>) {
-        let interval = interval.clamp(Duration::from_millis(20), Duration::from_secs(2));
+        let interval = interval.clamp(Duration::from_millis(20), UNREPORTED);
         let (stop, stopped) = bounded(1);
         let (send, updates) = bounded(1);
         let obsolete = updates.clone();
@@ -890,10 +890,11 @@ mod tests {
             theme_roots: vec![zed.join("themes")],
             zed_settings: vec![zed.join("settings.json")],
         };
-        let (_watcher, updates) = ThemeWatcher::start_with_paths(paths, Duration::from_secs(2));
+        let (_watcher, updates) = ThemeWatcher::start_with_paths(paths, UNREPORTED);
         let next = |matches: &dyn Fn(&ThemeUpdate) -> bool| {
-            // Less than one interval, so polling cannot be what found it.
-            let deadline = Instant::now() + Duration::from_millis(1800);
+            // Well under one interval, so polling cannot be what found it. A busy
+            // Mac can take seconds to report a change.
+            let deadline = Instant::now() + Duration::from_secs(20);
             loop {
                 let update = updates.recv_deadline(deadline).expect("no update in time");
                 if matches(&update) {

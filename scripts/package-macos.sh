@@ -40,12 +40,12 @@ if [[ $skip_build -eq 0 ]]; then
     fi
 fi
 metadata=$("$cargo_bin" metadata --format-version 1 --no-deps --locked)
-target_root=$(printf '%s' "$metadata" | uv run --no-project python -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+target_root=$(printf '%s' "$metadata" | bun -p '(await Bun.stdin.json()).target_directory')
 binary="$target_root/$profile/shadowroom"
 [[ -x "$binary" ]] || { printf 'Binary missing: %s\n' "$binary" >&2; exit 1; }
 remote_binary="$target_root/$profile/shadowroom-remote"
 [[ -x "$remote_binary" ]] || { printf 'Remote agent missing: %s\n' "$remote_binary" >&2; exit 1; }
-version=$(printf '%s' "$metadata" | uv run --no-project python -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"]=="shadowroom"))')
+version=$(printf '%s' "$metadata" | bun -p '(await Bun.stdin.json()).packages.find((p) => p.name === "shadowroom").version')
 architecture=$(uname -m)
 package="Shadowroom-$version-macos-$architecture"
 mkdir -p -- "$output_root"
@@ -69,7 +69,7 @@ done
 iconutil -c icns "$staging/Shadowroom.iconset" -o "$bundle/Contents/Resources/Shadowroom.icns"
 cp -R assets/fonts assets/controls docs "$bundle/Contents/Resources/"
 cp README.md CONTRIBUTING.md "$bundle/Contents/Resources/"
-uv run --no-project python scripts/package-notices.py "$bundle/Contents/Resources" --cargo "$cargo_bin" --features "$build_features"
+bun scripts/package-notices.ts "$bundle/Contents/Resources" --cargo "$cargo_bin" --features "$build_features"
 # Reject Homebrew/local dynamic paths: such a bundle would fail on another Mac.
 otool -L "$bundle/Contents/MacOS/shadowroom" > "$bundle/Contents/Resources/shared-libraries.txt"
 otool -L "$bundle/Contents/MacOS/shadowroom-remote" > "$bundle/Contents/Resources/remote-shared-libraries.txt"

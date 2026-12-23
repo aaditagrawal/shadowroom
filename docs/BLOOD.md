@@ -26,7 +26,7 @@ A port that measured slower than Rust was dropped.
 ## Build
 
 ```sh
-uv run --no-project python scripts/fetch-release-inputs.py \
+bun scripts/fetch-release-inputs.ts \
   --kind blood-linux-x86_64 --output .local/release-inputs
 scripts/build-kernels.sh
 LCMS2_STATIC=1 cargo build --locked --release --features desktop,blood

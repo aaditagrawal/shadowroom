@@ -356,7 +356,10 @@ fn tiff_prefix_reads_the_same_bytes_as_rust() {
         // Move the directories apart, so that their values lie on different pages.
         let mut tiff = random_tiff(&mut random);
         let little = tiff[0] == b'I';
-        tiff.resize(random.random_range(tiff.len()..400_000), 1);
+        // `resize` would add the filling one byte at a time without optimization.
+        let mut filled = vec![1; random.random_range(tiff.len()..400_000)];
+        filled[..tiff.len()].copy_from_slice(&tiff);
+        tiff = filled;
         for _ in 0..random.random_range(0..4) {
             let at = random.random_range(1..60) * 2;
             let to: u32 = random.random_range(0..300_000);
@@ -555,7 +558,7 @@ fn plans_match_rust_for_colliding_names_and_every_template() {
     }
     let mut rng = StdRng::seed_from_u64(31);
     let show = |plan: anyhow::Result<crate::ingest::IngestPlan>| match plan {
-        Ok(plan) => format!("{plan:#?}"),
+        Ok(plan) => format!("{plan:?}"),
         Err(error) => format!("{error:#}"),
     };
     let mut named = 0;

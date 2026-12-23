@@ -5374,11 +5374,19 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "shadowroom-reference",
  "tempfile",
  "tiff",
  "unicode-segmentation",
  "walkdir",
  "x11rb",
+]
+
+[[package]]
+name = "shadowroom-reference"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
 ]
 
 [[package]]

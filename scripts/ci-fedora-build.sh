@@ -57,4 +57,4 @@ done
         shadowroom-remote --version
         rpm -q --requires shadowroom
     '
-uv run --no-project python scripts/release-checksums.py dist
+bun scripts/release-checksums.ts dist

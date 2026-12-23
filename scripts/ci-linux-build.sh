@@ -12,7 +12,7 @@ cargo_cache=${CARGO_HOME:-"$HOME/.cargo"}
 mkdir -p "$cargo_cache" .local/ci-linux/target .local/ci-linux/home
 cargo_cache=$(cd "$cargo_cache" && pwd)
 [[ -f .local/release-inputs/release-inputs.json ]] || {
-    printf '%s\n' 'Run fetch-release-inputs.py before building.' >&2; exit 1;
+    printf '%s\n' 'Run fetch-release-inputs.ts before building.' >&2; exit 1;
 }
 [[ -f .local/kernels/x86_64-unknown-linux-gnu/libshadowroom_kernels.a ]] || {
     printf '%s\n' 'Run build-kernels.sh before building.' >&2; exit 1;
@@ -26,8 +26,12 @@ cargo_cache=$(cd "$cargo_cache" && pwd)
     -e CARGO_INCREMENTAL=0 -e CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$(getconf _NPROCESSORS_ONLN)}" \
     -e CARGO_PROFILE_DEV_DEBUG=0 -e CARGO_PROFILE_TEST_DEBUG=0 -e RUST_TEST_THREADS=2 \
     "$image" bash -euo pipefail -c '
-        cargo build --config packaging/linux/release.toml --locked --release --features desktop,blood --bins --timings
-        cargo test --config packaging/linux/release.toml --release --locked --features desktop,blood --bin shadowroom
+        # One build makes the shipped binaries, which the binaries test needs, and
+        # the desktop tests side by side. The second command only runs them.
+        tests=(--config packaging/linux/release.toml --release --locked --features desktop,blood
+               --bin shadowroom --test binaries)
+        cargo test "${tests[@]}" --no-run --timings
+        cargo test "${tests[@]}"
         if [[ ! -f /output/codecs/provenance.json ]]; then
             rm -rf /output/codec-work /output/codecs
             scripts/build-release-codecs.sh /inputs /output/codec-work /output/codecs

@@ -256,7 +256,7 @@ verified AppImage runtime and install `mksquashfs`. The public release inputs ca
 be fetched with their committed checksums:
 
 ```sh
-uv run --no-project python scripts/fetch-release-inputs.py --kind appimage --output .local/release-inputs
+bun scripts/fetch-release-inputs.ts --kind appimage --output .local/release-inputs
 scripts/package-appimage.sh --package dist/shadowroom-0.1.1-linux-x86_64 \
   --runtime .local/release-inputs/runtime-x86_64 \
   --runtime-sha256 2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d \
@@ -269,7 +269,7 @@ sources. To reproduce that path with Docker or Podman:
 
 ```sh
 docker build -f packaging/linux/Containerfile -t shadowroom-release-el8:ci packaging/linux
-uv run --no-project python scripts/fetch-release-inputs.py --output .local/release-inputs
+bun scripts/fetch-release-inputs.ts --output .local/release-inputs
 scripts/ci-linux-build.sh
 CARGO_TARGET_DIR="$PWD/.local/ci-linux/target" scripts/package-linux.sh \
   --no-build --heif-runtime .local/ci-linux/codecs --glibc-baseline 2.28

@@ -9,15 +9,18 @@ output=$(realpath -m -- "$3")
 mkdir -p "$work" "$output/lib" "$output/sources" "$output/licenses"
 project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 # Verify again at the build boundary, including when the inputs came from a cache.
-python3 - "$inputs" <<'PY'
+# Record only the codec inputs: the cached result outlives changes to the others.
+python3 - "$inputs" "$output/sources/release-inputs.json" <<'PY'
 import hashlib, json, pathlib, sys
 root = pathlib.Path(sys.argv[1])
-for item in json.loads((root / 'release-inputs.json').read_text())['inputs']:
-    if item['kind'] == 'codecs':
-        with (root / item['name']).open('rb') as source:
-            actual = hashlib.sha256(source.read()).hexdigest()
-        if actual != item['sha256']:
-            raise SystemExit('Codec source checksum mismatch: ' + item['name'])
+manifest = json.loads((root / 'release-inputs.json').read_text())
+manifest['inputs'] = [item for item in manifest['inputs'] if item['kind'] == 'codecs']
+for item in manifest['inputs']:
+    with (root / item['name']).open('rb') as source:
+        actual = hashlib.sha256(source.read()).hexdigest()
+    if actual != item['sha256']:
+        raise SystemExit('Codec source checksum mismatch: ' + item['name'])
+pathlib.Path(sys.argv[2]).write_text(json.dumps(manifest, indent=2) + '\n')
 PY
 for archive in LibRaw-0.22.2.tar.gz libde265-1.0.18.tar.gz libheif-1.23.5.tar.gz; do
     tar -xzf "$inputs/$archive" -C "$work"
@@ -73,7 +76,6 @@ for spec in 'LibRaw-0.22.2 libraw' 'libde265-1.0.18 libde265' 'libheif-1.23.5 li
 done
 cp "$project_root/scripts/build-release-codecs.sh" "$output/sources/"
 cp "$project_root/packaging/linux/Containerfile" "$output/sources/Containerfile"
-cp "$inputs/release-inputs.json" "$output/sources/"
 cp /release-build-rpms.txt "$output/sources/build-rpms.txt"
 python3 - "$output" <<'PY'
 import hashlib, json, pathlib, platform, sys

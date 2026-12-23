@@ -34,7 +34,8 @@ scripts/dev.sh test-desktop
 for script in scripts/*.sh; do
   bash -n "$script" || exit
 done
-uv run --no-project python scripts/check-docs.py
+bun scripts/check-docs.ts
+bun test scripts/tests
 ```
 
 The core commands include integration tests for import, remote protocol,
@@ -71,7 +72,7 @@ JavaScript beside `index.html`. Regenerate and check the file before committing.
 ```sh
 bun scripts/build-guide.ts
 bun scripts/build-guide.ts --check
-uv run --no-project python scripts/check-docs.py
+bun scripts/check-docs.ts
 ```
 
 Open `docs/guide/index.html` directly. No server is required. The optional
@@ -91,8 +92,9 @@ Deep Check and Undo, and quitting from the dialogs.
 ### Desktop workflows
 
 Other `native-*.py` scripts cover specific media, ingest, packaging, and recovery
-paths; use `--help` for required fixtures. Prefer `uv run --no-project python`
-for Python tooling. It is not an application runtime dependency.
+paths; use `--help` for required fixtures. Run them with `uv run --no-project
+python`. Build and release scripts use Bun, except the COPR publisher and the CI
+planner that shares its safety rules. Neither is needed to run the application.
 
 `native-interactions.py` checks Apply/Cancel/Escape, restart persistence, and
 Shift+Up/Down selection with real XTEST events. It additionally needs xdotool,

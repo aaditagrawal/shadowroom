@@ -24,16 +24,38 @@ BUILDERS = {
 
 
 def dependency_key(root):
-    """Hash the complete Cargo inputs except the checked application version."""
+    """Hash the Cargo inputs that release dependencies are compiled from.
+
+    Leaves out the checked application version, features that enable nothing
+    else and the profiles for development and tests: none of them reaches a
+    dependency in a release build.
+    """
     manifest = tomllib.loads((root / "Cargo.toml").read_text())
     lock = tomllib.loads((root / "Cargo.lock").read_text())
     app = manifest["package"]
     (locked,) = [p for p in lock["package"] if p["name"] == app["name"]]
     if locked.pop("version") != app.pop("version"):
         raise ValueError("Cargo.lock does not match the application version")
+    features = manifest.get("features", {})
+    manifest["features"] = {name: uses for name, uses in features.items() if uses}
+    profiles = manifest.get("profile", {})
+    manifest["profile"] = {
+        name: profile for name, profile in profiles.items() if name == "release"
+    }
     return hashlib.sha256(
         json.dumps([manifest, lock], sort_keys=True).encode()
     ).hexdigest()
+
+
+def codecs_key(root):
+    """Fingerprint what the bundled codecs are built from, and nothing else."""
+    inputs = json.loads((root / "packaging/release-inputs.json").read_text())["inputs"]
+    digest = hashlib.sha256(
+        json.dumps([i for i in inputs if i["kind"] == "codecs"], sort_keys=True).encode()
+    )
+    for name in (BUILDERS["el8"], "scripts/build-release-codecs.sh"):
+        digest.update(hashlib.sha256((root / name).read_bytes()).digest())
+    return digest.hexdigest()
 
 
 def fedora_spec_inputs(spec):
@@ -70,7 +92,8 @@ def fedora_compile_key(root):
             BUILDERS["fedora44"],
             "packaging/linux/release.toml",
             "scripts/rpm-build-srpm.sh",
-            "scripts/rpm-prepare.py",
+            "scripts/lib.ts",
+            "scripts/rpm-prepare.ts",
             "vendor/xattr/Cargo.toml",
         )
     }
@@ -273,6 +296,7 @@ def main():
         else:
             data = plan(os.environ["GITHUB_SHA"])
             data["dependency_key"] = dependency_key(Path.cwd())
+            data["codecs_key"] = codecs_key(Path.cwd())
             data["fedora_compile_key"] = fedora_compile_key(Path.cwd())
         with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
             output.writelines(f"{k}={v}\n" for k, v in data.items())
