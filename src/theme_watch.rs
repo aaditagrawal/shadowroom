@@ -331,14 +331,17 @@ impl FolderWatch {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .folders = wanted.keys().cloned().collect();
+        // Either way macOS restarts its one stream for all folders, and what
+        // happens meanwhile is not reported.
+        let mut restarted = false;
         self.folders.retain(|path, id| {
             let keep = wanted.get(path) == Some(id) && !gone.contains(path);
             if !keep {
                 let _ = watcher.unwatch(path);
+                restarted = true;
             }
             keep
         });
-        let mut added = false;
         for (path, id) in wanted {
             if self.folders.contains_key(&path) {
                 continue;
@@ -350,9 +353,13 @@ impl FolderWatch {
                 return Watched::Unavailable;
             }
             self.folders.insert(path, id);
-            added = true;
+            restarted = true;
         }
-        if added { Watched::More } else { Watched::Same }
+        if restarted {
+            Watched::More
+        } else {
+            Watched::Same
+        }
     }
 }
 fn folder_id(path: &Path) -> Option<(u64, u64)> {
