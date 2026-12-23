@@ -197,7 +197,8 @@ is at most 2,560 pixels, Fit and Full use the same Rust decoder to keep
 equal-size previews and their similarity hashes consistent. Rust reads
 metadata, chooses the scale and checks memory limits. Unsupported inputs,
 including late ICC profiles, and installations without a compatible
-TurboJPEG use the Rust JPEG decoder.
+TurboJPEG use the Rust JPEG decoder. Builds with [Blood kernels](BLOOD.md)
+decode most of these JPEGs themselves, with the same pixels as TurboJPEG 3.1.
 Rendering cache keys distinguish the two configurations and the earlier
 scaled-only path. Small differences in IDCT rounding and chroma interpolation
 can change preview pixels. Exports are unaffected.

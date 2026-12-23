@@ -1,4 +1,12 @@
-# Shadowroom 0.2.25
+# Shadowroom 0.2.26
+
+**See sharp previews sooner on Linux.** The AppImage and the Linux archive prepare large JPEGs and TIFFs faster and use less CPU while you browse. 16-bit TIFFs and TIFFs with a color profile gain the most. Your photos look the same. This needs a computer with AVX2, which most made since 2015 have. Older ones keep working at the previous speed.
+
+**Leave Shadowroom open.** On every system, it now waits for changes to drives, folders and themes instead of checking for them all the time.
+
+**Check a card with less reading.** [Deep Check](import.md#check-a-card-for-duplicates-before-importing) still opens every photo on the card. It now reads a photo in full only when the library or an earlier import has a file of the same size.
+
+## Shadowroom 0.2.25
 
 **Move from burst to burst.** With automatic advance on, **Shift+P** in [Review](review.md#make-a-first-pass) picks the current shot, rejects the undecided frames beside it and opens the next burst that still needs a decision. Holding the keys decides one burst. Compare and selections of two or more photos stay where they are. Press **Shift+A** to turn automatic advance off.
 

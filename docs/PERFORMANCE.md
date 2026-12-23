@@ -6,9 +6,11 @@ event and stop when the expected pixels appear. The worker tests measure
 only the named part of an action. Each ratio compares the same endpoint
 before and after the change.
 
-## Blood kernels
+## Shadowroom 0.2.25 to 0.2.26
 
-These compare 0.2.25 with the same source plus the [Blood kernels](BLOOD.md).
+### Blood kernels
+
+These compare 0.2.25 with 0.2.26 built with the [Blood kernels](BLOOD.md).
 "Rust, same CPU level" is 0.2.25 compiled for x86-64-v3, the level Blood needs.
 It shows how much comes from newer instructions alone. Pixels are identical in
 all columns.
