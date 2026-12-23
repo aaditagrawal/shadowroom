@@ -632,6 +632,12 @@ mod tests {
         }
         let mut watcher = Watcher::new();
         watcher.watch(&roots);
+        if cfg!(target_os = "macos") {
+            // It also reports folders created just before the watch.
+            std::thread::sleep(SETTLE + Duration::from_secs(2));
+            watcher.take_settled(&roots);
+            while watcher.changes().try_recv().is_ok() {}
+        }
         assert!(watcher.changes().is_empty() && !watcher.pending());
         fs::write(roots[1].join(".hidden"), "x").unwrap();
         fs::write(roots[1].join("a.xmp"), "x").unwrap();
