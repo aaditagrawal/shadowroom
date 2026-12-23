@@ -983,7 +983,10 @@ fn adjust_folder(folders: &mut Vec<(String, usize)>, folder: &str, add: bool) {
 struct BurstIndex {
     slots: HashMap<i64, (usize, usize, usize)>,
     picks: Vec<usize>,
+    /// Photos in bursts with no pick, for the filter.
     unresolved: HashSet<i64>,
+    /// How many bursts those photos make up, for the sidebar.
+    unresolved_bursts: usize,
 }
 impl BurstIndex {
     fn new(groups: &[Vec<i64>], photos: &[Photo], index: &HashMap<i64, usize>) -> Self {
@@ -1002,6 +1005,7 @@ impl BurstIndex {
                 .filter(|id| index.get(id).is_some_and(|&i| photos[i].flag == Flag::Pick))
                 .count();
             result.picks[g] = picks;
+            result.unresolved_bursts += usize::from(picks == 0);
             for (frame, &id) in ids.iter().enumerate() {
                 result.slots.insert(id, (g, frame, ids.len()));
                 if picks == 0 {
@@ -1025,6 +1029,11 @@ impl BurstIndex {
         let unresolved = self.picks[g] == 0;
         if unresolved == was_unresolved {
             return false;
+        }
+        if unresolved {
+            self.unresolved_bursts += 1;
+        } else {
+            self.unresolved_bursts -= 1;
         }
         for id in &groups[g] {
             if unresolved {
@@ -1697,6 +1706,8 @@ pub struct Workspace {
     text_paint_pending: bool,
     preferences: bool,
     settings_key: SettingsKey,
+    /// Tells X11 repeats of Shift+P from presses: each decides a whole burst.
+    burst_key: SettingsKey,
     preferences_draft: Option<preferences::Draft>,
     preferences_section: PreferencesSection,
     /// The settings key a "see Preferences" link pointed at: its row stays
@@ -2535,6 +2546,7 @@ impl Workspace {
             text_paint_pending: false,
             preferences: false,
             settings_key: SettingsKey::Up,
+            burst_key: SettingsKey::Up,
             preferences_draft: None,
             preferences_section: PreferencesSection::default(),
             preferences_highlight: None,
@@ -5754,7 +5766,7 @@ impl Workspace {
                     Tone::Warning,
                 );
             }
-            Cmd::ResolveBurst => self.resolve_burst(),
+            Cmd::ResolveBurst => self.resolve_burst(cx),
             Cmd::ImportTheme => self.choose_preference_theme(cx),
             Cmd::Refresh => {
                 self.enqueue(IoCommand::Refresh);
@@ -7087,6 +7099,14 @@ impl Workspace {
                 _ => None,
             };
             if let Some(command) = command {
+                // Resolving a burst can move on to the next one. A held key
+                // must not decide them all.
+                if matches!(command, Cmd::ResolveBurst)
+                    && (event.is_held
+                        || (cx.compositor_name() == "X11" && !self.burst_key.press(Instant::now())))
+                {
+                    return;
+                }
                 self.execute(command, window, cx);
                 return;
             }
@@ -9191,7 +9211,7 @@ impl Workspace {
             ),
         );
         if !self.groups.is_empty() {
-            let unresolved = self.bursts.unresolved.len();
+            let unresolved = self.bursts.unresolved_bursts;
             body = body.child(
                 row(
                     "smart-bursts".into(),
@@ -11753,6 +11773,34 @@ impl Workspace {
         self.filmstrip_events(strip, start, end, cx)
             .into_any_element()
     }
+    /// What `Cmd::Undo` would take back now, if anything.
+    fn next_undo(&self) -> Option<&'static str> {
+        undo_target(
+            self.rename_undo_ready(),
+            self.folder_undo_ready(),
+            self.history.undo_len(),
+        )
+    }
+    /// The decision bar's Undo. With nothing to undo it keeps its place,
+    /// dimmed and inert, so its neighbours never shift.
+    fn undo_button(&self, cx: &gpui::Context<Self>) -> Stateful<Div> {
+        match self.next_undo() {
+            Some(target) => self
+                .button("undo-decision", "", "undo", Cmd::Undo, false, cx)
+                .tooltip(self.tip(target, "⌘Z")),
+            None => div()
+                .id("undo-decision")
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .size(px(ui::CONTROL_HEIGHT))
+                .occlude()
+                .opacity(0.45)
+                .child(icon("undo", self.icon_muted()))
+                .tooltip(self.tip("Nothing to undo", "⌘Z")),
+        }
+    }
     /// Decision bar: flag, rate, then navigation/inspection on the right.
     fn rating_bar(&self, cx: &gpui::Context<Self>) -> AnyElement {
         if self.filter == Filter::Trash {
@@ -11774,6 +11822,7 @@ impl Workspace {
                     false,
                     cx,
                 ))
+                .child(self.undo_button(cx))
                 .child(div().min_w(px(0.)).overflow_hidden().text_ellipsis().whitespace_normal().line_clamp(1).text_size(ui::font(ui::text::LABEL)).text_color(self.muted()).child(
                     "Originals stay in their source folders. Ratings and flags are preserved.",
                 ))
@@ -11806,7 +11855,10 @@ impl Workspace {
         let small_char = 6.6 * ui::text_scale();
         let width = self.center_size.0;
         let tight = width < 760.;
-        let gap = if tight { space::TINY } else { space::XS };
+        // Gaps close up earlier than the stars do: at the 1280 and 1366 px
+        // windows with both panels open, that alone makes room for Undo
+        // without dropping Pin, Survey or the zoom steps.
+        let gap = if width < 860. { space::TINY } else { space::XS };
         let control = ui::CONTROL_HEIGHT + gap;
         let range = self.grid_window().map(|(first, end)| {
             if first + 1 == end {
@@ -11859,6 +11911,9 @@ impl Workspace {
             + view_controls
             + control; // trash
         let optional = [
+            // Undo: an action, so it outlasts key hints and words, but the
+            // essentials and a docked notice never make room for it.
+            control,
             // P / X keycaps beside the flag icons, and "1-5" after the stars.
             2. * (space::SM + small_char + space::XS) + 3. * small_char + gap,
             // "Pick" / "Reject" words.
@@ -11896,8 +11951,15 @@ impl Workspace {
             base
         };
         let kept = ui::fit_prefix(width, base + slot_need, &optional);
-        let (flag_keys, flag_labels, pin_survey, zoom_steps, progress, reset_label) =
-            (kept > 0, kept > 1, kept > 2, kept > 3, kept > 4, kept > 5);
+        let (undo, flag_keys, flag_labels, pin_survey, zoom_steps, progress, reset_label) = (
+            kept > 0,
+            kept > 1,
+            kept > 2,
+            kept > 3,
+            kept > 4,
+            kept > 5,
+            kept > 6,
+        );
         let hover = self.hover_bg();
         let flag_button = |id: &'static str,
                            label: &'static str,
@@ -12045,6 +12107,7 @@ impl Workspace {
                     "R",
                 )),
             )
+            .when(undo, |bar| bar.child(self.undo_button(cx)))
             // Focus mode docks its notices (or the culling line) here.
             .child(
                 match (!self.chrome_visible())
@@ -12723,6 +12786,21 @@ impl Workspace {
             )
             .child(body)
             .into_any_element()
+    }
+}
+
+/// What Undo takes back next, in the order of the `Cmd::Undo` arms in
+/// `execute`: a photo rename, a folder rename, then the last of `decisions`.
+/// None when Undo would do nothing.
+fn undo_target(photo_rename: bool, folder_rename: bool, decisions: usize) -> Option<&'static str> {
+    if photo_rename {
+        Some("Undo photo rename")
+    } else if folder_rename {
+        Some("Undo folder rename")
+    } else if decisions > 0 {
+        Some("Undo last decision")
+    } else {
+        None
     }
 }
 
@@ -15600,7 +15678,10 @@ impl Workspace {
             }
             root = root.child(view);
         }
-        if !matches!(self.settings_key, SettingsKey::Up) {
+        if !matches!(
+            (&self.settings_key, &self.burst_key),
+            (SettingsKey::Up, SettingsKey::Up)
+        ) {
             // A quick release of both keys can coalesce the comma's KeyUp
             // with the modifier change on X11. Either ends the chord.
             root = root
@@ -15609,10 +15690,16 @@ impl Workspace {
                     {
                         this.settings_key = SettingsKey::Released(Instant::now());
                     }
+                    if event.keystroke.key == "p" && matches!(this.burst_key, SettingsKey::Down) {
+                        this.burst_key = SettingsKey::Released(Instant::now());
+                    }
                 }))
                 .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, _| {
                     if !event.control && !event.platform {
                         this.settings_key = SettingsKey::Up;
+                    }
+                    if !event.shift {
+                        this.burst_key = SettingsKey::Up;
                     }
                 }));
         }
@@ -15790,6 +15877,12 @@ pub fn run() -> Result<()> {
                 )),
                 Cow::Borrowed(include_bytes!("../assets/fonts/dmmono/DMMono-Regular.ttf")),
                 Cow::Borrowed(include_bytes!("../assets/fonts/dmmono/DMMono-Medium.ttf")),
+                // Only "★", which none of the fonts above have. The text system
+                // falls back to it; without it, ratings are empty boxes on a
+                // system with no symbol font.
+                Cow::Borrowed(include_bytes!(
+                    "../assets/fonts/symbols/ShadowroomSymbols-Regular.ttf"
+                )),
             ];
             if let Err(e) = cx.text_system().add_fonts(fonts) {
                 eprintln!("Font loading: {e:#}");
@@ -15823,6 +15916,7 @@ pub fn run() -> Result<()> {
                             this.window_active = window.is_window_active();
                             if !window.is_window_active() {
                                 this.settings_key = SettingsKey::Up;
+                                this.burst_key = SettingsKey::Up;
                                 this.flush_navigation();
                                 this.drain_settings();
                             } else {
@@ -15867,8 +15961,46 @@ mod ui_tests {
         clear_notice, copy, grip_owns_key, index_filtered_positions, is_quit_chord, item,
         keycap_parts, label_index, match_tier, palette_category_rank, palette_step,
         retained_position, shortcut, survey_layout, text_input, thumbnail_size, title_match,
-        ui::space, yield_hint,
+        ui::space, undo_target, yield_hint,
     };
+
+    #[test]
+    fn undo_button_follows_what_undo_would_do() {
+        use super::{Decision, History};
+        assert_eq!(undo_target(false, false, 0), None);
+        // The same order as `Cmd::Undo`: photo rename, folder rename, decision.
+        assert_eq!(undo_target(true, true, 3), Some("Undo photo rename"));
+        assert_eq!(undo_target(false, true, 3), Some("Undo folder rename"));
+        // A rename can be undone before any decision was made.
+        assert_eq!(undo_target(true, false, 0), Some("Undo photo rename"));
+        assert_eq!(undo_target(false, true, 0), Some("Undo folder rename"));
+
+        let before = Decision {
+            id: 1,
+            rating: 0,
+            flag: super::Flag::None,
+            label: super::ColorLabel::None,
+            trashed: false,
+        };
+        let mut history = History::default();
+        let target = |history: &History| undo_target(false, false, history.undo_len());
+        assert_eq!(target(&history), None);
+        // Setting what is already set leaves nothing to undo.
+        history.push(vec![before], vec![before]);
+        assert_eq!(target(&history), None);
+        history.push(
+            vec![before],
+            vec![Decision {
+                rating: 4,
+                ..before
+            }],
+        );
+        assert_eq!(target(&history), Some("Undo last decision"));
+        history.undo();
+        assert_eq!(target(&history), None);
+        history.redo();
+        assert_eq!(target(&history), Some("Undo last decision"));
+    }
 
     #[test]
     fn one_notice_names_every_region_a_small_window_hides() {
@@ -16380,6 +16512,14 @@ mod ui_tests {
                 .copied()
                 .collect();
             assert_eq!(bursts.unresolved, expected);
+            // The sidebar counts bursts, not their photos.
+            let count = groups
+                .iter()
+                .filter(|g| g.len() > 1 && g.iter().all(|id| expected.contains(id)))
+                .count();
+            assert_eq!(bursts.unresolved_bursts, count);
+            let rescan = BurstIndex::new(&groups, &photos, &index);
+            assert_eq!(rescan.unresolved_bursts, count);
         }
         assert_eq!(bursts.slots[&3], (0, 3, 4));
         assert!(!bursts.slots.contains_key(&6));

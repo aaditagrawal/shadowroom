@@ -68,11 +68,11 @@ Click a thumbnail to switch to it. To step through frames directly, press **Left
 
 ## Make a first pass
 
-Press **P** to keep a shot, **X** to reject it, or **U** to clear either flag. Reject leaves the file where it is. A mistake is easy to reverse with **Ctrl+Z**. If every decision moves you to the next frame, **Shift+A** turns automatic advance off.
+Press **P** to keep a shot, **X** to reject it, or **U** to clear either flag. Reject leaves the file where it is. A mistake is easy to reverse with **Ctrl+Z** or the Undo arrow after **Reset** in the bottom bar. If every decision moves you to the next frame, **Shift+A** turns automatic advance off.
 
 **Picking on the first pass?** Turn on automatic advance with **Shift+A**. Press **P** for a keeper or **Right** to move on without deciding. In Catalog, **Unreviewed** shows photos with no flag and no stars. Color labels alone still appear here. Check the folder and count before using **Ctrl+A** and **X** to reject everything shown. Returning to Catalog from a selection can bring the rest of the folder back into view.
 
-**One winner from a burst.** Press **Shift+P** in Review to pick the current shot and reject undecided alternatives from the same burst in this view. In Compare, only the other side of the same burst is eligible. In Survey the action applies to displayed frames. One **Ctrl+Z** reverses the batch.
+**One winner from a burst.** Press **Shift+P** in Review to pick the current shot and reject undecided alternatives from the same burst in this view. In Compare, only the other side of the same burst is eligible. In Survey the action applies to displayed frames. With automatic advance on, Review and Survey then move to the next burst without a pick. Compare stays on the pair. One **Ctrl+Z** reverses the batch and returns to that burst.
 
 Return to Catalog with **G** and choose **Picks**. Now rate your favorites with **1** through **5**. Giving a photo five stars doesn't automatically mark it as a Pick. Use **P** as well if you want to export it with the other picks.
 

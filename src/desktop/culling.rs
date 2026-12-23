@@ -46,6 +46,39 @@ fn camera_name(model: &str) -> &str {
     }
 }
 
+/// The first visible frame of the next burst worth deciding: no pick, at least
+/// two frames in the view and one of them undecided (a burst rejected outright
+/// is finished). `later` lists the photos after the current
+/// one in view order, so this never wraps around. A burst that already began
+/// at or before the current photo is skipped rather than entered midway.
+fn next_unresolved_burst(
+    later: impl Iterator<Item = (usize, i64)>,
+    bursts: &BurstIndex,
+    groups: &[Vec<i64>],
+    visible_position: impl Fn(i64) -> Option<usize>,
+    undecided: impl Fn(i64) -> bool,
+) -> Option<i64> {
+    let mut seen = HashSet::new();
+    later
+        .filter(|(_, id)| bursts.unresolved.contains(id))
+        .find_map(|(position, id)| {
+            let &(group, ..) = bursts.slots.get(&id)?;
+            // One look at each burst keeps this linear in the view.
+            if !seen.insert(group) {
+                return None;
+            }
+            let (mut frames, mut first, mut open) = (0, usize::MAX, false);
+            for &id in groups.get(group)? {
+                if let Some(at) = visible_position(id) {
+                    frames += 1;
+                    first = first.min(at);
+                    open |= undecided(id);
+                }
+            }
+            (frames >= 2 && open && first == position).then_some(id)
+        })
+}
+
 impl Workspace {
     pub(super) fn matches_camera(&self, photo: &Photo) -> bool {
         self.camera_filter
@@ -547,7 +580,43 @@ impl Workspace {
         (visible >= 2 && targets.contains(&winner)).then_some((winner, targets))
     }
 
-    pub(super) fn resolve_burst(&mut self) {
+    /// Where automatic advance may go once `winner`'s burst is resolved: the
+    /// next unresolved burst, then the next photo, for when no burst is left
+    /// and the filter hides the winner. Read this before the decision: once
+    /// the filter drops the burst's frames, the old index points past the
+    /// photos that follow. Compare, a selection and Survey's other sets stay.
+    fn after_burst(&mut self, winner: i64, targets: &HashSet<i64>) -> [Option<i64>; 2] {
+        let whole_burst = match self.mode {
+            ViewMode::Loupe => true,
+            ViewMode::Survey => matches!(
+                self.survey_summary(winner),
+                Some((SurveyKey::Group(false, _), _))
+            ),
+            ViewMode::Grid | ViewMode::Compare => false,
+        };
+        if !self.settings.auto_advance || !whole_burst || self.multi.len() > 1 {
+            return [None; 2];
+        }
+        let this = &*self;
+        let later = || {
+            let view = this.filtered.iter().enumerate().skip(this.selected + 1);
+            view.map(move |(position, &i)| (position, this.photos[i].id))
+        };
+        let burst = next_unresolved_burst(
+            later(),
+            &this.bursts,
+            &this.groups,
+            |id| this.visible_position(id),
+            |id| Filter::Unrated.accepts(&this.photos[this.photo_index[&id]]),
+        );
+        let group = this.group_lookup.get(&winner);
+        let photo = later().map(|(_, id)| id).find(|id| {
+            !targets.contains(id) && !(this.bursts_only && this.group_lookup.get(id) == group)
+        });
+        [burst, photo]
+    }
+
+    pub(super) fn resolve_burst(&mut self, cx: &mut gpui::Context<Self>) {
         let Some((winner, targets)) = self.burst_targets() else {
             self.announce("No other burst frames in this view", Tone::Warning);
             return;
@@ -558,11 +627,12 @@ impl Workspace {
                 action: BulkAction::KeepWinner(winner),
             });
         } else {
-            self.keep_winner(winner, &targets);
+            self.keep_winner(winner, &targets, cx);
         }
     }
 
-    fn keep_winner(&mut self, winner: i64, targets: &HashSet<i64>) {
+    fn keep_winner(&mut self, winner: i64, targets: &HashSet<i64>, cx: &mut gpui::Context<Self>) {
+        let [next_burst, next_photo] = self.after_burst(winner, targets);
         let before = self.decisions_for(targets);
         let after: Vec<_> = before
             .iter()
@@ -575,10 +645,28 @@ impl Workspace {
                 ..*d
             })
             .collect();
-        if before != after && self.apply_decisions(after.clone()) {
+        let changed = before != after;
+        if changed {
+            if !self.apply_decisions(after.clone()) {
+                return;
+            }
             self.history.push(before, after);
             // Keep the right pane in place when the winner is on the left.
             self.rebuild_after_decisions(self.selected_id());
+        }
+        // A winner that was already kept moves on too, as repeating P does.
+        let hidden = self.visible_position(winner).is_none();
+        if let Some(position) = next_burst
+            .or(next_photo.filter(|_| hidden))
+            .and_then(|id| self.visible_position(id))
+        {
+            // Dropped frames can leave a lower index here than before. This
+            // is still a step forward for the read-ahead.
+            self.navigation_direction = 1;
+            self.selected = position;
+            self.select(position, false, false, cx);
+        }
+        if changed {
             let kept = &self.photos[self.photo_index[&winner]].filename;
             self.announce_action(
                 format!(
@@ -612,7 +700,7 @@ impl Workspace {
                     .burst_targets()
                     .is_some_and(|(id, targets)| id == winner && targets == bulk.targets) =>
             {
-                self.keep_winner(winner, &bulk.targets)
+                self.keep_winner(winner, &bulk.targets, cx)
             }
             _ => self.announce(
                 "Selection changed · batch decision cancelled",
@@ -1508,7 +1596,99 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{camera_name, camera_rows};
+    use super::{
+        BurstIndex, Flag, HashMap, Photo, camera_name, camera_rows, next_unresolved_burst,
+    };
+
+    /// Where Shift+P on `current` goes, with `view` in view order.
+    fn next_burst(groups: &[Vec<i64>], picks: &[i64], view: &[i64], current: i64) -> Option<i64> {
+        next_burst_after_rejects(groups, picks, &[], view, current)
+    }
+
+    fn next_burst_after_rejects(
+        groups: &[Vec<i64>],
+        picks: &[i64],
+        rejects: &[i64],
+        view: &[i64],
+        current: i64,
+    ) -> Option<i64> {
+        let photos: Vec<_> = (0..20)
+            .map(|id| Photo {
+                id,
+                flag: if picks.contains(&id) {
+                    Flag::Pick
+                } else {
+                    Flag::None
+                },
+                ..Photo::default()
+            })
+            .collect();
+        let index: HashMap<_, _> = photos.iter().enumerate().map(|(i, p)| (p.id, i)).collect();
+        let bursts = BurstIndex::new(groups, &photos, &index);
+        let position = |id: i64| view.iter().position(|&other| other == id);
+        let after = position(current).unwrap() + 1;
+        let later = view.iter().copied().enumerate().skip(after);
+        next_unresolved_burst(later, &bursts, groups, position, |id| {
+            !picks.contains(&id) && !rejects.contains(&id)
+        })
+    }
+
+    #[test]
+    fn next_burst_is_the_first_undecided_one_later_in_the_view() {
+        // Photo 3 is alone and 10 is a group of one.
+        let groups = [
+            vec![0, 1, 2],
+            vec![4, 5],
+            vec![6, 7, 8, 9],
+            vec![10],
+            vec![11, 12],
+        ];
+        let all: Vec<i64> = (0..13).collect();
+        // Any frame of the burst can win; the rest of it is never the target.
+        for winner in 0..3 {
+            assert_eq!(next_burst(&groups, &[], &all, winner), Some(4));
+        }
+        // Picked bursts and single photos are passed over.
+        assert_eq!(next_burst(&groups, &[5], &all, 1), Some(6));
+        assert_eq!(next_burst(&groups, &[9], &all, 4), Some(11));
+        // None left, or only earlier ones: no wrap-around.
+        assert_eq!(next_burst(&groups, &[4, 6, 11], &all, 0), None);
+        assert_eq!(next_burst(&groups, &[], &all, 11), None);
+        assert_eq!(next_burst(&groups, &[], &all, 12), None);
+    }
+
+    #[test]
+    fn next_burst_counts_only_frames_in_the_view() {
+        let groups = [vec![0, 1], vec![2, 3, 4], vec![5, 6, 7]];
+        // One visible frame leaves nothing to choose between.
+        assert_eq!(next_burst(&groups, &[], &[0, 1, 3, 5, 6, 7], 0), Some(5));
+        // The first frame is hidden: land on the first one shown.
+        assert_eq!(next_burst(&groups, &[], &[0, 1, 3, 4, 5], 0), Some(3));
+        // A pick outside the view still resolves its burst.
+        assert_eq!(next_burst(&groups, &[2], &[0, 1, 3, 4], 0), None);
+        // View order decides, not catalog order.
+        assert_eq!(next_burst(&groups, &[], &[0, 1, 5, 6, 2, 3], 1), Some(5));
+    }
+
+    #[test]
+    fn next_burst_passes_over_one_rejected_outright() {
+        let groups = [vec![0, 1], vec![2, 3], vec![4, 5]];
+        let all: Vec<i64> = (0..6).collect();
+        let next = |rejects: &[i64]| next_burst_after_rejects(&groups, &[], rejects, &all, 0);
+        assert_eq!(next(&[2, 3]), Some(4));
+        // One frame still undecided: there is a choice to make.
+        assert_eq!(next(&[2]), Some(2));
+        assert_eq!(next(&[2, 3, 4, 5]), None);
+    }
+
+    #[test]
+    fn next_burst_never_starts_midway_through_one() {
+        // Two cameras shooting together interleave their bursts.
+        let groups = [vec![0, 2, 4], vec![1, 3, 5], vec![6, 7]];
+        let all: Vec<i64> = (0..8).collect();
+        assert_eq!(next_burst(&groups, &[], &all, 0), Some(1));
+        assert_eq!(next_burst(&groups, &[], &all, 2), Some(6));
+    }
 
     #[test]
     fn camera_choices_are_stable_and_keep_a_missing_selection_removable() {

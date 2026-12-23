@@ -264,7 +264,7 @@ The app bundles original open-source font binaries under `assets/fonts`; it does
 | Geist Mono | `geistmono/GeistMono[wght].ttf` (variable) | `geistmono/OFL.txt` |
 | DM Mono | `dmmono/DMMono-Regular.ttf`, `DMMono-Medium.ttf` | `dmmono/OFL.txt` |
 
-The UI registers bundled bytes with GPUI at startup. The variable fonts include multiple weights. `assets/fonts/README.md` records upstream locations, license information and checksums.
+The UI registers bundled bytes with GPUI at startup. The variable fonts include multiple weights. A one-glyph fallback, `symbols/ShadowroomSymbols-Regular.ttf`, supplies the rating star ★ that these families lack; it is not an interface font choice. `assets/fonts/README.md` records upstream locations, license information and checksums.
 
 ## Preference persistence
 
