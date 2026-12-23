@@ -1,7 +1,7 @@
 //! Photo and folder results in the command palette (CAT-06): Ctrl/Cmd+K
 //! finds commands, filenames and folders; Ctrl/Cmd+F opens it for photos only.
 use super::*;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 
 /// Rows per result group in the mixed palette.
 const GROUP_ROWS: usize = 8;
@@ -113,6 +113,60 @@ impl CompleteMatches {
     }
 }
 
+/// The end of a row's description when its local folder shares its name with
+/// another folder: the fewest parents that tell them apart (" · in Card A", or
+/// " · in Card A/DCIM" when the direct parents match too). Otherwise empty.
+/// Takes only the rows shown, so a query costs one pass over the folders.
+fn parent_hints<'a>(
+    folders: &'a [folder_tree::FolderNode],
+    scopes: impl Iterator<Item = &'a str> + Clone,
+) -> Vec<String> {
+    // Remote labels already include the host, drive and path.
+    fn local_name(scope: &str) -> Option<&str> {
+        if !scope.starts_with('/') {
+            return None;
+        }
+        Path::new(scope).file_name()?.to_str()
+    }
+    // Nearest parent first; the root comes last.
+    let parents = |scope: &'a str| Path::new(scope).components().rev().skip(1);
+    let mut namesakes: HashMap<&str, Vec<&str>> = scopes
+        .clone()
+        .filter_map(|scope| Some((local_name(scope)?, Vec::new())))
+        .collect();
+    if !namesakes.is_empty() {
+        for folder in folders.iter().filter(|f| f.scope.starts_with('/')) {
+            if let Some(found) = namesakes.get_mut(folder.name.as_str()) {
+                found.push(&folder.scope);
+            }
+        }
+    }
+    scopes
+        .map(|scope| {
+            let others = local_name(scope).and_then(|name| namesakes.get(name));
+            let own: Vec<_> = parents(scope).collect();
+            let depth = others
+                .into_iter()
+                .flatten()
+                .filter_map(|&other| {
+                    let shared = own
+                        .iter()
+                        .zip(parents(other))
+                        .take_while(|(a, b)| *a == b)
+                        .count();
+                    // Every parent shared, up to the root: the same folder.
+                    (shared < own.len()).then_some(shared + 1)
+                })
+                .max();
+            let Some(depth) = depth else {
+                return String::new();
+            };
+            let shown: PathBuf = own[..depth].iter().rev().collect();
+            format!(" · in {}", shown.display())
+        })
+        .collect()
+}
+
 /// Photo rows (filename substring, prefix matches first) then folder rows
 /// (name or path), each capped. Photo mode only shows photos.
 fn search_catalog(
@@ -135,14 +189,17 @@ fn search_catalog(
         GROUP_ROWS
     };
     let (best, total) = matches.search(photos, needle, limit);
+    let scopes: Vec<_> = best.iter().map(|m| photos[m.2].folder_key()).collect();
+    let hints = parent_hints(folders, scopes.iter().map(String::as_str));
     let mut items: Vec<_> = best
         .into_iter()
-        .map(|(_, _, i)| {
+        .zip(scopes.iter().zip(hints))
+        .map(|((_, _, i), (scope, hint))| {
             let photo = &photos[i];
-            let folder = scope_display(&photo.folder_key());
+            let folder = scope_display(scope);
             item(
                 &photo.filename,
-                &format!("Photo · {folder}"),
+                &format!("Photo · {folder}{hint}"),
                 "",
                 "loupe",
                 Cmd::RevealPhoto(photo.id),
@@ -174,11 +231,12 @@ fn search_catalog(
         Some((!starts_folded(&folder.name, needle), name, &folder.scope, i))
     });
     let (best, _) = best_matches(matches, GROUP_ROWS);
-    items.extend(best.into_iter().map(|(_, name, _, i)| {
+    let hints = parent_hints(folders, best.iter().map(|m| m.2.as_str()));
+    items.extend(best.into_iter().zip(hints).map(|((_, name, _, i), hint)| {
         let folder = &folders[i];
         item(
             &name,
-            &format!("Folder · {}", plural(folder.total, "photo", "photos")),
+            &format!("Folder · {}{hint}", plural(folder.total, "photo", "photos")),
             "",
             "folder",
             Cmd::ScopeFolder(folder.browse_scope()),
@@ -374,6 +432,91 @@ mod tests {
         assert_eq!(search("trip", false)[0].title, "Beach");
         assert!(matches!(&search("Desk", false)[0].command,
             Cmd::ScopeFolder(scope) if scope == "folder-tree:remote-root:id/Lake"));
+    }
+
+    #[test]
+    fn same_named_local_folders_name_the_parents_that_differ() {
+        let counts = [
+            ("/Photos/Card A/DCIM/100CANON", 24),
+            ("/Photos/Card B/DCIM/100CANON", 1),
+            ("/Photos/Card B/DCIM/101CANON", 2),
+            ("/Photos/Trip/100CANON", 3),
+            ("/Lake", 4),
+            ("/Trips/Lake", 5),
+            ("/Old/Trips/Lake", 6),
+            ("remote-root:id/DCIM/100CANON", 7),
+            ("remote-root:id/DCIM/101CANON", 8),
+        ]
+        .map(|(folder, count)| (folder.to_owned(), count));
+        let tree = FolderTree::from_counts(&counts);
+        let photo = |id, folder: &str| Photo {
+            id,
+            filename: format!("IMG_{id}.CR3"),
+            folder: folder.into(),
+            ..Photo::default()
+        };
+        let photos = [
+            photo(1, "/Photos/Card A/DCIM/100CANON"),
+            photo(2, "/Photos/Card B/DCIM/100CANON"),
+            photo(3, "/Photos/Card B/DCIM/101CANON"),
+            photo(4, "/Lake"),
+        ];
+        let search = |query, only| -> Vec<(String, String)> {
+            search_catalog(
+                &photos,
+                tree.folders(),
+                query,
+                only,
+                &mut Default::default(),
+                |scope| match scope.strip_prefix("remote-root:id/") {
+                    Some(sub) => format!("Desk / {}", sub.replace('/', " / ")),
+                    None => scope.rsplit('/').next().unwrap().into(),
+                },
+            )
+            .into_iter()
+            .map(|row| (row.title, row.detail))
+            .collect()
+        };
+        let rows = |rows: &[(&str, &str)]| -> Vec<(String, String)> {
+            rows.iter()
+                .map(|&(title, detail)| (title.into(), detail.into()))
+                .collect()
+        };
+        // Titles and order stay as they were. Unique and remote names get no hint.
+        assert_eq!(
+            search("canon", false),
+            rows(&[
+                ("100CANON", "Folder · 24 photos · in Card A/DCIM"),
+                ("100CANON", "Folder · 1 photo · in Card B/DCIM"),
+                ("100CANON", "Folder · 3 photos · in Trip"),
+                ("101CANON", "Folder · 2 photos"),
+                ("Desk / DCIM / 100CANON", "Folder · 7 photos"),
+                ("Desk / DCIM / 101CANON", "Folder · 8 photos"),
+            ])
+        );
+        // A parent list that reaches the root starts with it.
+        assert_eq!(
+            search("lake", false),
+            rows(&[
+                ("Lake", "Folder · 4 photos · in /"),
+                ("Lake", "Folder · 6 photos · in Old/Trips"),
+                ("Lake", "Folder · 5 photos · in /Trips"),
+            ])
+        );
+        // One listed folder is still ambiguous when its namesake is not listed.
+        assert_eq!(
+            search("card a/dcim/100", false),
+            rows(&[("100CANON", "Folder · 24 photos · in Card A/DCIM")])
+        );
+        assert_eq!(
+            search("img", true),
+            rows(&[
+                ("IMG_1.CR3", "Photo · 100CANON · in Card A/DCIM"),
+                ("IMG_2.CR3", "Photo · 100CANON · in Card B/DCIM"),
+                ("IMG_3.CR3", "Photo · 101CANON"),
+                ("IMG_4.CR3", "Photo · Lake · in /"),
+            ])
+        );
     }
 
     fn full_sort(

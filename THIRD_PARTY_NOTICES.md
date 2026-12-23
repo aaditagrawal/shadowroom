@@ -20,6 +20,8 @@ in the source tree and `licenses/fonts/<family>/OFL.txt` beside this notice in
 distribution packages. Font files are bundled alongside those original licenses.
 `assets/fonts/README.md` records download sources and `SHA256SUMS` records the
 bundled originals. These fonts are not relicensed under Shadowroom's license.
+The one-glyph `assets/fonts/symbols/ShadowroomSymbols-Regular.ttf` (the rating
+star) is not third-party: it is original Shadowroom artwork under `LICENSE`.
 
 ## Codicons
 

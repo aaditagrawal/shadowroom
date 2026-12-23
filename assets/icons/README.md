@@ -8,4 +8,4 @@
 | `shadowroom/zoom-out.svg` | **Adapted** from Codicons `zoom-in.svg`: the lens is upstream geometry; the plus loses its vertical bar | CC BY 4.0, modified |
 | `shadowroom-app.svg` | Original Shadowroom application mark | Apache-2.0 |
 
-`tools/` holds the source generator, validator, and contact-sheet renderer. These tools are not loaded by the app. Generated contact sheets are local build artifacts.
+`tools/` holds the source generator, validator, and contact-sheet renderer, and `symbols_font.py`, which generates the ★ fallback font in `assets/fonts/symbols/`. These tools are not loaded by the app. Generated contact sheets are local build artifacts.

@@ -1,4 +1,14 @@
-# Shadowroom 0.2.24
+# Shadowroom 0.2.25
+
+**Move from burst to burst.** With automatic advance on, **Shift+P** in [Review](review.md#make-a-first-pass) picks the current shot, rejects the undecided frames beside it and opens the next burst that still needs a decision. Holding the keys decides one burst. Compare and selections of two or more photos stay where they are. Press **Shift+A** to turn automatic advance off.
+
+**Undo with a click.** The curved arrow after **Reset** in the bottom bar does what **Ctrl+Z** does. Hover over it to see what it takes back. In a narrow window the arrow can hide, and **Ctrl+Z** still works.
+
+**Tell matching folders apart.** When two folders share a name, search with **Ctrl+K** adds the parent folder, such as **in Card A**.
+
+**See how many bursts are left.** **Unresolved bursts** in the sidebar now counts bursts instead of the photos in them. Rating stars also appear on Linux systems without a symbol font.
+
+## Shadowroom 0.2.24
 
 **Keep a late shoot together.** In Import, press **Ctrl+,** and choose **Shoot day** under **Folder and timeline dates**. If your day begins at 03:00, a 00:15 photo goes into the previous day’s folder and appears with that day in the timeline. Filename dates and camera metadata stay as shot. **Capture date** remains the default. [Set up an overnight shoot](import.md#keep-an-overnight-shoot-together).
 
