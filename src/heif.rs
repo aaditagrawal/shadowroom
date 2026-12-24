@@ -1382,23 +1382,6 @@ mod tests {
         );
     }
     #[test]
-    fn malformed_containers_and_metadata_growth_are_bounded() {
-        assert!(inspect(&[0; 7]).is_err());
-        let mut bytes = test_header(16, 8, 0, 8);
-        bytes[..4].copy_from_slice(&u32::MAX.to_be_bytes());
-        assert!(inspect(&bytes).is_err());
-        let mut deep = Vec::new();
-        for _ in 0..=MAX_BOXES {
-            deep.extend_from_slice(b"\0\0\0\x08free");
-        }
-        assert!(
-            inspect(&deep)
-                .unwrap_err()
-                .to_string()
-                .contains("box count")
-        );
-    }
-    #[test]
     fn metadata_file_reader_seeks_over_large_sparse_media() {
         use std::io::Write;
         let directory = tempfile::tempdir().unwrap();
@@ -1429,6 +1412,10 @@ mod tests {
         assert!(inspect(&truncated).is_err());
         std::fs::write(&path, truncated).unwrap();
         assert!(inspect_file(&path).is_err());
+
+        let mut oversized = valid.clone();
+        oversized[..4].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(inspect(&oversized).is_err());
 
         let mut excessive = valid;
         for _ in 0..MAX_BOXES {

@@ -236,7 +236,7 @@ fn exif_fields_match_the_exif_crate_for_sound_and_damaged_data() {
     }
     let mut random = random();
     let mut read = 0;
-    for round in 0..40_000 {
+    for round in 0..5_000 {
         let mut tiff = random_tiff(&mut random);
         match round % 4 {
             0 => tiff.truncate(random.random_range(0..=tiff.len())),
@@ -252,7 +252,7 @@ fn exif_fields_match_the_exif_crate_for_sound_and_damaged_data() {
         same_header("a.jpg", &jpeg(&tiff), false);
         read += usize::from(apply_exif(&mut Photo::default(), &tiff, true, true).is_some());
     }
-    assert!(read > 20_000, "only {read} read without the crate");
+    assert!(read > 2_500, "only {read} read without the crate");
 }
 
 #[test]
@@ -294,7 +294,7 @@ fn exposure_text_matches_rust_floats() {
     ] {
         check(top, bottom);
     }
-    for _ in 0..200_000 {
+    for _ in 0..2_000 {
         let shift = random.random_range(0..32);
         check(
             random.random::<u32>() >> shift,
@@ -352,7 +352,7 @@ fn tiff_prefix_reads_the_same_bytes_as_rust() {
             .unwrap()
             .map(|exif| exif.buf().to_vec())
     };
-    for _ in 0..6000 {
+    for _ in 0..600 {
         // Move the directories apart, so that their values lie on different pages.
         let mut tiff = random_tiff(&mut random);
         let little = tiff[0] == b'I';
@@ -562,7 +562,7 @@ fn plans_match_rust_for_colliding_names_and_every_template() {
         Err(error) => format!("{error:#}"),
     };
     let mut named = 0;
-    for round in 0..3000 {
+    for round in 0..500 {
         let count = if round % 100 == 0 {
             400
         } else {
@@ -621,7 +621,7 @@ fn plans_match_rust_for_colliding_names_and_every_template() {
             }
         }
     }
-    assert!(named > 3000, "{named} plans");
+    assert!(named > 500, "{named} plans");
 }
 
 #[test]

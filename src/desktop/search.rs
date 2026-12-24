@@ -366,20 +366,6 @@ mod tests {
     };
 
     #[test]
-    fn filename_search_folds_ascii_case_without_allocating() {
-        assert_eq!(find_folded("IMG_4512.CR3", b"4512"), Some(4));
-        assert_eq!(find_folded("06-Ridge copy.jpg", b"ridge"), Some(3));
-        assert_eq!(find_folded("06-ridge.jpg", b"lake"), None);
-        assert_eq!(find_folded("", b""), Some(0));
-        assert_eq!(find_folded("ab", b"abc"), None);
-        assert_eq!(find_folded("aaAB", b"aab"), Some(1));
-        assert_eq!(find_folded("ÉTÉ.jpg", "été".as_bytes()), None);
-        assert_eq!(find_folded("ÉTÉ.jpg", "É".as_bytes()), Some(0));
-        assert!(starts_folded("Demo Shoot", b"demo"));
-        assert!(!starts_folded("06-ridge.jpg", b"ridge"));
-    }
-
-    #[test]
     fn modes_keep_query_thresholds_hidden_counts_and_reveal_ids() {
         let mut photos: Vec<_> = (0..=PHOTO_MODE_ROWS)
             .map(|i| Photo {
@@ -577,6 +563,8 @@ mod tests {
 
     #[test]
     fn bounded_photo_matches_keep_exact_totals_and_catalog_ties() {
+        // A match that starts inside a failed partial match is still found.
+        assert_eq!(find_folded("aaAB", b"aab"), Some(1));
         let photos: Vec<_> = (0..360)
             .map(|i| Photo {
                 id: 360 - i,
@@ -735,64 +723,6 @@ mod tests {
             assert_eq!(find(mixed, &photos, "card"), [2, 3]);
             assert!(find(mixed, &photos, short).is_empty());
             assert!(mixed.photo_matches.needle.is_empty());
-        }
-    }
-
-    #[test]
-    #[ignore]
-    fn bench_photo_matches() {
-        use std::{hint::black_box, time::Instant};
-        let photos: Vec<_> = (0..50_000)
-            .map(|i| Photo {
-                id: i,
-                filename: match i % 4 {
-                    0 => format!("IMG_{i:05}.CR3"),
-                    1 => format!("shoot-IMG_{i:05}.JPG"),
-                    2 => format!("DSC_{i:05}.NEF"),
-                    _ => format!("IMG_{i:05}-edit.JPG"),
-                },
-                trashed: i % 29 == 0,
-                ..Photo::default()
-            })
-            .collect();
-        for (query, limit) in [
-            ("i", PHOTO_MODE_ROWS),
-            ("img", GROUP_ROWS),
-            ("jpg", PHOTO_MODE_ROWS),
-            ("123", PHOTO_MODE_ROWS),
-            ("xyz", GROUP_ROWS),
-        ] {
-            let needle = query.as_bytes();
-            let expected = full_sort(&photos, needle, limit);
-            assert_eq!(photo_matches(&photos, needle, limit), expected);
-            let mut joined = super::CompleteMatches::default();
-            let _ = joined.search_names(&photos, b"join the names", limit);
-            let mut from_names = |photos: &[Photo], needle: &[u8], limit| {
-                let found = joined.search_names(photos, needle, limit);
-                found.unwrap_or_else(|| photo_matches(photos, needle, limit))
-            };
-            assert_eq!(from_names(&photos, needle, limit), expected);
-            let mut samples = [Vec::new(), Vec::new(), Vec::new()];
-            for pass in 0..11 {
-                for slot in (0..3).map(|i| (pass + i) % 3) {
-                    let start = Instant::now();
-                    let photos = black_box(&photos);
-                    black_box(match slot {
-                        0 => full_sort(photos, black_box(needle), limit),
-                        1 => photo_matches(photos, black_box(needle), limit),
-                        _ => from_names(photos, black_box(needle), limit),
-                    });
-                    samples[slot].push(start.elapsed());
-                }
-            }
-            let [before, after, names] = samples.map(|mut times| {
-                times.sort_unstable();
-                times[times.len() / 2]
-            });
-            println!(
-                "50k photos, {query:?}, {} hits, top {limit}: full {before:?}, bounded {after:?}, joined {names:?}",
-                expected.1
-            );
         }
     }
 }

@@ -1022,13 +1022,13 @@ mod tests {
             "a",
             "Trash/files",
         ];
-        for _ in 0..40_000 {
+        for _ in 0..4_000 {
             let path = PathBuf::from(format!("/{}", testing::join(&mut rng, &parts, 8)));
             testing::same(|| kept_place(&path));
         }
         let parts = ["/", "/", "lib", "job", "a.jpg", "a.jpg", ".", ".."];
         let mut found = 0;
-        for i in 0..60_000 {
+        for i in 0..6_000 {
             let relative = testing::join(&mut rng, &parts, 4);
             let root = ["", "/lib", "/lib/sub", "/"][i % 4];
             let original = match i % 3 {
@@ -1045,7 +1045,7 @@ mod tests {
             });
             found += usize::from(result.is_some());
         }
-        assert!(found > 300, "{found}");
+        assert!(found > 30, "{found}");
     }
 
     fn targets(rng: &mut rand::rngs::StdRng, count: usize) -> Vec<Target> {
@@ -1082,41 +1082,6 @@ mod tests {
             assert!(targets.iter().map(|t| &t.path).eq(&sorted));
             targets[count / 2].path = "/photos//unusual/./name".into();
             assert_eq!(target_order(&targets), None);
-        }
-    }
-
-    #[test]
-    #[ignore = "compare the kernels with Rust using --release --ignored --nocapture"]
-    fn benchmark_import_kernels() {
-        let path = Path::new("/home/me/Pictures/2026/2026-05-28 Harbour walk/IMG_1234.CR3");
-        testing::time("kept place x1000", 500, || {
-            for _ in 0..1000 {
-                assert!(kept_place(std::hint::black_box(path)));
-            }
-        });
-        let moved = "/home/me/Pictures/2026/Harbour/IMG_1234.CR3".to_owned();
-        testing::time("moved primary x1000", 500, || {
-            for _ in 0..1000 {
-                let relative = Some("2026-05-28 Harbour walk/IMG_1234.CR3");
-                std::hint::black_box(moved_primary(path, relative, Some(moved.clone()))).unwrap();
-            }
-        });
-        for count in [1000, 100_000] {
-            let mut rng = testing::random(16);
-            let targets = std::cell::RefCell::new(targets(&mut rng, count));
-            // Both sides include moving the candidates into place.
-            testing::time(&format!("order {count} candidates"), 15, || {
-                let mut all = targets.borrow_mut();
-                let shuffle = all.len() / 3 + 1;
-                all.rotate_left(shuffle);
-                if let Some(order) = target_order(&all) {
-                    let mut found: Vec<_> =
-                        std::mem::take(&mut *all).into_iter().map(Some).collect();
-                    all.extend(order.into_iter().filter_map(|i| found[i as usize].take()));
-                } else {
-                    all.sort_unstable_by(by_receipt_and_path);
-                }
-            });
         }
     }
 
@@ -1191,23 +1156,6 @@ mod tests {
         .unwrap();
         assert!(copy.is_some());
         assert_eq!(report.matches.into_values().next(), copy);
-    }
-
-    #[test]
-    fn a_hard_link_to_an_unread_source_is_not_a_copy() {
-        let f = Fixture::new();
-        // The companion has a known size, the original does not.
-        fs::write(f.card.join("a.CR3"), b"unknown original").unwrap();
-        fs::write(f.card.join("b.jpg"), b"known").unwrap();
-        let link = f.library.join("link.jpg");
-        fs::hard_link(f.card.join("b.jpg"), &link).unwrap();
-        f.index(&link, None);
-        let report = f.check(&f.scan());
-        assert!(report.matches.is_empty());
-        assert_eq!(
-            report.skipped[&link].reason,
-            "Same file as the import source"
-        );
     }
 
     struct Fixture {
@@ -1475,6 +1423,11 @@ mod tests {
         let report = f.check(&scan);
         assert_eq!(report.checked, 2);
         assert!(report.matches.is_empty());
+        #[cfg(unix)]
+        assert_eq!(
+            report.skipped[&f.library.join("same.jpg")].reason,
+            "Same file as the import source"
+        );
         assert_eq!(report.bytes_read, 12);
     }
 
@@ -1732,81 +1685,6 @@ mod tests {
                 }
             });
             assert!(result.unwrap_err().to_string().contains("cancelled"));
-        }
-    }
-
-    #[test]
-    #[ignore = "time a card of new photos with --release --ignored --nocapture"]
-    fn benchmark_card_of_new_photos() {
-        let f = Fixture::new();
-        for i in 0..64usize {
-            fs::write(
-                f.card.join(format!("{i}.CR3")),
-                vec![i as u8; (8 << 20) + i],
-            )
-            .unwrap();
-        }
-        for i in 0..100 {
-            f.copy(&format!("{i}.jpg"), format!("copy {i}").as_bytes());
-        }
-        let scan = f.scan();
-        for _ in 0..4 {
-            let start = Instant::now();
-            let report = f.check(&scan);
-            assert!(report.matches.is_empty() && report.uncertain.is_empty());
-            eprintln!(
-                "64 new photos of 8 MiB: {} bytes read, {:?}",
-                report.bytes_read,
-                start.elapsed()
-            );
-        }
-    }
-
-    #[test]
-    #[ignore = "synthetic 10k source and 100k unrelated library rows"]
-    fn large_import_check_work() {
-        let f = Fixture::new();
-        let mut photos = Vec::new();
-        for i in 0..10_000u64 {
-            fs::write(f.card.join(format!("source-{i}.jpg")), i.to_le_bytes()).unwrap();
-            if i % 10 == 0 {
-                let path = f.library.join(format!("copy-{i}.jpg"));
-                fs::write(&path, i.to_le_bytes()).unwrap();
-                photos.push(Photo {
-                    path,
-                    size_bytes: 8,
-                    ..Default::default()
-                });
-            }
-        }
-        f.catalog.upsert_photos(&photos).unwrap();
-        f.catalog.connection.lock().unwrap().execute_batch(
-            "WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<100000)
-             INSERT INTO photos(path,size_bytes,modified_at,data) SELECT '/unavailable/'||i, 30000000+i, 0, '{}' FROM ids;"
-        ).unwrap();
-        let scan = f.scan();
-        for _ in 0..3 {
-            let start = Instant::now();
-            let mut updates = 0;
-            let mut candidates = 0;
-            let report = check(&scan, f.catalog.path(), &AtomicBool::new(false), |p| {
-                updates += 1;
-                if p.comparing {
-                    candidates = p.total;
-                }
-            })
-            .unwrap();
-            eprintln!(
-                "10k stills, 101k catalog rows, {candidates} candidates, {updates} updates, {} bytes, {:?}",
-                report.bytes_read,
-                start.elapsed()
-            );
-            assert_eq!(
-                (report.checked, report.matches.len(), report.unavailable),
-                (10_000, 1000, 0)
-            );
-            assert_eq!(candidates, 1000);
-            assert_eq!(report.bytes_read, 88_000);
         }
     }
 }

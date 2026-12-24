@@ -1623,11 +1623,18 @@ mod batch_tests {
                 let current = fs::metadata(&target).unwrap();
                 assert_eq!(current.len(), original.len());
                 assert_eq!(current.modified().unwrap(), original.modified().unwrap());
-                let Err((failed, error)) = commit_batch(vec![pending], &catalog, &DefaultHooks)
+                let Err((mut failed, error)) = commit_batch(vec![pending], &catalog, &DefaultHooks)
                 else {
                     panic!("replacement committed");
                 };
                 assert!(format!("{error:#}").contains("Published import is not the verified file"));
+                // A reused target is not owned by the rollback.
+                if !reused {
+                    for pending in &mut failed {
+                        let error = pending.rollback.cleanup().unwrap_err();
+                        assert!(format!("{error:#}").contains("Cleanup refused replaced path"));
+                    }
+                }
                 drop(failed);
                 assert_eq!(fs::read(&target).unwrap(), b"modified video");
                 assert!(!roots[1 - target_index].join("A.mov").exists());
@@ -1638,30 +1645,6 @@ mod batch_tests {
                 );
             }
         }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn replaced_publication_is_never_committed_or_removed_by_rollback() {
-        let (directory, catalog, pending) = pending_group();
-        let target = pending.record.files[0].destinations[0].clone();
-        let foreign = directory.path().join("foreign.mov");
-        fs::write(&foreign, b"foreign output").unwrap();
-        fs::rename(&foreign, &target).unwrap();
-        let Err((failed, error)) = commit_batch(vec![pending], &catalog, &DefaultHooks) else {
-            panic!("replaced publication committed");
-        };
-        assert!(format!("{error:#}").contains("Published import is not the verified file"));
-        for mut pending in failed {
-            let error = pending.rollback.cleanup().unwrap_err();
-            assert!(format!("{error:#}").contains("Cleanup refused replaced path"));
-        }
-        assert_eq!(fs::read(&target).unwrap(), b"foreign output");
-        assert_eq!(catalog.ingest_sequences().unwrap().stored, 0);
-        assert_eq!(
-            catalog.ingest_history(10).unwrap()["total_imported_groups"],
-            0
-        );
     }
 }
 

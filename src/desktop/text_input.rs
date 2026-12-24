@@ -74,10 +74,6 @@ impl Edit {
             self.reset();
         }
     }
-    #[cfg(test)]
-    pub fn caret(&self) -> usize {
-        self.cursor
-    }
     fn reset(&mut self) {
         self.epoch = Instant::now();
         self.visible = true;

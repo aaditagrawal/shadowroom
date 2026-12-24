@@ -905,34 +905,4 @@ mod tests {
             .unwrap();
         assert_eq!(markers, 0);
     }
-
-    #[test]
-    #[ignore = "10k sidecar sync workload"]
-    fn bench_absent_sidecars() {
-        let dir = tempfile::tempdir_in(
-            std::env::var_os("SHADOWROOM_INDEX_BENCH_DIR").unwrap_or_else(|| "/tmp".into()),
-        )
-        .unwrap();
-        let (catalog, root, seen) = shoot(dir.path(), 10_000);
-        for pass in 0..8 {
-            if pass < 3 {
-                catalog
-                    .connection
-                    .lock()
-                    .unwrap()
-                    .execute("DELETE FROM xmp_state", [])
-                    .unwrap();
-            }
-            let changes = || catalog.connection.lock().unwrap().total_changes();
-            let before = changes();
-            let start = std::time::Instant::now();
-            let sync = catalog.sync_sidecars_under(&root, &seen).unwrap();
-            let elapsed = start.elapsed();
-            assert_eq!(sync, SidecarSync::default());
-            eprintln!(
-                "BENCH sidecars 10000 pass={pass} elapsed={elapsed:?} writes={}",
-                changes() - before
-            );
-        }
-    }
 }

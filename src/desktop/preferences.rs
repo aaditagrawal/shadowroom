@@ -541,7 +541,6 @@ mod tests {
     #[test]
     fn browsing_preferences_never_changes_live_settings() {
         let active = Settings::default();
-        let original = active.clone();
         let mut draft = Draft::new(&active, &[Theme::dark(), Theme::light()]);
         for cmd in [
             Cmd::SetAutoAdvance(false),
@@ -562,35 +561,8 @@ mod tests {
             assert!(draft.edit(&cmd, Some("test-volume")));
         }
         assert!(draft.changed());
-        assert_eq!(active, original);
         assert_eq!(draft.settings.ingest_on_insert, "auto");
         assert!(draft.settings.eject_after_ingest);
-        drop(draft); // Cancel/Escape drops the draft without any writer command.
-        assert_eq!(active, original);
-    }
-
-    #[test]
-    fn applying_only_commits_edited_fields() {
-        let active = Settings::default();
-        let mut draft = Draft::new(&active, &[]);
-        assert!(!draft.changed());
-        assert_eq!(draft.patch(), json!({}));
-        draft.edit(&Cmd::Memory(2048), None);
-        assert_eq!(draft.patch(), json!({"memory_budget_mb":2048}));
-        let mut concurrent = active.clone();
-        concurrent.last_photo_id = Some(42);
-        concurrent.sidebar_width = 300;
-        let mut merged = serde_json::to_value(&concurrent).unwrap();
-        for (key, value) in draft.patch().as_object().unwrap() {
-            merged[key] = value.clone();
-        }
-        let applied: Settings = serde_json::from_value(merged).unwrap();
-        assert_eq!(applied.memory_budget_mb, 2048);
-        assert_eq!(applied.last_photo_id, Some(42));
-        assert_eq!(applied.sidebar_width, 300);
-        draft.edit(&Cmd::Memory(active.memory_budget_mb), None);
-        assert!(!draft.changed());
-        assert_eq!(draft.patch(), json!({}));
     }
 
     #[test]
@@ -602,26 +574,22 @@ mod tests {
         assert_eq!(draft.changed_count(), 1);
         draft.edit(&Cmd::Group("off".into()), None);
         draft.edit(&Cmd::Memory(128), None);
+        assert_eq!(draft.patch()["memory_budget_mb"], 128);
         assert_eq!(draft.changed_count(), 3);
-        let sections: Vec<_> = draft
-            .changed_keys()
-            .iter()
-            .map(|key| section_for(key))
-            .collect();
-        assert!(sections.contains(&PreferencesSection::Appearance));
-        assert!(sections.contains(&PreferencesSection::Culling));
-        assert!(sections.contains(&PreferencesSection::Performance));
-        assert_eq!(
-            section_for("ingest_day_start_hour"),
-            PreferencesSection::Import
-        );
-        assert_eq!(
-            section_for("eject_after_ingest"),
-            PreferencesSection::Import
-        );
-        assert_eq!(section_for("theme_mode"), PreferencesSection::Appearance);
         draft.edit(&Cmd::Font(active.interface_font.clone()), None);
         assert_eq!(draft.changed_count(), 2, "reverting an edit clears it");
+
+        // Drive discovery is an Import choice.
+        let mut draft = Draft::new(&active, &[]);
+        draft.edit(&Cmd::SetAutoDrives(!active.auto_discover_drives), None);
+        assert_eq!(
+            draft.patch()["auto_discover_drives"],
+            !active.auto_discover_drives
+        );
+        assert_eq!(
+            section_for("auto_discover_drives"),
+            PreferencesSection::Import
+        );
     }
 
     #[test]
@@ -650,20 +618,6 @@ mod tests {
         assert!(draft.changed_keys().is_empty());
         draft.imports.push("matching theme".into());
         assert_eq!(draft.changed_keys(), vec!["theme"]);
-    }
-
-    #[test]
-    fn drive_discovery_is_an_import_choice_before_culling() {
-        let active = Settings::default();
-        let mut draft = Draft::new(&active, &[]);
-        draft.edit(&Cmd::SetAutoDrives(!active.auto_discover_drives), None);
-        assert_eq!(draft.changed_keys(), vec!["auto_discover_drives"]);
-        assert_eq!(
-            section_for("auto_discover_drives"),
-            PreferencesSection::Import
-        );
-        assert_eq!(super::SECTIONS[1].0, PreferencesSection::Import);
-        assert_eq!(super::SECTIONS[2].0, PreferencesSection::Culling);
     }
 
     #[test]

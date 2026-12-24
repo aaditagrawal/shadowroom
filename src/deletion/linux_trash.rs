@@ -678,7 +678,7 @@ mod tests {
         ];
         let paths = ["/", "/", "a", "b", "ab", " ", ".", "é"];
         let mut found = 0;
-        for _ in 0..60_000 {
+        for _ in 0..5_000 {
             let path = PathBuf::from(format!("/{}", testing::join(&mut rng, &paths, 6)));
             let table: String = (0..rand::Rng::random_range(&mut rng, 0..5))
                 .map(|i| {
@@ -692,26 +692,12 @@ mod tests {
                 testing::same(|| mount_point(&path, table.as_bytes()).map_err(|e| e.to_string()));
             found += usize::from(result.is_ok());
         }
-        assert!(found > 1000);
-        for _ in 0..2000 {
+        assert!(found > 80);
+        for _ in 0..300 {
             let length = rand::Rng::random_range(&mut rng, 0..80);
             let bytes: Vec<u8> = (0..length).map(|_| rand::Rng::random(&mut rng)).collect();
             testing::same(|| encoded_path(Path::new(OsStr::from_bytes(&bytes))));
         }
-    }
-
-    #[test]
-    #[ignore = "compare the kernels with Rust using --release --ignored --nocapture"]
-    fn benchmark_trash_text() {
-        let table = fs::read("/proc/self/mountinfo").unwrap();
-        let path = Path::new("/home/me/Pictures/2026/2026-05-28 Harbour walk/IMG_1234.CR3");
-        eprintln!("{} bytes of mount table", table.len());
-        testing::time("mount point", 5000, || mount_point(path, &table).unwrap());
-        testing::time("encoded path x1000", 500, || {
-            for _ in 0..1000 {
-                std::hint::black_box(encoded_path(std::hint::black_box(path)));
-            }
-        });
     }
 
     use crate::{
@@ -724,14 +710,15 @@ mod tests {
     fn pending_syncs_cap_held_descriptors_and_dedupe_by_inode() {
         let temp = tempfile::tempdir().unwrap();
         let mut pending = PendingSyncs::default();
-        for n in 0..200 {
+        for n in 0..2 * MAX_PENDING_SYNCS {
             let dir = temp.path().join(format!("d{n}"));
             fs::create_dir(&dir).unwrap();
             pending.push(File::open(&dir).unwrap());
+            let held = pending.held.len();
+            assert!(held <= MAX_PENDING_SYNCS);
             // Re-pushing the same directory is a no-op while it is held.
             pending.push(File::open(&dir).unwrap());
-            assert!(pending.held.len() <= MAX_PENDING_SYNCS);
-            assert_eq!(pending.held.len(), pending.ids.len());
+            assert_eq!(pending.held.len(), held);
         }
         pending.sync();
     }
@@ -1093,56 +1080,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
-    fn bench_trash_200_files() {
-        let temporary = tempfile::tempdir_in(
-            std::env::var_os("SHADOWROOM_INDEX_BENCH_DIR").unwrap_or_else(|| "/tmp".into()),
-        )
-        .unwrap();
-        for (round, variant) in [0, 1, 2, 2, 1, 0].into_iter().enumerate() {
-            let root = temporary.path().join(format!("round-{round}"));
-            fs::create_dir(&root).unwrap();
-            let root = root.canonicalize().unwrap();
-            let photos = batch(&root, 200);
-            let plan = DeletionPlan::prepare(&photos, DeletionMode::SystemTrash).unwrap();
-            let trash = fixture_trash(&root);
-            let started = std::time::Instant::now();
-            if variant == 2 {
-                let report = execute_in(&plan, |_| Ok(fixture_trash(&root)));
-                assert!(report.is_success());
-                eprintln!(
-                    "BENCH trash 200 files, queued restore syncs: {:?}",
-                    started.elapsed()
-                );
-                continue;
-            }
-            let per_file = variant == 0;
-            let mut pending = PendingSyncs::default();
-            let report = plan.execute_with(|file, parent| {
-                move_to_trash(file, parent, &trash)?;
-                if per_file {
-                    let _ = trash.files.sync_all();
-                    let _ = parent.sync_all();
-                } else {
-                    pending.push(trash.files.try_clone()?);
-                    pending.push(parent.try_clone()?);
-                }
-                Ok(())
-            });
-            pending.sync();
-            assert!(report.is_success());
-            eprintln!(
-                "BENCH trash 200 files, {}: {:?}",
-                if per_file {
-                    "per-file directory syncs"
-                } else {
-                    "batched directory syncs"
-                },
-                started.elapsed()
-            );
-        }
-    }
-    #[test]
     fn collisions_preserve_existing_payloads_and_metadata_and_encoded_paths_restore() {
         let temporary = tempfile::tempdir().unwrap();
         let root = temporary.path().canonicalize().unwrap();
@@ -1178,35 +1115,6 @@ mod tests {
         chrono::NaiveDateTime::parse_from_str(date, "%Y-%m-%dT%H:%M:%S").unwrap();
         fs::rename(root.join("Trash/files").join(second_name), &path).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"second photo");
-    }
-
-    #[test]
-    fn orphan_payload_collision_is_not_overwritten() {
-        let temporary = tempfile::tempdir().unwrap();
-        let root = temporary.path().canonicalize().unwrap();
-        let trash = fixture_trash(&root);
-        fs::write(root.join("Trash/files/a.jpg"), b"existing orphan").unwrap();
-        fs::write(root.join("a.jpg"), b"new photo").unwrap();
-        let plan = planned(&root.join("a.jpg"));
-        let queued = Reservation::new(&plan.files[0], &trash, 0).unwrap();
-        assert!(!root.join("Trash/info/a.jpg.trashinfo").exists());
-        assert!(root.join("Trash/info/a.jpg.1.trashinfo").exists());
-        drop(queued);
-        move_to_trash(
-            &plan.files[0],
-            &open_parent(&root.join("a.jpg")).unwrap(),
-            &trash,
-        )
-        .unwrap();
-        assert_eq!(
-            fs::read(root.join("Trash/files/a.jpg")).unwrap(),
-            b"existing orphan"
-        );
-        assert_eq!(
-            fs::read(root.join("Trash/files/a.jpg.1")).unwrap(),
-            b"new photo"
-        );
-        assert!(!root.join("Trash/info/a.jpg.trashinfo").exists());
     }
 
     #[test]

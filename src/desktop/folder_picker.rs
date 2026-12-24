@@ -1473,7 +1473,7 @@ fn validate_choice(
 
 #[cfg(test)]
 mod chooser_tests {
-    use super::{Chooser, ChooserRequest, ExportKind, Purpose, chooser_for, import_default};
+    use super::{Chooser, ChooserRequest, Purpose, import_default};
     use std::path::PathBuf;
 
     #[test]
@@ -1525,36 +1525,11 @@ mod chooser_tests {
             assert_eq!(import_default(desktop, None, false), Chooser::Native);
             assert_eq!(import_default(desktop, None, true), Chooser::Builtin);
         }
-    }
-
-    #[test]
-    fn platform_picker_respects_availability_and_explicit_overrides() {
-        // Exports too: the portal request carries their context now.
-        assert_eq!(chooser_for(None, false), Chooser::Native);
-        // No portal, or automation: the built-in picker.
-        assert_eq!(chooser_for(None, true), Chooser::Builtin);
-        // SHADOWROOM_FILE_CHOOSER wins either way.
-        assert_eq!(chooser_for(Some(Chooser::Native), true), Chooser::Native);
-        assert_eq!(chooser_for(Some(Chooser::Builtin), false), Chooser::Builtin);
-        let picks = Purpose::Export {
-            kind: ExportKind::Picks,
-            ids: vec![1, 2],
-        };
-        let xmp = Purpose::Export {
-            kind: ExportKind::Xmp,
-            ids: vec![1],
-        };
-        let selection = Purpose::Export {
-            kind: ExportKind::Selection,
-            ids: vec![2, 3],
-        };
-        assert_eq!(Purpose::OpenFolder.accept_label(), "Open to Cull");
-        assert_eq!(Purpose::ImportFolder.accept_label(), "Scan selected");
-        assert_eq!(picks.accept_label(), "Export Here");
-        assert_eq!(selection.accept_label(), "Export Here");
-        assert_eq!(selection.title(), "Export selection");
-        assert_eq!(xmp.accept_label(), "Write XMP Here");
-        assert_eq!(Purpose::Theme(1).accept_label(), "Import");
+        // SHADOWROOM_FILE_CHOOSER also picks the built-in one over a portal.
+        assert_eq!(
+            import_default("GNOME", Some(Chooser::Builtin), false),
+            Chooser::Builtin
+        );
     }
 
     #[test]

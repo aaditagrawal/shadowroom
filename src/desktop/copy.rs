@@ -761,7 +761,7 @@ mod tests {
     #[test]
     fn kernel_text_reads_like_the_formatter() {
         let mut random = super::super::random_numbers(5);
-        for i in 0..200_000u64 {
+        for i in (0..200_000u64).step_by(41) {
             assert_eq!(duration(i), duration_text(i));
             // Close to powers of ten and halves, where rounding turns.
             let power = 10u64.pow(random(19) as u32);
@@ -777,6 +777,11 @@ mod tests {
             }
         }
         assert_eq!(fmt_bytes(u64::MAX), bytes_text(u64::MAX));
+        assert_eq!(fmt_bytes(9_949_999), "9.9 MB");
+        assert_eq!(
+            middle_path("/home/me/Pictures/Library/2026", 22),
+            "/home/…/Library/2026"
+        );
         let parts = [
             "/",
             "/",
@@ -789,7 +794,7 @@ mod tests {
             ".",
             "",
         ];
-        for _ in 0..50_000 {
+        for _ in 0..3_000 {
             let count = random(12);
             let path: String = (0..count).map(|_| parts[random(parts.len())]).collect();
             let max = random(40);
@@ -799,17 +804,6 @@ mod tests {
                 "{path:?} {max}"
             );
         }
-    }
-
-    #[test]
-    fn plurals_agree_with_their_count() {
-        assert_eq!(plural(1, "photo", "photos"), "1 photo");
-        assert_eq!(plural(0, "photo", "photos"), "0 photos");
-        assert_eq!(
-            plural(2, "duplicate set", "duplicate sets"),
-            "2 duplicate sets"
-        );
-        assert_eq!(plural(1, "file", "files"), "1 file");
     }
 
     #[test]

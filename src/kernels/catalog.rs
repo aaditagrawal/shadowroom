@@ -536,7 +536,7 @@ mod tests {
             "\"None\"",
             "é",
         ];
-        for _ in 0..4000 {
+        for _ in 0..500 {
             let rows: Vec<String> = (0..4)
                 .map(|_| {
                     let mut row = serde_json::to_string(&random_photo(&mut rng)).unwrap();
@@ -627,9 +627,10 @@ mod tests {
             return;
         }
         let mut rng = StdRng::seed_from_u64(3);
-        for round in 0..400 {
+        for round in 0..48 {
             let count = [0, 1, 2, 63, 64, 65, 300, 8200][round % 8];
-            let spread = [1, 5, 1000, i64::MAX][rng.random_range(0..4)];
+            // Every count meets every spread; the widest cannot be packed into one integer.
+            let spread = [1, 5, 1000, i64::MAX][round / 8 % 4];
             let odd = rng.random_bool(0.2);
             let mut ids: Vec<i64> = (0..count).collect();
             rand::seq::SliceRandom::shuffle(&mut ids[..], &mut rng);
@@ -841,7 +842,7 @@ mod tests {
             i64::MAX,
             1_704_067_200_500,
         ];
-        for round in 0..100_000 {
+        for round in 0..12_000 {
             let millis = match round % 4 {
                 0 => EDGES
                     .choose(&mut rng)

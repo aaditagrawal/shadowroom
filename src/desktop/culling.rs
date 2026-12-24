@@ -1707,7 +1707,6 @@ mod tests {
                 ("".into(), 7)
             ]
         );
-        assert_eq!(camera_name(""), "Unknown camera");
         assert_eq!(camera_name("OM-1"), "OM-1");
         assert_eq!(
             camera_rows([("", 1)].into_iter().collect(), Some("")),

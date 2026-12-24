@@ -172,6 +172,8 @@ fn failed_sync_does_not_hide_later_independent_or_flattened_xmps() {
             Some(blake3::hash(xml.as_bytes()).to_hex().to_string())
         );
         assert_eq!(xml.contains("xmp:Rating=\"-1\""), index == 1);
+        assert_eq!(xml.contains("shadowroom:PriorRating=\"5\""), index == 1);
+        assert_eq!(xml.contains("shadowroom:Flag=\"reject\""), index == 1);
     }
 }
 
@@ -305,6 +307,7 @@ fn flattened_names_and_manifest_order_survive_multiple_windows_and_an_occupied_p
     }
 }
 
+/// Good test: caught the exporter keeping a name reserved after a copy failed.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_failed_copy_releases_a_name_too_long_to_suffix() {

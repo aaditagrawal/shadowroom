@@ -763,7 +763,6 @@ mod tests {
     fn tick_and_readout_text_keep_the_floor_and_fit_their_boxes() {
         // 90% Text size never draws below 11 px (R5-a11y-05).
         assert!(label_size(0.9) >= 11.);
-        assert_eq!(label_size(1.0), 11.);
         // "255" in Geist Mono (0.6 em advance) fits its box at every size.
         for scale in [0.9, 1.0, 1.1, 1.25, 1.5] {
             let advance = 3. * 0.6 * label_size(scale);

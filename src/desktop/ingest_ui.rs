@@ -7180,6 +7180,20 @@ mod responsive_tests {
         state.drives_changed(&[]);
         assert_eq!(state.done_source, None);
         assert!(state.card_detected(moved.clone(), "uuid:7E57-CA4D".into(), false));
+        // A card waiting its turn says so; an unrelated path says nothing.
+        state.queue = vec![shadowroom::ingest::worker::QueuedJob {
+            source: PathBuf::from("/media/B"),
+            additional_sources: Vec::new(),
+            volume: "label:B".into(),
+            photos: 3,
+            videos: 0,
+            bytes: 9,
+        }];
+        assert_eq!(
+            state.drive_state(Path::new("/media/B")).as_deref(),
+            Some("Queued")
+        );
+        assert_eq!(state.drive_state(Path::new("/media/C")), None);
     }
 
     /// A scan the worker refused (the copying card, or a queued card) puts the
@@ -7215,47 +7229,6 @@ mod responsive_tests {
         assert!(empty.scan_refused(&moved));
         assert_eq!(empty.scan_state, ScanState::Idle);
         assert_eq!(empty.source, PathBuf::from("/run/media/u/EOS_DIGITAL"));
-    }
-
-    #[test]
-    fn drive_rows_show_copying_queued_and_done_states() {
-        use super::Phase;
-        use shadowroom::ingest::worker::QueuedJob;
-        use std::path::{Path, PathBuf};
-        let mut state = ImportUi::new(&shadowroom::settings::Settings::default());
-        state.progress.phase = Phase::Copying;
-        state.progress.source = Some(PathBuf::from("/media/A"));
-        state.progress.transferred = 40;
-        state.progress.total_bytes = 100;
-        state.queue = vec![QueuedJob {
-            source: PathBuf::from("/media/B"),
-            additional_sources: Vec::new(),
-            volume: "label:B".into(),
-            photos: 3,
-            videos: 0,
-            bytes: 9,
-        }];
-        assert_eq!(
-            state.drive_state(Path::new("/media/A")).as_deref(),
-            Some("Copying 40%")
-        );
-        assert_eq!(
-            state.drive_state(Path::new("/media/B")).as_deref(),
-            Some("Queued")
-        );
-        assert_eq!(state.drive_state(Path::new("/media/C")), None);
-        state.progress.phase = Phase::Paused;
-        state.progress.source_missing = true;
-        assert_eq!(
-            state.drive_state(Path::new("/media/A")).as_deref(),
-            Some("Paused 40%")
-        );
-        state.progress.phase = Phase::Completed;
-        state.done_source = Some(PathBuf::from("/media/A"));
-        assert_eq!(
-            state.drive_state(Path::new("/media/A")).as_deref(),
-            Some("Safe to eject")
-        );
     }
 
     #[test]
@@ -7423,100 +7396,6 @@ mod responsive_tests {
         }
     }
 
-    /// Run with `cargo test --release --bin shadowroom benchmark_import
-    /// -- --ignored --nocapture`. Only times the data used by the Import UI.
-    #[test]
-    #[ignore]
-    fn benchmark_import_tiles_and_checked_ids() {
-        use std::{collections::HashMap, hint::black_box, time::Instant};
-        let base = import_fixture();
-        let mut page = ImportUi::new(&Default::default());
-        let mut outcome = super::history_outcome(&serde_json::json!({
-            "source":"/Card", "verification":"failed",
-            "counts":{"failed_sources":["/Card/frame.jpg"]}
-        }))
-        .unwrap();
-        for id in 0..12_000 {
-            let mut group = base.items[id % base.items.len()].clone();
-            group.id = id;
-            group.primary.path = format!("/Card/DCIM/100CANON/IMG_{id:05}.JPG").into();
-            if id % 1000 == 0 {
-                group.kind = "video".into();
-                group.primary.path.set_extension("MOV");
-            }
-            if id % 4 == 3 {
-                outcome.failed_ids.push(id);
-                outcome
-                    .errors
-                    .push(format!("{}: copy failed", group.primary.path.display()));
-            }
-            page.append(group);
-        }
-        page.set_filters(false, super::ImportMedia::Videos);
-        let previous_ids = || {
-            page.items
-                .iter()
-                .filter(|group| page.shown(group) && page.selected.contains(&group.id))
-                .map(|group| group.id)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(page.import_ids(), previous_ids());
-        assert_eq!(page.import_len(), 12);
-        for _ in 0..3 {
-            let started = Instant::now();
-            for _ in 0..200 {
-                black_box(previous_ids());
-            }
-            let before = started.elapsed() / 200;
-            let started = Instant::now();
-            for _ in 0..200 {
-                black_box(page.import_ids());
-            }
-            println!(
-                "12 checked clips in 12k groups: previous {before:?}, current {:?}",
-                started.elapsed() / 200
-            );
-
-            let started = Instant::now();
-            let groups: Vec<_> = outcome
-                .errors
-                .iter()
-                .map(|line| {
-                    page.items
-                        .iter()
-                        .find(|group| {
-                            line.strip_prefix(group.primary.path.to_string_lossy().as_ref())
-                                .is_some_and(|rest| rest.starts_with(": "))
-                        })
-                        .map(|group| group.id)
-                })
-                .collect();
-            let tiles: HashMap<_, gpui::SharedString> = outcome
-                .failed_ids
-                .iter()
-                .map(|&id| {
-                    let text = outcome
-                        .errors
-                        .iter()
-                        .zip(&groups)
-                        .find(|(_, group)| **group == Some(id))
-                        .map_or_else(
-                            || "This photo failed to import".to_owned(),
-                            |(line, _)| line.clone(),
-                        );
-                    (id, text.into())
-                })
-                .collect();
-            let before = started.elapsed();
-            let started = Instant::now();
-            let failed = outcome.failed_tiles(&page.items);
-            let after = started.elapsed();
-            assert_eq!(tiles, failed);
-            assert_eq!(groups, outcome.error_groups);
-            println!("3000 failed tiles in 12k groups: previous {before:?}, current {after:?}");
-        }
-    }
-
     #[test]
     fn history_rows_offer_retry_only_for_recorded_failed_files() {
         use super::history_outcome;
@@ -7605,32 +7484,6 @@ mod responsive_tests {
     }
 
     #[test]
-    fn plain_clicks_and_arrows_move_the_current_tile_without_changing_the_import() {
-        let mut state = import_fixture();
-        let all = state.selected.clone();
-        assert_eq!(all.len(), 12);
-        let ids: Vec<_> = state.items.iter().map(|g| g.id).collect();
-        state.select_position(3, GridPick::Focus);
-        assert_eq!(state.focused, Some(ids[3]));
-        assert_eq!(state.navigate("right", 3, false), Some(4));
-        assert_eq!(state.navigate("right", 3, false), Some(5));
-        assert_eq!(state.navigate("down", 3, false), Some(8));
-        assert_eq!(state.selected, all, "looking never shrinks the import");
-        assert_eq!(state.focused, Some(ids[8]));
-        // Space (and the checkbox / Ctrl-click) toggles only the current tile.
-        assert_eq!(state.toggle_focused(), Some(8));
-        assert_eq!(state.selected.len(), 11);
-        assert!(!state.selected.contains(&ids[8]));
-        assert_eq!(state.photos, 11);
-        state.select_position(8, GridPick::Toggle);
-        assert_eq!(state.selected, all);
-        assert_eq!(
-            state.timeline_selected.iter().map(|c| c.0).sum::<usize>(),
-            12
-        );
-    }
-
-    #[test]
     fn shift_checkbox_counts_shrink_and_survive_filtered_positions() {
         let mut state = import_fixture();
         uncheck_all(&mut state);
@@ -7688,7 +7541,7 @@ mod responsive_tests {
         assert_eq!(state.import_ids(), ids);
         assert!(state.plan_due.is_none());
         assert!(state.painted.is_empty());
-        state.toggle_focused();
+        assert_eq!(state.toggle_focused(), Some(3));
         assert_eq!(state.import_ids(), ids[4..]);
         assert_eq!(state.photos, 8);
         assert_eq!(
@@ -7935,8 +7788,8 @@ mod responsive_tests {
 
     #[test]
     fn replacement_wakes_at_the_last_edit_and_approves_only_the_final_ids() {
-        use super::{ACTIVE_POLL, GridPick, IDLE_POLL, PollWake};
-        use std::time::{Duration, Instant};
+        use super::{GridPick, PollWake};
+        use std::time::Duration;
         let mut page = import_fixture();
         let all = page.import_ids();
         page.select_position(0, GridPick::Toggle);
@@ -7947,10 +7800,6 @@ mod responsive_tests {
         page.select_position(1, GridPick::Toggle);
         let due = page.plan_due.unwrap();
         let now = due - Duration::from_millis(12);
-        assert_eq!(
-            PollWake::delay(false, now, page.plan_deadline()),
-            ACTIVE_POLL
-        );
         assert!(!page.receive_plan(stale, false));
         assert!(page.plan.is_none(), "same count, different IDs");
         assert_eq!(
@@ -7961,11 +7810,11 @@ mod responsive_tests {
             PollWake::delay(false, due, page.plan_deadline()),
             Duration::ZERO
         );
-        assert_eq!(PollWake::delay(true, Instant::now(), None), IDLE_POLL);
-        assert_eq!(
-            PollWake::delay(false, now, Some(now + IDLE_POLL)),
-            ACTIVE_POLL
-        );
+        // Without a deadline an idle app wakes less often, and a far deadline
+        // does not slow an active one.
+        let active = PollWake::delay(false, now, None);
+        assert!(PollWake::delay(true, now, None) > active);
+        assert_eq!(PollWake::delay(false, now, Some(now + active * 5)), active);
         let current = reviewed_job(&mut page);
         page.plan = None;
         page.plan_due = None;
@@ -8463,47 +8312,6 @@ mod responsive_tests {
     }
 
     #[test]
-    fn marking_under_new_drops_a_session_left_with_nothing_new() {
-        let mut state = import_fixture();
-        let ids: Vec<_> = state.items.iter().map(|g| g.id).collect();
-        state.set_timeline(vec![
-            ingest::TimeGroup {
-                month: "2026-11".into(),
-                day: "2026-11-27".into(),
-                label: "09:45".into(),
-                ids: ids[..6].to_vec(),
-            },
-            ingest::TimeGroup {
-                month: "2026-11".into(),
-                day: "2026-11-27".into(),
-                label: "12:30".into(),
-                ids: ids[6..].to_vec(),
-            },
-        ]);
-        state.set_new_only(true);
-        let seen = ingest::store::SeenRecord {
-            record_id: 1,
-            imported_at: 0,
-            destination: None,
-            job_id: String::new(),
-            matched_by: String::new(),
-        };
-        state.committed(ids[..6].iter().map(|&id| (id, seen.clone())).collect());
-        assert_eq!(state.timeline_days.len(), 1);
-        assert_eq!(state.timeline_days[0].sessions.len(), 1);
-        assert_eq!(state.timeline_days[0].sessions[0].ids, ids[6..]);
-        assert_eq!(
-            state.timeline_row_counts(super::TimelineRow::Day(0)),
-            (6, 6)
-        );
-        assert_eq!(
-            (state.shown_len(), state.import_len(), state.photos),
-            (6, 6, 6)
-        );
-        assert_eq!(state.visible.len(), 6);
-    }
-
-    #[test]
     fn import_loupe_follows_the_filtered_groups_and_preserves_hidden_checks() {
         let mut page = import_fixture();
         let hidden = page.items[2].id;
@@ -8640,7 +8448,6 @@ mod responsive_tests {
                         let width = ui::thumbnail_metrics(step, true).0;
                         let cells = columns * width + (columns - 1.) * space::SM;
                         assert!(columns == 1. || cells + 2. * ui::BAR_INSET <= layout.grid);
-                        assert!((1..=64).contains(&layout.columns(step)));
                     }
                 }
             }

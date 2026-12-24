@@ -313,50 +313,6 @@ impl TimelineSession {
     }
 }
 
-/// Folds gap-split [`TimeGroup`]s into a day → session hierarchy.
-///
-/// `time_of` gives an id's wall-clock capture time, or `None` when the active
-/// filter hides it: hidden ids drop out of every count and time range, and a
-/// session or day left empty disappears. Days keep first-seen order (groups
-/// arrive in time order), and a day split across non-adjacent groups still
-/// gets one header.
-pub fn timeline_days(
-    groups: &[TimeGroup],
-    mut time_of: impl FnMut(usize) -> Option<chrono::NaiveDateTime>,
-) -> Vec<TimelineDay> {
-    let mut days: Vec<TimelineDay> = Vec::new();
-    let mut by_day: HashMap<&str, usize> = HashMap::new();
-    for group in groups {
-        let mut session: Option<TimelineSession> = None;
-        for &id in &group.ids {
-            let Some(time) = time_of(id) else { continue };
-            match &mut session {
-                Some(s) => {
-                    s.start = s.start.min(time);
-                    s.end = s.end.max(time);
-                    s.ids.push(id);
-                }
-                None => {
-                    session = Some(TimelineSession {
-                        start: time,
-                        end: time,
-                        ids: vec![id],
-                    });
-                }
-            }
-        }
-        let Some(session) = session else { continue };
-        let index = *by_day.entry(group.day.as_str()).or_insert_with(|| {
-            days.push(TimelineDay {
-                day: group.day.clone(),
-                sessions: Vec::new(),
-            });
-            days.len() - 1
-        });
-        days[index].sessions.push(session);
-    }
-    days
-}
 /// Pure: does not inspect destinations, read media, or mutate sequence state.
 pub fn plan(scan: &Scan, options: IngestOptions, sequences: SequenceState) -> Result<IngestPlan> {
     plan_with_previous(scan, options, sequences, None)

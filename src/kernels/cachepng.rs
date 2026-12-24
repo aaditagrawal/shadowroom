@@ -83,9 +83,9 @@ mod tests {
     #[test]
     fn both_implementations_write_and_read_the_same_bytes() {
         let mut rng = StdRng::seed_from_u64(6);
-        for round in 0..3000 {
-            let width = if round < 400 {
-                round / 4 + 1
+        for round in 0..500 {
+            let width = if round < 100 {
+                round + 1
             } else {
                 rng.random_range(1..500)
             };

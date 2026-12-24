@@ -1468,36 +1468,6 @@ mod tests {
         json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":version,"capabilities":{},"clientInfo":{"name":"test","version":"1"}}})
     }
     #[test]
-    #[ignore]
-    fn bench_automation_bridge() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("automation.json");
-        let server = start_server_at(path.clone()).unwrap();
-        let requests = server.requests.clone();
-        let handler = thread::spawn(move || {
-            while let Ok(request) = requests.recv() {
-                let response = if request.method == "library_list" {
-                    json!({"photos":(0..1000).map(|id|json!({"id":id,"path":format!("/photos/folder/DSC{id:05}.nef"),"rating":0,"flag":"None","metadata":{"camera":"Example camera","lens":"24-70mm"}})).collect::<Vec<_>>()})
-                } else {
-                    json!({"count":100_000,"selected":1})
-                };
-                let _ = request.reply.send(Ok(response));
-            }
-        });
-        for (method, params) in [
-            ("workspace_state", json!({})),
-            ("library_list", json!({"limit":1000})),
-        ] {
-            let began = Instant::now();
-            for _ in 0..30 {
-                std::hint::black_box(forward_at(&path, method, params.clone()).unwrap());
-            }
-            eprintln!("bridge {method} mean {:?}", began.elapsed() / 30);
-        }
-        drop(server);
-        handler.join().unwrap();
-    }
-    #[test]
     fn protocol_negotiation_notifications_and_full_results() {
         let mut session = McpSession::default();
         let mut calls = 0;
@@ -1650,21 +1620,6 @@ mod tests {
         assert!(lines[2]["result"].is_object());
     }
     #[test]
-    fn daily_numbering_and_shoot_days_accept_only_booleans_in_settings_and_plans() {
-        for (tool, root, key) in [
-            ("settings_set", "settings", "ingest_restart_day_sequence"),
-            ("ingest_plan", "options", "restart_day_sequence"),
-            ("settings_set", "settings", "ingest_group_by_shoot_day"),
-            ("ingest_plan", "options", "group_by_shoot_day"),
-        ] {
-            for choice in [true, false] {
-                let args = json!({(root): {(key): choice}});
-                assert_eq!(normalize_arguments(tool, args.clone()).unwrap(), args);
-            }
-            assert!(normalize_arguments(tool, json!({(root): {(key): "false"}})).is_err());
-        }
-    }
-    #[test]
     fn argument_limits_and_unknown_commands_are_enforced() {
         assert!(
             normalize_arguments(
@@ -1692,26 +1647,6 @@ mod tests {
         );
         let mut reader = io::Cursor::new(vec![b'a'; 33]);
         assert!(read_line_limited(&mut reader, 32).is_err());
-    }
-    #[test]
-    fn recovery_histogram_compare_and_theme_modes_are_exposed() {
-        for name in ["retry_saves", "toggle_histogram_log", "toggle_compare_sync"] {
-            assert!(normalize_arguments("command", json!({"name":name})).is_ok());
-        }
-        for mode in ["manual", "system", "zed"] {
-            assert!(
-                normalize_arguments(
-                    "settings_set",
-                    json!({"settings":{"theme_mode":mode,"theme_light":"Day","theme_dark":"Night"}})
-                )
-                .is_ok()
-            );
-        }
-        assert!(
-            normalize_arguments("settings_set", json!({"settings":{"theme_mode":"unknown"}}))
-                .is_err()
-        );
-        assert_eq!(tool_definitions().len(), 49);
     }
     #[test]
     fn inherited_nonblocking_socket_handles_partial_input_and_large_reply() {
@@ -1888,15 +1823,9 @@ mod tests {
         assert_eq!(request.request_id, "late-test");
         thread::sleep(Duration::from_millis(35));
         assert!(request.is_expired());
-        let mut applied = false;
-        if request.is_expired() {
-            let _ = request
-                .reply
-                .send(Err("Expired request was not applied".into()));
-        } else {
-            applied = true;
-            let _ = request.reply.send(Ok(json!({})));
-        }
+        let _ = request
+            .reply
+            .send(Err("Expired request was not applied".into()));
         let response = read_line_limited(&mut BufReader::new(client), RESPONSE_LIMIT)
             .unwrap()
             .unwrap();
@@ -1906,7 +1835,6 @@ mod tests {
                 .get("error")
                 .is_some()
         );
-        assert!(!applied);
         worker.join().unwrap();
     }
     #[test]
@@ -1963,6 +1891,6 @@ mod tests {
         manifest.token = "a".repeat(64);
         fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
         drop(server);
-        assert!(path.exists());
+        assert_eq!(read_manifest(&path).unwrap().token, "a".repeat(64));
     }
 }

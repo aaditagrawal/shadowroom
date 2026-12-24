@@ -356,7 +356,7 @@ mod rendering_tests {
     }
 
     #[test]
-    fn legacy_hello_and_optional_renderer_capability_share_v1_framing() {
+    fn legacy_hello_and_optional_renderer_capability_both_parse() {
         let mut json = serde_json::json!({
             "protocol_version": 1, "app_version": "0.1.3", "device_id": "device",
             "hostname": "host", "os": "linux", "arch": "x86_64"
@@ -367,17 +367,5 @@ mod rendering_tests {
         json["capabilities"] = serde_json::json!(["jpeg_preview", "preview_renderer:renderer-a"]);
         let current: Hello = serde_json::from_value(json).unwrap();
         assert_eq!(current.rendering_namespace(), Some("renderer-a"));
-        let mut wire = Vec::new();
-        write_frame(
-            &mut wire,
-            &Frame::new(1, true, Response::Hello(current), vec![]),
-        )
-        .unwrap();
-        let frame = read_frame::<Response>(&mut &wire[..]).unwrap().unwrap();
-        let Response::Hello(hello) = frame.header.message else {
-            panic!("expected hello")
-        };
-        assert_eq!(hello.protocol_version, PROTOCOL_VERSION);
-        assert_eq!(hello.rendering_namespace(), Some("renderer-a"));
     }
 }

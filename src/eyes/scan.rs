@@ -436,51 +436,6 @@ fn lower_priority() {
 mod tests {
     use super::*;
 
-    /// Time per cached photo. Run with `--ignored --nocapture`.
-    #[test]
-    #[ignore]
-    fn bench_cache() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = EyeCache::open(&dir.path().join("eyes.sqlite3")).unwrap();
-        let report = EyeReport {
-            version: ANALYSIS_VERSION,
-            ..Default::default()
-        };
-        let rows: Vec<_> = (0..2000)
-            .map(|i| {
-                (
-                    format!("/p/{i}.jpg"),
-                    format!("v1:{i}"),
-                    format!("{i:064x}"),
-                )
-            })
-            .collect();
-        for (path, print, hash) in &rows {
-            cache.store(hash, &report).unwrap();
-            cache.store_source(path, print, hash).unwrap();
-        }
-        for _ in 0..3 {
-            let started = Instant::now();
-            for (path, print, _) in &rows {
-                let hash: String = cache
-                    .connection()
-                    .prepare_cached(
-                        "SELECT content_hash FROM eye_sources WHERE path=?1 AND fingerprint=?2",
-                    )
-                    .unwrap()
-                    .query_row(params![path, print], |row| row.get(0))
-                    .unwrap();
-                assert!(cache.report(&hash).unwrap().is_some());
-            }
-            let two_queries = started.elapsed();
-            let started = Instant::now();
-            for (path, print, _) in &rows {
-                assert!(cache.unchanged(path, print).unwrap().is_some());
-            }
-            eprintln!("2000 hits: {two_queries:?} -> {:?}", started.elapsed());
-        }
-    }
-
     #[test]
     fn unchanged_needs_the_path_the_fingerprint_and_a_current_report() {
         let dir = tempfile::tempdir().unwrap();

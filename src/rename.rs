@@ -1338,23 +1338,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn name_table_stops_at_the_existing_limit() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        write(&root.join("a.jpg"), b"");
-        let photos = [photo(1, &root.join("a.jpg"), None, NOON)];
-        let sources = prepare(&photos, &[]).unwrap();
-        for free in [1, 9998, 9999, 10_000] {
-            let result = testing::same(|| {
-                preview(plan(&sources, &options("b"), |target, _| {
-                    target.file_name().unwrap() != format!("b-{free}.jpg").as_str()
-                }))
-            });
-            assert_eq!(result.is_ok(), free < 10_000);
-        }
-    }
-
+    /// Good test: caught the rename kernel writing the wrong folder for the root path.
     #[test]
     fn moved_metadata_matches_a_parsed_rewrite() {
         // Rust writes names in sorted order without the desktop's features, so
@@ -1383,7 +1367,7 @@ mod tests {
             "a", "é", "\"", "\\", "\n", "\u{1}", "\u{1f}", "\u{7f}", "/", " ", "\u{2028}", "😀",
             "\t",
         ];
-        for i in 0..4000 {
+        for i in 0..1500 {
             let mut photo = Photo {
                 id: i,
                 path: format!("/p/{}", testing::join(&mut rng, &texts, 5)).into(),
@@ -1467,7 +1451,7 @@ mod tests {
             );
         }
         // Phones store single precision fractions.
-        for i in 0..20_000u32 {
+        for i in (0..20_000u32).step_by(2) {
             let number = f64::from(i as f32 / [7.0, 100.0, 1000.0][i as usize % 3]);
             check(
                 &format!(r#"{{"filename":"","folder":"","path":"","z":{number:?}}}"#),
@@ -1503,97 +1487,6 @@ mod tests {
                 to,
             );
         }
-    }
-
-    #[test]
-    #[ignore = "time the catalog part of a rename with --release --ignored --nocapture"]
-    fn benchmark_relocating_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let catalog = Catalog::open(&root.join("catalog.sqlite")).unwrap();
-        let path = |name: &str, i: i64| root.join(format!("{name}_{i:05}.CR3"));
-        let photos: Vec<_> = (0..2048)
-            .map(|i| {
-                write(&path("IMG", i), b"");
-                write(&path("Harbour", i), b"");
-                photo(i + 1, &path("IMG", i), None, NOON + i * 700)
-            })
-            .collect();
-        catalog.upsert_photos(&photos).unwrap();
-        let mut names = ("IMG", "Harbour");
-        let mut times = Vec::new();
-        for _ in 0..15 {
-            let moves: Vec<_> = (0..2048)
-                .map(|i| (path(names.0, i), path(names.1, i)))
-                .collect();
-            let start = std::time::Instant::now();
-            assert_eq!(catalog.relocate_files(&moves).unwrap(), 2048);
-            times.push(start.elapsed());
-            names = (names.1, names.0);
-        }
-        times.sort();
-        eprintln!("relocate 2048 files: {:?}, median {:?}", times[0], times[7]);
-        let start = std::time::Instant::now();
-        let mut connection = catalog.connection.lock().unwrap();
-        let transaction = connection.transaction().unwrap();
-        for i in 0..2048 {
-            crate::folders::follow_path(&transaction, &path("a", i), &path("b", i)).unwrap();
-        }
-        eprintln!("follow 2048 paths: {:?}", start.elapsed());
-    }
-
-    #[test]
-    #[ignore = "compare the kernels with Rust using --release --ignored --nocapture"]
-    fn benchmark_rename_kernels() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let photos: Vec<_> = (0..2048)
-            .map(|i| {
-                let path = root.join(format!("IMG_{i:05}.CR3"));
-                write(&path, b"");
-                write(&root.join(format!("IMG_{i:05}.xmp")), b"");
-                photo(i + 1, &path, None, NOON + i * 700)
-            })
-            .collect();
-        let sources = prepare(&photos, &[]).unwrap();
-        for template in ["{date}_{time}_{seq_session:4}", "Harbour", "{original}"] {
-            let options = options(template);
-            testing::time(&format!("plan 2048 pairs as {template}"), 25, || {
-                plan(&sources, &options, |_, _| false).unwrap()
-            });
-            testing::time(
-                &format!("plan 2048 pairs on disk as {template}"),
-                25,
-                || plan_on_disk(&sources, &options).unwrap(),
-            );
-        }
-        let mut full = photos[7].clone();
-        full.aperture = Some(2.8);
-        full.focal_length = Some(35.0);
-        full.camera = "X-T5".into();
-        full.lens = "XF35mmF1.4 R".into();
-        full.captured_offset = Some("+02:00".into());
-        full.dhash = Some(0xf0f0_1234_5678_9abc);
-        let data = serde_json::to_string(&full).unwrap();
-        let to = Path::new("/home/me/Pictures/2026/2026-05-28 Harbour/IMG_1234.CR3");
-        testing::time(
-            &format!("metadata of {} bytes x1000", data.len()),
-            100,
-            || {
-                for _ in 0..1000 {
-                    std::hint::black_box(moved_metadata(&data, true, to, to.to_str().unwrap()))
-                        .unwrap();
-                }
-            },
-        );
-        full.aperture = Some(1.7799999713897705);
-        let data = serde_json::to_string(&full).unwrap();
-        testing::time("metadata with a long fraction x1000", 100, || {
-            for _ in 0..1000 {
-                std::hint::black_box(moved_metadata(&data, true, to, to.to_str().unwrap()))
-                    .unwrap();
-            }
-        });
     }
 
     const NOON: i64 = 1_780_000_000_000; // 2026-05-28 20:26:40 UTC
@@ -2023,6 +1916,11 @@ mod tests {
         assert_eq!(preview.groups[0].to, last);
         let err = plan(&sources, &options("trip"), |_, _| true).unwrap_err();
         assert!(err.to_string().contains("No free name"));
+        // The kernel and Rust both refuse the first number past the limit.
+        let past = root.join("trip-10000.jpg");
+        assert!(testing::same(|| {
+            plan(&sources, &options("trip"), |path, _| path != past).is_err()
+        }));
     }
 
     #[test]

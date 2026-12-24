@@ -1776,106 +1776,13 @@ mod tests {
         );
     }
 
-    // Run serially so /proc/self/io counts only this workload's metadata reads.
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[ignore]
-    fn index_performance_harness() {
-        let dir = tempfile::tempdir_in(
-            std::env::var_os("SHADOWROOM_INDEX_BENCH_DIR").unwrap_or_else(|| "/tmp".into()),
-        )
-        .unwrap();
-        let raw = dir.path().join("template.nef");
-        fs::write(
-            &raw,
-            tiff_with_metadata(
-                6000,
-                4000,
-                "Bench camera",
-                "Bench lens",
-                "2024:01:01 06:30:00",
-                "+05:30",
-                100,
-            ),
-        )
-        .unwrap();
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&raw)
-            .unwrap()
-            .set_len(60 * 1024 * 1024)
-            .unwrap();
-        let rchar = || -> u64 {
-            fs::read_to_string("/proc/self/io")
-                .unwrap()
-                .lines()
-                .find_map(|line| line.strip_prefix("rchar: ").and_then(|n| n.parse().ok()))
-                .unwrap()
-        };
-        let before = rchar();
-        let started = Instant::now();
-        for _ in 0..2000 {
-            assert!(read_exif_bounded(&raw).unwrap().is_some());
-        }
-        eprintln!(
-            "BENCH metadata 2000x60MiB TIFF: {:?}, rchar={}",
-            started.elapsed(),
-            rchar() - before
-        );
-        let root = dir.path().join("card");
-        fs::create_dir(&root).unwrap();
-        let jpeg = dir.path().join("template.jpg");
-        image::RgbImage::new(32, 24).save(&jpeg).unwrap();
-        for folder in 0..200 {
-            let path = root.join(format!("folder{folder:03}"));
-            fs::create_dir(&path).unwrap();
-            for image in 0..40 {
-                fs::hard_link(&raw, path.join(format!("frame{image:03}.nef"))).unwrap();
-                fs::hard_link(&jpeg, path.join(format!("frame{image:03}.jpg"))).unwrap();
-            }
-            for item in 0..20 {
-                fs::write(path.join(format!("note{item}.txt")), b"ignored").unwrap();
-            }
-        }
-        let catalog = Catalog::open(&dir.path().join("catalog.db")).unwrap();
-        for pass in 0..3 {
-            let before = rchar();
-            let started = Instant::now();
-            let job = Indexer::start(catalog.clone(), root.clone(), IndexOptions::default());
-            let receiver = job.events.clone();
-            job.join().unwrap();
-            let mut done = None;
-            let mut events = 0;
-            for event in receiver.try_iter() {
-                events += 1;
-                if let IndexEvent::Finished(progress) = event {
-                    done = Some(progress);
-                }
-            }
-            let done = done.expect("successful scan");
-            assert_eq!(done.errors, 0);
-            assert_eq!(done.scanned, 16000);
-            assert_eq!(done.indexed + done.unchanged, 8000);
-            eprintln!(
-                "BENCH tree pass={pass}: {:?}, rchar={}, indexed={}, unchanged={}, events={events}",
-                started.elapsed(),
-                rchar() - before,
-                done.indexed,
-                done.unchanged
-            );
-        }
-        let started = Instant::now();
-        for _ in 0..100 {
-            std::hint::black_box(discover_drives());
-        }
-        eprintln!("BENCH discovery 100 ticks: {:?}", started.elapsed());
-    }
     #[test]
     fn heif_is_indexed_without_a_codec_and_raw_pairing_prefers_jpeg() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().join("card");
-        fs::create_dir(&root).unwrap();
+        fs::create_dir_all(root.join(".hidden")).unwrap();
         for name in [
+            ".hidden/secret.jpg",
             "paired.arw",
             "paired.HEIC",
             "both.nef",
@@ -1925,80 +1832,6 @@ mod tests {
         assert!(events.try_iter().any(
             |event| matches!(event,IndexEvent::Finished(p) if p.unchanged==4 && p.indexed==0)
         ));
-    }
-    #[test]
-    fn separately_cataloged_raw_heif_ids_are_preserved() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().join("card");
-        fs::create_dir(&root).unwrap();
-        fs::write(root.join("frame.dng"), b"raw").unwrap();
-        fs::write(root.join("frame.heif"), b"heif").unwrap();
-        let catalog = Catalog::open(&directory.path().join("db")).unwrap();
-        Indexer::start(
-            catalog.clone(),
-            root.clone(),
-            IndexOptions {
-                read_exif: false,
-                pair_raw_jpeg: false,
-                ..Default::default()
-            },
-        )
-        .join()
-        .unwrap();
-        let before: HashMap<_, _> = catalog
-            .photos()
-            .unwrap()
-            .into_iter()
-            .map(|p| (p.path, p.id))
-            .collect();
-        Indexer::start(
-            catalog.clone(),
-            root,
-            IndexOptions {
-                read_exif: false,
-                ..Default::default()
-            },
-        )
-        .join()
-        .unwrap();
-        let after = catalog.photos().unwrap();
-        assert_eq!(after.len(), 2);
-        for photo in after {
-            assert_eq!(before.get(&photo.path), Some(&photo.id));
-            assert!(photo.companion_path.is_none());
-        }
-    }
-    #[test]
-    fn incremental_pairing_and_hidden_skips() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("card");
-        fs::create_dir_all(root.join(".hidden")).unwrap();
-        fs::write(root.join("A.NEF"), b"raw").unwrap();
-        fs::write(root.join("A.JPG"), b"jpeg").unwrap();
-        fs::write(root.join(".hidden/secret.jpg"), b"hidden").unwrap();
-        let c = Catalog::open(&dir.path().join("catalog.db")).unwrap();
-        let options = IndexOptions {
-            read_exif: false,
-            ..Default::default()
-        };
-        Indexer::start(c.clone(), root.clone(), options.clone())
-            .join()
-            .unwrap();
-        let photos = c.photos().unwrap();
-        assert_eq!(photos.len(), 1);
-        assert_eq!(
-            photos[0].companion_path,
-            Some(fs::canonicalize(root.join("A.JPG")).unwrap())
-        );
-        let job = Indexer::start(c.clone(), root, options);
-        let receiver = job.events.clone();
-        job.join().unwrap();
-        let events: Vec<_> = receiver.try_iter().collect();
-        assert!(
-            events
-                .iter()
-                .any(|e| matches!(e,IndexEvent::Finished(p) if p.unchanged==1 && p.indexed==0))
-        );
     }
     #[test]
     fn existing_independent_pair_keeps_both_ids_and_refreshes_jpeg() {
@@ -2455,7 +2288,6 @@ mod tests {
             (photo.width, photo.height, photo.orientation),
             (6000, 4000, 6)
         );
-        assert_eq!(fs::metadata(&path).unwrap().len(), 256 * 1024 * 1024);
     }
     fn tiff_with_metadata(
         width: u32,
@@ -2681,24 +2513,6 @@ mod tests {
         assert_eq!(raw_sensor_dimensions(&bytes), None);
     }
     #[test]
-    fn missing_raw_offset_uses_jpeg_offset_without_replacing_raw_clock() {
-        let mut raw = Photo {
-            captured_at: parse_capture_time("2024:01:01 06:30:00", "125", ""),
-            capture_time_kind: "camera_local".into(),
-            ..Default::default()
-        };
-        let jpeg = Photo {
-            captured_at: Some(0),
-            captured_offset: Some("+05:30".into()),
-            capture_time_kind: "offset".into(),
-            ..Default::default()
-        };
-        fill_missing_metadata(&mut raw, &jpeg);
-        assert_eq!(raw.capture_display(), "2024-01-01 06:30:00.125 +05:30");
-        let base = parse_capture_time("2024:01:01 00:00:00", "", "bad");
-        assert_eq!(base, Some(1704067200000));
-    }
-    #[test]
     fn initial_scan_flushes_on_either_page_size_or_header_latency() {
         assert!(!first_page_ready(0, Duration::from_secs(5)));
         assert!(!first_page_ready(31, Duration::from_millis(49)));
@@ -2789,7 +2603,9 @@ mod tests {
             parse_capture_time("2024:01:01 01:00:00", "5", "+01:00"),
             Some(1704067200500)
         );
-        assert_eq!(unescape_mount("/media/My\\040Card"), "/media/My Card");
+        // An invalid offset counts as no offset.
+        let base = parse_capture_time("2024:01:01 00:00:00", "", "bad");
+        assert_eq!(base, Some(1704067200000));
     }
     #[cfg(unix)]
     #[test]

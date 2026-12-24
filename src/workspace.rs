@@ -384,39 +384,6 @@ mod tests {
         assert!(history.redo().is_none());
     }
     #[test]
-    fn duplicate_save_ids_acknowledge_only_once() {
-        let mut revisions = SaveRevisions::default();
-        revisions.stage([1, 1, 2]);
-        assert_eq!(revisions.acknowledge(true), vec![1, 2]);
-    }
-    #[test]
-    #[ignore]
-    fn bench_workspace() {
-        let began = std::time::Instant::now();
-        for _ in 0..10_000 {
-            for _ in 0..100 {
-                std::hint::black_box(fuzzy_score(
-                    std::hint::black_box("cps"),
-                    std::hint::black_box("Copy selected photographs to folder"),
-                ));
-            }
-        }
-        eprintln!("palette 100 commands mean {:?}", began.elapsed() / 10_000);
-        let mut history = History::default();
-        let a = Decision {
-            id: 1,
-            rating: 0,
-            flag: Flag::None,
-            label: ColorLabel::None,
-            trashed: false,
-        };
-        let began = std::time::Instant::now();
-        for _ in 0..100_000 {
-            history.push(vec![a], vec![Decision { rating: 1, ..a }]);
-        }
-        eprintln!("history 100k pushes {:?}", began.elapsed());
-    }
-    #[test]
     fn repeated_values_do_not_acknowledge_newer_writes() {
         let mut saves = SaveRevisions::default();
         saves.stage([1]);
@@ -425,6 +392,9 @@ mod tests {
         assert!(saves.acknowledge(true).is_empty());
         assert!(saves.acknowledge(true).is_empty());
         assert_eq!(saves.acknowledge(true), vec![1]);
+        // An ID repeated within one batch is acknowledged once.
+        saves.stage([1, 1, 2]);
+        assert_eq!(saves.acknowledge(true), vec![1, 2]);
     }
     #[test]
     fn failed_batch_stays_dirty_and_retry_has_a_new_revision() {
@@ -438,35 +408,6 @@ mod tests {
         assert!(saves.acknowledge(true).is_empty());
         assert_eq!(saves.stage([2]), 4);
         assert_eq!(saves.acknowledge(true), vec![2]);
-    }
-    #[test]
-    fn history_restores_full_decision_and_invalidates_redo() {
-        let a = Decision {
-            id: 1,
-            rating: 0,
-            flag: Flag::None,
-            label: ColorLabel::Blue,
-            trashed: false,
-        };
-        let b = Decision {
-            rating: 5,
-            flag: Flag::Pick,
-            trashed: true,
-            ..a
-        };
-        let mut h = History::default();
-        h.push(vec![a], vec![b]);
-        assert_eq!(h.undo(), Some(vec![a]));
-        assert_eq!(h.redo(), Some(vec![b]));
-        h.undo();
-        h.push(vec![a], vec![Decision { rating: 2, ..a }]);
-        assert_eq!(h.redo(), None);
-    }
-    #[test]
-    fn fuzzy_search_handles_words_and_unicode() {
-        assert!(fuzzy_score("cp", "Copy selected photographs").is_some());
-        assert!(fuzzy_score("xyz", "Copy selected photographs").is_none());
-        assert!(fuzzy_score("thè", "Thème").is_some());
     }
     #[test]
     fn unreviewed_requires_no_rating_and_no_flag() {

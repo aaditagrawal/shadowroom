@@ -879,39 +879,6 @@ mod tests {
         assert_eq!(histogram_heights(&[1 << 52; 15], 3, true), None);
     }
 
-    #[test]
-    fn text_reads_as_the_interface_writes_it() {
-        if !crate::kernels::available() {
-            return;
-        }
-        for (bytes, text) in [
-            (0, "0 B"),
-            (999, "999 B"),
-            (1_000, "1.0 KB"),
-            (2_450_000, "2.5 MB"),
-            (9_949_999, "9.9 MB"),
-            (48_000_000_000, "48 GB"),
-            (u64::MAX, "18446744 TB"),
-        ] {
-            assert_eq!(text_bytes(bytes).as_deref(), Some(text), "{bytes}");
-        }
-        for (ms, text) in [
-            (0, "0 s"),
-            (500, "0.5 s"),
-            (2_000, "2 s"),
-            (3_600_000, "60 min"),
-        ] {
-            assert_eq!(text_duration(ms).as_deref(), Some(text));
-        }
-        let path = "/home/me/Pictures/Library/2026";
-        assert_eq!(text_middle_path(path, 40).as_deref(), Some(path));
-        assert_eq!(
-            text_middle_path(path, 22).as_deref(),
-            Some("/home/…/Library/2026")
-        );
-        assert_eq!(text_middle_path("", 3), None);
-    }
-
     /// Lengths that disagree and indices out of range are refused. These call
     /// the kernels themselves: a wrapper would stop using one that fails.
     #[test]

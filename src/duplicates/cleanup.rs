@@ -569,27 +569,6 @@ mod tests {
         );
     }
 
-    #[test]
-    #[ignore = "compare the kernel with Rust using --release --ignored --nocapture"]
-    fn benchmark_edit_roles() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path().canonicalize().unwrap();
-        for groups in [2, 400] {
-            let (photos, keep_for) = edit_fixture(
-                &mut testing::random(4),
-                &dir.join(groups.to_string()),
-                groups,
-            );
-            let plan = DeletionPlan::prepare_duplicates(&photos, &mut HashSet::new()).unwrap();
-            let answers = roles_of(&photos, &plan, &keep_for).len();
-            testing::time(
-                &format!("roles of {answers} edits of {} photos", photos.len()),
-                300,
-                || roles_of(&photos, &plan, &keep_for),
-            );
-        }
-    }
-
     fn photo(dir: &Path, id: i64, name: &str, bytes: &[u8]) -> Photo {
         let path = dir.join(name);
         fs::write(&path, bytes).unwrap();
@@ -630,6 +609,7 @@ mod tests {
         }
     }
 
+    /// Good test: caught cleanup missing .XMP files on case-insensitive disks.
     #[test]
     fn only_exact_decision_xmp_and_identical_keeper_edits_are_discardable() {
         let dir = tempfile::tempdir().unwrap();

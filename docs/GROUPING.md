@@ -47,7 +47,7 @@ Run the grouping regressions and the optional worker benchmark with the projectâ
 
 ```sh
 scripts/dev.sh test-core --lib group
-scripts/dev.sh test-core --test grouping_arrival_order --test image_analysis
+scripts/dev.sh test-core --test image_analysis
 scripts/dev.sh test-core --lib bench_group_publication -- --ignored --nocapture --test-threads=1
 ```
 

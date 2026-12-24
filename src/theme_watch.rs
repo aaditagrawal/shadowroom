@@ -846,44 +846,42 @@ mod tests {
         let (watcher, updates) =
             ThemeWatcher::start_with_paths(paths(root.path()), Duration::from_millis(20));
         assert_eq!(updates.capacity(), Some(1));
-        updates.recv_timeout(Duration::from_secs(3)).unwrap();
+        // Writing a file empties it first, and the watcher may report that too.
+        let next = |matches: &dyn Fn(&ThemeUpdate) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !matches(&updates.recv_deadline(deadline).expect("no update in time")) {}
+        };
+        let color = |update: &ThemeUpdate, key: &str| {
+            let theme = update.themes.iter().find(|t| t.name == "Example");
+            theme.map(|theme| theme.colors[key].clone())
+        };
+        next(&|update| color(update, "text").is_some());
         fs::write(
             root.path().join("settings.json"),
             r##"{"theme":"Example","theme_overrides":{"Example":{"text":"#aabbcc80"}}}"##,
         )
         .unwrap();
-        let update = updates.recv_timeout(Duration::from_secs(3)).unwrap();
-        assert_eq!(update.zed_theme.unwrap().name.as_deref(), Some("Example"));
-        assert_eq!(
-            update
-                .themes
-                .iter()
-                .find(|t| t.name == "Example")
-                .unwrap()
-                .colors["text"],
-            "#aabbcc80"
-        );
+        next(&|update| {
+            let selected = update.zed_theme.as_ref().and_then(|z| z.name.as_deref());
+            selected == Some("Example") && color(update, "text").as_deref() == Some("#aabbcc80")
+        });
         fs::write(
             &file,
             r##"{"name":"Example","style":{"text":"#fff","background":"#112233"}}"##,
         )
         .unwrap();
-        let update = updates.recv_timeout(Duration::from_secs(3)).unwrap();
-        assert_eq!(
-            update
-                .themes
-                .iter()
-                .find(|t| t.name == "Example")
-                .unwrap()
-                .colors["background"],
-            "#112233"
-        );
+        next(&|update| color(update, "background").as_deref() == Some("#112233"));
         drop(watcher);
-        assert!(matches!(
-            updates.recv_timeout(Duration::from_secs(3)),
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected)
-        ));
+        // An update that was already waiting may come first.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let end = loop {
+            if let Err(error) = updates.recv_deadline(deadline) {
+                break error;
+            }
+        };
+        assert_eq!(end, crossbeam_channel::RecvTimeoutError::Disconnected);
     }
+    /// Good test: caught theme changes missed on macOS after a watched folder was dropped.
     #[test]
     fn changes_are_reported_without_waiting_for_the_next_look() {
         let dir = tempfile::tempdir().unwrap();
@@ -967,11 +965,11 @@ mod tests {
             theme_roots: vec![installed.clone()],
             zed_settings: vec![root.join("config/zed/settings.json")],
         };
-        let (_watcher, updates) = ThemeWatcher::start_with_paths(paths, Duration::from_secs(2));
-        updates.recv_timeout(Duration::from_secs(3)).unwrap();
+        let (_watcher, updates) = ThemeWatcher::start_with_paths(paths, UNREPORTED);
+        updates.recv_timeout(Duration::from_secs(20)).unwrap();
         thread::sleep(Duration::from_millis(100));
         let next = |matches: &dyn Fn(&ThemeUpdate) -> bool| {
-            let deadline = Instant::now() + Duration::from_millis(1800);
+            let deadline = Instant::now() + Duration::from_secs(20);
             while !matches(&updates.recv_deadline(deadline).expect("no update in time")) {}
         };
         fs::create_dir_all(installed.join("x/themes")).unwrap();

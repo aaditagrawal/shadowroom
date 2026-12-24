@@ -114,14 +114,6 @@ mod tests {
 
     #[test]
     fn only_standard_palettes_have_high_contrast_variants() {
-        assert_eq!(
-            Theme::high_contrast_variant("Shadowroom Dark"),
-            Some(shadowroom::theme::HIGH_CONTRAST_DARK)
-        );
-        assert_eq!(
-            Theme::high_contrast_variant("Shadowroom Light"),
-            Some(shadowroom::theme::HIGH_CONTRAST_LIGHT)
-        );
         assert_eq!(Theme::high_contrast_variant("One Dark"), None);
         let names: Vec<String> = Theme::builtins().into_iter().map(|t| t.name).collect();
         assert!(

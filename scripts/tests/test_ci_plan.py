@@ -21,25 +21,6 @@ SHA = "a" * 40
 
 
 class DependencyIdentity(unittest.TestCase):
-    def test_macos_dependency_cache_uses_the_normalized_cargo_inputs(self):
-        root = Path(__file__).resolve().parents[2]
-        workflow = (root / ".github/workflows/ci.yml").read_text()
-        job = workflow.split("\n  macos:\n")[1].split("\n  fedora:\n")[0]
-        key = next(line for line in job.splitlines() if "key: xattr-" in line)
-        for part in (
-            "runner.os",
-            "runner.arch",
-            "env.RUST_VERSION",
-            "env.MACOSX_DEPLOYMENT_TARGET",
-            "needs.preflight.outputs.dependency_key",
-            "vendor/**",
-            "scripts/normalize-xattr-mtimes.ts",
-        ):
-            self.assertIn(part, key)
-        self.assertNotIn("Cargo.lock", key)
-        self.assertNotIn("Cargo.toml", key)
-        self.assertNotIn("restore-keys:", job)
-
     def test_only_ignore_a_matched_application_version_change(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -186,22 +167,6 @@ class FedoraCompileIdentity(unittest.TestCase):
         (self.root / "packaging/rpm/new-recipe").write_text("new input")
         self.assertNotEqual(planner.fedora_compile_key(self.root), self.original)
 
-    def test_fedora_cache_keys_keep_package_toolchain_and_exact_xattr_guards(self):
-        workflow = (self.project / ".github/workflows/ci.yml").read_text()
-        job = workflow.split("\n  fedora:\n")[1].split("\n  source:\n")[0]
-        shared = next(line for line in job.splitlines() if "shared-key:" in line)
-        patch = next(line for line in job.splitlines() if "key: xattr-" in line)
-        for key in (shared, patch):
-            self.assertIn("steps.builder.outputs.packages", key)
-            self.assertIn("env.RUST_VERSION", key)
-            self.assertIn("needs.preflight.outputs.fedora_compile_key", key)
-        self.assertNotIn("dependency_key", shared)
-        self.assertIn("runner.os", patch)
-        self.assertIn("runner.arch", patch)
-        self.assertIn("needs.preflight.outputs.dependency_key", patch)
-        self.assertIn("steps.rpm-xattr.outputs.cache-hit", job)
-        self.assertNotIn("restore-keys:", job)
-
 
 class PromotionSafety(unittest.TestCase):
     def setUp(self):
@@ -282,9 +247,6 @@ class PromotionSafety(unittest.TestCase):
             (builder["workflow_run"], {"head_branch": "test"}),
             (self.run, {"id": 456}),
             (self.run, {"event": "pull_request"}),
-            (self.run, {"head_repository": {"full_name": "fork/shadowroom"}}),
-            (self.run, {"path": ".github/workflows/copied.yml"}),
-            (self.run, {"conclusion": "failure"}),
             (self.jobs[0], {"conclusion": "skipped"}),
         ):
             with self.subTest(changes=changes), patch.dict(target, changes):

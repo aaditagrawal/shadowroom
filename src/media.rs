@@ -1384,19 +1384,6 @@ impl MediaPipeline {
             .spawn(move || relocate_disk(&shared, &moves));
     }
 
-    pub fn best_available(
-        &self,
-        path: &Path,
-        modified_at: i64,
-        size_bytes: u64,
-    ) -> Option<Arc<Preview>> {
-        self.lookup(
-            make_key(path, modified_at, size_bytes, PreviewKind::Full),
-            Lookup::Best,
-        )
-        .ready()
-    }
-
     /// One lock and one remote identity lookup, including the thumbnail
     /// fallback. Busy must schedule another frame even after the final decode.
     pub fn review_preview(&self, photo: &crate::model::Photo) -> PreviewLookup {
@@ -3909,7 +3896,7 @@ fn update_and_prune_disk(
 mod tests {
     use super::*;
     use image::GenericImageView;
-    use lcms2::{ColorSpaceSignature, Intent, PixelFormat, Profile, Transform};
+    use lcms2::{Intent, PixelFormat, Profile, Transform};
 
     #[test]
     fn rendering_namespace_distinguishes_every_codec_and_color_configuration() {
@@ -3930,10 +3917,6 @@ mod tests {
         }
         let temp = tempfile::tempdir().unwrap();
         let pipeline = MediaPipeline::new(temp.path().into(), 1_000_000);
-        assert_eq!(
-            pipeline.shared.cache_dir,
-            temp.path().join(format!("previews-v{CACHE_VERSION}"))
-        );
         let key = make_key(Path::new("/fixture.jpg"), 10, 100, PreviewKind::Fit);
         assert_ne!(
             cache_path_for_namespace(&pipeline.shared.cache_dir, &key, "icc-native"),
@@ -4022,44 +4005,6 @@ mod tests {
     }
 
     #[test]
-    fn opaque_and_transparent_disk_caches_round_trip_exact_pixels() {
-        let directory = tempfile::tempdir().unwrap();
-        let pipeline = MediaPipeline::new(directory.path().to_path_buf(), 8 * 1024 * 1024);
-        for opaque in [true, false] {
-            let source = DynamicImage::ImageRgba8(RgbaImage::from_fn(97, 71, |x, y| {
-                image::Rgba([
-                    (x * 3) as u8,
-                    (y * 5) as u8,
-                    ((x * 7 + y * 11) % 256) as u8,
-                    if opaque { 255 } else { ((x + y) % 256) as u8 },
-                ])
-            }));
-            let preview = make_preview(
-                source,
-                PreviewKind::Thumbnail,
-                97,
-                71,
-                ColorStatus::AssumedSrgb,
-                false,
-            );
-            let key = make_key(
-                Path::new(if opaque { "opaque" } else { "alpha" }),
-                1,
-                0,
-                PreviewKind::Thumbnail,
-            );
-            write_disk(&pipeline.shared, &key, &preview).unwrap();
-            let actual = read_disk(&pipeline.shared, &key).unwrap();
-            assert_eq!(actual.rgba, preview.rgba);
-            assert_eq!(actual.dhash, preview.dhash);
-            assert_eq!(actual.histogram.red, preview.histogram.red);
-            assert_eq!(actual.histogram.green, preview.histogram.green);
-            assert_eq!(actual.histogram.blue, preview.histogram.blue);
-            assert_eq!(actual.histogram.luminance, preview.histogram.luminance);
-        }
-    }
-
-    #[test]
     fn full_and_fit_prefer_paired_jpeg_without_opening_invalid_raw() {
         let directory = tempfile::tempdir().unwrap();
         let primary = directory.path().join("frame.erf");
@@ -4119,40 +4064,6 @@ mod tests {
         assert!(!preview.rendered_raw);
         assert_eq!((preview.width, preview.height), (1024, 768));
         assert_eq!((preview.source_width, preview.source_height), (1024, 768));
-    }
-
-    #[test]
-    fn grayscale_sixteen_bit_icc_keeps_dark_tones_and_alpha() {
-        let profile = Profile::new_gray(
-            &lcms2::CIExyY {
-                x: 0.3457,
-                y: 0.3585,
-                Y: 1.0,
-            },
-            &lcms2::ToneCurve::new(1.0),
-        )
-        .unwrap()
-        .icc()
-        .unwrap();
-        for mut image in [
-            DynamicImage::ImageLumaA16(
-                image::ImageBuffer::from_raw(1, 1, vec![100u16, 32768]).unwrap(),
-            ),
-            DynamicImage::ImageRgba16(
-                image::ImageBuffer::from_raw(1, 1, vec![100u16, 100, 100, 32768]).unwrap(),
-            ),
-        ] {
-            assert_eq!(
-                convert_to_srgb(&mut image, Some(&profile)),
-                ColorStatus::ConvertedToSrgb
-            );
-            let p = image.to_rgba8().get_pixel(0, 0).0;
-            assert!(
-                p[..3].iter().all(|v| (4..=6).contains(v)),
-                "gray precision lost: {p:?}"
-            );
-            assert_eq!(image.to_rgba16().get_pixel(0, 0).0[3], 32768);
-        }
     }
 
     #[test]
@@ -4382,7 +4293,7 @@ mod tests {
             (3, 2),
             (17, 31),
             (127, 89),
-            (1024, 768),
+            (401, 307),
         ] {
             let rgba = RgbaImage::from_fn(w, h, |x, y| {
                 image::Rgba([
@@ -4521,11 +4432,16 @@ mod tests {
         )
     }
 
-    fn profiled_jpeg(image: &DynamicImage, icc: &[u8], orientation: u8) -> Vec<u8> {
+    fn jpeg_q94(image: &DynamicImage) -> Vec<u8> {
         let mut encoded = Vec::new();
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, 94)
             .encode_image(image)
             .unwrap();
+        encoded
+    }
+
+    fn profiled_jpeg(jpeg: &[u8], icc: &[u8], orientation: u8) -> Vec<u8> {
+        let mut encoded = jpeg.to_vec();
         // Put multipart ICC *after* SOF, in reverse chunk order. This catches
         // both reading ICC too early and concatenating APP2 in file order.
         let sos = encoded.windows(2).position(|b| b == [0xff, 0xda]).unwrap();
@@ -4585,7 +4501,7 @@ mod tests {
             image::Rgb([stripe, stripe + 40, stripe + (y / 8) as u8])
         }));
         let profile = Profile::new_srgb().icc().unwrap();
-        let late = profiled_jpeg(&image, &profile, 6);
+        let late = profiled_jpeg(&jpeg_q94(&image), &profile, 6);
         // Move the same EXIF and ICC segments ahead of SOF. Late profiles
         // must take the Rust path, early profiles are safe for TurboJPEG.
         let marker = |id| late.windows(2).position(|s| s == [0xff, id]).unwrap();
@@ -4622,14 +4538,15 @@ mod tests {
 
     #[test]
     fn scaled_jpeg_tiers_avoid_full_idct_and_keep_original_dimensions() {
-        let bytes = jpeg(6000, 4001);
+        // The long edge alone picks the IDCT scale, so a short strip is enough.
+        let bytes = jpeg(6000, 801);
         for (kind, expected) in [
-            (PreviewKind::Thumbnail, (750, 501)),
-            (PreviewKind::Fit, (3000, 2001)),
+            (PreviewKind::Thumbnail, (750, 101)),
+            (PreviewKind::Fit, (3000, 401)),
         ] {
             let (pixels, _, w, h) = decode_pixels(&bytes, kind, 512 * 1024 * 1024).unwrap();
             assert_eq!((pixels.width(), pixels.height()), expected);
-            assert_eq!((w, h), (6000, 4001));
+            assert_eq!((w, h), (6000, 801));
         }
         let thumbnail =
             decode_working_bytes(&bytes, Path::new("large.jpg"), PreviewKind::Thumbnail).unwrap();
@@ -4679,11 +4596,12 @@ mod tests {
 
     #[test]
     fn scaled_jpeg_quality_preserves_late_icc_grayscale_and_all_orientations() {
-        let rgb = DynamicImage::ImageRgb8(image::RgbImage::from_fn(1537, 1025, |x, y| {
+        // Just over twice the thumbnail edge, so the half-size IDCT is used.
+        let rgb = DynamicImage::ImageRgb8(image::RgbImage::from_fn(769, 513, |x, y| {
             image::Rgb([
-                (x * 220 / 1536 + 15) as u8,
-                (y * 220 / 1024 + 15) as u8,
-                ((x + y) * 220 / 2560 + 15) as u8,
+                (x * 220 / 768 + 15) as u8,
+                (y * 220 / 512 + 15) as u8,
+                ((x + y) * 220 / 1280 + 15) as u8,
             ])
         }));
         let white = lcms2::CIExyY::d50();
@@ -4707,12 +4625,12 @@ mod tests {
         let curve = lcms2::ToneCurve::new(1.0);
         let linear = Profile::new_rgb(&white, &primaries, &[&curve, &curve, &curve]).unwrap();
         let gray = Profile::new_gray(&white, &curve).unwrap();
-        for (image, profile) in [
-            (&rgb, linear),
-            (&DynamicImage::ImageLuma8(rgb.to_luma8()), gray),
-        ] {
-            for orientation in 1..=8 {
-                let bytes = profiled_jpeg(image, &profile.icc().unwrap(), orientation);
+        // Every orientation in colour; one transposed case covers gray.
+        let luma = DynamicImage::ImageLuma8(rgb.to_luma8());
+        for (image, profile, orientations) in [(&rgb, linear, 1..=8), (&luma, gray, 6..=6)] {
+            let (encoded, icc) = (jpeg_q94(image), profile.icc().unwrap());
+            for orientation in orientations {
+                let bytes = profiled_jpeg(&encoded, &icc, orientation);
                 let full = decode_preview_bytes(&bytes, Path::new("color.jpg"), PreviewKind::Full)
                     .unwrap();
                 let actual =
@@ -5051,296 +4969,6 @@ mod tests {
         }
     }
 
-    // Opt-in, repeatable CPU/cache benchmark; all generated data stays in a temp dir.
-    #[test]
-    #[ignore = "preview pipeline timing harness"]
-    fn preview_pipeline_timing() {
-        use std::time::Instant;
-        fn timed<T>(label: &str, n: usize, mut f: impl FnMut() -> T) {
-            let start = Instant::now();
-            for _ in 0..n {
-                std::hint::black_box(f());
-            }
-            println!(
-                "{label}: {:.6} ms",
-                start.elapsed().as_secs_f64() * 1000. / n as f64
-            );
-        }
-        fn reference_preview(bytes: &[u8], kind: PreviewKind) -> Preview {
-            let orientation = exif_orientation(bytes).unwrap_or(1);
-            let (mut image, icc, mut w, mut h) =
-                decode_pixels(bytes, kind, 512 * 1024 * 1024).unwrap();
-            let color = if let Some(icc) = icc {
-                let source = Profile::new_icc(&icc).unwrap();
-                let target = Profile::new_srgb();
-                let grayscale = source.color_space() == ColorSpaceSignature::GrayData;
-                let transform = Transform::<u8, u8>::new(
-                    &source,
-                    if grayscale {
-                        PixelFormat::GRAY_8
-                    } else {
-                        PixelFormat::RGB_8
-                    },
-                    &target,
-                    PixelFormat::RGB_8,
-                    Intent::RelativeColorimetric,
-                )
-                .unwrap();
-                let alpha = image
-                    .color()
-                    .has_alpha()
-                    .then(|| image.to_rgba8().pixels().map(|p| p[3]).collect::<Vec<_>>());
-                let mut rgb = image.to_rgb8();
-                if grayscale {
-                    transform.transform_pixels(image.to_luma8().as_raw(), rgb.as_mut());
-                } else {
-                    transform.transform_in_place(rgb.as_mut());
-                }
-                image = if let Some(alpha) = alpha {
-                    let mut rgba = DynamicImage::ImageRgb8(rgb).to_rgba8();
-                    for (pixel, a) in rgba.pixels_mut().zip(alpha) {
-                        pixel[3] = a;
-                    }
-                    DynamicImage::ImageRgba8(rgba)
-                } else {
-                    DynamicImage::ImageRgb8(rgb)
-                };
-                ColorStatus::ConvertedToSrgb
-            } else {
-                ColorStatus::AssumedSrgb
-            };
-            image = match orientation {
-                2 => image.fliph(),
-                3 => image.rotate180(),
-                4 => image.flipv(),
-                5 => image.rotate90().fliph(),
-                6 => image.rotate90(),
-                7 => image.rotate90().flipv(),
-                8 => image.rotate270(),
-                _ => image,
-            };
-            if let Some(edge) = kind.edge() {
-                if image.width().max(image.height()) > edge {
-                    image = image.resize(edge, edge, FilterType::Triangle);
-                }
-            }
-            if (5..=8).contains(&orientation) {
-                std::mem::swap(&mut w, &mut h);
-            }
-            let small = image.resize_exact(9, 8, FilterType::Triangle).to_luma8();
-            let mut dhash = 0;
-            for y in 0..8 {
-                for x in 0..8 {
-                    if small.get_pixel(x, y)[0] > small.get_pixel(x + 1, y)[0] {
-                        dhash |= 1 << (y * 8 + x);
-                    }
-                }
-            }
-            let small = if image.width().max(image.height()) > 512 {
-                image.thumbnail(512, 512).to_rgb8()
-            } else {
-                image.to_rgb8()
-            };
-            let mut histogram = Histogram {
-                red: vec![0; 256],
-                green: vec![0; 256],
-                blue: vec![0; 256],
-                luminance: vec![0; 256],
-                samples: u64::from(small.width()) * u64::from(small.height()),
-                clip: Default::default(),
-            };
-            for p in small.pixels() {
-                histogram.red[p[0] as usize] += 1;
-                histogram.green[p[1] as usize] += 1;
-                histogram.blue[p[2] as usize] += 1;
-                let luma =
-                    (54 * u32::from(p[0]) + 183 * u32::from(p[1]) + 19 * u32::from(p[2])) >> 8;
-                histogram.luminance[luma as usize] += 1;
-            }
-            let rgba = image.to_rgba8();
-            Preview {
-                width: rgba.width(),
-                height: rgba.height(),
-                rgba: rgba.into_raw(),
-                source_width: w,
-                source_height: h,
-                kind,
-                histogram,
-                dhash,
-                color_status: color,
-                embedded_raw: false,
-                rendered_raw: false,
-                rendering_note: None,
-            }
-        }
-        let directory = tempfile::tempdir().unwrap();
-        let synthetic = DynamicImage::ImageRgb8(image::RgbImage::from_fn(6000, 4000, |x, y| {
-            image::Rgb([
-                ((x * 7 + y * 3) % 256) as u8,
-                ((x / 8 + y) % 256) as u8,
-                ((x + y / 4) % 256) as u8,
-            ])
-        }));
-        let mut encoded = Vec::new();
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, 90)
-            .encode_image(&synthetic)
-            .unwrap();
-        let profile = Profile::new_srgb().icc().unwrap();
-        let mut app = b"ICC_PROFILE\0\x01\x01".to_vec();
-        app.extend(&profile);
-        let mut jpeg = vec![0xff, 0xd8, 0xff, 0xe2];
-        jpeg.extend(((app.len() + 2) as u16).to_be_bytes());
-        jpeg.extend(app);
-        jpeg.extend(&encoded[2..]);
-        println!("synthetic 6000x4000 JPEG+ICC: {} bytes", jpeg.len());
-        let real = fs::read("/tmp/shadowroom-test-shoot/DSC_0003.jpg").unwrap();
-        for (name, bytes) in [("real", real.as_slice()), ("synthetic", jpeg.as_slice())] {
-            timed(&format!("{name} image JPEG full pixels"), 3, || {
-                image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg).unwrap()
-            });
-            for kind in [PreviewKind::Thumbnail, PreviewKind::Fit] {
-                let expected = reference_preview(bytes, kind);
-                let actual = decode_preview_bytes(bytes, Path::new("test.jpg"), kind).unwrap();
-                let (mae, max, _) = preview_error(&expected, &actual);
-                assert!(mae < 4. && max < 80, "MAE={mae}, max={max}");
-                assert_eq!(actual.color_status, expected.color_status);
-                timed(&format!("{name} {kind:?} reference end-to-end"), 3, || {
-                    reference_preview(bytes, kind)
-                });
-                timed(&format!("{name} {kind:?} end-to-end"), 3, || {
-                    decode_preview_bytes(bytes, Path::new("test.jpg"), kind).unwrap()
-                });
-                timed(&format!("{name} {kind:?} JPEG pixels"), 3, || {
-                    decode_pixels(bytes, kind, 512 * 1024 * 1024).unwrap()
-                });
-            }
-        }
-        let preview = decode_preview_bytes(&jpeg, Path::new("test.jpg"), PreviewKind::Fit).unwrap();
-        timed("24MP Triangle resize reference -> 2560", 3, || {
-            synthetic.resize(2560, 2560, FilterType::Triangle)
-        });
-        timed("24MP Triangle resize rows -> 2560", 3, || {
-            resize_triangle_edge(&synthetic, 2560)
-        });
-        let rgb = synthetic.to_rgb8();
-        timed("24MP ICC reference (including image clone)", 3, || {
-            let image = DynamicImage::ImageRgb8(rgb.clone());
-            let source = Profile::new_icc(&profile).unwrap();
-            let target = Profile::new_srgb();
-            let transform = Transform::<u8, u8>::new(
-                &source,
-                PixelFormat::RGB_8,
-                &target,
-                PixelFormat::RGB_8,
-                Intent::RelativeColorimetric,
-            )
-            .unwrap();
-            let mut output = image.to_rgb8();
-            transform.transform_in_place(output.as_mut());
-            DynamicImage::ImageRgb8(output)
-        });
-        timed("24MP ICC conversion (including image clone)", 3, || {
-            let mut image = DynamicImage::ImageRgb8(rgb.clone());
-            convert_to_srgb(&mut image, Some(&profile));
-            image
-        });
-        let rgba = DynamicImage::ImageRgba8(
-            RgbaImage::from_raw(preview.width, preview.height, preview.rgba.clone()).unwrap(),
-        );
-        timed("Fit make_preview (including image clone)", 5, || {
-            make_preview(
-                rgba.clone(),
-                PreviewKind::Fit,
-                6000,
-                4000,
-                ColorStatus::AssumedSrgb,
-                false,
-            )
-        });
-        timed("Fit histogram", 5, || histogram(&rgba));
-        timed(
-            "24MP orientation mirror reference (including image clone)",
-            3,
-            || synthetic.clone().fliph(),
-        );
-        timed(
-            "24MP orientation transpose reference (including image clone)",
-            3,
-            || synthetic.clone().rotate90().fliph(),
-        );
-        timed("24MP orientation mirror (including image clone)", 3, || {
-            apply_orientation(synthetic.clone(), 2)
-        });
-        timed(
-            "24MP orientation transpose (including image clone)",
-            3,
-            || apply_orientation(synthetic.clone(), 5),
-        );
-        timed("Fit dhash", 5, || difference_hash(&rgba));
-        let pipeline = MediaPipeline::new(directory.path().join("cache"), 512 * 1024 * 1024);
-        timed("best_available reference miss", 200_000, || {
-            [PreviewKind::Full, PreviewKind::Fit, PreviewKind::Thumbnail]
-                .into_iter()
-                .find_map(|kind| pipeline.get_with_size(Path::new("bench.jpg"), 1, 0, kind))
-        });
-        timed("best_available miss", 200_000, || {
-            pipeline.best_available(Path::new("bench.jpg"), 1, 0)
-        });
-        let key = make_key(
-            Path::new("bench.jpg"),
-            1,
-            jpeg.len() as u64,
-            PreviewKind::Fit,
-        );
-        timed("Fit disk write", 3, || {
-            let _ = fs::remove_file(cache_path(&pipeline.shared, &key));
-            write_disk(&pipeline.shared, &key, &preview).unwrap();
-        });
-        println!(
-            "Fit cache bytes: {}",
-            fs::metadata(cache_path(&pipeline.shared, &key))
-                .unwrap()
-                .len()
-        );
-        timed("Fit disk read", 3, || {
-            read_disk(&pipeline.shared, &key).unwrap()
-        });
-        let rgb = rgba.to_rgb8();
-        for filter in [
-            image::codecs::png::FilterType::Adaptive,
-            image::codecs::png::FilterType::Sub,
-            image::codecs::png::FilterType::Paeth,
-        ] {
-            for (channels, raw, color) in [
-                (
-                    "RGBA",
-                    preview.rgba.as_slice(),
-                    image::ExtendedColorType::Rgba8,
-                ),
-                (
-                    "RGB",
-                    rgb.as_raw().as_slice(),
-                    image::ExtendedColorType::Rgb8,
-                ),
-            ] {
-                use image::ImageEncoder as _;
-                let mut len = 0;
-                timed(&format!("PNG {channels} {filter:?}"), 3, || {
-                    let mut bytes = Vec::new();
-                    image::codecs::png::PngEncoder::new_with_quality(
-                        &mut bytes,
-                        image::codecs::png::CompressionType::Fast,
-                        filter,
-                    )
-                    .write_image(raw, preview.width, preview.height, color)
-                    .unwrap();
-                    len = bytes.len();
-                });
-                println!("  encoded bytes: {len}");
-            }
-        }
-    }
-
     #[test]
     fn recent_error_history_is_bounded_serializable_and_nonblocking() {
         let directory = tempfile::tempdir().unwrap();
@@ -5362,7 +4990,18 @@ mod tests {
             // Clearing current failures must not erase the independent history.
             state.errors.clear();
         }
-        let history = pipeline.recent_errors().unwrap();
+        // A worker can hold the lock for a moment, and the lookup never waits.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let history = loop {
+            if let Some(history) = pipeline.recent_errors() {
+                break history;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "recent errors stayed locked for 5 s"
+            );
+            thread::sleep(std::time::Duration::from_millis(1));
+        };
         assert_eq!(history.len(), RECENT_ERROR_CAPACITY);
         assert_eq!(history[0].path, Path::new("photo-8.arw"));
         assert_eq!(history[31].path, Path::new("photo-39.arw"));
@@ -5376,34 +5015,6 @@ mod tests {
         assert_eq!(history[31].size_bytes, 123);
         assert!(history[31].timestamp_unix_ms > 0);
         assert!(serde_json::to_value(&history).is_ok());
-    }
-
-    #[test]
-    fn background_admission_failure_has_identifiable_recent_error() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("too-large.jpg");
-        fs::write(&path, [0; 128]).unwrap();
-        let pipeline = MediaPipeline::new(directory.path().join("cache"), 32);
-        pipeline.request_with_size(&path, 42, 128, PreviewKind::Fit);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        loop {
-            pipeline.request_with_size(&path, 42, 128, PreviewKind::Fit);
-            if let Some(history) = pipeline
-                .recent_errors()
-                .filter(|history| !history.is_empty())
-            {
-                assert_eq!(history.len(), 1);
-                assert_eq!(history[0].path, path);
-                assert_eq!(history[0].kind, PreviewKind::Fit);
-                assert!(history[0].message.contains("memory"));
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "worker failure was not recorded"
-            );
-            thread::sleep(std::time::Duration::from_millis(5));
-        }
     }
 
     #[test]
@@ -5427,6 +5038,9 @@ mod tests {
                     "{}",
                     history[0].message
                 );
+                assert_eq!(history.len(), 1);
+                assert_eq!(history[0].path, path);
+                assert_eq!(history[0].kind, PreviewKind::Fit);
                 let state = pipeline.shared.state.lock().unwrap();
                 assert_eq!(state.stats.decoded, 0);
                 assert!(state.stats.peak_estimated_bytes <= budget);
@@ -5469,22 +5083,6 @@ mod tests {
     }
 
     #[test]
-    fn srgb_profile_roundtrip_preserves_rgb_and_alpha() {
-        let icc = Profile::new_srgb().icc().unwrap();
-        let mut image =
-            DynamicImage::ImageRgba8(RgbaImage::from_pixel(3, 2, image::Rgba([103, 57, 211, 77])));
-        assert_eq!(
-            convert_to_srgb(&mut image, Some(&icc)),
-            ColorStatus::ConvertedToSrgb
-        );
-        for pixel in image.to_rgba8().pixels() {
-            for (channel, expected) in pixel.0.into_iter().zip([103, 57, 211, 77]) {
-                assert!((i16::from(channel) - expected).abs() <= 1);
-            }
-        }
-    }
-
-    #[test]
     fn linear_grayscale_profile_changes_midtones_to_srgb() {
         let white = lcms2::CIExyY {
             x: 0.3127,
@@ -5516,82 +5114,6 @@ mod tests {
             ColorStatus::InvalidProfile(_)
         ));
         assert_eq!(ids(image), vec![1, 2, 3, 4, 5, 6]);
-    }
-
-    #[test]
-    fn cache_is_strictly_byte_bounded_and_keeps_recent_entry() {
-        let temp = tempfile::tempdir().unwrap();
-        let pipeline = MediaPipeline::new(temp.path().to_path_buf(), 20_000);
-        let mut state = pipeline.shared.state.lock().unwrap();
-        let first = make_key(Path::new("one"), 0, 0, PreviewKind::Thumbnail);
-        let second = make_key(Path::new("two"), 0, 0, PreviewKind::Thumbnail);
-        let preview = Arc::new(make_preview(
-            numbered(),
-            PreviewKind::Thumbnail,
-            3,
-            2,
-            ColorStatus::AssumedSrgb,
-            false,
-        ));
-        // Distinct buffers: one Arc shared by two entries pins both, and a
-        // non-waiting publication never retires in-use entries.
-        assert!(state.insert_preview(first.clone(), Arc::new((*preview).clone())));
-        assert!(state.insert_preview(second.clone(), preview));
-        assert!(state.memory <= state.budget);
-        assert!(state.previews.contains_key(&second));
-        // Each histogram is 8192 bytes, so a 20KB budget admits two; a third evicts the oldest.
-        let third = make_key(Path::new("three"), 0, 0, PreviewKind::Thumbnail);
-        let preview = Arc::new(make_preview(
-            numbered(),
-            PreviewKind::Thumbnail,
-            3,
-            2,
-            ColorStatus::AssumedSrgb,
-            false,
-        ));
-        state.insert_preview(third.clone(), preview);
-        assert!(!state.previews.contains_key(&first));
-        assert!(state.memory <= state.budget);
-    }
-
-    #[test]
-    fn persistent_preview_survives_original_going_offline() {
-        let temp = tempfile::tempdir().unwrap();
-        let source = temp.path().join("source.png");
-        numbered().save(&source).unwrap();
-        let size = fs::metadata(&source).unwrap().len();
-        let pipeline = MediaPipeline::new(temp.path().join("cache"), 1_000_000);
-        let key = make_key(&source, 123, size, PreviewKind::Fit);
-        let preview = decode_preview(&source, PreviewKind::Fit).unwrap();
-        write_disk(&pipeline.shared, &key, &preview).unwrap();
-        fs::remove_file(&source).unwrap();
-        let cached = read_disk(&pipeline.shared, &key).unwrap();
-        assert_eq!(cached.rgba, preview.rgba);
-        assert!(
-            read_disk(
-                &pipeline.shared,
-                &make_key(&source, 124, size, PreviewKind::Fit)
-            )
-            .is_none()
-        );
-        assert!(
-            read_disk(
-                &pipeline.shared,
-                &make_key(&source, 123, size + 1, PreviewKind::Fit)
-            )
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn histogram_counts_and_hash_are_stable() {
-        let image =
-            DynamicImage::ImageRgb8(image::RgbImage::from_pixel(32, 32, image::Rgb([255, 0, 0])));
-        let h = histogram(&image);
-        assert_eq!(h.red[255], 1024);
-        assert_eq!(h.green[0], 1024);
-        assert_eq!(h.red.iter().sum::<u64>(), h.samples);
-        assert_eq!(difference_hash(&image), 0);
     }
 
     #[test]
@@ -5936,10 +5458,7 @@ mod tests {
                 );
                 thread::sleep(std::time::Duration::from_millis(5));
             };
-            let mut display = preview.rgba.clone();
-            for pixel in display.chunks_exact_mut(4) {
-                pixel.swap(0, 2);
-            }
+            let display = preview.rgba.clone();
             held.push((preview, display, reservation));
         }
         let state = pipeline.shared.state.lock().unwrap();
@@ -6086,6 +5605,11 @@ mod tests {
         write_disk(&pipeline.shared, &key, &preview).unwrap();
         write_disk(&pipeline.shared, &key, &preview).unwrap();
         assert_eq!(pipeline.shared.state.lock().unwrap().stats.disk_writes, 1);
+        // An edited original has another time or size and must miss the cache.
+        for (modified, bytes) in [(2, size), (1, size + 1)] {
+            let edited = make_key(&source, modified, bytes, PreviewKind::Fit);
+            assert!(read_disk(&pipeline.shared, &edited).is_none());
+        }
         drop(pipeline);
         fs::remove_file(&source).unwrap();
         let pipeline = MediaPipeline::new(cache, 8_000_000);
@@ -6339,8 +5863,6 @@ mod tests {
 
     #[test]
     fn external_display_reservations_share_budget_and_drop_without_locking() {
-        fn assert_send_sync<T: Send + Sync + 'static>() {}
-        assert_send_sync::<DisplayReservation>();
         let temp = tempfile::tempdir().unwrap();
         let pipeline = MediaPipeline::new(temp.path().into(), 1_000_000);
         let display = loop {
@@ -6524,127 +6046,6 @@ mod tests {
         })
     }
 
-    /// `cargo test --lib media::tests::lru_eviction_benchmark -- --ignored --nocapture`
-    #[test]
-    #[ignore = "benchmark: run explicitly with --ignored --nocapture"]
-    fn lru_eviction_benchmark() {
-        const ENTRIES: usize = 20_000;
-        let entry = tiny_preview().byte_len();
-        let temp = tempfile::tempdir().unwrap();
-        let pipeline = MediaPipeline::new(temp.path().into(), ENTRIES * entry);
-        let mut state = pipeline.shared.state.lock().unwrap();
-        let started = std::time::Instant::now();
-        for index in 0..ENTRIES {
-            let key = make_key(
-                Path::new(&format!("photo-{index}.jpg")),
-                1,
-                0,
-                PreviewKind::Thumbnail,
-            );
-            assert!(state.insert_preview(key, tiny_preview()));
-        }
-        let fill = started.elapsed();
-        // Touch every other entry so LRU order differs from insertion order.
-        for index in (0..ENTRIES).step_by(2) {
-            let key = make_key(
-                Path::new(&format!("photo-{index}.jpg")),
-                1,
-                0,
-                PreviewKind::Thumbnail,
-            );
-            let touched = state.tick();
-            state.previews.get_mut(&key).unwrap().touched = touched;
-        }
-        let started = std::time::Instant::now();
-        assert!(state.evict_for(ENTRIES / 2 * entry));
-        let evict = started.elapsed();
-        assert_eq!(state.previews.len(), ENTRIES / 2);
-        // The touched (even) half survives.
-        assert!(state.previews.keys().all(|key| {
-            let name = key.source.path.to_string_lossy();
-            name.trim_start_matches("photo-")
-                .trim_end_matches(".jpg")
-                .parse::<usize>()
-                .unwrap()
-                % 2
-                == 0
-        }));
-        // An unsatisfiable request (live display copies hold the budget).
-        state.inflight += ENTRIES * entry;
-        let started = std::time::Instant::now();
-        let fits = state.evict_for(entry);
-        let infeasible = started.elapsed();
-        let kept_infeasible = state.previews.len();
-        state.inflight -= ENTRIES * entry;
-        assert!(!fits);
-        eprintln!(
-            "LRU benchmark ({ENTRIES} entries): fill {fill:?}, infeasible request {infeasible:?} \
-             (kept {kept_infeasible}), evict half {evict:?}"
-        );
-        assert_eq!(kept_infeasible, ENTRIES / 2);
-    }
-
-    /// `cargo test --lib sensor_raw_parse_benchmark -- --ignored --nocapture`,
-    /// optionally with SHADOWROOM_RAW_DIR naming a folder of camera RAWs.
-    #[cfg(feature = "native-codecs")]
-    #[test]
-    #[ignore = "benchmark: requires native LibRaw; SHADOWROOM_RAW_DIR adds camera files"]
-    fn sensor_raw_parse_benchmark() {
-        let opens = || crate::raw_render::LIBRAW_OPENS.load(Ordering::Relaxed);
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("sensor.dng");
-        let bytes = crate::raw_render::sensor_dng(6);
-        fs::write(&path, &bytes).unwrap();
-        let pipeline = MediaPipeline::new(temp.path().join("cache"), 256 * 1024 * 1024);
-        let before = opens();
-        let started = std::time::Instant::now();
-        let preview = await_preview_with_timeout(
-            &pipeline,
-            &path,
-            bytes.len() as u64,
-            PreviewKind::Fit,
-            std::time::Duration::from_secs(60),
-        );
-        assert!(preview.rendered_raw);
-        assert_eq!((preview.width, preview.height), (48, 64));
-        eprintln!(
-            "pipeline, synthetic sensor DNG: {} LibRaw opens, {:?}",
-            opens() - before,
-            started.elapsed()
-        );
-        let Some(dir) = std::env::var_os("SHADOWROOM_RAW_DIR") else {
-            return;
-        };
-        let mut paths: Vec<_> = fs::read_dir(dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| is_raw(path))
-            .collect();
-        paths.sort();
-        for path in paths {
-            let bytes = fs::read(&path).unwrap();
-            let started = std::time::Instant::now();
-            let embedded = extract_raw_jpeg(&bytes).map(|jpeg| jpeg.len());
-            let scan = started.elapsed();
-            let before = opens();
-            let started = std::time::Instant::now();
-            // Media's admission-then-render sequence.
-            let Ok(raw) = crate::raw_render::inspect_source(&bytes) else {
-                eprintln!("{}: unsupported by LibRaw", path.display());
-                continue;
-            };
-            let decoded = raw.render(raw.info.working_bytes, None).unwrap();
-            eprintln!(
-                "{}: {} LibRaw opens, inspect+render {:?}, {}x{}; embedded scan {scan:?} {embedded:?}",
-                path.file_name().unwrap().to_string_lossy(),
-                opens() - before,
-                started.elapsed(),
-                decoded.image.width(),
-                decoded.image.height(),
-            );
-        }
-    }
-
     fn tiny_key(index: usize) -> Key {
         make_key(
             Path::new(&format!("tiny-{index}.jpg")),
@@ -6721,6 +6122,7 @@ mod tests {
         }
     }
 
+    /// Good test: caught the photo on screen dropped from memory by a neighbour.
     #[test]
     fn navigation_promotes_prefetched_pixels_before_a_worker_can_evict_them() {
         let temp = tempfile::tempdir().unwrap();
@@ -6985,78 +6387,6 @@ mod tests {
         state.fresh_until = Some(std::time::Instant::now());
         assert!(!state.fresh_pending());
         assert!(state.fresh_until.is_none());
-    }
-
-    /// `cargo test --lib remote_photo_key_benchmark -- --ignored --nocapture`
-    #[test]
-    #[ignore = "benchmark: run explicitly with --ignored --nocapture"]
-    fn remote_photo_key_benchmark() {
-        use crate::model::{PhotoSource, RemoteSource};
-        let temp = tempfile::tempdir().unwrap();
-        let provider = Arc::new(RemotePreviewProvider::new(temp.path().join("remote")).unwrap());
-        let pipeline = MediaPipeline::new(temp.path().join("local"), 1_000_000);
-        pipeline.set_remote_provider(provider.clone());
-        let photo = crate::model::Photo {
-            source: PhotoSource::Remote(RemoteSource {
-                device_id: "device".into(),
-                root_id: "root".into(),
-                volume_id: "volume".into(),
-                relative_path: "folder/photo.jpg".into(),
-                size_bytes: 10,
-                modified_at: 20,
-                companion_path: None,
-                companion_size_bytes: 0,
-                companion_modified_at: 0,
-                available: true,
-            }),
-            ..Default::default()
-        };
-        provider
-            .cache
-            .remember_renderer("device", Some("renderer-a"));
-        const N: u32 = 100_000;
-        let started = std::time::Instant::now();
-        for _ in 0..N {
-            std::hint::black_box(photo_key(&photo, PreviewKind::Fit));
-        }
-        let bare = started.elapsed() / N;
-        let started = std::time::Instant::now();
-        for _ in 0..N {
-            std::hint::black_box(pipeline.photo_key(&photo, PreviewKind::Fit));
-        }
-        let with_namespace = started.elapsed() / N;
-        eprintln!("remote photo_key: {bare:?} without, {with_namespace:?} with namespace lookup");
-    }
-
-    /// `cargo test --lib reserve_retry_benchmark -- --ignored --nocapture`
-    #[test]
-    #[ignore = "benchmark: run explicitly with --ignored --nocapture"]
-    fn reserve_retry_benchmark() {
-        const ENTRIES: usize = 20_000;
-        let entry = tiny_preview().byte_len();
-        let temp = tempfile::tempdir().unwrap();
-        let pipeline = MediaPipeline::new(temp.path().into(), ENTRIES * entry);
-        let mut state = pipeline.shared.state.lock().unwrap();
-        for index in 0..ENTRIES {
-            assert!(state.insert_preview(tiny_key(index), tiny_preview()));
-        }
-        // The protection check a failing reservation runs every 20 ms retry.
-        let started = std::time::Instant::now();
-        for _ in 0..25 {
-            assert!(!state.fresh_pending());
-        }
-        let idle = started.elapsed() / 25;
-        let started = std::time::Instant::now();
-        for _ in 0..25 {
-            assert!(
-                !state
-                    .previews
-                    .values()
-                    .any(|entry| entry.fresh && entry.published.elapsed() < FRESH_GRACE)
-            );
-        }
-        let scan = started.elapsed() / 25;
-        eprintln!("fresh check per retry ({ENTRIES} entries): {idle:?}, full scan {scan:?}");
     }
 
     #[test]

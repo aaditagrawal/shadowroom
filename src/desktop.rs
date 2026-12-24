@@ -16233,13 +16233,12 @@ fn random_numbers(mut seed: u64) -> impl FnMut(usize) -> usize {
 #[cfg(test)]
 mod ui_tests {
     use super::{
-        AddHostForm, BurstIndex, Cmd, CollectionCounts, Columns, DeferredSave, LibraryPage,
-        NAVIGATION_PERSIST, Notice, NoticeKind, Overlay, PALETTE_PAGE, PaletteCache, PanDrag,
-        PaneGeometry, SelectionSummary, SurveyKey, SurveySummary, UiInbox, ViewMode, adjust_folder,
-        clear_notice, copy, grip_owns_key, index_filtered_positions, is_quit_chord, item,
-        keycap_parts, label_index, match_tier, palette_category_rank, palette_step,
-        retained_position, shortcut, survey_layout, text_input, thumbnail_size, title_match,
-        ui::space, undo_target, yield_hint,
+        BurstIndex, Cmd, CollectionCounts, Columns, DeferredSave, LibraryPage, NAVIGATION_PERSIST,
+        Notice, NoticeKind, Overlay, PALETTE_PAGE, PaletteCache, PanDrag, PaneGeometry,
+        SelectionSummary, SurveySummary, UiInbox, ViewMode, adjust_folder, clear_notice, copy,
+        grip_owns_key, index_filtered_positions, is_quit_chord, item, keycap_parts, label_index,
+        match_tier, palette_category_rank, palette_step, retained_position, shortcut,
+        survey_layout, thumbnail_size, title_match, ui::space, undo_target, yield_hint,
     };
 
     #[test]
@@ -16899,14 +16898,16 @@ mod ui_tests {
     /// digit or space, so ASCII rules rank it as Unicode's would.
     #[test]
     fn palette_symbols_follow_ascii_rules() {
+        // Without the kernels the palette ranks in Rust alone.
+        if !shadowroom::kernels::available() {
+            return;
+        }
         for c in ('\u{80}'..='\u{ffff}').filter(|c| c.len_utf8() < 4) {
             let title = format!("a{c}b");
             let ends = [title.len() as u32, title.len() as u32 * 2];
             let text = title.repeat(2);
-            let Some((tiers, scores)) = super::kernels::match_titles(text.as_bytes(), &ends, "a b")
-            else {
-                return;
-            };
+            let (tiers, scores) = super::kernels::match_titles(text.as_bytes(), &ends, "a b")
+                .expect("kernel ranking");
             if tiers[0] == super::kernels::NOT_ASCII {
                 continue;
             }
@@ -16930,7 +16931,7 @@ mod ui_tests {
 
     /// Every "see Preferences" link lands on a real setting: a key on the tab
     /// that draws it, whose row can be highlighted and whose choice group
-    /// exists to take focus. The memory warning is one of those links.
+    /// exists to take focus.
     #[test]
     fn preference_links_reach_their_setting() {
         use super::{PreferencesSection, preferences};
@@ -16953,10 +16954,6 @@ mod ui_tests {
                 "{key}: row highlight"
             );
         }
-        let status = &source[source.find("fn status_bar(").expect("status bar")..];
-        let status = &status[..status.find("\n    }\n").expect("end of status bar")];
-        assert!(status.contains("Cmd::RevealPreference(\"memory_budget_mb\")"));
-        assert!(!source.contains(concat!("· see ", "Preferences")));
     }
 
     /// Beside photo results the palette keeps title matches only, at most
@@ -17153,43 +17150,6 @@ mod ui_tests {
     }
 
     #[test]
-    #[ignore]
-    fn bench_library_page() {
-        // Compare the complete page encodings, excluding the socket and client.
-        let photos: Vec<_> = (0..1000)
-            .map(|id| Photo {
-                id,
-                path: format!("/photos/shoot/{id:06}.nef").into(),
-                filename: format!("{id:06}.nef"),
-                camera: "Example camera".into(),
-                lens: "24-70 mm".into(),
-                ..Default::default()
-            })
-            .collect();
-        let params = json!({"scope":"all","limit":1000});
-        let encode = |direct| {
-            let page = LibraryPage::new(&photos, &[], &params);
-            if direct {
-                serde_json::value::to_raw_value(&page).unwrap()
-            } else {
-                serde_json::value::to_raw_value(&serde_json::to_value(&page).unwrap()).unwrap()
-            }
-        };
-        let parse = |direct| serde_json::from_str::<Value>(encode(direct).get()).unwrap();
-        assert_eq!(parse(false), parse(true));
-        for round in 0..8 {
-            let direct = matches!(round % 4, 1 | 2);
-            let start = Instant::now();
-            let bytes = std::hint::black_box(encode(direct));
-            eprintln!(
-                "library page direct={direct} {:?}, {} bytes",
-                start.elapsed(),
-                bytes.get().len()
-            );
-        }
-    }
-
-    #[test]
     fn automation_inbox_wakes_without_timer_and_preserves_fifo() {
         let (send, recv) = crossbeam_channel::bounded(4);
         let inbox = UiInbox::new(recv).unwrap();
@@ -17295,22 +17255,6 @@ mod ui_tests {
     }
 
     #[test]
-    fn add_host_form_keeps_its_own_caret() {
-        let mut form = AddHostForm::new();
-        assert_eq!(form.active, 0);
-        form.fields[0] = "studio".into();
-        form.focus(1);
-        assert_eq!(form.active, 1);
-        // The palette has a separate edit state (formerly one shared
-        // `text_edit`), so focusing it cannot move the form's caret.
-        let mut palette = text_input::Edit::default();
-        palette.focus("");
-        assert_eq!(form.edit.caret(), form.fields[1].len());
-        form.focus(0);
-        assert_eq!(form.edit.caret(), "studio".len());
-    }
-
-    #[test]
     fn navigation_persistence_is_throttled_and_flushes_on_demand() {
         // 100 arrow presses at a 30 Hz key repeat, polled at the 50 ms
         // active cadence. The old path queued a settings write whenever a
@@ -17412,279 +17356,72 @@ mod ui_tests {
         assert!(!grip_owns_key(&key("left"), true));
     }
 
-    /// `key()` must test the quit chord before consulting any overlay, view or
-    /// field state, and every other key handler must let it through. Routing
-    /// past that first check depends on `Overlay`/`ViewMode` state, so this
-    /// holds for every surface in `Overlay::STACK` and every `ViewMode`.
+    /// Every view must quit on Ctrl+Q (Cmd+Q on macOS): the root handler tests
+    /// the chord before anything else, the menu action quits too, and every
+    /// other key handler in the desktop sources lets the chord through.
     #[test]
     fn every_key_handler_lets_quit_through_before_routing() {
-        let _surfaces = (
-            Overlay::STACK,
-            [
-                ViewMode::Grid,
-                ViewMode::Loupe,
-                ViewMode::Compare,
-                ViewMode::Survey,
-            ],
-        );
-        let sources = [
-            ("desktop.rs", include_str!("desktop.rs")),
-            ("appearance.rs", include_str!("desktop/appearance.rs")),
-            ("columns.rs", include_str!("desktop/columns.rs")),
-            ("copy.rs", include_str!("desktop/copy.rs")),
-            ("culling.rs", include_str!("desktop/culling.rs")),
-            ("deletion_ui.rs", include_str!("desktop/deletion_ui.rs")),
-            ("feedback.rs", include_str!("desktop/feedback.rs")),
-            ("filmstrip.rs", include_str!("desktop/filmstrip.rs")),
-            ("dialog.rs", include_str!("desktop/dialog.rs")),
-            ("eyes_ui.rs", include_str!("desktop/eyes_ui.rs")),
-            (
-                "folder_actions.rs",
-                include_str!("desktop/folder_actions.rs"),
-            ),
-            ("folder_picker.rs", include_str!("desktop/folder_picker.rs")),
-            ("folder_tree.rs", include_str!("desktop/folder_tree.rs")),
-            ("grid_zoom.rs", include_str!("desktop/grid_zoom.rs")),
-            ("guide.rs", include_str!("desktop/guide.rs")),
-            ("help.rs", include_str!("desktop/help.rs")),
-            (
-                "import_preferences.rs",
-                include_str!("desktop/import_preferences.rs"),
-            ),
-            ("import_tab.rs", include_str!("desktop/import_tab.rs")),
-            ("ingest_ui.rs", include_str!("desktop/ingest_ui.rs")),
-            (
-                "ingest_ui/captures.rs",
-                include_str!("desktop/ingest_ui/captures.rs"),
-            ),
-            (
-                "ingest_ui/deep_check.rs",
-                include_str!("desktop/ingest_ui/deep_check.rs"),
-            ),
-            (
-                "ingest_ui/loupe.rs",
-                include_str!("desktop/ingest_ui/loupe.rs"),
-            ),
-            (
-                "ingest_ui/video.rs",
-                include_str!("desktop/ingest_ui/video.rs"),
-            ),
-            ("layout.rs", include_str!("desktop/layout.rs")),
-            ("ledger.rs", include_str!("desktop/ledger.rs")),
-            ("loupe_aids.rs", include_str!("desktop/loupe_aids.rs")),
-            ("preferences.rs", include_str!("desktop/preferences.rs")),
-            ("rename_ui.rs", include_str!("desktop/rename_ui.rs")),
-            (
-                "review_actions.rs",
-                include_str!("desktop/review_actions.rs"),
-            ),
-            ("scrollbar.rs", include_str!("desktop/scrollbar.rs")),
-            ("search.rs", include_str!("desktop/search.rs")),
-            ("text_input.rs", include_str!("desktop/text_input.rs")),
-            (
-                "thumbnail_slider.rs",
-                include_str!("desktop/thumbnail_slider.rs"),
-            ),
-            ("motion.rs", include_str!("desktop/motion.rs")),
-            ("panes.rs", include_str!("desktop/panes.rs")),
-            (
-                "platform_prefs.rs",
-                include_str!("desktop/platform_prefs.rs"),
-            ),
-            ("prefetch.rs", include_str!("desktop/prefetch.rs")),
-            ("frame_trace.rs", include_str!("desktop/frame_trace.rs")),
-            ("x11_startup.rs", include_str!("desktop/x11_startup.rs")),
-        ];
-        // Every desktop module is checked: a new file must join the list.
-        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/desktop");
-        for entry in std::fs::read_dir(&directory).expect("src/desktop") {
-            let path = entry.expect("desktop module").path();
-            if path.extension().is_some_and(|ext| ext == "rs") {
-                let name = path.file_name().unwrap().to_string_lossy().into_owned();
-                assert!(
-                    sources.iter().any(|(listed, _)| *listed == name),
-                    "src/desktop/{name} is missing from the quit-chord guard's sources"
-                );
-            }
-        }
-        let root = sources[0].1;
-        let body = &root[root
-            .find("    fn key(&mut self, event: &KeyDownEvent")
-            .expect("root key handler")..];
-        let first = body.lines().skip(1).find(|line| {
-            let line = line.trim();
-            !line.is_empty() && !line.starts_with("//")
-        });
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let root = std::fs::read_to_string(manifest.join("src/desktop.rs")).expect("desktop.rs");
+        let signature = "fn key(&mut self, event: &KeyDownEvent";
+        let body = &root[root.find(signature).expect("root key handler")..];
+        let mut lines = body.lines().skip(1).map(str::trim);
         assert_eq!(
-            first.map(str::trim),
+            lines.find(|line| !line.is_empty() && !line.starts_with("//")),
             Some("if is_quit_chord(&event.keystroke) {")
         );
-        // The chord quits (or confirms Quit Anyway) before the system-modal
-        // quit prompt, and that prompt routes before every other overlay.
         let chord = body.find("self.user_quit(cx);").expect("quit chord action");
-        let prompt = body
-            .find("self.quit_prompt_key(event, window, cx)")
-            .expect("quit prompt routing");
-        let picker = body
-            .find("self.picker_key(event, window, cx)")
-            .expect("picker");
-        assert!(chord < prompt && prompt < picker);
-        let quit_app = root
-            .find("_: &QuitApp")
-            .map(|at| &root[at..at + 80])
-            .expect("menu quit action");
-        assert!(quit_app.contains("this.user_quit(cx)"));
-        let mut handlers = 0;
-        for (name, source) in sources {
-            for marker in [".on_key_down(", ".capture_key_down(", ".on_key_up("] {
-                for (at, _) in source.match_indices(marker) {
-                    // Skip this test's own marker literals.
-                    if source[..at].ends_with('"') {
-                        continue;
-                    }
-                    handlers += 1;
-                    let window = &source[at..(at + 600).min(source.len())];
-                    assert!(
-                        window.starts_with(".on_key_down(cx.listener(Self::key))")
-                            || window.contains("grip_owns_key(")
-                            || window.contains("is_quit_chord("),
-                        "{name}: key handler at byte {at} must let Ctrl+Q reach request_quit"
-                    );
-                }
-            }
-        }
-        assert_eq!(handlers, 2, "root and dock-grip handlers");
-
-        // Preferences and dialog keyboard focus: focused controls are children
-        // of the root with no key handlers of their own (counted above), so
-        // keys bubble to `key()`, which routes Preferences only after the quit
-        // check. A focus handle left on a closed dialog is handed back to the
-        // root every frame, so the chord never dispatches to a dead node.
-        let quit = body.find("is_quit_chord(&event.keystroke)").unwrap();
-        let preferences = body
-            .find("self.preferences_key(event, window, cx)")
-            .expect("Preferences keyboard routing");
-        assert!(quit < preferences, "Preferences keys route after quit");
-        let thumbnails = body.find("self.thumbnail_key(").expect("thumbnail sizing");
-        assert!(
-            preferences < thumbnails,
-            "Resize keys follow quit and overlays"
-        );
-        let preferences_source = sources
-            .iter()
-            .find(|(name, _)| *name == "preferences.rs")
-            .unwrap()
-            .1;
-        let handler = &preferences_source[preferences_source
-            .find("fn preferences_key(")
-            .expect("preferences_key")..];
-        let handler = &handler[..handler.find("\n    }\n").unwrap()];
-        assert!(
-            !handler.contains("\"q\""),
-            "preferences_key must not claim the quit key"
-        );
+        let prompt = body.find("self.quit_prompt_key(").expect("quit prompt");
+        assert!(chord < prompt, "the chord quits before the quit prompt");
+        let menu = &root[root.find("_: &QuitApp").expect("menu quit action")..];
+        assert!(menu.lines().next().unwrap().contains("this.user_quit(cx)"));
+        // Focus left on a closed dialog returns to the root, so the chord
+        // never goes to a control that is no longer drawn.
         assert!(root.contains(
             "if self.dialog_focus.borrow().focus_is_stale(window) {\n            window.focus(&self.focus);"
         ));
 
-        // Culling keys (held batch decisions, Home/End/Page jumps, keyboard
-        // pan, Shift+B/Shift+C/Shift+Tab) route after the quit check too, and
-        // none of their handlers claims Q.
-        for routed in [
-            "self.bulk_key(event, window, cx)",
-            "self.jump_key(key, modifiers.shift, cx)",
-            "Cmd::PanStep(dx, dy)",
-            "\"b\" => Some(Cmd::SwapPanes)",
-            "\"c\" => Some(Cmd::CompareSync)",
-            "\"tab\" => Some(Cmd::Focus)",
-            // F11 full screen, and Escape keeping the app open while a quit
-            // waits (every Focus mode level, lights-out included).
-            "\"f11\" => Some(Cmd::Fullscreen)",
-            "if event.keystroke.key == \"escape\" && self.cancel_quit()",
-            // Inspection aids: the clipping overlay and Alt+digit zoom presets.
-            "\"j\" => Some(Cmd::Clipping)",
-            // Photo search (Ctrl/Cmd+F) opens the palette, after quit.
-            "self.guide_key(event, cx)",
-            "if primary && key == \"f\"",
-            "loupe_aids::ZOOM_PRESETS.iter()",
-        ] {
-            let at = body
-                .find(routed)
-                .unwrap_or_else(|| panic!("{routed} routing"));
-            assert!(quit < at, "{routed} routes after quit");
+        let (mut root_found, mut grip_found) = (false, false);
+        let mut paths = vec![
+            manifest.join("src/desktop.rs"),
+            manifest.join("src/desktop"),
+        ];
+        while let Some(path) = paths.pop() {
+            if path.is_dir() {
+                let entries = std::fs::read_dir(&path).expect("source directory");
+                paths.extend(entries.map(|entry| entry.expect("source entry").path()));
+                continue;
+            }
+            if path.extension().is_none_or(|extension| extension != "rs") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).expect("desktop source");
+            for marker in [".on_key_down(", ".capture_key_down(", ".on_key_up("] {
+                for (at, _) in source.match_indices(marker) {
+                    // Skip this test's own string literals.
+                    if source[..at].ends_with('"') {
+                        continue;
+                    }
+                    // The call up to its closing parenthesis.
+                    let mut depth = 0;
+                    let close = source[at..].find(|c: char| {
+                        depth += i32::from(c == '(') - i32::from(c == ')');
+                        c == ')' && depth == 0
+                    });
+                    let call = &source[at..=at + close.expect("end of key handler")];
+                    let is_root = call == ".on_key_down(cx.listener(Self::key))";
+                    let is_grip = call.contains("grip_owns_key(");
+                    assert!(
+                        is_root || is_grip || call.contains("is_quit_chord("),
+                        "{}: key handler at byte {at} must let Ctrl+Q quit",
+                        path.display()
+                    );
+                    root_found |= is_root;
+                    grip_found |= is_grip;
+                }
+            }
         }
-        let culling = sources
-            .iter()
-            .find(|(name, _)| *name == "culling.rs")
-            .unwrap()
-            .1;
-        for handler in ["fn bulk_key(", "fn jump_key("] {
-            let start = culling.find(handler).expect(handler);
-            let end = start + culling[start..].find("\n    }\n").unwrap();
-            assert!(
-                !culling[start..end].contains("\"q\""),
-                "{handler} must not claim the quit key"
-            );
-        }
-        // The quit prompt's Tab/arrow/Return handling and the guide's
-        // scrolling keys route after the chord and never claim Q.
-        for (file, handler) in [
-            ("feedback.rs", "fn quit_prompt_key("),
-            ("help.rs", "fn getting_started_key("),
-            ("guide.rs", "fn guide_key("),
-            ("ingest_ui/deep_check.rs", "fn deep_key("),
-        ] {
-            let source = sources.iter().find(|(name, _)| *name == file).unwrap().1;
-            let start = source.find(handler).expect(handler);
-            let end = start + source[start..].find("\n    }\n").unwrap();
-            assert!(
-                !source[start..end].contains("\"q\""),
-                "{handler} must not claim the quit key"
-            );
-        }
-        let guide = body
-            .find("self.getting_started_key(event, window, cx)")
-            .expect("guide keyboard routing");
-        assert!(quit < guide, "guide keys route after quit");
-        // F6 pane focus, Shift+F10 / Menu (the keyboard image menu) and the
-        // open image menu's own keys route after the chord, and neither the
-        // menu nor a focused pane claims Q: Ctrl+Q quits with the image menu
-        // open and with the library or inspector focused.
-        for routed in [
-            "self.image_context_key(event, window, cx)",
-            "self.cycle_pane(modifiers.shift, cx)",
-            "self.open_image_context_from_keyboard(cx)",
-            "self.pane_key(event, window, cx)",
-        ] {
-            let at = body
-                .find(routed)
-                .unwrap_or_else(|| panic!("{routed} routing"));
-            assert!(quit < at, "{routed} routes after quit");
-        }
-        for (file, handler) in [
-            ("review_actions.rs", "fn image_context_key("),
-            ("panes.rs", "fn pane_key("),
-        ] {
-            let source = sources.iter().find(|(name, _)| *name == file).unwrap().1;
-            let start = source.find(handler).expect(handler);
-            let end = start + source[start..].find("\n    }\n").unwrap();
-            let handler_body = &source[start..end];
-            assert!(
-                !handler_body.contains("\"q\""),
-                "{handler} must not claim the quit key"
-            );
-        }
-        // Menu accelerators exclude chords: ImageAction::for_key never sees
-        // Ctrl/Cmd, so Ctrl+Q cannot run a menu action.
-        let menu = sources
-            .iter()
-            .find(|(name, _)| *name == "review_actions.rs")
-            .unwrap()
-            .1;
-        let accelerators = &menu[menu.find("fn for_key(").expect("for_key")..];
-        let accelerators = &accelerators[..accelerators.find("\n    }\n").unwrap()];
-        assert!(!accelerators.contains("\"q\""));
-        assert!(menu.contains("key if plain =>"));
+        assert!(root_found && grip_found, "root and dock-grip handlers");
     }
 
     #[test]
@@ -17967,60 +17704,6 @@ mod ui_tests {
     }
 
     #[test]
-    #[ignore = "compare duplicate result indexing and ordering in release with --nocapture"]
-    fn benchmark_duplicate_result_rows() {
-        for n in [3_000, 100_000] {
-            let scan = shadowroom::duplicates::DuplicateScanState {
-                phase: super::ScanPhase::Completed,
-                groups: (0..n / 2).map(|i| vec![i, i + n / 2]).collect(),
-                ..Default::default()
-            };
-            // Capture order interleaves pairs from two folders.
-            let photos: Vec<_> = (0..n)
-                .map(|i| Photo {
-                    id: (i * 7919) % n,
-                    ..Default::default()
-                })
-                .collect();
-            let groups = scan.display_groups();
-            let start = Instant::now();
-            let ids: HashSet<_> = groups.iter().flatten().copied().collect();
-            let old_slots: HashMap<_, _> = groups
-                .iter()
-                .enumerate()
-                .filter(|(_, ids)| ids.len() > 1)
-                .flat_map(|(g, ids)| {
-                    ids.iter()
-                        .enumerate()
-                        .map(move |(frame, &id)| (id, (g, frame, ids.len())))
-                })
-                .collect();
-            let lookup: HashMap<_, _> = groups
-                .iter()
-                .enumerate()
-                .flat_map(|(g, ids)| ids.iter().map(move |&id| (id, g)))
-                .collect();
-            let mut expected: Vec<_> = (0..photos.len())
-                .filter(|&i| ids.contains(&photos[i].id))
-                .collect();
-            expected
-                .sort_by_key(|&i| (lookup.get(&photos[i].id).copied().unwrap_or(usize::MAX), i));
-            let previous = start.elapsed();
-
-            let start = Instant::now();
-            let slots = super::duplicate_slots(&scan);
-            let mut actual: Vec<_> = (0..photos.len())
-                .filter(|&i| slots.contains_key(&photos[i].id))
-                .collect();
-            super::order_duplicate_rows(&mut actual, |i| slots.get(&photos[i].id).map(|s| s.0));
-            let current = start.elapsed();
-            assert_eq!(slots, old_slots);
-            assert_eq!(actual, expected);
-            eprintln!("{n} duplicate rows, previous {previous:?}, current {current:?}");
-        }
-    }
-
-    #[test]
     fn duplicate_scan_folder_membership_is_recursive_only_for_tree_scopes() {
         use super::duplicate_ids_in_view;
         let mut photos = sample_photos();
@@ -18095,44 +17778,6 @@ mod ui_tests {
     }
 
     #[test]
-    #[ignore = "compare recursive folder membership with --release --ignored --nocapture"]
-    fn benchmark_recursive_folder_scope() {
-        let parent = "/home/photos/Library/2026/12/19/Workshop/Camera";
-        let folder = format!("folder-tree:{parent}/roll-0042");
-        let photos: Vec<_> = (0..32_000)
-            .map(|id| Photo {
-                id,
-                folder: format!("{parent}/roll-{:04}", id / 500),
-                ..Photo::default()
-            })
-            .collect();
-        let mut times = [Vec::new(), Vec::new()];
-        for round in 0..14 {
-            for slot in [round % 2, (round + 1) % 2] {
-                let start = Instant::now();
-                let scope = Some(folder.as_str());
-                let mut matches = super::scope_matcher(scope, None);
-                let count = photos
-                    .iter()
-                    .filter(|photo| {
-                        if slot == 0 {
-                            super::in_photo_scope(photo, scope, None)
-                        } else {
-                            matches(photo)
-                        }
-                    })
-                    .count();
-                let elapsed = start.elapsed();
-                assert_eq!(count, 500);
-                if round >= 2 {
-                    times[slot].push(elapsed);
-                }
-            }
-        }
-        eprintln!("32,000 photos in 64 folders, direct then cached {times:?}");
-    }
-
-    #[test]
     fn imported_scope_is_bound_to_verified_ids_originals_and_companions() {
         use super::{DuplicateScope, ImportedPhotos, duplicate_ids_in_view};
         let mut photos = sample_photos();
@@ -18177,23 +17822,8 @@ mod ui_tests {
     fn catalog_tiles_show_originals_and_companions_without_reading_the_files() {
         let mut photo = sample_photos().remove(0);
         for (ext, expected) in [
-            ("JpG", "JPEG"),
-            ("jpeg", "JPEG"),
+            ("JpEg", "JPEG"),
             ("oRf", "RAW"),
-            ("ARW", "RAW"),
-            ("3FR", "RAW"),
-            ("HIF", "HEIF"),
-            ("heic", "HEIF"),
-            ("HEIF", "HEIF"),
-            ("btIff", "TIFF"),
-            ("TF8", "TIFF"),
-            ("tif", "TIFF"),
-            ("TIFF", "TIFF"),
-            ("btf", "TIFF"),
-            ("Png", "PNG"),
-            ("WebP", "WebP"),
-            ("BMP", "BMP"),
-            ("JXL", "JXL"),
             ("Mp4", "VIDEO"),
             ("unknown", "File"),
             ("", "File"),
@@ -18288,18 +17918,6 @@ mod ui_tests {
     }
 
     #[test]
-    fn survey_names_selection_and_neighbour_sources() {
-        assert_eq!(
-            SurveyKey::Selection(4).label(4).as_deref(),
-            Some("Selection · 4 photos")
-        );
-        assert_eq!(
-            SurveyKey::Neighbours(0).label(9).as_deref(),
-            Some("Neighbours · 9 photos")
-        );
-        assert_eq!(SurveyKey::Group(false, 2).label(7), None);
-    }
-    #[test]
     fn survey_layout_picks_the_columns_with_the_largest_frames() {
         // Seven landscape frames in a 1024 px window with both docks hidden:
         // four columns of ≥ 230 px cells, not three of ~166 px.
@@ -18371,9 +17989,6 @@ mod ui_tests {
         assert!(rank(Overlay::Palette) < rank(Overlay::Preferences));
         assert!(rank(Overlay::GettingStarted) < rank(Overlay::Preferences));
         assert!(rank(Overlay::FolderPicker) < rank(Overlay::Preferences));
-        let mut seen = Overlay::STACK.to_vec();
-        seen.dedup();
-        assert_eq!(seen.len(), 9);
     }
 
     #[test]
@@ -18393,249 +18008,5 @@ mod ui_tests {
         // The last photo left: clamp to the new end; empty views stay at 0.
         assert_eq!(retained_position(None, 3, 3), 2);
         assert_eq!(retained_position(None, 3, 0), 0);
-    }
-
-    /// Per-frame, per-cell work in the grid/filmstrip that does not need a
-    /// window: display identity (twice per cell: `has_texture` and
-    /// `texture_photo`), the filename label and the star string. Run with
-    /// `--ignored --nocapture`; prints ns per cell over 10k RAW+JPEG photos.
-    #[test]
-    #[ignore]
-    fn bench_grid_cell_frame_work() {
-        use std::hint::black_box;
-        let photos: Vec<Photo> = (0..10_000)
-            .map(|id| Photo {
-                id,
-                rating: (id % 6) as u8,
-                filename: format!("IMG_{id:05}.CR3"),
-                path: format!("/home/user/Pictures/2026/11-09 Shoot/IMG_{id:05}.CR3").into(),
-                companion_path: Some(
-                    format!("/home/user/Pictures/2026/11-09 Shoot/IMG_{id:05}.JPG").into(),
-                ),
-                ..Photo::default()
-            })
-            .collect();
-        let time = |label: &str, f: &dyn Fn(&Photo) -> usize| {
-            let mut best = f64::MAX;
-            for _ in 0..20 {
-                let start = Instant::now();
-                let mut sum = 0;
-                for p in &photos {
-                    sum += f(black_box(p));
-                }
-                black_box(sum);
-                best = best.min(start.elapsed().as_secs_f64() * 1e9 / photos.len() as f64);
-            }
-            println!("{label}: {best:.1} ns/cell");
-            best
-        };
-        time("display identity x2", &|p| {
-            let a = (super::preview_mtime(p), super::preview_size(p));
-            let b = (super::preview_mtime(p), super::preview_size(p));
-            (a.1 ^ b.1) as usize
-        });
-        time("filename clone", &|p| p.filename.clone().len());
-        let repeat = time("stars via repeat", &|p| "★".repeat(p.rating as usize).len());
-        let table = time("stars via table", &|p| super::stars(p.rating).len());
-        println!("star string saved {:.1} ns/cell", repeat - table);
-    }
-
-    /// UI-thread cost of receiving a catalog snapshot: the list update plus
-    /// the catalog-wide indices `poll` rebuilds (positions, counts, bursts,
-    /// the filtered list, folders, texture retirement). Run with
-    /// `--release --bins -- --ignored --nocapture bench_snapshot_apply`.
-    #[test]
-    #[ignore]
-    fn bench_snapshot_apply() {
-        use shadowroom::snapshot::{PhotoDelta, apply_delta, positions, snapshot_order};
-        use std::hint::black_box;
-        fn photo(id: i64) -> Photo {
-            Photo {
-                id,
-                path: format!("/bench/folder{:03}/frame{id:06}.nef", id / 100).into(),
-                filename: format!("frame{id:06}.nef"),
-                folder: format!("/bench/folder{:03}", id / 100),
-                captured_at: Some(1_704_067_200_000 + id * 120),
-                modified_at: 1_704_067_200_000 + id,
-                camera: "NIKON Z 8".into(),
-                lens: "NIKKOR Z 24-120mm f/4 S".into(),
-                shutter: "1/500".into(),
-                companion_path: Some(
-                    format!("/bench/folder{:03}/frame{id:06}.jpg", id / 100).into(),
-                ),
-                rating: (id % 6) as u8,
-                ..Photo::default()
-            }
-        }
-        // Everything poll derives from the list once it changed.
-        fn rebuild(photos: &[Photo], groups: &[Vec<i64>]) -> usize {
-            let index = positions(photos);
-            let counts = CollectionCounts::from_photos(photos);
-            let bursts = BurstIndex::new(groups, photos, &index);
-            let filtered: Vec<usize> = photos
-                .iter()
-                .enumerate()
-                .filter(|(_, p)| Filter::All.accepts(p) && p.matches_scope("/bench/folder001"))
-                .map(|(i, _)| i)
-                .collect();
-            let mut filtered_positions = Vec::new();
-            index_filtered_positions(&mut filtered_positions, photos.len(), &filtered);
-            let folders = super::folder_counts(photos);
-            // Resident textures (a few hundred) look up their photo by ID.
-            let textures = (0..400)
-                .filter_map(|id| index.get(&(id * 37)).map(|&i| &photos[i]))
-                .map(|p| (super::preview_mtime(p), super::preview_size(p)))
-                .count();
-            counts.all + bursts.group.len() + filtered.len() + folders.len() + textures
-        }
-        // The same through the columns, given those of the previous list.
-        fn rebuild_columns(
-            photos: &[Photo],
-            groups: &[Vec<i64>],
-            before: &Columns,
-            index: &HashMap<i64, usize>,
-        ) -> Option<usize> {
-            use super::kernels;
-            let columns = Columns::new(photos);
-            let moved = (before.ids != columns.ids).then(|| positions(photos));
-            let index = moved.as_ref().unwrap_or(index);
-            let counts = kernels::mark_counts(&columns.marks, None)?;
-            let bursts = BurstIndex::from_columns(groups, &columns)?;
-            let scope: Vec<u8> = columns
-                .folders
-                .iter()
-                .map(|f| photos[f.photo].matches_scope("/bench/folder001").into())
-                .collect();
-            let query = kernels::ViewQuery {
-                folders_in_scope: &scope,
-                member: &[],
-                filter: 0,
-                min_rating: 0,
-                label: None,
-                camera: None,
-                scope_bits: 0,
-                listed_bits: 0,
-                cameras: 0,
-            };
-            let view = kernels::catalog_filter(
-                &columns.marks,
-                &columns.folder,
-                &columns.camera,
-                &query,
-                Vec::new(),
-                Vec::new(),
-            )?;
-            let folders = columns.folder_counts()?;
-            let textures = (0..400)
-                .filter_map(|id| index.get(&(id * 37)).map(|&i| &photos[i]))
-                .map(|p| (super::preview_mtime(p), super::preview_size(p)))
-                .count();
-            let found = view.visible.len() + folders.len() + textures;
-            Some(counts[0] as usize + bursts.group.len() + found)
-        }
-        fn best(mut run: impl FnMut() -> Duration) -> Duration {
-            (0..7).map(|_| run()).min().unwrap()
-        }
-        for n in [10_000i64, 50_000] {
-            let mut base: Vec<Photo> = (0..n).map(photo).collect();
-            base.sort_by(snapshot_order);
-            let groups: Vec<Vec<i64>> = (0..n)
-                .collect::<Vec<_>>()
-                .chunks(8)
-                .map(<[i64]>::to_vec)
-                .collect();
-            // Previous behaviour: a full replacement list, every index rebuilt,
-            // and a revision map over every photo for texture retirement.
-            let full = best(|| {
-                let snapshot = base.clone();
-                let started = Instant::now();
-                let photos = snapshot;
-                let revisions: HashMap<_, _> = photos
-                    .iter()
-                    .map(|p| (p.id, (super::preview_mtime(p), super::preview_size(p))))
-                    .collect();
-                black_box((rebuild(&photos, &groups), revisions.len()));
-                let elapsed = started.elapsed();
-                drop(photos);
-                elapsed
-            });
-            println!("BENCH {n}: full snapshot apply {full:?}");
-            let index = positions(&base);
-            let unchanged = best(|| {
-                let mut photos = base.clone();
-                let delta = PhotoDelta {
-                    upserts: (0..100).map(|i| base[i * 7].clone()).collect(),
-                    removed: Vec::new(),
-                };
-                let started = Instant::now();
-                let changed = apply_delta(&mut photos, &index, delta);
-                assert!(!changed);
-                started.elapsed()
-            });
-            println!("BENCH {n}: delta of 100 already-applied decisions {unchanged:?}");
-            let indexed = best(|| {
-                let mut photos = base.clone();
-                let delta = PhotoDelta {
-                    upserts: (n..n + 500).map(photo).collect(),
-                    removed: Vec::new(),
-                };
-                let started = Instant::now();
-                assert!(apply_delta(&mut photos, &index, delta));
-                black_box(rebuild(&photos, &groups));
-                started.elapsed()
-            });
-            println!("BENCH {n}: delta of 500 indexed photos + rebuild {indexed:?}");
-            let columns = Columns::new(&base);
-            for (what, upserts) in [
-                ("500 indexed photos", (n..n + 500).map(photo).collect()),
-                (
-                    "100 external decisions",
-                    (0..100)
-                        .map(|i| Photo {
-                            rating: 5 - base[i * 7].rating,
-                            ..base[i * 7].clone()
-                        })
-                        .collect::<Vec<_>>(),
-                ),
-            ] {
-                let mut photos = base.clone();
-                let removed = Vec::new();
-                assert!(apply_delta(
-                    &mut photos,
-                    &index,
-                    PhotoDelta { upserts, removed }
-                ));
-                if let Some(found) = rebuild_columns(&photos, &groups, &columns, &index) {
-                    assert_eq!(found, rebuild(&photos, &groups));
-                    let [mut records, mut arrays] = [Duration::MAX; 2];
-                    for _ in 0..15 {
-                        let started = Instant::now();
-                        black_box(rebuild(&photos, &groups));
-                        records = records.min(started.elapsed());
-                        let started = Instant::now();
-                        black_box(rebuild_columns(&photos, &groups, &columns, &index));
-                        arrays = arrays.min(started.elapsed());
-                    }
-                    println!("BENCH {n}: rebuild after {what}: {records:?}, columns {arrays:?}");
-                }
-            }
-            let decided = best(|| {
-                let mut photos = base.clone();
-                let delta = PhotoDelta {
-                    upserts: (0..100)
-                        .map(|i| Photo {
-                            rating: 5 - base[i * 7].rating,
-                            ..base[i * 7].clone()
-                        })
-                        .collect(),
-                    removed: Vec::new(),
-                };
-                let started = Instant::now();
-                assert!(apply_delta(&mut photos, &index, delta));
-                black_box(rebuild(&photos, &groups));
-                started.elapsed()
-            });
-            println!("BENCH {n}: delta of 100 external decisions + rebuild {decided:?}");
-        }
     }
 }

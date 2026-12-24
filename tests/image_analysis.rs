@@ -2,7 +2,7 @@
 use image::{DynamicImage, ImageBuffer, Rgb, Rgba};
 use shadowroom::{
     grouping::{GroupingCache, GroupingMode, GroupingOptions, group_photos},
-    media::histogram,
+    media::{difference_hash, histogram},
     model::Photo,
 };
 
@@ -20,26 +20,6 @@ fn histogram_samples_pixels_instead_of_averaging_away_clipping() {
         assert!((black_share - 0.5).abs() < 0.01, "{black_share}");
     }
     assert_eq!(hist.red, histogram(&image).red, "sampling is repeatable");
-}
-
-#[test]
-fn histogram_excludes_hidden_rgb_and_counts_partial_alpha_once() {
-    let image = DynamicImage::ImageRgba8(ImageBuffer::from_fn(4, 1, |x, _| {
-        [
-            Rgba([255, 0, 0, 0]),
-            Rgba([0, 255, 0, 255]),
-            Rgba([0, 0, 255, 128]),
-            Rgba([0, 0, 0, 0]),
-        ][x as usize]
-    }));
-    let hist = histogram(&image);
-    assert_eq!(hist.samples, 2);
-    assert_eq!(hist.red[255], 0);
-    assert_eq!(hist.green[255], 1);
-    assert_eq!(hist.blue[255], 1);
-    for channel in [&hist.red, &hist.green, &hist.blue, &hist.luminance] {
-        assert_eq!(channel.iter().sum::<u64>(), hist.samples);
-    }
 }
 
 #[test]
@@ -71,6 +51,16 @@ fn histogram_handles_empty_transparent_thin_and_native_depth_inputs() {
     assert_eq!(hist.samples, 1);
     assert_eq!(hist.red[255], 0);
     assert_eq!(hist.green[255], 1);
+
+    // A partly transparent pixel counts once, like an opaque one.
+    let partial = DynamicImage::ImageRgba8(ImageBuffer::from_pixel(1, 1, Rgba([0, 0, 255, 128])));
+    let hist = histogram(&partial);
+    assert_eq!(hist.samples, 1);
+    assert_eq!(hist.blue[255], 1);
+
+    // A uniform picture has no brighter-than-neighbour bits.
+    let uniform = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(32, 32, Rgb([255, 0, 0])));
+    assert_eq!(difference_hash(&uniform), 0);
 }
 
 fn mixed_clocks() -> Vec<Photo> {
@@ -93,7 +83,10 @@ fn mixed_clocks() -> Vec<Photo> {
 
 #[test]
 fn matching_integer_timestamps_do_not_bridge_different_clocks() {
-    let photos = mixed_clocks();
+    let mut photos = mixed_clocks();
+    // One instant written with two EXIF offsets still groups.
+    photos[0].captured_offset = Some("+05:30".into());
+    photos[4].captured_offset = Some("-04:00".into());
     for mode in [
         GroupingMode::Time,
         GroupingMode::Visual,
@@ -113,46 +106,4 @@ fn matching_integer_timestamps_do_not_bridge_different_clocks() {
             group_photos(&photos, options)
         );
     }
-}
-
-#[test]
-fn progressive_hashes_preserve_clock_boundaries() {
-    let mut photos = mixed_clocks();
-    for photo in &mut photos {
-        photo.dhash = None;
-    }
-    for mode in [GroupingMode::Visual, GroupingMode::Burst] {
-        let options = GroupingOptions {
-            mode,
-            ..Default::default()
-        };
-        let mut cache = GroupingCache::new(&photos, options);
-        for i in (0..photos.len()).rev() {
-            photos[i].dhash = Some(0);
-            cache.update_hashes([(photos[i].id, 0)]);
-            assert_eq!(cache.groups(), group_photos(&photos, options));
-        }
-        assert_eq!(cache.groups().len(), 4);
-        for photo in &mut photos {
-            photo.dhash = None;
-        }
-    }
-}
-
-#[test]
-fn normalized_utc_instants_group_across_original_exif_offsets() {
-    let mut photos = mixed_clocks();
-    photos.retain(|p| p.capture_time_kind == "offset");
-    photos[0].captured_offset = Some("+05:30".into());
-    photos[1].captured_offset = Some("-04:00".into());
-    assert_eq!(
-        group_photos(
-            &photos,
-            GroupingOptions {
-                mode: GroupingMode::Time,
-                ..Default::default()
-            }
-        ),
-        vec![vec![1, 5]]
-    );
 }

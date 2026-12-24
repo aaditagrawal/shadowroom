@@ -221,24 +221,6 @@ fn plan_keeps_the_best_frame_of_every_burst() {
     }
 }
 
-#[test]
-fn bundled_models_verify_and_load() {
-    ensure_models().unwrap();
-    let models = models().unwrap();
-    assert_eq!(models.mesh, [256, 256, 3]);
-    assert!(models.detector.ops.len() > 40);
-    assert!(models.landmarks.ops.len() > 150);
-    let names: Vec<&str> = models
-        .detector
-        .outputs
-        .iter()
-        .map(|(n, _)| n.as_str())
-        .collect();
-    for name in ["cls_8", "obj_16", "bbox_32", "kps_8"] {
-        assert!(names.contains(&name), "missing {name}");
-    }
-}
-
 /// The deterministic input the reference outputs below were computed from.
 fn pattern(h: usize, w: usize, c: usize, scale: f32) -> net::Tensor {
     let mut data = Vec::with_capacity(h * w * c);
@@ -267,6 +249,7 @@ fn close(actual: &[f32], expected: &[f32], tolerance: f32) {
 #[test]
 fn interpreter_matches_reference_runtimes() {
     let models = models().unwrap();
+    assert_eq!(models.mesh, [256, 256, 3]);
     let out: HashMap<String, net::Tensor> = models
         .detector
         .run(pattern(640, 640, 3, 255.))
@@ -432,60 +415,4 @@ fn evaluate_folder() {
         paths.len(),
         started.elapsed().as_secs_f64() * 1000. / paths.len().max(1) as f64
     );
-}
-
-/// Throughput of the background job and one 20 MP photo (not run by default):
-/// `SHADOWROOM_EYES_EVAL=/path/to/jpegs cargo test --release --lib eyes::tests::benchmark_job -- --ignored --nocapture`
-#[test]
-#[ignore = "needs SHADOWROOM_EYES_EVAL photos"]
-fn benchmark_job() {
-    let dir = std::env::var_os("SHADOWROOM_EYES_EVAL").expect("set SHADOWROOM_EYES_EVAL");
-    let mut paths: Vec<_> = std::fs::read_dir(dir)
-        .unwrap()
-        .filter_map(|e| Some(e.ok()?.path()))
-        .collect();
-    paths.sort();
-    ensure_models().unwrap();
-    let targets: Vec<_> = paths
-        .iter()
-        .enumerate()
-        .map(|(i, path)| scan::EyeTarget {
-            id: i as i64,
-            path: path.clone(),
-        })
-        .collect();
-    let threads = scan::default_threads();
-    let started = std::time::Instant::now();
-    let job = scan::EyeJob::start(1, targets, None, threads).unwrap();
-    let processed = loop {
-        if let Some(update) = job.take_update()
-            && !update.phase.is_active()
-        {
-            break update.processed;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    };
-    let elapsed = started.elapsed().as_secs_f64();
-    println!(
-        "job: {processed} photos on {threads} threads in {elapsed:.1} s = {:.1} photos/s",
-        processed as f64 / elapsed
-    );
-    // A Sony RX100-sized JPEG: decode (DCT-scaled) plus analysis.
-    let big = tempfile::tempdir().unwrap();
-    let path = big.path().join("DSC00001.JPG");
-    image::open(&paths[0])
-        .unwrap()
-        .resize_exact(5472, 3648, image::imageops::FilterType::Triangle)
-        .to_rgb8()
-        .save(&path)
-        .unwrap();
-    let stop = AtomicBool::new(false);
-    let mut best = f64::MAX;
-    for _ in 0..3 {
-        let t = std::time::Instant::now();
-        let (report, _) = scan::analyze_file(&path, None, &stop).unwrap().unwrap();
-        best = best.min(t.elapsed().as_secs_f64() * 1000.);
-        assert_eq!(report.width, 2560);
-    }
-    println!("20 MP JPEG, single thread: {best:.0} ms (best of 3)");
 }

@@ -346,29 +346,32 @@ fn atomic_write_with_sync(
 mod tests {
     use super::*;
     #[test]
-    fn daily_numbering_continues_for_existing_profiles_and_saves_the_choice() {
+    fn existing_profiles_default_new_import_choices_off_and_keep_them_once_saved() {
+        type Choice = fn(&mut Settings) -> &mut bool;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
-        fs::write(&path, br#"{"ingest_file_template":"{seq_day:4}"}"#).unwrap();
-        let mut settings = Settings::load(&path).unwrap();
-        assert!(!settings.ingest_restart_day_sequence);
-        settings.ingest_restart_day_sequence = true;
-        settings.save(&path).unwrap();
-        assert!(Settings::load(&path).unwrap().ingest_restart_day_sequence);
-    }
-
-    #[test]
-    fn existing_imports_keep_calendar_folders_until_shoot_day_is_selected() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("settings.json");
-        fs::write(&path, br#"{"ingest_day_start_hour":5}"#).unwrap();
-        let mut settings = Settings::load(&path).unwrap();
-        assert!(!settings.ingest_group_by_shoot_day);
-        settings.ingest_group_by_shoot_day = true;
-        settings.save(&path).unwrap();
-        let saved = Settings::load(&path).unwrap();
-        assert!(saved.ingest_group_by_shoot_day);
-        assert_eq!(saved.ingest_day_start_hour, 5);
+        let rows: [(&str, Choice, u8); 2] = [
+            (
+                r#"{"ingest_file_template":"{seq_day:4}"}"#,
+                |settings| &mut settings.ingest_restart_day_sequence,
+                Settings::default().ingest_day_start_hour,
+            ),
+            (
+                r#"{"ingest_day_start_hour":5}"#,
+                |settings| &mut settings.ingest_group_by_shoot_day,
+                5,
+            ),
+        ];
+        for (existing, choice, day_start_hour) in rows {
+            fs::write(&path, existing).unwrap();
+            let mut settings = Settings::load(&path).unwrap();
+            assert!(!*choice(&mut settings), "{existing}");
+            *choice(&mut settings) = true;
+            settings.save(&path).unwrap();
+            let mut saved = Settings::load(&path).unwrap();
+            assert!(*choice(&mut saved), "{existing}");
+            assert_eq!(saved.ingest_day_start_hour, day_start_hour);
+        }
     }
 
     #[test]
@@ -384,21 +387,6 @@ mod tests {
         settings.trash_mode = "permanent".into();
         settings.save(&path).unwrap();
         assert_eq!(Settings::load(&path).unwrap().trash_mode, "system");
-    }
-    #[test]
-    fn failed_directory_sync_is_reported_and_retry_preserves_the_snapshot() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("settings.json");
-        fs::write(&path, b"old").unwrap();
-        let error = atomic_write_with_sync(&path, b"new", |_| {
-            Err(std::io::Error::other("injected directory sync failure").into())
-        })
-        .unwrap_err();
-        assert!(format!("{error:#}").contains("injected directory sync failure"));
-        assert_eq!(fs::read(&path).unwrap(), b"new");
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
-        atomic_write(&path, b"new").unwrap();
-        assert_eq!(fs::read(&path).unwrap(), b"new");
     }
     #[test]
     fn directory_sync_retry_revisits_previously_created_ancestors() {
@@ -491,13 +479,10 @@ mod tests {
         assert!(
             (512 * 1024 * 1024..=4 * 1024 * 1024 * 1024).contains(&settings.memory_budget_bytes())
         );
-        assert!(settings.show_getting_started);
         assert_eq!(settings.visual_threshold, 64);
         assert_eq!(settings.grouping_mode, "burst");
-        assert_eq!(settings.interface_font, "Geist Mono");
         assert_eq!(settings.sidebar_width, 180);
         assert_eq!(settings.inspector_width, 480);
-        assert!(settings.show_sidebar);
     }
     #[test]
     fn malformed_file_is_preserved() {

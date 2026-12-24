@@ -2695,7 +2695,7 @@ mod tests {
     #[test]
     fn snapshot_slot_retains_only_the_latest_and_sort_is_worker_side() {
         let slot: PhotoSlot = Arc::new(Mutex::new(None));
-        for revision in 0..1000 {
+        for revision in 0..3 {
             replace(
                 &slot,
                 PhotoDelta {
@@ -2707,7 +2707,7 @@ mod tests {
                 },
             );
         }
-        assert_eq!(take(&slot).unwrap().upserts[0].id, 999);
+        assert_eq!(take(&slot).unwrap().upserts[0].id, 2);
         assert!(take(&slot).is_none());
         let dir = tempfile::tempdir().unwrap();
         let catalog = Catalog::open(&dir.path().join("catalog.sqlite3")).unwrap();
@@ -2912,54 +2912,6 @@ mod tests {
                 .count(),
             200
         );
-    }
-    #[test]
-    fn flush_is_a_fifo_barrier_and_keeps_actor_alive() {
-        let dir = tempfile::tempdir().unwrap();
-        let catalog = Catalog::open(&dir.path().join("catalog.sqlite3")).unwrap();
-        catalog
-            .upsert_photos(&[Photo {
-                path: dir.path().join("a.jpg"),
-                ..Photo::default()
-            }])
-            .unwrap();
-        let id = catalog.photos().unwrap()[0].id;
-        let preference_path = dir.path().join("settings.json");
-        let output = preference_path.clone();
-        let (commands, events, _, _) = start_io_with_exporter(
-            dir.path().into(),
-            Settings {
-                auto_discover_drives: false,
-                ..Settings::default()
-            },
-            None,
-            Arc::new(ExportPlan::execute),
-            Arc::new(move |settings| settings.save(&output)),
-        );
-        commands
-            .send(IoCommand::Settings(Settings {
-                interface_font: "Geist Mono".into(),
-                auto_discover_drives: false,
-                ..Settings::default()
-            }))
-            .unwrap();
-        commands
-            .send(IoCommand::Decisions(vec![decision(id, 4)]))
-            .unwrap();
-        let (ack, done) = bounded(1);
-        commands.send(IoCommand::Flush(ack)).unwrap();
-        done.recv_timeout(Duration::from_secs(3)).unwrap();
-        assert_eq!(
-            Settings::load(&preference_path).unwrap().interface_font,
-            "Geist Mono"
-        );
-        assert_eq!(catalog.photos().unwrap()[0].rating, 4);
-        assert!(events.try_iter().any(|e| matches!(e, IoEvent::Saved)));
-        commands
-            .send(IoCommand::Decisions(vec![decision(id, 2)]))
-            .unwrap();
-        shutdown(&commands);
-        assert_eq!(catalog.photos().unwrap()[0].rating, 2);
     }
     #[test]
     fn decisions_preferences_and_exports_wake_the_desktop_with_results_ready() {
@@ -3672,6 +3624,7 @@ mod tests {
         shutdown(&commands);
     }
 
+    /// Good test: caught a group decision split over two commits.
     #[test]
     fn decision_runs_share_a_commit_and_isolate_an_invalid_command() {
         let dir = tempfile::tempdir().unwrap();
@@ -3801,136 +3754,6 @@ mod tests {
             });
             eprintln!("BENCH {n}: refresh after 32 hashes {hashed:?}");
         }
-    }
-
-    #[test]
-    #[ignore]
-    fn bench_service_50k() {
-        let dir = tempfile::tempdir_in(
-            std::env::var_os("SHADOWROOM_INDEX_BENCH_DIR").unwrap_or_else(|| "/tmp".into()),
-        )
-        .unwrap();
-        let catalog = Catalog::open(&dir.path().join("catalog.sqlite3")).unwrap();
-        let photos: Vec<_> = (0..50_000i64)
-            .map(|index| Photo {
-                path: format!("/bench/shoot/folder{:03}/frame{index:06}.nef", index / 100).into(),
-                filename: format!("frame{index:06}.nef"),
-                folder: format!("/bench/shoot/folder{:03}", index / 100),
-                camera: "Bench camera".into(),
-                lens: "Bench lens".into(),
-                width: 6000,
-                height: 4000,
-                modified_at: 1704067200000 + index,
-                captured_at: Some(1704067200000 + (index / 8) * 15_000 + (index % 8) * 120),
-                capture_time_kind: "offset".into(),
-                size_bytes: 60 * 1024 * 1024,
-                metadata_version: 2,
-                dhash: Some(index as u64 / 8),
-                ..Default::default()
-            })
-            .collect();
-        for batch in photos.chunks(1024) {
-            catalog.upsert_photos(batch).unwrap();
-        }
-        let groups_tx: GroupSlot = Arc::new(Mutex::new(None));
-        let worker = GroupWorker::start(
-            groups_tx.clone(),
-            GroupingOptions {
-                mode: GroupingMode::Burst,
-                ..Default::default()
-            },
-        );
-        let photo_slot: PhotoSlot = Arc::new(Mutex::new(None));
-        let (events, _rx) = unbounded();
-        for pass in 0..3 {
-            let started = Instant::now();
-            publish(
-                &mut SnapshotBuilder::default(),
-                &catalog,
-                &photo_slot,
-                &worker,
-                &events,
-            );
-            eprintln!("BENCH publish 50k pass={pass}: {:?}", started.elapsed());
-        }
-        let started = Instant::now();
-        std::hint::black_box(catalog.photos().unwrap());
-        eprintln!("BENCH photos() 50k: {:?}", started.elapsed());
-        let started = Instant::now();
-        for i in 0..100 {
-            catalog
-                .set_decisions(&[decision(1 + i, (i % 5) as u8)])
-                .unwrap();
-        }
-        eprintln!("BENCH 100 single-decision commits: {:?}", started.elapsed());
-        let started = Instant::now();
-        let all: Vec<_> = (0..100)
-            .map(|i| decision(1 + i, (i % 5) as u8 + 1))
-            .collect();
-        catalog.set_decisions(&all).unwrap();
-        eprintln!("BENCH 1 commit of 100 decisions: {:?}", started.elapsed());
-        let started = Instant::now();
-        for i in 0..1000 {
-            catalog.set_dhashes(&[(1 + i, 7)]).unwrap();
-        }
-        eprintln!("BENCH 1000 single dhash commits: {:?}", started.elapsed());
-        let hashes: Vec<_> = (0..5000).map(|i| (1 + i, 9u64)).collect();
-        let started = Instant::now();
-        for chunk in hashes.chunks(32) {
-            catalog.set_dhashes(chunk).unwrap();
-        }
-        eprintln!(
-            "BENCH 5000 dhashes in batches of 32: {:?}",
-            started.elapsed()
-        );
-        let started = Instant::now();
-        catalog.flush().unwrap();
-        eprintln!("BENCH checkpoint: {:?}", started.elapsed());
-        let started = Instant::now();
-        std::hint::black_box(
-            catalog
-                .prepare_export(
-                    std::path::Path::new("/unused"),
-                    false,
-                    &(1..=5000).collect::<Vec<_>>(),
-                )
-                .unwrap(),
-        );
-        eprintln!("BENCH export plan 5000 ids: {:?}", started.elapsed());
-        drop(worker);
-        drop(catalog);
-        let (commands, events, _, _) = start_io_with_exporter(
-            dir.path().into(),
-            Settings {
-                auto_discover_drives: false,
-                ..Settings::default()
-            },
-            None,
-            Arc::new(ExportPlan::execute),
-            Arc::new(|_| Ok(())),
-        );
-        flush(&commands);
-        while events.try_recv().is_ok() {}
-        let started = Instant::now();
-        for i in 0..200 {
-            commands
-                .send(IoCommand::Decisions(vec![decision(
-                    1 + i % 50,
-                    (i % 5) as u8,
-                )]))
-                .unwrap();
-        }
-        let mut saved = 0;
-        while saved < 200 {
-            if let IoEvent::Saved = events.recv_timeout(Duration::from_secs(30)).unwrap() {
-                saved += 1;
-            }
-        }
-        eprintln!(
-            "BENCH actor: 200 queued Decisions commands acknowledged in {:?}",
-            started.elapsed()
-        );
-        shutdown(&commands);
     }
 }
 

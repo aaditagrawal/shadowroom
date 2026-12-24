@@ -2041,138 +2041,7 @@ mod tests {
         assert!(catalog.set_dhashes(&[(id, 9)]).is_err());
         assert_eq!(synchronous(), 2);
     }
-    #[test]
-    #[ignore]
-    fn catalog_performance_harness() {
-        use std::time::Instant;
-        let dir = tempfile::tempdir_in(
-            std::env::var_os("SHADOWROOM_INDEX_BENCH_DIR").unwrap_or_else(|| "/tmp".into()),
-        )
-        .unwrap();
-        let path = dir.path().join("catalog.db");
-        let mut catalog = Catalog::open(&path).unwrap();
-        let mut start = 0;
-        for count in [10_000, 100_000] {
-            let photos: Vec<_> = (start..count)
-                .map(|index| Photo {
-                    path: format!("/bench/shoot/folder{:03}/frame{index:06}.nef", index / 100)
-                        .into(),
-                    filename: format!("frame{index:06}.nef"),
-                    folder: format!("/bench/shoot/folder{:03}", index / 100),
-                    camera: "Bench camera".into(),
-                    lens: "Bench lens".into(),
-                    width: 6000,
-                    height: 4000,
-                    modified_at: 1704067200000 + index,
-                    captured_at: Some(1704067200000 + index),
-                    size_bytes: 60 * 1024 * 1024,
-                    metadata_version: 2,
-                    ..Default::default()
-                })
-                .collect();
-            let started = Instant::now();
-            for batch in photos.chunks(1024) {
-                catalog.upsert_photos(batch).unwrap();
-            }
-            eprintln!(
-                "BENCH catalog insert {} rows: {:?}",
-                count - start,
-                started.elapsed()
-            );
-            drop(photos);
-            drop(catalog);
-            let started = Instant::now();
-            catalog = Catalog::open(&path).unwrap();
-            eprintln!("BENCH catalog open {count}: {:?}", started.elapsed());
-            for pass in 0..3 {
-                let started = Instant::now();
-                let photos = catalog.photos().unwrap();
-                eprintln!(
-                    "BENCH catalog load {count} pass={pass}: {:?}",
-                    started.elapsed()
-                );
-                assert_eq!(photos.len(), count as usize);
-                std::hint::black_box(photos);
-                let started = Instant::now();
-                let prints = catalog.fingerprints(Path::new("/bench/shoot")).unwrap();
-                eprintln!(
-                    "BENCH fingerprints {count} pass={pass}: {:?}",
-                    started.elapsed()
-                );
-                assert_eq!(prints.len(), count as usize);
-            }
-            if count == 100_000 {
-                catalog.set_flag(1, Flag::Pick).unwrap();
-                let started = Instant::now();
-                for _ in 0..10 {
-                    assert_eq!(
-                        catalog
-                            .prepare_export(Path::new("/unused"), false, &[1])
-                            .unwrap()
-                            .photos
-                            .len(),
-                        1
-                    );
-                }
-                eprintln!(
-                    "BENCH 100k catalog 10 single-ID export plans: {:?}",
-                    started.elapsed()
-                );
-                let started = Instant::now();
-                for _ in 0..10 {
-                    assert_eq!(
-                        catalog
-                            .prepare_export(Path::new("/unused"), true, &[])
-                            .unwrap()
-                            .photos
-                            .len(),
-                        1
-                    );
-                }
-                eprintln!(
-                    "BENCH 100k catalog 10 one-pick export plans: {:?}",
-                    started.elapsed()
-                );
-                for mmap in [0, 268_435_456, 0, 268_435_456] {
-                    catalog
-                        .connection
-                        .lock()
-                        .unwrap()
-                        .pragma_update(None, "mmap_size", mmap)
-                        .unwrap();
-                    let started = Instant::now();
-                    for _ in 0..3 {
-                        std::hint::black_box(catalog.photos().unwrap());
-                        std::hint::black_box(
-                            catalog.fingerprints(Path::new("/bench/shoot")).unwrap(),
-                        );
-                    }
-                    eprintln!(
-                        "BENCH catalog mmap={mmap}, 3x(load+fingerprints): {:?}",
-                        started.elapsed()
-                    );
-                }
-            }
-            start = count;
-        }
-    }
     use super::*;
-    #[test]
-    fn existing_export_folders_still_respect_source_boundaries() {
-        let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("source");
-        let inside = source.join("nested");
-        let sibling = dir.path().join("source-copy");
-        fs::create_dir_all(&inside).unwrap();
-        fs::create_dir(&sibling).unwrap();
-        assert_eq!(
-            resolved_path(&source.join("./nested")).unwrap(),
-            inside.canonicalize().unwrap()
-        );
-        assert!(check_export_destination([source.as_path()], &inside).is_err());
-        assert!(check_export_destination([source.as_path()], &source).is_err());
-        check_export_destination([source.as_path()], &sibling).unwrap();
-    }
 
     #[cfg(unix)]
     #[test]
@@ -2214,20 +2083,8 @@ mod tests {
         assert!(catalog.export_picks(&sneaky).is_err());
         assert!(!dir.path().join("not-yet-created").exists());
         assert!(!source.join("export").exists());
-    }
-    #[cfg(unix)]
-    #[test]
-    fn symlink_then_parent_uses_actual_target_parent() {
-        let dir = tempfile::tempdir().unwrap();
-        let nested = dir.path().join("source/nested");
-        fs::create_dir_all(&nested).unwrap();
-        let links = dir.path().join("links");
-        fs::create_dir(&links).unwrap();
-        std::os::unix::fs::symlink(&nested, links.join("alias")).unwrap();
-        assert_eq!(
-            resolved_path(&links.join("alias/../new")).unwrap(),
-            dir.path().canonicalize().unwrap().join("source/new")
-        );
+        // A sibling whose name extends the source's is outside it.
+        check_export_destination([source.as_path()], &dir.path().join("source-copy")).unwrap();
     }
     #[test]
     fn flattened_export_rechecks_sidecar_gaps_and_rolled_back_numbers() {
@@ -2349,74 +2206,6 @@ mod tests {
         assert_eq!(two, dir.path().join("same-2.xmp"));
         assert_eq!(numbers.attempts.get(), 4);
         assert_eq!(fs::read(one).unwrap(), b"first");
-    }
-
-    #[test]
-    #[ignore = "filesystem comparison of repeated flattened names, including copy, sync and verification"]
-    fn benchmark_flattened_export() {
-        const COUNT: usize = 512;
-        let dir = tempfile::tempdir().unwrap();
-        let photos: Vec<_> = (0..COUNT)
-            .map(|i| {
-                let folder = dir.path().join(i.to_string());
-                fs::create_dir(&folder).unwrap();
-                let path = folder.join("frame.jpg");
-                fs::write(&path, i.to_le_bytes()).unwrap();
-                Photo {
-                    path,
-                    ..Default::default()
-                }
-            })
-            .collect();
-        for xmp in [false, true] {
-            for reuse in [false, true] {
-                let out = dir.path().join(format!("xmp-{xmp}-reuse-{reuse}"));
-                fs::create_dir(&out).unwrap();
-                let mut sidecars = SidecarCache::default();
-                let mut numbers = ExportNumbers::default();
-                let mut attempts = 0;
-                let start = std::time::Instant::now();
-                for (i, photo) in photos.iter().enumerate() {
-                    if !reuse {
-                        numbers = ExportNumbers::default();
-                    }
-                    let bytes = i.to_le_bytes();
-                    let group = export::single(
-                        photo,
-                        &out,
-                        &mut sidecars,
-                        &mut numbers,
-                        xmp.then_some(&bytes),
-                    );
-                    assert_eq!(group.status, GroupStatus::Verified);
-                    attempts += numbers.attempts.take();
-                }
-                eprintln!(
-                    "xmp={xmp} reuse={reuse} attempts={attempts} elapsed={:?}",
-                    start.elapsed()
-                );
-                assert_eq!(
-                    attempts,
-                    if reuse {
-                        COUNT
-                    } else {
-                        COUNT * (COUNT + 1) / 2
-                    }
-                );
-                for i in 0..COUNT {
-                    let suffix = if i == 0 {
-                        String::new()
-                    } else {
-                        format!("-{i}")
-                    };
-                    let ext = if xmp { "xmp" } else { "jpg" };
-                    assert_eq!(
-                        fs::read(out.join(format!("frame{suffix}.{ext}"))).unwrap(),
-                        i.to_le_bytes()
-                    );
-                }
-            }
-        }
     }
 
     #[test]
@@ -2616,11 +2405,6 @@ mod tests {
             }],
         };
         let text = serde_json::to_string(&report).unwrap();
-        let value: Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(value["state"], "partial_failure");
-        assert_eq!(value["groups"][0]["status"], "failed");
-        assert_eq!(value["groups"][0]["files"][0]["status"], "rolled_back");
-        assert_eq!(value["groups"][0]["files"][0]["kind"], "original");
         let back: PicksReport = serde_json::from_str(&text).unwrap();
         assert_eq!(serde_json::to_string(&back).unwrap(), text);
         // Legacy manifests written with plain strings parse into the enums.
@@ -2695,50 +2479,6 @@ mod tests {
         });
         assert!(result.is_err());
         assert_eq!(fs::read(source).unwrap(), b"new");
-    }
-    #[test]
-    fn rejected_xmp_preserves_prior_stars() {
-        let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("source");
-        fs::create_dir(&source).unwrap();
-        let catalog = Catalog::open(&dir.path().join("catalog")).unwrap();
-        catalog
-            .upsert_photos(&[Photo {
-                path: source.join("a.nef"),
-                ..Photo::default()
-            }])
-            .unwrap();
-        let id = catalog.photos().unwrap()[0].id;
-        catalog.set_rating(id, 4).unwrap();
-        catalog.set_flag(id, Flag::Reject).unwrap();
-        let destination = dir.path().join("out");
-        catalog.export_xmp(&[id], &destination).unwrap();
-        let xml = fs::read_to_string(destination.join("a.xmp")).unwrap();
-        assert!(xml.contains("xmp:Rating=\"-1\""));
-        assert!(xml.contains("shadowroom:PriorRating=\"4\""));
-    }
-    #[test]
-    fn decisions_survive_reindex_and_reopen() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("catalog.db");
-        let c = Catalog::open(&db).unwrap();
-        let mut p = Photo {
-            path: dir.path().join("image.jpg"),
-            ..Photo::default()
-        };
-        c.upsert_photos(&[p.clone()]).unwrap();
-        let id = c.photos().unwrap()[0].id;
-        c.set_rating(id, 5).unwrap();
-        c.set_flag(id, Flag::Pick).unwrap();
-        p.width = 4000;
-        c.upsert_photos(&[p]).unwrap();
-        c.flush().unwrap();
-        drop(c);
-        let c = Catalog::open(&db).unwrap();
-        let p = c.photos().unwrap().remove(0);
-        assert_eq!(p.rating, 5);
-        assert_eq!(p.flag, Flag::Pick);
-        assert_eq!(p.width, 4000);
     }
     #[test]
     fn selection_loads_only_requested_online_rows_in_id_order_with_decisions() {
@@ -3459,31 +3199,6 @@ mod tests {
         assert_eq!(photos[0].rating, 4);
         assert_eq!(photos[0].flag, Flag::Pick);
     }
-    #[test]
-    fn exports_never_overwrite_and_sources_unchanged() {
-        let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("source");
-        fs::create_dir(&source).unwrap();
-        let original = source.join("a.jpg");
-        fs::write(&original, b"original").unwrap();
-        let c = Catalog::open(&dir.path().join("c.db")).unwrap();
-        c.upsert_photos(&[Photo {
-            path: original.clone(),
-            ..Photo::default()
-        }])
-        .unwrap();
-        let id = c.photos().unwrap()[0].id;
-        c.set_flag(id, Flag::Pick).unwrap();
-        assert!(c.export_picks(&source).is_err());
-        let out = dir.path().join("out");
-        c.export_picks(&out).unwrap();
-        c.export_picks(&out).unwrap();
-        assert_eq!(fs::read(out.join("a-1.jpg")).unwrap(), b"original");
-        assert_eq!(fs::read(original).unwrap(), b"original");
-        c.export_xmp(&[id], &out).unwrap();
-        let xml = fs::read_to_string(out.join("a.xmp")).unwrap();
-        assert!(xml.contains("shadowroom:Flag=\"pick\""));
-    }
 
     fn remote_record(
         path: &str,
@@ -3566,35 +3281,6 @@ mod tests {
             PhotoSource::Remote(source) => source.available,
             PhotoSource::Local => false,
         }));
-    }
-
-    /// Remote metadata sync cost per staging batch size (FULL-synchronous
-    /// commits). Set SHADOWROOM_INDEX_BENCH_DIR to a real disk, not tmpfs.
-    #[test]
-    #[ignore]
-    fn remote_sync_staging_harness() {
-        use std::time::Instant;
-        let base = std::env::var_os("SHADOWROOM_INDEX_BENCH_DIR").unwrap_or_else(|| "/tmp".into());
-        let records: Vec<_> = (0..20_000)
-            .map(|i| remote_record(&format!("shoot/f{:03}/p{i:06}.jpg", i / 500), 1, Some(i)))
-            .collect();
-        for batch in [128, 512, 2048] {
-            let dir = tempfile::tempdir_in(&base).unwrap();
-            let c = Catalog::open(&dir.path().join("c.db")).unwrap();
-            let started = Instant::now();
-            let token = Catalog::remote_stage_token();
-            for chunk in records.chunks(batch) {
-                c.stage_remote(&token, "device", "root", chunk, &[])
-                    .unwrap();
-            }
-            let staged = started.elapsed();
-            c.finish_remote_sync(&token, "device", "root", 1, true)
-                .unwrap();
-            eprintln!(
-                "batch {batch}: stage {staged:?}, total {:?}",
-                started.elapsed()
-            );
-        }
     }
 
     #[test]

@@ -46,5 +46,10 @@ for (const license of ["MIT\n%build", "MIT %{lua:1}", "", "MIT @VERSION@"])
   test(`rejects the license ${JSON.stringify(license)}, which can change RPM macros`, () =>
     expect(fixture({}, license)).rejects.toThrow("license"))
 
-for (const change of [{ release: "0" }, { release: "1%{?dist}" }, { sourceSha: "HEAD" }, { sourceEpoch: NaN }])
-  test(`rejects ${JSON.stringify(change)}`, () => expect(fixture(change)).rejects.toThrow())
+for (const [change, message] of [
+  [{ release: "0" }, "release must be"],
+  [{ release: "1%{?dist}" }, "release must be"],
+  [{ sourceSha: "HEAD" }, "source commit SHA"],
+  [{ sourceEpoch: NaN }, "source commit time"],
+] as const)
+  test(`rejects ${JSON.stringify(change)}`, () => expect(fixture(change)).rejects.toThrow(message))

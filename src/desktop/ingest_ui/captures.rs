@@ -217,6 +217,51 @@ mod tests {
     use shadowroom::ingest::{self, IngestGroup};
     use std::collections::{HashMap, HashSet};
 
+    /// Reference for the page's days: folds gap-split [`ingest::TimeGroup`]s into a day → session hierarchy.
+    ///
+    /// `time_of` gives an id's wall-clock capture time, or `None` when the active
+    /// filter hides it: hidden ids drop out of every count and time range, and a
+    /// session or day left empty disappears. Days keep first-seen order (groups
+    /// arrive in time order), and a day split across non-adjacent groups still
+    /// gets one header.
+    fn timeline_days(
+        groups: &[ingest::TimeGroup],
+        mut time_of: impl FnMut(usize) -> Option<chrono::NaiveDateTime>,
+    ) -> Vec<ingest::TimelineDay> {
+        let mut days: Vec<ingest::TimelineDay> = Vec::new();
+        let mut by_day: HashMap<&str, usize> = HashMap::new();
+        for group in groups {
+            let mut session: Option<ingest::TimelineSession> = None;
+            for &id in &group.ids {
+                let Some(time) = time_of(id) else { continue };
+                match &mut session {
+                    Some(s) => {
+                        s.start = s.start.min(time);
+                        s.end = s.end.max(time);
+                        s.ids.push(id);
+                    }
+                    None => {
+                        session = Some(ingest::TimelineSession {
+                            start: time,
+                            end: time,
+                            ids: vec![id],
+                        });
+                    }
+                }
+            }
+            let Some(session) = session else { continue };
+            let index = *by_day.entry(group.day.as_str()).or_insert_with(|| {
+                days.push(ingest::TimelineDay {
+                    day: group.day.clone(),
+                    sessions: Vec::new(),
+                });
+                days.len() - 1
+            });
+            days[index].sessions.push(session);
+        }
+        days
+    }
+
     /// Sessions and what a filter leaves of them, against the import
     /// library's own timeline.
     #[test]
@@ -281,7 +326,7 @@ mod tests {
                         })
                         .collect();
                     assert_eq!(visible, expected);
-                    let days = ingest::timeline_days(&groups, |id| {
+                    let days = timeline_days(&groups, |id| {
                         let i = lookup[&id];
                         let known = captures.session[i] != super::NONE;
                         (known && captures.flags[i] & SHOWN != 0).then(|| times[i].1)

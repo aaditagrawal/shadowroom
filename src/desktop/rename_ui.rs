@@ -1066,25 +1066,10 @@ mod tests {
     }
 
     #[test]
-    fn only_a_plan_for_the_fields_as_typed_can_be_confirmed() {
+    fn typing_queues_only_the_latest_preview_and_cannot_confirm_a_stale_result() {
         let mut d = dialog(vec![1, 2]);
         assert_eq!(d.title(), "Rename 2 photos");
         assert_eq!(dialog(vec![1]).title(), "Rename “IMG_1.CR3”");
-        d.plan = Some(Ok(Arc::default()));
-        assert!(d.ready_plan().is_some());
-        d.revision += 1;
-        assert!(
-            d.ready_plan().is_none(),
-            "a newer edit makes the plan stale"
-        );
-        d.planned = d.revision;
-        d.plan = Some(Err("Unknown naming token {x}".into()));
-        assert!(d.ready_plan().is_none());
-    }
-
-    #[test]
-    fn typing_queues_only_the_latest_preview_and_cannot_confirm_a_stale_result() {
-        let mut d = dialog(vec![1, 2]);
         assert!(d.request_preview());
         let first = d.revision;
         for c in "vacation".chars() {

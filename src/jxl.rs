@@ -703,17 +703,6 @@ mod tests {
     }
 
     #[test]
-    fn auxiliary_brotli_payload_is_never_decompressed() {
-        let mut bytes = b"\0\0\0\x0cJXL \x0d\x0a\x87\x0a".to_vec();
-        bytes.extend_from_slice(&16u32.to_be_bytes());
-        bytes.extend_from_slice(b"brobExifBAD!");
-        bytes.extend_from_slice(&10u32.to_be_bytes());
-        bytes.extend_from_slice(b"jxlc\xff\x0a");
-        assert_eq!(codestream(&bytes).unwrap(), vec![&[0xff, 0x0a][..]]);
-        assert!(decode(&bytes, 32, usize::MAX).is_err());
-    }
-
-    #[test]
     fn multipart_requires_order_and_final_marker() {
         let mut bytes = b"\0\0\0\x0cJXL \x0d\x0a\x87\x0a".to_vec();
         bytes.extend_from_slice(&14u32.to_be_bytes());
@@ -723,6 +712,10 @@ mod tests {
         assert!(codestream(&bytes).is_err());
         bytes[20..24].copy_from_slice(&0x8000_0000u32.to_be_bytes());
         assert_eq!(codestream(&bytes).unwrap(), vec![&[0xff, 0x0a][..]]);
+        // Auxiliary boxes are skipped without decompressing them.
+        let mut auxiliary = bytes.clone();
+        auxiliary.extend_from_slice(b"\0\0\0\x10brobExifBAD!");
+        assert_eq!(codestream(&auxiliary).unwrap(), vec![&[0xff, 0x0a][..]]);
         bytes[20..24].copy_from_slice(&0x8000_0001u32.to_be_bytes());
         assert!(codestream(&bytes).is_err());
     }

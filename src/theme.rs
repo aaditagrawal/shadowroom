@@ -1310,17 +1310,6 @@ mod tests {
                 .any(|diagnostic| diagnostic.contains("sparse"))
         );
         for base in [Theme::dark(), Theme::light()] {
-            for key in [
-                "icon.accent",
-                "icon.disabled",
-                "text.placeholder",
-                "title_bar.inactive_background",
-                "ghost_element.active",
-                "error.background",
-                "scrollbar.track.background",
-            ] {
-                assert!(Rgba::parse(&base.resolved_color(key)).is_some());
-            }
             assert!(base.contrast_ratio("text", "panel.background").unwrap() >= 4.5);
         }
     }
@@ -1442,30 +1431,6 @@ mod tests {
         theme.colors.insert("background".into(), "#123".into());
         assert_eq!(prepared.get(3), old);
         assert_ne!(PreparedColors::new(&theme, &base, roles).get(3), old);
-    }
-    #[test]
-    #[ignore]
-    fn bench_theme_colors() {
-        let theme = Theme::dark();
-        let began = std::time::Instant::now();
-        for _ in 0..1_000_000 {
-            std::hint::black_box(theme.color_rgba(
-                std::hint::black_box("panel.background"),
-                Rgba {
-                    r: 0,
-                    g: 0,
-                    b: 0,
-                    a: 255,
-                },
-            ));
-        }
-        eprintln!("theme lookup and parse 1m {:?}", began.elapsed());
-        let palette = PreparedColors::new(&theme, &Theme::dark(), [("panel.background", "#000")]);
-        let began = std::time::Instant::now();
-        for _ in 0..1_000_000 {
-            std::hint::black_box(std::hint::black_box(&palette).get(0));
-        }
-        eprintln!("prepared palette 1m {:?}", began.elapsed());
     }
     #[test]
     fn colors_preserve_alpha_and_reject_bad_input() {

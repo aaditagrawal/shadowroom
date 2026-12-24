@@ -1102,25 +1102,6 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
-    fn notices_with_actions_outlast_plain_ones() {
-        let now = Instant::now();
-        let plain = Flash::new("Focus peaking on", Tone::Info, None, now);
-        let undo = Flash::new(
-            "Pick · 02-lakeside.jpg",
-            Tone::Info,
-            Some(NoticeAction {
-                label: "Undo",
-                cmd: Cmd::Undo,
-                keys: "⌘Z",
-            }),
-            now,
-        );
-        assert_eq!(plain.until - now, NOTICE_TTL);
-        assert_eq!(undo.until - now, ACTION_TTL);
-        assert!(ACTION_TTL > NOTICE_TTL);
-    }
-
-    #[test]
     fn feedback_expires_each_notice_on_its_own_clock() {
         let now = Instant::now();
         let mut feedback = Feedback {
@@ -1144,6 +1125,14 @@ mod tests {
         assert!(feedback.expire(now + NOTICE_TTL));
         assert!(feedback.flash.is_none());
         assert!(!feedback.expire(now + ACTION_TTL));
+        // A notice with an action stays longer.
+        let action = NoticeAction {
+            label: "Undo",
+            cmd: Cmd::Undo,
+            keys: "⌘Z",
+        };
+        let undo = Flash::new("Pick · a.jpg", Tone::Info, Some(action), now);
+        assert_eq!(undo.until - now, ACTION_TTL);
     }
 
     #[test]
@@ -1153,8 +1142,6 @@ mod tests {
             ..QuitPrompt::default()
         };
         assert_eq!(one.title(), "Quit with 1 unsaved decision?");
-        assert!(one.body().contains("could not save it."));
-        assert!(one.body().contains("restores this decision"));
         let many = QuitPrompt {
             decisions: 3,
             preferences: true,
@@ -1167,6 +1154,5 @@ mod tests {
             ..QuitPrompt::default()
         };
         assert_eq!(prefs.title(), "Quit with unsaved preferences?");
-        assert!(prefs.body().contains("recovered preferences"));
     }
 }

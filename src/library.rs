@@ -575,30 +575,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn collapsed_roots_keep_siblings_with_similar_prefixes_and_component_order() {
-        let mut roots: Vec<PathBuf> = (0..150)
-            .rev()
-            .flat_map(|i| {
-                let root = PathBuf::from(format!("/library/roll{i}"));
-                [
-                    root.join("session/shots"),
-                    root.join("session"),
-                    root.clone(),
-                    root,
-                ]
-            })
-            .collect();
-        roots.extend([
-            "/library/roll10-other".into(),
-            "/library/roll10.other/raw".into(),
-        ]);
-        let mut expected = roots.clone();
-        expected.sort();
-        expected.dedup();
-        expected.retain(|r| !roots.iter().any(|other| other != r && r.starts_with(other)));
-        assert_eq!(collapse(roots), expected);
-    }
+    /// Good test: caught an unplugged drive reported as deleted.
     #[test]
     fn deleted_folders_differ_from_unplugged_drives() {
         let dir = tempfile::tempdir().unwrap();

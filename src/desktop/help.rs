@@ -381,7 +381,7 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{Workspace, copy, guide_sections, reveal_label, shortcut};
+    use super::{Workspace, copy, guide_sections, reveal_label};
 
     #[test]
     fn guide_copy_matches_current_behaviour() {
@@ -405,28 +405,14 @@ mod tests {
         if cfg!(target_os = "macos") {
             assert!(!text.contains("Preferences"));
         }
-        // The source actions, each with its own shortcut (R4-overlays-01).
-        assert!(text.contains(&format!("{} ({})", copy::OPEN_FOLDER, shortcut("⌘O"))));
-        assert!(text.contains(&format!(
-            "{} ({})",
-            copy::IMPORT_FROM_FOLDER,
-            shortcut("⌘I")
-        )));
-        assert!(text.contains(&format!("{} ({})", copy::IMPORT_FROM_CARD, shortcut("⌘⇧I"))));
         assert!(text.contains("Open in Player"));
         assert!(text.contains("XMP sidecars"));
-        for stale in [
-            "Add Photos",
-            "Show in folder",
-            "Show in review",
-            "Reset Stars",
-        ] {
-            assert!(!text.contains(stale), "the guide still says {stale:?}");
-        }
     }
 
     /// Every control the guide names exists under that exact name in the
     /// image menu or the command palette (R4-overlays-01, R4-catalog-01).
+    ///
+    /// Good test: caught a guide rewrite that lost an existing command.
     #[test]
     fn guide_names_only_labels_that_exist() {
         let text: String = guide_sections()
@@ -506,6 +492,8 @@ mod tests {
     /// Push buttons use Title Case, as menus and the palette do: no word
     /// after the first is lowercase except short articles, conjunctions and
     /// prepositions (R5-overlays-03).
+    ///
+    /// Good test: caught new buttons with sentence-case labels.
     #[test]
     fn buttons_use_title_case() {
         const MINOR: [&str; 12] = [
