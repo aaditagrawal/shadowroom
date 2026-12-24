@@ -82,6 +82,8 @@ jobs:
         os: [ubuntu-24.04, macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
+    env:
+      MEDIA_TESTS: 'color:: codecs:: heif:: jxl:: media:: raw_render:: tiff_media::'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -99,7 +101,8 @@ jobs:
         env:
           CARGO_BUILD_JOBS: '2'
         with:
-          shared-key: core-${{ matrix.os }}
+          # v2: the macOS cache also holds the desktop's dependencies.
+          shared-key: core-v2-${{ matrix.os }}
           # A cancelled build would save a partial cache under the final key, and
           # GitHub never replaces it: every later run would then rebuild the rest.
           cache-on-failure: false
@@ -116,10 +119,12 @@ jobs:
             mkdir -p /dev/shm/tests
             echo TMPDIR=/dev/shm/tests >> "$GITHUB_ENV"
           fi
-      - name: Core behavior
-        run: cargo test --locked --no-default-features
-      - name: Native media backends
-        run: cargo test --locked --no-default-features --features native-color,native-codecs
+      # Each test runs once per system, with the features that system ships. Only
+      # the media modules contain code that depends on features, so the other
+      # feature sets run just those (MEDIA_TESTS).
+      - name: Core, media and desktop tests
+        if: runner.os == 'macOS'
+        run: cargo test --locked --features runtime-shaders
       - name: Cache Blood kernels
         id: kernels
         if: runner.os == 'Linux'
@@ -133,12 +138,19 @@ jobs:
         run: |
           bun scripts/fetch-release-inputs.ts --kind blood-linux-x86_64 --output .local/release-inputs
           scripts/build-kernels.sh
-      - name: Native media backends with Blood kernels
+      # The Linux job below runs the desktop tests on its release build.
+      - name: Core and media tests with Blood kernels
         if: runner.os == 'Linux'
         run: cargo test --locked --no-default-features --features native-color,native-codecs,blood
-      - name: Experimental Rust media backends
+      - name: Media tests without Blood kernels, as in the Fedora package
+        # The same test program with the kernels switched off; nothing to compile.
         if: runner.os == 'Linux'
-        run: cargo test --locked --no-default-features --features rust-color,rust-heif
+        env:
+          SHADOWROOM_BLOOD: '0'
+        run: cargo test --locked --no-default-features --features native-color,native-codecs,blood --lib -- $MEDIA_TESTS
+      - name: Media tests with experimental Rust backends
+        if: runner.os == 'Linux'
+        run: cargo test --locked --no-default-features --features rust-color,rust-heif --lib -- $MEDIA_TESTS
       - name: CPU/X11 prototype
         if: runner.os == 'Linux'
         env:
@@ -321,12 +333,10 @@ jobs:
           key: xattr-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-${{ env.MACOSX_DEPLOYMENT_TARGET }}-${{ needs.preflight.outputs.dependency_key }}-${{ hashFiles('vendor/**', 'scripts/normalize-xattr-mtimes.ts') }}
       - name: Validate version and tag
         run: bun scripts/release-metadata.ts
-      - name: Build native desktop, remote agent and desktop tests
-        # Cargo builds the shipped binaries for the binaries test. One command
-        # compiles them alongside the desktop tests instead of one after another.
-        run: cargo test --no-run --release --locked --features runtime-shaders --bin shadowroom --test binaries
-      - name: Desktop behavior
-        run: cargo test --release --locked --features runtime-shaders --bin shadowroom --test binaries
+      - name: Build native desktop and remote agent
+        # The core job runs the desktop tests. A second, fully optimized copy of
+        # the application just for them made this the slowest job.
+        run: cargo build --release --locked --features runtime-shaders --bins
       - name: Package and verify macOS
         run: |
           scripts/package-macos.sh --no-build --runtime-shaders
