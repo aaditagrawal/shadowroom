@@ -1654,7 +1654,7 @@ mod tests {
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         client.set_nodelay(true).unwrap();
         client
-            .set_read_timeout(Some(Duration::from_secs(4)))
+            .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
         let (stream, _) = listener.accept().unwrap();
         // Reproduce Darwin's inherited flag on every test platform.
@@ -1666,12 +1666,13 @@ mod tests {
                 "test-token",
                 &tx,
                 &crossbeam_channel::never(),
-                Duration::from_secs(2),
+                // Unoptimized code can take seconds to encode the reply below.
+                Duration::from_secs(30),
             )
         });
         let payload_size = 7 * 1024 * 1024;
         let app = thread::spawn(move || {
-            let request = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let request = rx.recv_timeout(Duration::from_secs(30)).unwrap();
             request.respond_serialized(&json!({"payload":"x".repeat(payload_size)}));
         });
         let request = serde_json::to_vec(
