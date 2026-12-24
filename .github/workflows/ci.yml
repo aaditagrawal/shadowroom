@@ -151,6 +151,9 @@ jobs:
       - name: Media tests with experimental Rust backends
         if: runner.os == 'Linux'
         run: cargo test --locked --no-default-features --features rust-color,rust-heif --lib -- $MEDIA_TESTS
+      - name: Media tests and agent without optional backends, as in docs/NETWORK.md
+        if: runner.os == 'Linux'
+        run: cargo test --locked --no-default-features --lib --bin shadowroom-remote -- $MEDIA_TESTS
       - name: CPU/X11 prototype
         if: runner.os == 'Linux'
         env:
