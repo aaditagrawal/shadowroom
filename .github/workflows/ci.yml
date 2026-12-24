@@ -339,7 +339,11 @@ jobs:
       - name: Build native desktop and remote agent
         # The core job runs the desktop tests. A second, fully optimized copy of
         # the application just for them made this the slowest job.
-        run: cargo build --release --locked --features runtime-shaders --bins
+        # main and tags build what users get: the application as one codegen unit,
+        # which mostly uses one CPU. Other builds never ship, so they split it.
+        env:
+          SPLIT: ${{ github.ref != 'refs/heads/main' && github.ref_type != 'tag' && 'profile.release.package.shadowroom.codegen-units=8' || '' }}
+        run: cargo build ${SPLIT:+--config "$SPLIT"} --release --locked --features runtime-shaders --bins
       - name: Package and verify macOS
         run: |
           scripts/package-macos.sh --no-build --runtime-shaders
