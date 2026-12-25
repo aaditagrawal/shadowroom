@@ -917,8 +917,7 @@ mod tests {
         Mark, Track, build, cell_count, cell_of, cell_start, majority, notches, quads,
         selection_quads, selection_runs, shared_cells, shared_quads,
     };
-    use shadowroom::model::{Flag, Photo};
-    use std::time::Instant;
+    use shadowroom::model::Photo;
 
     fn marks(pattern: &[Mark]) -> impl Fn(usize) -> Mark + '_ {
         move |i| pattern[i % pattern.len()]
@@ -1045,34 +1044,6 @@ mod tests {
         let outside =
             selected.selection_plates(track, 100, 100, 99, |i| i as i64, |_| unreachable!());
         assert_eq!(outside.count, 51);
-    }
-
-    #[test]
-    fn selection_projection_uses_a_single_known_range_without_visiting_frames() {
-        let photos: Vec<_> = (0..100)
-            .map(|id| Photo {
-                id,
-                ..Photo::default()
-            })
-            .collect();
-        let mut selected = super::CatalogSelection::default();
-        let track = Track::free(1_000., photos.len());
-        for end in [80, 81, 79] {
-            selected.select_range(10..end, false, 0, |i| &photos[i]);
-            let projected = selected.selection_plates(
-                track,
-                100,
-                100,
-                end - 1,
-                |_| unreachable!(),
-                |_| unreachable!(),
-            );
-            assert_eq!(projected.count, end - 10);
-            assert_eq!(
-                projected.quads,
-                selection_quads(&[(10, end)], track, 100, 100)
-            );
-        }
     }
 
     #[test]
@@ -1295,37 +1266,10 @@ mod tests {
     }
 
     #[test]
-    fn picks_stand_above_the_rail_and_rejects_hang_below() {
-        let (pick_top, pick_h) = Mark::Pick.rows();
-        let (reject_top, reject_h) = Mark::Reject.rows();
-        let (rail, rail_h) = Mark::Unreviewed.rows();
-        let (reviewed, reviewed_h) = Mark::Reviewed.rows();
-        // Shape, not only hue: 3 px apart vertically, all on the rail row.
-        assert_eq!(reject_top - pick_top, 3.);
-        assert_eq!((pick_h, reject_h, rail_h), (4., 4., 1.));
-        assert!(pick_top + pick_h > rail && reject_top <= rail);
-        assert!(reviewed < rail && reviewed + reviewed_h > rail + rail_h);
-        assert_eq!(reject_top + reject_h, super::TRACK);
-    }
-
-    #[test]
-    fn free_tracks_drop_gaps_once_cells_are_wide_and_bracket_the_window() {
-        // 7 frames on a 704 px free-standing track: 100 px cells, no gaps.
+    fn window_bracket_stays_visible_and_inside_the_track_at_both_edges() {
+        // Cells have gaps until they are wide.
         assert_eq!(Track::free(704., 7).gap, 0.);
         assert_eq!(Track::free(704., 200).gap, 1.);
-        let track = Track::free(700., 7);
-        assert_eq!(track.span(1, 6, 7, 7), (100., 600.));
-        // Bucketed: the bracket covers the window's share of the width.
-        let wide = Track {
-            width: 1_000.,
-            gap: 0.,
-        };
-        assert_eq!(wide.span(0, 10, 50_000, 500), (0., 0.));
-        assert_eq!(wide.span(25_000, 30_000, 50_000, 500), (500., 600.));
-    }
-
-    #[test]
-    fn window_bracket_stays_visible_and_inside_the_track_at_both_edges() {
         let track = Track::free(1_000., 50_000);
         assert_eq!(track.bracket(0, 25, 50_000, 500), (0., 7.));
         assert_eq!(track.bracket(49_980, 50_000, 50_000, 500), (993., 1_000.));
@@ -1360,82 +1304,5 @@ mod tests {
             assert_eq!(track.frame_at(-5., frames), 0);
             assert_eq!(track.frame_at(width + 5., frames), frames - 1);
         }
-    }
-
-    /// Run with `--ignored --nocapture bench_ledger` for the 50k rebuild cost.
-    #[test]
-    #[ignore]
-    fn bench_ledger() {
-        use std::hint::black_box;
-        let photos: Vec<Photo> = (0..50_000i64)
-            .map(|id| Photo {
-                id,
-                filename: format!("frame{id:06}.nef"),
-                rating: (id % 7) as u8 % 6,
-                flag: match id % 11 {
-                    0 => Flag::Pick,
-                    1 => Flag::Reject,
-                    _ => Flag::None,
-                },
-                ..Photo::default()
-            })
-            .collect();
-        let filtered: Vec<usize> = (0..photos.len()).collect();
-        let track = Track {
-            width: 1_120.,
-            gap: 0.,
-        };
-        let best = (0..9)
-            .map(|_| {
-                let started = Instant::now();
-                let cells = cell_count(filtered.len(), track.width);
-                let ledger = build(
-                    filtered.len(),
-                    cells,
-                    |f| super::Mark::of(&photos[filtered[f]]),
-                    |_| None,
-                );
-                black_box(quads(&ledger, track).len());
-                started.elapsed()
-            })
-            .min()
-            .unwrap();
-        println!("BENCH ledger 50k photos, 1120 px: rebuild + quads {best:?}");
-        let columns = super::Columns::new(&photos);
-        let cells = cell_count(filtered.len(), track.width);
-        if shadowroom::kernels::available() {
-            let best = (0..9)
-                .map(|_| {
-                    let started = Instant::now();
-                    let ledger = shared_cells(&filtered, &columns.marks, cells).unwrap();
-                    black_box(quads(&ledger, track).len());
-                    started.elapsed()
-                })
-                .min()
-                .unwrap();
-            println!("BENCH ledger 50k photos, 1120 px: from the columns {best:?}");
-        }
-        let mut ledger = build(
-            filtered.len(),
-            cell_count(filtered.len(), track.width),
-            |f| super::Mark::of(&photos[filtered[f]]),
-            |_| None,
-        );
-        let started = Instant::now();
-        for frame in (0..50_000).step_by(50) {
-            ledger.update(frame, super::Mark::of(&photos[frame]), Mark::Pick);
-        }
-        println!(
-            "BENCH ledger 50k: one decision {:?}",
-            started.elapsed() / 1_000
-        );
-        let started = Instant::now();
-        for _ in 0..100 {
-            black_box(quads(&ledger, track).len());
-        }
-        println!(
-            "BENCH ledger 50k: quads per paint {:?}",
-            started.elapsed() / 100
-        );
     }
 }

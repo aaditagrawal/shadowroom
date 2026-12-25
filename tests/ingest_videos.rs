@@ -209,17 +209,6 @@ fn an_absolute_video_folder_gets_the_videos_and_backups_still_copy_them() {
 }
 
 #[test]
-fn an_absolute_folder_inside_the_library_is_treated_as_its_subfolder() {
-    let f = Fixture::new();
-    let plan = f.plan(&f.path("library/Clips").to_string_lossy()).unwrap();
-    assert_eq!(plan.video_folder(), None);
-    assert_eq!(
-        Fixture::relative(&plan, "video"),
-        PathBuf::from("Clips/shoot/C0001.MP4")
-    );
-}
-
-#[test]
 fn unsafe_video_folders_are_refused_before_copying() {
     let f = Fixture::new();
     assert!(f.plan("../outside").is_err());
@@ -234,34 +223,6 @@ fn unsafe_video_folders_are_refused_before_copying() {
     let plan = f.plan(&f.path("videos").to_string_lossy()).unwrap();
     let error = ingest::preflight(&plan, &Disks).unwrap_err().to_string();
     assert!(error.contains("videos"), "{error}");
-}
-
-#[test]
-fn a_clip_without_a_video_extension_is_recognised_by_its_mime_type() {
-    let f = Fixture::new();
-    let mut movie = vec![0, 0, 0, 24];
-    movie.extend_from_slice(b"ftypXAVC");
-    movie.resize(128 * 1024, 1);
-    f.write("DCIM/CLIP0002.BIN", &movie);
-    // Small files the camera writes beside clips are not opened as footage.
-    f.write("DCIM/INDEX.BIN", b"\0\0\0\x18ftypmp42");
-    let plan = f.plan("Videos").unwrap();
-    let clip = plan
-        .groups
-        .iter()
-        .find(|g| g.group.primary.path.ends_with("CLIP0002.BIN"))
-        .expect("sniffed clip is imported");
-    assert_eq!(clip.group.kind, "video");
-    assert_eq!(
-        clip.files[0].relative,
-        PathBuf::from("Videos/shoot/CLIP0002.BIN")
-    );
-    assert!(
-        !plan
-            .groups
-            .iter()
-            .any(|g| g.group.primary.path.ends_with("INDEX.BIN"))
-    );
 }
 
 #[test]

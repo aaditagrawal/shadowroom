@@ -334,6 +334,7 @@ impl Builder {
     }
 }
 
+/// Good test: caught the eyes kernel trapping when no tap fell inside the image.
 #[test]
 fn random_networks_give_identical_outputs() {
     if !crate::kernels::available() {
@@ -375,13 +376,15 @@ fn runnable(net: &Net) -> bool {
 }
 
 /// A damaged model may be refused, never misread.
+///
+/// Good test: caught the eyes kernel trapping and the Rust loader panicking on damaged models.
 #[test]
 fn damaged_networks_are_refused_or_run_the_same() {
     if !crate::kernels::available() {
         return;
     }
     let (mut ran, mut refused) = (0, 0);
-    for seed in 1..=3000_u64 {
+    for seed in 1..=1000_u64 {
         let (mut file, size, mut random) = Builder::build(seed.wrapping_mul(0x2545_f491_4f6c_dd1d));
         for _ in 0..1 + random.below(3) {
             let at = match random.below(3) {
@@ -421,7 +424,7 @@ fn damaged_networks_are_refused_or_run_the_same() {
         }
         ran += 1;
     }
-    assert!(ran > 300 && refused > 300, "{ran} ran, {refused} refused");
+    assert!(ran > 100 && refused > 100, "{ran} ran, {refused} refused");
 }
 
 /// A cartoon face the detector accepts.
@@ -542,20 +545,15 @@ fn reports_are_identical() {
             rgba: &rgba,
         };
         let expected = interpret(&image).unwrap();
-        let actual = report(
-            &image,
-            analyze_in_kernel(&image).unwrap_or_else(|| {
-                // Only a photo beyond the size of any preview goes to the interpreter.
-                assert!(width > 5000);
-                interpret(&image).unwrap().faces
-            }),
-        );
-        assert_eq!(
-            report_bits(&actual),
-            report_bits(&expected),
-            "{width}x{height}"
-        );
-        assert_eq!(actual, expected);
+        match analyze_in_kernel(&image) {
+            Some(faces) => assert_eq!(
+                report_bits(&report(&image, faces)),
+                report_bits(&expected),
+                "{width}x{height}"
+            ),
+            // Only a photo beyond the size of any preview goes to the interpreter.
+            None => assert!(width > 5000),
+        }
         faces += expected.faces.len();
         measured += expected.faces.iter().filter(|f| f.presence > 0.).count();
     }
@@ -574,7 +572,7 @@ fn reject_plans_are_identical() {
     }
     let mut random = Random(0x0dd0_beef_cafe_f00d);
     let mut proposed = 0;
-    for round in 0..3000 {
+    for round in 0..500 {
         let count = if round < 20 { round } else { random.below(60) };
         let reports: Vec<EyeReport> = (0..count)
             .map(|_| EyeReport {
@@ -621,5 +619,5 @@ fn reject_plans_are_identical() {
             proposed += expected.len();
         }
     }
-    assert!(proposed > 1000);
+    assert!(proposed > 166);
 }

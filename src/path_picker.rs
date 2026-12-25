@@ -159,35 +159,6 @@ mod tests {
         }
     }
 
-    #[test]
-    #[ignore = "compare the kernel with Rust using --release --ignored --nocapture"]
-    fn benchmark_listing_order() {
-        let mut entries: Vec<_> = (0..MAX_ENTRIES)
-            .map(|i| Entry {
-                path: format!("/home/me/Pictures/2026/Session {:03}", i * 37 % 512).into(),
-                directory: i % 8 != 0,
-            })
-            .collect();
-        crate::kernels::files::testing::time("picker order, 512 entries", 2000, || {
-            entries.rotate_left(1);
-            let mut entries = entries.clone();
-            sort(&mut entries);
-            entries
-        });
-    }
-
-    #[test]
-    fn directory_and_theme_listings_keep_file_types_separate() {
-        let root = tempfile::tempdir().unwrap();
-        fs::create_dir(root.path().join("shoot")).unwrap();
-        fs::write(root.path().join("theme.JSON"), "{}").unwrap();
-        fs::write(root.path().join("photo.jpg"), "pixels").unwrap();
-        assert_eq!(list(root.path(), false).unwrap().entries.len(), 1);
-        let all = list(root.path(), true).unwrap();
-        assert_eq!(all.entries.len(), 2);
-        assert!(all.entries[0].directory);
-        assert!(!all.entries[1].directory);
-    }
     #[cfg(unix)]
     #[test]
     fn links_follow_the_target_type_but_keep_the_displayed_name() {
@@ -196,6 +167,7 @@ mod tests {
         let dir = root.path();
         fs::create_dir(dir.join("shoot")).unwrap();
         fs::write(dir.join("theme.txt"), "{}").unwrap();
+        fs::write(dir.join("plain.JSON"), "{}").unwrap();
         symlink("shoot", dir.join("alias.JSON")).unwrap();
         symlink("theme.txt", dir.join("theme.Json")).unwrap();
         symlink("theme.Json", dir.join("hidden.txt")).unwrap();
@@ -216,7 +188,7 @@ mod tests {
                 .collect();
             let mut expected = vec![("alias.JSON", true), ("shoot", true)];
             if json_files {
-                expected.push(("theme.Json", false));
+                expected.extend([("plain.JSON", false), ("theme.Json", false)]);
             }
             assert_eq!(entries, expected);
         }
@@ -264,46 +236,6 @@ mod tests {
         assert!(listing.truncated);
     }
 
-    #[test]
-    #[ignore = "time the built-in picker in a dense shoot with --release --ignored --nocapture"]
-    fn benchmark_picker_in_large_shoot() {
-        let root = tempfile::tempdir().unwrap();
-        let folder = root.path().join("shoot");
-        fs::create_dir(&folder).unwrap();
-        let seed = root.path().join("seed.bmp");
-        fs::write(&seed, b"pixels").unwrap();
-        for i in 0..16_000 {
-            fs::hard_link(&seed, folder.join(format!("IMG_{i:06}.bmp"))).unwrap();
-        }
-        for i in 0..32 {
-            fs::create_dir(folder.join(format!("DCIM-{i:02}"))).unwrap();
-        }
-        for json_files in [false, true] {
-            let mut times = Vec::new();
-            for i in 0..13 {
-                let start = std::time::Instant::now();
-                let listing = list(&folder, json_files).unwrap();
-                let elapsed = start.elapsed();
-                assert_eq!(listing.entries.len(), 32);
-                assert!(listing.entries.iter().all(|entry| entry.directory));
-                assert!(!listing.truncated);
-                assert_eq!(listing.unreadable, 0);
-                if i > 0 {
-                    times.push(elapsed);
-                }
-            }
-            eprintln!("Picker with 16,000 files and 32 folders, JSON {json_files}, warm {times:?}");
-        }
-    }
-
-    #[test]
-    fn unicode_directory_paths_are_preserved() {
-        let root = tempfile::tempdir().unwrap();
-        let child = root.path().join("photos-東京");
-        fs::create_dir(&child).unwrap();
-        let expected = fs::canonicalize(&child).unwrap();
-        assert_eq!(list(root.path(), false).unwrap().entries[0].path, expected);
-    }
     // Linux permits arbitrary filename bytes; macOS filesystems reject invalid
     // UTF-8 with EILSEQ before the listing code can run.
     #[cfg(target_os = "linux")]

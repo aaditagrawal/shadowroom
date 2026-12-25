@@ -353,14 +353,6 @@ fn kernel_models() -> Option<&'static [Model; 2]> {
         .as_ref()
 }
 
-/// Checks the bundled models once; cheap after the first call.
-pub fn ensure_models() -> Result<()> {
-    if kernel_models().is_some() {
-        return Ok(());
-    }
-    models().map(|_| ())
-}
-
 /// Straight 8-bit RGBA pixels in display orientation.
 #[derive(Clone, Copy)]
 pub struct Image<'a> {

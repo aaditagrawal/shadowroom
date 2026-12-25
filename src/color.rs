@@ -580,6 +580,17 @@ mod tests {
             );
             if gamma == 1.0 {
                 assert!((1000..=1400).contains(&actual.get_pixel(100, 0)[0]));
+                // A gray profile on RGBA pixels must also stay in 16 bits.
+                let mut rgba = DynamicImage::ImageRgba16(
+                    ImageBuffer::from_raw(1, 1, vec![100, 100, 100, 32768]).unwrap(),
+                );
+                convert_image(&mut rgba, &icc).unwrap();
+                let display = rgba.to_rgba8().get_pixel(0, 0).0;
+                assert!(
+                    display[..3].iter().all(|v| (4..=6).contains(v)),
+                    "gray precision lost: {display:?}"
+                );
+                assert_eq!(rgba.to_rgba16().get_pixel(0, 0).0[3], 32768);
             }
         }
     }

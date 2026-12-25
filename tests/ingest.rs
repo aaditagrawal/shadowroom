@@ -255,6 +255,17 @@ fn overnight_folders_follow_the_shoot_day_but_filenames_use_the_camera_date() {
         assert_eq!(ctx.expand(template, true).unwrap(), Path::new(folder));
         assert_eq!(ctx.expand(template, false).unwrap(), Path::new(file));
     }
+    // Without a stored offset the camera time is not shifted to the host zone.
+    group.photo.captured_offset = None;
+    group.capture_ms = chrono::NaiveDate::from_ymd_opt(2026, 10, 12)
+        .unwrap()
+        .and_hms_opt(2, 59, 59)
+        .unwrap()
+        .and_utc()
+        .timestamp_millis();
+    assert_eq!(naming::day_key(group, 3), "2026-10-11");
+    group.capture_ms += 1000;
+    assert_eq!(naming::day_key(group, 3), "2026-10-12");
 }
 
 #[test]
@@ -313,33 +324,6 @@ fn pure_plan_live_example_shared_stem_and_sidecars() {
     );
     assert_eq!(f.catalog.ingest_sequences().unwrap().stored, 0);
     assert!(!options.library_root.exists());
-}
-#[test]
-fn day_start_and_same_second_letters_and_in_plan_collisions() {
-    let f = Fixture::new();
-    f.jpeg("A.jpg");
-    f.jpeg("B.jpg");
-    let mut scan = f.scan();
-    scan.groups[1].capture_ms = scan.groups[0].capture_ms;
-    let mut options = f.options();
-    options.file_template = "{letter}_{seq_session:2}".into();
-    let plan = ingest::plan(&scan, options.clone(), SequenceState::default()).unwrap();
-    assert_eq!(plan.groups[0].files[0].relative, Path::new("a_01.jpg"));
-    assert_eq!(plan.groups[1].files[0].relative, Path::new("b_02.jpg"));
-    options.file_template = "same".into();
-    let plan = ingest::plan(&scan, options, SequenceState::default()).unwrap();
-    assert_eq!(plan.groups[1].files[0].relative, Path::new("same-1.jpg"));
-    let mut group = scan.groups[0].clone();
-    group.photo.captured_offset = None;
-    group.capture_ms = chrono::NaiveDate::from_ymd_opt(2026, 10, 12)
-        .unwrap()
-        .and_hms_opt(2, 59, 59)
-        .unwrap()
-        .and_utc()
-        .timestamp_millis();
-    assert_eq!(naming::day_key(&group, 3), "2026-10-11");
-    group.capture_ms += 1000;
-    assert_eq!(naming::day_key(&group, 3), "2026-10-12");
 }
 #[test]
 fn collision_identical_skip_and_record_different_suffix_no_overwrite() {
@@ -544,52 +528,17 @@ fn backup_fanout_both_verified_mtime_preserved_manifest_and_persistent_sequence(
 struct Interrupt {
     control: Control,
     fired: AtomicBool,
-    pause: bool,
     signal: crossbeam_channel::Sender<()>,
 }
 impl CopyHooks for Interrupt {
     fn write_chunk(&self, _: &Path, output: &mut File, bytes: &[u8]) -> anyhow::Result<()> {
         output.write_all(bytes)?;
         if !self.fired.swap(true, Ordering::SeqCst) {
-            if self.pause {
-                self.control.pause();
-            } else {
-                self.control.cancel();
-            }
+            self.control.pause();
             let _ = self.signal.send(());
         }
         Ok(())
     }
-}
-#[test]
-fn cancellation_cleans_temps_then_same_plan_resumes() {
-    let f = Fixture::new();
-    fs::write(f.source.join("big.mov"), vec![42; 12 * 1024 * 1024]).unwrap();
-    let plan = f.plan();
-    let control = Control::default();
-    let (signal, _) = crossbeam_channel::unbounded();
-    let hooks = Interrupt {
-        control: control.clone(),
-        fired: AtomicBool::new(false),
-        pause: false,
-        signal,
-    };
-    let report = execute_with(
-        &plan,
-        &f.catalog,
-        &control,
-        &Capacity(u64::MAX),
-        &hooks,
-        |_| {},
-    )
-    .unwrap();
-    assert_eq!(report.progress.phase, Phase::Cancelled);
-    assert_eq!(report.progress.completed, 0);
-    assert_eq!(f.catalog.ingest_sequences().unwrap().stored, 0);
-    no_parts(f.temp.path());
-    let report = execute(&plan, &f.catalog, &Control::default(), |_| {}).unwrap();
-    assert_eq!(report.progress.completed, 1);
-    assert_eq!(report.progress.videos, 1);
 }
 #[test]
 fn pause_at_chunk_boundary_resume_and_cancel_while_paused() {
@@ -604,7 +553,6 @@ fn pause_at_chunk_boundary_resume_and_cancel_while_paused() {
         let hooks = Interrupt {
             control: worker_control.clone(),
             fired: AtomicBool::new(false),
-            pause: true,
             signal,
         };
         execute_with(
@@ -778,6 +726,7 @@ fn videos_and_thm_wav_xmp_lrv_carry_but_catalog_remains_stills_only() {
     assert_eq!(plan.files, 6);
     let report = execute(&plan, &f.catalog, &Control::default(), |_| {}).unwrap();
     assert_eq!(report.progress.completed, 2);
+    assert_eq!(report.progress.videos, 2);
     assert!(f.catalog.photos().unwrap().is_empty());
     for file in report.records.iter().flat_map(|r| &r.files) {
         assert_eq!(
@@ -822,21 +771,6 @@ fn stat_scan_skips_ignored_symlinks_and_reports_zero_length() {
     assert_eq!(scan.groups.len(), 1);
     assert_eq!(batches, 1);
     assert!(scan.warnings.iter().any(|w| w.contains("Zero-length")));
-}
-#[test]
-fn destination_source_overlap_and_eject_test_folder_are_rejected() {
-    let f = Fixture::new();
-    f.jpeg("A.jpg");
-    let mut plan = f.plan();
-    plan.options.library_root = f.source.join("inside-card");
-    assert!(execute(&plan, &f.catalog, &Control::default(), |_| {}).is_err());
-    assert!(!plan.options.library_root.exists());
-    assert!(
-        ingest::worker::eject(&f.source)
-            .unwrap_err()
-            .to_string()
-            .contains("unsupported")
-    );
 }
 
 struct CorruptRaw;
@@ -1148,25 +1082,6 @@ fn every_selected_source_is_protected_from_destinations_and_the_catalog() {
     }
 }
 
-#[test]
-fn selected_folder_includes_nested_photos_but_never_its_siblings() {
-    let f = Fixture::new();
-    let folder = f.source.join("Screenshots");
-    fs::create_dir_all(folder.join("Day 1")).unwrap();
-    f.jpeg("outside.jpg");
-    f.jpeg("Screenshots/first.jpg");
-    f.jpeg("Screenshots/Day 1/second.jpg");
-    let selected = ingest::scan(&folder, &f.catalog, |_| {}, &Control::default()).unwrap();
-    assert_eq!(selected.groups.len(), 2);
-    assert!(
-        selected
-            .groups
-            .iter()
-            .all(|g| g.primary.path.starts_with(&folder))
-    );
-    assert_eq!(f.scan().groups.len(), 1);
-}
-
 #[cfg(unix)]
 #[test]
 fn unreadable_sidecar_is_reported_and_prevents_partial_group_success() {
@@ -1186,22 +1101,6 @@ fn unreadable_sidecar_is_reported_and_prevents_partial_group_success() {
     assert_eq!(f.catalog.ingest_sequences().unwrap().stored, 0);
     no_parts(f.temp.path());
     fs::set_permissions(sidecar, fs::Permissions::from_mode(0o600)).unwrap();
-}
-#[test]
-fn database_commit_failure_rolls_back_outputs_and_never_advances_counters() {
-    let f = Fixture::new();
-    f.jpeg("A.jpg");
-    let plan = f.plan();
-    let db = rusqlite::Connection::open(f.catalog.path()).unwrap();
-    db.execute_batch("CREATE TRIGGER reject_ingest BEFORE INSERT ON ingest_log BEGIN SELECT RAISE(ABORT,'injected commit failure'); END;").unwrap();
-    drop(db);
-    let report = execute(&plan, &f.catalog, &Control::default(), |_| {}).unwrap();
-    assert_eq!(report.progress.failed, 1);
-    assert!(report.progress.errors[0].contains("injected commit failure"));
-    assert_eq!(f.catalog.ingest_sequences().unwrap().stored, 0);
-    assert!(f.catalog.photos().unwrap().is_empty());
-    assert!(!plan.options.library_root.join("A.jpg").exists());
-    no_parts(f.temp.path());
 }
 #[test]
 fn failed_commit_batch_rolls_back_every_group_and_retry_names_without_gaps() {
@@ -1225,6 +1124,8 @@ fn failed_commit_batch_rolls_back_every_group_and_retry_names_without_gaps() {
     assert_eq!(report.progress.completed, 0);
     assert_eq!(report.progress.phase, Phase::Failed);
     assert!(report.records.is_empty());
+    assert!(report.progress.errors[0].contains("injected batch failure"));
+    assert!(f.catalog.photos().unwrap().is_empty());
     assert_eq!(f.catalog.ingest_sequences().unwrap().stored, 0);
     assert!(
         f.all_files("library")

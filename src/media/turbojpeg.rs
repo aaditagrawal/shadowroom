@@ -141,30 +141,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "decode latency of the files in SHADOWROOM_BENCH_JPEGS"]
-    fn decode_pixels_latency() {
-        for path in std::env::split_paths(&std::env::var_os("SHADOWROOM_BENCH_JPEGS").unwrap()) {
-            let bytes = std::fs::read(&path).unwrap();
-            for kind in [PreviewKind::Thumbnail, PreviewKind::Fit, PreviewKind::Full] {
-                let mut times: Vec<_> = (0..15)
-                    .map(|_| {
-                        let start = std::time::Instant::now();
-                        std::hint::black_box(decode_pixels(&bytes, kind, 1 << 30).unwrap());
-                        start.elapsed().as_secs_f64() * 1000.
-                    })
-                    .collect();
-                times.sort_by(f64::total_cmp);
-                println!(
-                    "{} {kind:?}: min {:.1} ms, median {:.1} ms",
-                    path.file_name().unwrap().display(),
-                    times[0],
-                    times[7]
-                );
-            }
-        }
-    }
-
-    #[test]
     fn native_odd_dimensions_early_icc_and_memory_bounds() {
         if !available() {
             return;
@@ -173,25 +149,27 @@ mod tests {
             (ExtendedColorType::Rgb8, &[90, 130, 170][..]),
             (ExtendedColorType::L8, &[123][..]),
         ] {
+            // Wide enough for a scaled Fit, tall enough that the smallest
+            // grayscale decode still gets 1 MiB of working memory.
             let mut bytes = Vec::new();
             let mut encoder = JpegEncoder::new(&mut bytes);
             let profile = vec![17; 70_000]; // Multiple APP2 chunks before SOF.
             encoder.set_icc_profile(profile.clone()).unwrap();
             encoder
-                .encode(&pixel.repeat(5185 * 1667), 5185, 1667, color)
+                .encode(&pixel.repeat(5185 * 1101), 5185, 1101, color)
                 .unwrap();
             let info = header(&bytes);
             let source = || inspect(&bytes, info).1.unwrap();
-            assert!(source().decode(PreviewKind::Full, 2593, 834).is_none());
-            assert!(source().decode(PreviewKind::Thumbnail, 648, 209).is_none());
+            assert!(source().decode(PreviewKind::Full, 2593, 551).is_none());
+            assert!(source().decode(PreviewKind::Thumbnail, 648, 138).is_none());
             // The rounded dimensions still agree, but the original must match.
             let mut wrong = source();
             wrong.info.width += 1;
-            assert!(wrong.decode(PreviewKind::Thumbnail, 649, 209).is_none());
+            assert!(wrong.decode(PreviewKind::Thumbnail, 649, 138).is_none());
             for (kind, w, h) in [
-                (PreviewKind::Thumbnail, 649, 209),
-                (PreviewKind::Fit, 2593, 834),
-                (PreviewKind::Full, 5185, 1667),
+                (PreviewKind::Thumbnail, 649, 138),
+                (PreviewKind::Fit, 2593, 551),
+                (PreviewKind::Full, 5185, 1101),
             ] {
                 let native = source().decode(kind, w, h).expect("native decode");
                 assert_eq!(native.len(), w as usize * h as usize * pixel.len());
@@ -204,7 +182,7 @@ mod tests {
                 let limit = decode_working_bytes(&bytes, Path::new("test.jpg"), kind).unwrap();
                 assert!(decode_pixels(&bytes, kind, limit - 1).is_err());
                 let (pixels, icc, ow, oh) = decode_pixels(&bytes, kind, limit).unwrap();
-                assert_eq!((ow, oh), (5185, 1667));
+                assert_eq!((ow, oh), (5185, 1101));
                 assert_eq!(pixels.as_bytes(), native);
                 assert_eq!(icc.as_ref(), Some(&profile));
             }

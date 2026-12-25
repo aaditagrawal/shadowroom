@@ -983,7 +983,7 @@ mod tests {
         page.deep.viewing = true;
         page.deep.toggle_skipped();
         assert!(page.deep.skipped_view.is_none());
-        for i in 0..273 {
+        for i in 0..3 {
             report.skipped.push((
                 format!("/library/{i}.jpg").into(),
                 super::SkippedCopy {
@@ -997,8 +997,8 @@ mod tests {
         let before = page.new_count;
         page.deep.toggle_skipped();
         page.deep.navigate("end");
-        assert_eq!(page.deep.status()["skipped_cursor"], 272);
-        assert_eq!(page.deep.status()["unavailable"], 273);
+        assert_eq!(page.deep.status()["skipped_cursor"], 2);
+        assert_eq!(page.deep.status()["unavailable"], 3);
         assert_eq!(page.deep.cursor, 0);
         page.uncheck_matches(false);
         assert_eq!(page.selected, selected);

@@ -1109,6 +1109,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "shadowroom-reference",
  "tiff",
  "walkdir",
 ]
@@ -1123,6 +1124,13 @@ dependencies = [
  "shadowroom",
  "tempfile",
  "x11rb",
+]
+
+[[package]]
+name = "shadowroom-reference"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
 ]
 
 [[package]]

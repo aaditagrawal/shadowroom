@@ -1025,8 +1025,6 @@ mod tests {
     #[test]
     fn closed_eye_preferences_edit_only_the_draft_on_the_culling_tab() {
         let active = Settings::default();
-        assert_eq!(active.eyes_sensitivity, "medium");
-        assert!(active.eyes_require_better_frame && !active.eyes_auto_detect);
         let mut draft = preferences::Draft::new(&active, &[]);
         for cmd in [
             EyeCmd::Sensitivity(Sensitivity::High),

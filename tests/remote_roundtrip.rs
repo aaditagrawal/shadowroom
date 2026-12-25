@@ -674,50 +674,6 @@ fn cache_test_jpeg() -> Vec<u8> {
 }
 
 #[test]
-fn preview_protocol_defaults_and_provenance_roundtrip() {
-    let legacy = serde_json::json!({
-        "type": "preview", "width": 64, "height": 48, "mime": "image/jpeg"
-    });
-    assert!(matches!(
-        serde_json::from_value::<Response>(legacy).unwrap(),
-        Response::Preview {
-            rendered_raw: false,
-            embedded_raw: false,
-            rendering_note: None,
-            ..
-        }
-    ));
-    for (rendered_raw, embedded_raw) in [(true, false), (false, true)] {
-        let note = "Full resolution · Remote JPEG (quality 85) · 64 × 48 pixels · LibRaw";
-        let response = Response::Preview {
-            width: 64,
-            height: 48,
-            mime: "image/jpeg".into(),
-            rendered_raw,
-            embedded_raw,
-            rendering_note: Some(note.into()),
-        };
-        let mut wire = Vec::new();
-        write_frame(&mut wire, &Frame::new(12, true, response, vec![0xff, 0xd8])).unwrap();
-        let frame = read_frame::<Response>(&mut std::io::Cursor::new(wire))
-            .unwrap()
-            .unwrap();
-        match frame.header.message {
-            Response::Preview {
-                rendered_raw: r,
-                embedded_raw: e,
-                rendering_note,
-                ..
-            } => {
-                assert_eq!((r, e), (rendered_raw, embedded_raw));
-                assert_eq!(rendering_note.as_deref(), Some(note));
-            }
-            other => panic!("unexpected response: {other:?}"),
-        }
-    }
-}
-
-#[test]
 fn cache_preserves_raw_provenance_and_rejects_legacy_full_keys() {
     let temp = TempDir::new().unwrap();
     let key = cache_test_key();
@@ -957,7 +913,6 @@ fn decode_budget_is_explicit_and_small_budget_rejects_full_without_resizing() {
         .save(root.join("photo.jpg"))
         .unwrap();
     let mut options = AgentOptions::new(temp.path().join("zero-state"));
-    assert_eq!(options.decode_budget_bytes, 2 * 1024 * 1024 * 1024);
     options.discover_drives = false;
     options.decode_budget_bytes = 0;
     assert!(

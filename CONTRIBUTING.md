@@ -28,23 +28,42 @@ native checks where appropriate:
 ```sh
 cargo fmt --all -- --check
 scripts/dev.sh test-core
-cargo test --locked --no-default-features
 scripts/dev.sh release
 scripts/dev.sh test-desktop
 for script in scripts/*.sh; do
   bash -n "$script" || exit
 done
-uv run --no-project python scripts/check-docs.py
+bun scripts/check-docs.ts
+bun test scripts/tests
 ```
 
-The core commands include integration tests for import, remote protocol,
-round trips, grouping, image analysis, and persistence; `test-core` retains native
-color/codecs while `--no-default-features` also checks the lean configuration.
+`test-core` includes the integration tests for import, remote protocol, round
+trips, image analysis and persistence, with native color and codecs. CI also runs
+the media tests with the other feature sets and without the Blood kernels.
 To target a regression, append its filter to `test-core`, or use
 `scripts/dev.sh test-core --lib module::test_name -- --exact`. Tests marked `ignored`
 need explicit fixtures or measure workloads; read their requirements before
 running them. The desktop tests need native development dependencies but do not
 substitute for opening the app on a real desktop.
+
+### Which tests to write and keep
+
+Every test costs time on each push, so a test should be able to fail for a mistake
+someone could make in our code. Please do not add tests that:
+
+- check what the compiler already checks, or that a removed feature is still gone;
+- repeat a constant, label or default from the code they test;
+- test GPUI, serde, SQLite or another library instead of Shadowroom;
+- repeat a case that a broader or randomized test covers;
+- time something without failing. Keep a benchmark only if a document uses it.
+
+Wait for the state a test needs, with a generous deadline. Do not assume that the
+first event is the right one or that a busy machine is quick. Random comparisons
+need enough rounds to reach every branch, not more; list the special cases by hand.
+
+A comment that starts with `Good test:` marks a test that caught a real mistake and
+says which one. Do not delete or weaken such a test unless another covers the same
+mistake. Add the comment when one of yours catches something.
 
 Linux native checks use private XDG directories and only control their own
 application process. Run them on an X11/Xwayland desktop with `DISPLAY` set:
@@ -71,7 +90,7 @@ JavaScript beside `index.html`. Regenerate and check the file before committing.
 ```sh
 bun scripts/build-guide.ts
 bun scripts/build-guide.ts --check
-uv run --no-project python scripts/check-docs.py
+bun scripts/check-docs.ts
 ```
 
 Open `docs/guide/index.html` directly. No server is required. The optional
@@ -91,8 +110,9 @@ Deep Check and Undo, and quitting from the dialogs.
 ### Desktop workflows
 
 Other `native-*.py` scripts cover specific media, ingest, packaging, and recovery
-paths; use `--help` for required fixtures. Prefer `uv run --no-project python`
-for Python tooling. It is not an application runtime dependency.
+paths; use `--help` for required fixtures. Run them with `uv run --no-project
+python`. Build and release scripts use Bun, except the COPR publisher and the CI
+planner that shares its safety rules. Neither is needed to run the application.
 
 `native-interactions.py` checks Apply/Cancel/Escape, restart persistence, and
 Shift+Up/Down selection with real XTEST events. It additionally needs xdotool,

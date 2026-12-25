@@ -685,7 +685,6 @@ pub(crate) fn kept_place(path: &Path) -> Option<bool> {
 #[cfg(test)]
 pub(crate) mod testing {
     use rand::{Rng, SeedableRng, rngs::StdRng, seq::IndexedRandom};
-    use std::time::Instant;
 
     pub(crate) fn random(seed: u64) -> StdRng {
         StdRng::seed_from_u64(seed)
@@ -703,37 +702,6 @@ pub(crate) mod testing {
         (0..rng.random_range(0..=limit))
             .map(|_| *parts.choose(rng).unwrap())
             .collect()
-    }
-
-    /// Times both sides in turns and prints the fastest and the middle round.
-    pub(crate) fn time<T>(name: &str, rounds: usize, mut call: impl FnMut() -> T) {
-        let mut times = [Vec::new(), Vec::new()];
-        for round in 0..rounds * 2 {
-            let mut measure = || {
-                let start = Instant::now();
-                std::hint::black_box(call());
-                start.elapsed().as_nanos() as f64 / 1000.0
-            };
-            let rust = (round / 2 + round) % 2 == 0;
-            let elapsed = if rust {
-                super::in_rust(measure)
-            } else {
-                measure()
-            };
-            times[usize::from(!rust)].push(elapsed);
-        }
-        let [rust, blood] = times.map(|mut times| {
-            times.sort_by(f64::total_cmp);
-            (times[0], times[times.len() / 2])
-        });
-        eprintln!(
-            "{name}: Rust {:.2} us (median {:.2}), Blood {:.2} us (median {:.2}), {:.2}x",
-            rust.0,
-            rust.1,
-            blood.0,
-            blood.1,
-            rust.0 / blood.0
-        );
     }
 }
 

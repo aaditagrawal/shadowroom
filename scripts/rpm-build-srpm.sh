@@ -15,7 +15,7 @@ while [[ $# -gt 0 ]]; do
         *) printf 'Unknown argument: %s\n' "$1" >&2; exit 2 ;;
     esac
 done
-for tool in git uv rpmbuild tar gzip; do
+for tool in git bun rpmbuild tar gzip; do
     command -v "$tool" >/dev/null || { printf 'Missing source RPM tool: %s\n' "$tool" >&2; exit 1; }
 done
 compressor=(gzip -n)
@@ -41,9 +41,9 @@ mkdir -p "$work/source/.cargo"
     cd -- "$work/source"
     "$cargo_bin" vendor --locked --versioned-dirs rpm-vendor > .cargo/config.toml
     "$cargo_bin" metadata --offline --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu --features desktop > "$work/metadata.json"
-    uv run --no-project python scripts/package-notices.py "$work/source/rpm-notices" --cargo "$cargo_bin"
+    bun scripts/package-notices.ts "$work/source/rpm-notices" --cargo "$cargo_bin"
 )
-version=$(uv run --no-project python "$work/source/scripts/rpm-prepare.py" \
+version=$(bun "$work/source/scripts/rpm-prepare.ts" \
     --source "$work/source" --metadata "$work/metadata.json" --output "$work/generated" \
     --source-sha "$source_sha" --source-epoch "$source_epoch" --release "$rpm_release")
 cp "$work/generated/SOURCE-PROVENANCE.json" "$work/source/rpm-notices/"
@@ -54,17 +54,7 @@ git -C "$project_root" archive --prefix="shadowroom-$version/" "$source_sha" | "
 # their dependents after an otherwise cacheable documentation-only commit.
 # Only registry inputs get the fixed epoch; Source0/path sources retain ordinary
 # source-commit invalidation and notices/provenance still identify this commit.
-uv run --no-project python - "$work/source/rpm-vendor" <<'PY'
-import os
-import sys
-from pathlib import Path
-
-root = Path(sys.argv[1])
-epoch_ns = 315532800 * 1_000_000_000  # 1980-01-01 UTC.
-for path in (root, *root.rglob("*")):
-    metadata = path.lstat()
-    os.utime(path, ns=(metadata.st_atime_ns, epoch_ns), follow_symlinks=False)
-PY
+find "$work/source/rpm-vendor" -exec touch --no-dereference --date=@315532800 {} + # 1980-01-01 UTC.
 # Clamp generated config/notices to the commit epoch, retaining older immutable
 # registry timestamps instead of overriding them with the application's epoch.
 tar --sort=name --mtime="@$source_epoch" --clamp-mtime --owner=0 --group=0 --numeric-owner -cf - \

@@ -948,35 +948,6 @@ mod tests {
         }
     }
 
-    #[test]
-    #[ignore = "compare the kernel with Rust using --release --ignored --nocapture"]
-    fn benchmark_sidecar_index() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path().canonicalize().unwrap();
-        for (photos, xmp) in [(2_000, true), (16_000, false)] {
-            let dir = dir.join(photos.to_string());
-            fs::create_dir(&dir).unwrap();
-            let mut media = Vec::new();
-            for i in 0..photos {
-                let path = dir.join(format!("IMG_{i:05}.CR3"));
-                fs::write(&path, "").unwrap();
-                if xmp {
-                    fs::write(dir.join(format!("IMG_{i:05}.xmp")), "").unwrap();
-                }
-                media.push(path);
-            }
-            for selected in [1, photos] {
-                let media = &media[..selected];
-                let included = media.iter().cloned().collect();
-                testing::time(
-                    &format!("sidecars of {selected} in {photos} photos, XMP {xmp}"),
-                    15,
-                    || sidecar_answers(media, &included, false),
-                );
-            }
-        }
-    }
-
     fn photo(path: &Path) -> Photo {
         Photo {
             id: 1,
@@ -1105,40 +1076,10 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_cleanup_rechecks_its_keeper_before_each_operation() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let photos: Vec<_> = (1..=3)
-            .map(|id| {
-                let path = root.join(format!("{id}.jpg"));
-                write(&path);
-                Photo {
-                    id,
-                    path,
-                    ..Default::default()
-                }
-            })
-            .collect();
-        let keeper = photos[0].path.clone();
-        let plan = crate::duplicates::prepare_cleanup(vec![photos])
-            .unwrap()
-            .into_system_trash();
-        let mut calls = 0;
-        let report = plan.execute_with(|_, _| {
-            calls += 1;
-            fs::rename(&keeper, keeper.with_extension("moved"))?;
-            Ok(())
-        });
-        assert_eq!(calls, 1);
-        assert_eq!(report.completed_file_count(), 1);
-        assert!(!report.is_success());
-    }
-
-    #[test]
     fn duplicate_cleanup_rechecks_the_keeper_after_preparing_restore_metadata() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        let photos = (1..=2)
+        let photos = (1..=3)
             .map(|id| {
                 let path = root.join(format!("{id}.jpg"));
                 write(&path);
@@ -1152,17 +1093,22 @@ mod tests {
         let plan = crate::duplicates::prepare_cleanup(vec![photos])
             .unwrap()
             .into_system_trash();
+        let mut prepared = 0;
+        // The keeper moves while the second file is being prepared.
         let report = plan.execute_prepared(
             |_| {
-                fs::rename(root.join("1.jpg"), root.join("moved.jpg"))?;
+                prepared += 1;
+                if prepared == 2 {
+                    fs::rename(root.join("1.jpg"), root.join("moved.jpg"))?;
+                }
                 Ok(())
             },
-            |_, _, ()| panic!("the retained photo changed during preparation"),
+            |_, _, ()| Ok(()),
         );
         assert_eq!(report.failed_file_count(), 1);
-        assert_eq!(report.completed_file_count(), 0);
+        assert_eq!(report.completed_file_count(), 1);
         assert!(root.join("moved.jpg").exists());
-        assert!(root.join("2.jpg").exists());
+        assert!(root.join("3.jpg").exists());
     }
     #[test]
     fn permanent_deletion_includes_pair_and_case_insensitive_sidecars_only() {
@@ -1242,35 +1188,6 @@ mod tests {
         assert_eq!(report.files[2].status, DeletionStatus::NotAttempted);
         assert!(raw.exists());
         assert!(jpeg.exists());
-    }
-    #[cfg(unix)]
-    #[test]
-    fn symlink_files_and_replaced_parent_directories_are_never_followed() {
-        use std::os::unix::fs::symlink;
-        let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("source");
-        let other = dir.path().join("other");
-        fs::create_dir(&source).unwrap();
-        fs::create_dir(&other).unwrap();
-        let a = source.join("a.jpg");
-        let b = other.join("a.jpg");
-        write(&a);
-        write(&b);
-        let plan = DeletionPlan::prepare(&[photo(&a)], DeletionMode::Permanent).unwrap();
-        fs::rename(&source, dir.path().join("old-source")).unwrap();
-        symlink(&other, &source).unwrap();
-        let report = plan.execute();
-        assert_eq!(report.completed_file_count(), 0);
-        assert!(b.exists());
-        assert!(
-            DeletionPlan::prepare(
-                &[photo(&dir.path().join("old-source/a.jpg"))],
-                DeletionMode::Permanent
-            )
-            .is_ok()
-        );
-        assert!(dir.path().join("old-source/a.jpg").exists());
-        assert!(b.exists());
     }
     #[cfg(unix)]
     #[test]

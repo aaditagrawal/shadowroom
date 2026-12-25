@@ -34,12 +34,12 @@ if [[ $skip_build -eq 0 ]]; then
 fi
 # Respect Cargo's configured target directory (including relative CARGO_TARGET_DIR).
 metadata=$("$cargo_bin" metadata --format-version 1 --no-deps --locked)
-target_root=$(printf '%s' "$metadata" | uv run --no-project python -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+target_root=$(printf '%s' "$metadata" | bun -p '(await Bun.stdin.json()).target_directory')
 binary="$target_root/$profile/shadowroom"
 [[ -x "$binary" ]] || { printf 'Binary missing: %s\n' "$binary" >&2; exit 1; }
 remote_binary="$target_root/$profile/shadowroom-remote"
 [[ -x "$remote_binary" ]] || { printf 'Remote agent missing: %s\n' "$remote_binary" >&2; exit 1; }
-version=$(printf '%s' "$metadata" | uv run --no-project python -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"]=="shadowroom"))')
+version=$(printf '%s' "$metadata" | bun -p '(await Bun.stdin.json()).packages.find((p) => p.name === "shadowroom").version')
 architecture=$(uname -m)
 package="shadowroom-$version-linux-$architecture"
 mkdir -p -- "$output_root"
@@ -101,7 +101,7 @@ install -m 644 packaging/shadowroom-512.png "$root/share/icons/hicolor/512x512/a
 cp -R assets/controls assets/fonts "$root/share/shadowroom/"
 cp -R docs "$root/share/doc/shadowroom/"
 cp README.md CONTRIBUTING.md "$root/share/doc/shadowroom/"
-uv run --no-project python scripts/package-notices.py "$root/share/doc/shadowroom" --cargo "$cargo_bin"
+bun scripts/package-notices.ts "$root/share/doc/shadowroom" --cargo "$cargo_bin"
 # Record loader dependencies for review instead of claiming a self-contained binary.
 ldd "$native_binary" > "$root/share/doc/shadowroom/shared-libraries.txt"
 ldd "$native_remote" > "$root/share/doc/shadowroom/remote-shared-libraries.txt"
@@ -140,23 +140,16 @@ if [[ -d "$root/lib/shadowroom-codecs" ]]; then
     install -m 755 "$root/libexec/shadowroom-remote-native" "$prefix/libexec/shadowroom-remote-native"
 fi
 # Desktop paths can contain spaces; escape reserved Exec-string characters.
-python3 - "$root/share/applications/app.shadowroom.Shadowroom.desktop" "$prefix/bin/shadowroom" "$prefix/share/applications/app.shadowroom.Shadowroom.desktop" <<'PY'
-from pathlib import Path
-import sys
-text=Path(sys.argv[1]).read_text()
-# Percent is a desktop field-code escape, and quotes/backslashes have two parse layers.
-if any(c in sys.argv[2] for c in '=\n\r\t'):
-    raise SystemExit('Install prefix must not contain =, newline, tab or carriage return')
-encoded=[]
-for char in sys.argv[2]:
-    if char=='%': encoded.append('%%')
-    elif char=='\\': encoded.append('\\'*4)
-    elif char in '"$`': encoded.append('\\'*2+char)
-    else: encoded.append(char)
-exe=''.join(encoded)
-text=text.replace('Exec=shadowroom', 'Exec="'+exe+'"')
-Path(sys.argv[3]).write_text(text)
-PY
+# Percent is a field-code escape, and quotes/backslashes have two parse layers.
+executable="$prefix/bin/shadowroom"
+case "$executable" in *[=$'\n\r\t']*)
+    printf '%s\n' 'Install prefix must not contain =, newline, tab or carriage return' >&2; exit 1 ;;
+esac
+executable=${executable//'\'/'\\\\'}
+for character in '"' '$' '`'; do executable=${executable//"$character"/'\\'"$character"}; done
+executable=${executable//%/%%}
+entry=$(<"$root/share/applications/app.shadowroom.Shadowroom.desktop")
+printf '%s\n' "${entry//Exec=shadowroom/"Exec=\"$executable\""}" > "$prefix/share/applications/app.shadowroom.Shadowroom.desktop"
 cp "$root/share/icons/hicolor/scalable/apps/"* "$prefix/share/icons/hicolor/scalable/apps/"
 cp "$root/share/icons/hicolor/512x512/apps/"* "$prefix/share/icons/hicolor/512x512/apps/"
 cp -R "$root/share/doc/shadowroom/." "$prefix/share/doc/shadowroom/"
@@ -167,7 +160,7 @@ printf 'Installed to %s. Launch Shadowroom from the app menu or run %s/bin/shado
 INSTALL
 chmod 755 "$root/install.sh"
 if [[ -n "$glibc_baseline" ]]; then
-    uv run --no-project python scripts/check-linux-abi.py "$root" \
+    bun scripts/check-linux-abi.ts "$root" \
         --max-glibc "$glibc_baseline" \
         --report "$root/share/doc/shadowroom/linux-abi.json"
 fi

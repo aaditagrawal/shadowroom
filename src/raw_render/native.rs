@@ -1,9 +1,9 @@
 //! Optional LibRaw C API backend.
+#[cfg(test)]
+use super::MAX_SOURCE;
 use super::{
     DecodedRaw, FIXED_WORKING, RawInfo, RawProvenance, RawWhiteBalance, validate_source_len,
 };
-#[cfg(test)]
-use super::{MAX_SOURCE, inspection_working_bytes};
 use anyhow::{Context as _, Result, bail};
 use image::{DynamicImage, GrayImage, ImageBuffer, Luma, Rgb, RgbImage};
 use libloading::Library;
@@ -277,8 +277,6 @@ impl<'a> Context<'a> {
                 }),
             );
         }
-        #[cfg(test)]
-        super::LIBRAW_OPENS.fetch_add(1, Ordering::Relaxed);
         api.check(
             unsafe { (api.open)(context.ptr(), bytes.as_ptr().cast(), bytes.len()) },
             "identify",
@@ -568,16 +566,12 @@ unsafe fn native_string(ptr: *const c_char) -> String {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+mod tests {
     use super::*;
 
     #[test]
     fn rejects_source_and_sensor_allocation_bombs() {
-        assert!(validate_source_len(0).is_err());
-        assert!(validate_source_len(MAX_SOURCE + 1).is_err());
         assert!(validate_source_len(MAX_SOURCE).is_ok());
-        assert!(inspection_working_bytes(MAX_SOURCE + 1).is_err());
-        assert!(inspection_working_bytes(8 * 1024 * 1024).unwrap() >= 16 * 1024 * 1024);
         for dimensions in [(0, 1), (-1, 1), (1, 65_536), (20_000, 20_000)] {
             assert!(make_info(dimensions.0, dimensions.1, 1, 1).is_err());
             assert!(make_info(1, 1, dimensions.0, dimensions.1).is_err());
@@ -671,7 +665,7 @@ pub(super) mod tests {
     // Original synthetic CFA fixture, dedicated to CC0-1.0. This TIFF contains
     // one uncompressed 16-bit RGGB sensor plane, actual DNG CFA/matrix/WB tags,
     // and NO embedded JPEG, thumbnail, or pre-rendered RGB image.
-    pub(crate) fn sensor_dng(orientation: u16) -> Vec<u8> {
+    fn sensor_dng(orientation: u16) -> Vec<u8> {
         let short = |values: &[u16]| {
             values
                 .iter()

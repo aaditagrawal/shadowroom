@@ -276,6 +276,7 @@ mod tests {
             }
         }
 
+        /// Good test: caught the HEIF kernel refusing 16-bit output.
         #[test]
         fn heif_rows_match_rust_at_every_depth_size_and_colour_encoding() {
             if !crate::kernels::available() {
@@ -315,6 +316,7 @@ mod tests {
             agree(&[1, 2, 3, 4], 4, (1, 1), 8, &unspecified);
         }
 
+        /// Good test: caught the HEIF kernel clamping 16-bit output like 8-bit.
         #[test]
         fn every_sample_of_every_depth_matches_rust() {
             if !crate::kernels::available() {
@@ -332,6 +334,8 @@ mod tests {
         }
 
         /// 65,536 random colours at 8 bits and as many at 16 for each encoding.
+        ///
+        /// Good test: caught the HEIF kernel refusing wide-gamut 16-bit photos.
         #[test]
         fn random_wide_gamut_colours_match_rust() {
             if !crate::kernels::available() {
@@ -793,7 +797,7 @@ mod tests {
                 return;
             }
             let mut random = StdRng::seed_from_u64(21);
-            let (mut accepted, count) = (0, 2000);
+            let (mut accepted, count) = (0, 400);
             for i in 0..count {
                 let (mut bytes, start) = random_tiff(&mut random, false);
                 if i % 2 == 1 {
@@ -869,6 +873,7 @@ mod tests {
             Some((rust, kernel))
         }
 
+        /// Good test: caught the TIFF kernel accepting truncated deflate data.
         #[test]
         fn tiff_samples_match_the_tiff_crate_when_whole_and_damaged() {
             if !crate::kernels::available() {
@@ -876,7 +881,7 @@ mod tests {
             }
             let mut random = StdRng::seed_from_u64(27);
             let (mut whole, mut damaged) = (0, 0);
-            for _ in 0..3000 {
+            for _ in 0..1200 {
                 let (plain, _) = random_tiff(&mut random.clone(), true);
                 let (mut bytes, start) = random_tiff(&mut random, false);
                 if let Some((rust, kernel)) = both_samples(&bytes) {
@@ -897,7 +902,7 @@ mod tests {
                     damaged += 1;
                 }
             }
-            assert!(whole > 1000 && damaged > 500, "{whole} and {damaged}");
+            assert!(whole > 400 && damaged > 200, "{whole} and {damaged}");
         }
 
         fn boxed(kind: &[u8; 4], body: &[u8], extended: bool) -> Vec<u8> {

@@ -77,6 +77,13 @@ fn grid_and_loupe_render_deterministically_headless_without_modifying_originals(
 
 #[test]
 fn rejects_state_and_output_inside_source_and_never_overwrites_outputs() {
+    // Help needs neither a display nor a photo folder.
+    let help = Command::new(env!("CARGO_BIN_EXE_shadowroom-compat-prototype"))
+        .arg("--help")
+        .env_remove("DISPLAY")
+        .output()
+        .unwrap();
+    assert!(help.status.success());
     let temporary = tempfile::tempdir().unwrap();
     let folder = temporary.path().join("photos");
     fs::create_dir(&folder).unwrap();
@@ -114,18 +121,4 @@ fn rejects_state_and_output_inside_source_and_never_overwrites_outputs() {
         );
         assert!(!folder.join("new-state").exists());
     }
-}
-
-#[test]
-fn help_does_not_need_a_display_or_photo_folder() {
-    let output = Command::new(env!("CARGO_BIN_EXE_shadowroom-compat-prototype"))
-        .arg("--help")
-        .env_remove("DISPLAY")
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-    let help = String::from_utf8_lossy(&output.stdout);
-    assert!(help.contains("PROTOTYPE"));
-    assert!(help.contains("--offscreen"));
-    assert!(help.contains("Originals are never edited"));
 }

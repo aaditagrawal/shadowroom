@@ -218,26 +218,17 @@ mod tests {
 
     #[test]
     fn scale_preserves_presets_and_the_original_import_layout() {
-        for (name, step, width, height) in [
-            ("s", 2, 144., 104.),
-            ("m", 8, 208., 160.),
-            ("l", 14, 288., 224.),
-        ] {
+        for (name, step) in [("s", 2), ("m", 8), ("l", 14)] {
             let mut settings =
                 std::collections::BTreeMap::from([("grid_size".to_owned(), json!(name))]);
             assert_eq!(initial_step(&settings), step);
             assert_eq!(preset(step), name);
-            assert_eq!(
-                ui::thumbnail_metrics(step, false),
-                (width, height, height + 56.)
-            );
             settings.insert("grid_size_step".into(), json!(13));
             assert_eq!(initial_step(&settings), 13);
             settings.insert("grid_size_step".into(), json!(999));
             assert_eq!(initial_step(&settings), step);
         }
         assert_eq!(initial_step(&Default::default()), 8);
-        assert_eq!(ui::thumbnail_metrics(8, true), (180., 120., 184.));
         for import in [true, false] {
             for i in 1..=ui::GRID_SIZE_MAX {
                 let a = ui::thumbnail_metrics(i - 1, import);

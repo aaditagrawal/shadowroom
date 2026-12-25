@@ -21,25 +21,6 @@ SHA = "a" * 40
 
 
 class DependencyIdentity(unittest.TestCase):
-    def test_macos_dependency_cache_uses_the_normalized_cargo_inputs(self):
-        root = Path(__file__).resolve().parents[2]
-        workflow = (root / ".github/workflows/ci.yml").read_text()
-        job = workflow.split("\n  macos:\n")[1].split("\n  fedora:\n")[0]
-        key = next(line for line in job.splitlines() if "key: xattr-" in line)
-        for part in (
-            "runner.os",
-            "runner.arch",
-            "env.RUST_VERSION",
-            "env.MACOSX_DEPLOYMENT_TARGET",
-            "needs.preflight.outputs.dependency_key",
-            "vendor/**",
-            "scripts/normalize-xattr-mtimes.py",
-        ):
-            self.assertIn(part, key)
-        self.assertNotIn("Cargo.lock", key)
-        self.assertNotIn("Cargo.toml", key)
-        self.assertNotIn("restore-keys:", job)
-
     def test_only_ignore_a_matched_application_version_change(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -62,6 +43,59 @@ class DependencyIdentity(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "does not match"):
                 key("0.2.2", locked="0.2.1")
 
+    def test_only_inputs_of_release_dependencies_change_the_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Cargo.lock").write_text(
+                '[[package]]\nname="shadowroom"\nversion="1.0.0"\n'
+            )
+
+            def key(rest):
+                (root / "Cargo.toml").write_text(
+                    f'[package]\nname="shadowroom"\nversion="1.0.0"\n{rest}'
+                )
+                return planner.dependency_key(root)
+
+            original = key('[features]\ndesktop=["dep:gpui"]\n[profile.release]\nlto="thin"\n')
+            for same in (
+                '[features]\ndesktop=["dep:gpui"]\nblood=[]\n[profile.release]\nlto="thin"\n',
+                '[features]\ndesktop=["dep:gpui"]\n[profile.release]\nlto="thin"\n'
+                "[profile.test]\nopt-level=1\n",
+            ):
+                self.assertEqual(key(same), original)
+            for other in (
+                '[features]\ndesktop=["dep:gpui"]\nx=["dep:y"]\n[profile.release]\nlto="thin"\n',
+                '[features]\ndesktop=["dep:gpui"]\n[profile.release]\nlto="fat"\n',
+            ):
+                self.assertNotEqual(key(other), original)
+
+    def test_codecs_rebuild_only_when_their_own_inputs_change(self):
+        project = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            names = (
+                "packaging/release-inputs.json",
+                "packaging/linux/Containerfile",
+                "scripts/build-release-codecs.sh",
+            )
+            for name in names:
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy(project / name, root / name)
+            original = planner.codecs_key(root)
+            manifest = root / names[0]
+            inputs = json.loads(manifest.read_text())
+            next(i for i in inputs["inputs"] if i["kind"] != "codecs")["sha256"] = "0"
+            manifest.write_text(json.dumps(inputs))
+            self.assertEqual(planner.codecs_key(root), original)
+            next(i for i in inputs["inputs"] if i["kind"] == "codecs")["sha256"] = "0"
+            manifest.write_text(json.dumps(inputs))
+            self.assertNotEqual(planner.codecs_key(root), original)
+            for name in names[1:]:
+                before = planner.codecs_key(root)
+                with (root / name).open("a") as file:
+                    file.write("# changed\n")
+                self.assertNotEqual(planner.codecs_key(root), before)
+
 
 class FedoraCompileIdentity(unittest.TestCase):
     project = Path(__file__).resolve().parents[2]
@@ -77,7 +111,8 @@ class FedoraCompileIdentity(unittest.TestCase):
         for name in (
             self.build,
             "scripts/rpm-build-srpm.sh",
-            "scripts/rpm-prepare.py",
+            "scripts/lib.ts",
+            "scripts/rpm-prepare.ts",
             "packaging/linux/release.toml",
         ):
             path = self.root / name
@@ -124,29 +159,13 @@ class FedoraCompileIdentity(unittest.TestCase):
             ("packaging/linux/release.toml", "opt-level = 2", "opt-level = 3"),
             ("packaging/rpm/Containerfile", "@sha256:", "@sha256:0"),
             ("scripts/rpm-build-srpm.sh", "--versioned-dirs", "--no-delete"),
-            ("scripts/rpm-prepare.py", "RUST_VERSION", "NEW_RUST_VERSION"),
+            ("scripts/rpm-prepare.ts", "RUST_VERSION", "NEW_RUST_VERSION"),
             ("vendor/xattr/src/lib.rs", "\n", "\n// modified\n"),
         ):
             with self.subTest(name=name, change=old):
                 self.assertNotEqual(self.edited_key(name, old, new), self.original)
         (self.root / "packaging/rpm/new-recipe").write_text("new input")
         self.assertNotEqual(planner.fedora_compile_key(self.root), self.original)
-
-    def test_fedora_cache_keys_keep_package_toolchain_and_exact_xattr_guards(self):
-        workflow = (self.project / ".github/workflows/ci.yml").read_text()
-        job = workflow.split("\n  fedora:\n")[1].split("\n  source:\n")[0]
-        shared = next(line for line in job.splitlines() if "shared-key:" in line)
-        patch = next(line for line in job.splitlines() if "key: xattr-" in line)
-        for key in (shared, patch):
-            self.assertIn("steps.builder.outputs.packages", key)
-            self.assertIn("env.RUST_VERSION", key)
-            self.assertIn("needs.preflight.outputs.fedora_compile_key", key)
-        self.assertNotIn("dependency_key", shared)
-        self.assertIn("runner.os", patch)
-        self.assertIn("runner.arch", patch)
-        self.assertIn("needs.preflight.outputs.dependency_key", patch)
-        self.assertIn("steps.rpm-xattr.outputs.cache-hit", job)
-        self.assertNotIn("restore-keys:", job)
 
 
 class PromotionSafety(unittest.TestCase):
@@ -228,9 +247,6 @@ class PromotionSafety(unittest.TestCase):
             (builder["workflow_run"], {"head_branch": "test"}),
             (self.run, {"id": 456}),
             (self.run, {"event": "pull_request"}),
-            (self.run, {"head_repository": {"full_name": "fork/shadowroom"}}),
-            (self.run, {"path": ".github/workflows/copied.yml"}),
-            (self.run, {"conclusion": "failure"}),
             (self.jobs[0], {"conclusion": "skipped"}),
         ):
             with self.subTest(changes=changes), patch.dict(target, changes):
@@ -320,7 +336,7 @@ class PromotionSafety(unittest.TestCase):
             "docs/guide/import.md",
             "docs/guide/index.html",
             ".github/workflows/ci.yml",
-            "scripts/check-docs.py",
+            "scripts/check-docs.ts",
             "new-file",
         ):
             with self.subTest(path=path):

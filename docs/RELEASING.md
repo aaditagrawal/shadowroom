@@ -28,9 +28,8 @@ controller input, or macOS notarization. Record the systems actually tested.
    photos cleared for redistribution. Update [image credits](images/README.md).
 4. Generate SHA-256 checksums for the archives. Inspect archive contents for local
    profiles, machine addresses, private photographs, build logs, and experiments.
-   `uv run --no-project python scripts/package-source.py` creates a source tarball
-   and checksum from tracked files under an explicit public-file list, excluding
-   untracked screenshots and build/local artifacts.
+   `scripts/package-source.sh` creates a source tarball and checksum from the
+   committed tree, so untracked screenshots and build/local artifacts stay out.
 5. On macOS, apply the intended distribution identity and notarization process
    before describing an artifact as signed/notarized for distribution.
 

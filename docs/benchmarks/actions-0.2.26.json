@@ -1,0 +1,2584 @@
+{
+  "schema": 2,
+  "method": "Job and step times from gh run view. Tests counted from the logs, per job and feature set.",
+  "runs": [
+    {
+      "run_id": 51416305519,
+      "attempt": 1,
+      "url": "https://github.com/aaditagrawal/shadowroom/actions/runs/51416305519",
+      "head_sha": "1422bbc60124a243e5ed7cebab951c4fa633e1a1",
+      "conclusion": "success",
+      "elapsed_seconds": 723,
+      "summed_job_seconds": 2613,
+      "jobs": [
+        {
+          "name": "Release preflight",
+          "conclusion": "success",
+          "seconds": 18,
+          "steps": [
+            {
+              "name": "Set up job",
+              "seconds": 3
+            },
+            {
+              "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 5
+            },
+            {
+              "name": "Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9",
+              "seconds": 2
+            },
+            {
+              "name": "Validate version, lockfiles and tag",
+              "seconds": 2
+            },
+            {
+              "name": "Release metadata, COPR safety and ABI regression tests",
+              "seconds": 1
+            },
+            {
+              "name": "Package script syntax",
+              "seconds": 0
+            },
+            {
+              "name": "Documentation links",
+              "seconds": 0
+            },
+            {
+              "name": "Plan native checks and exact-commit artifact reuse",
+              "seconds": 1
+            },
+            {
+              "name": "Post Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 0
+            },
+            {
+              "name": "Complete job",
+              "seconds": 1
+            }
+          ]
+        },
+        {
+          "name": "Public source bundle",
+          "conclusion": "success",
+          "seconds": 11,
+          "steps": [
+            {
+              "name": "Set up job",
+              "seconds": 2
+            },
+            {
+              "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 2
+            },
+            {
+              "name": "Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9",
+              "seconds": 1
+            },
+            {
+              "name": "Source archive and checksum",
+              "seconds": 2
+            },
+            {
+              "name": "Run actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+              "seconds": 2
+            },
+            {
+              "name": "Post Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 0
+            },
+            {
+              "name": "Complete job",
+              "seconds": 0
+            }
+          ]
+        },
+        {
+          "name": "Core / macos-15",
+          "conclusion": "success",
+          "seconds": 263,
+          "steps": [
+            {
+              "name": "Set up job",
+              "seconds": 3
+            },
+            {
+              "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 2
+            },
+            {
+              "name": "Run dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec",
+              "seconds": 7
+            },
+            {
+              "name": "Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9",
+              "seconds": 0
+            },
+            {
+              "name": "Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 7
+            },
+            {
+              "name": "Validate version and tag",
+              "seconds": 1
+            },
+            {
+              "name": "Formatting",
+              "seconds": 2
+            },
+            {
+              "name": "Core behavior",
+              "seconds": 121
+            },
+            {
+              "name": "Native media backends",
+              "seconds": 114
+            },
+            {
+              "name": "Post Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 1
+            },
+            {
+              "name": "Post Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 0
+            },
+            {
+              "name": "Complete job",
+              "seconds": 2
+            }
+          ]
+        },
+        {
+          "name": "Linux x86_64 / glibc 2.28",
+          "conclusion": "success",
+          "seconds": 703,
+          "steps": [
+            {
+              "name": "Set up job",
+              "seconds": 1
+            },
+            {
+              "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 2
+            },
+            {
+              "name": "Run dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec",
+              "seconds": 9
+            },
+            {
+              "name": "Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9",
+              "seconds": 1
+            },
+            {
+              "name": "Prepare public EL8 build image",
+              "seconds": 18
+            },
+            {
+              "name": "Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 9
+            },
+            {
+              "name": "Stabilize tracked xattr source timestamps",
+              "seconds": 0
+            },
+            {
+              "name": "Cache patched xattr dependency artifacts",
+              "seconds": 0
+            },
+            {
+              "name": "Run actions/cache@caa296126883cff596d87d8935842f9db880ef25",
+              "seconds": 0
+            },
+            {
+              "name": "Run actions/cache@caa296126883cff596d87d8935842f9db880ef25",
+              "seconds": 1
+            },
+            {
+              "name": "Linux package and headless display tools",
+              "seconds": 12
+            },
+            {
+              "name": "Validate version and tag",
+              "seconds": 0
+            },
+            {
+              "name": "Fetch verified public codec and AppImage sources",
+              "seconds": 1
+            },
+            {
+              "name": "Build Blood kernels",
+              "seconds": 16
+            },
+            {
+              "name": "Build native desktop and codecs on EL8",
+              "seconds": 604
+            },
+            {
+              "name": "Package Linux and AppImage",
+              "seconds": 9
+            },
+            {
+              "name": "Actual AppImage native smoke without FUSE",
+              "seconds": 2
+            },
+            {
+              "name": "Run actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+              "seconds": 2
+            },
+            {
+              "name": "Run actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+              "seconds": 1
+            },
+            {
+              "name": "Post Run actions/cache@caa296126883cff596d87d8935842f9db880ef25",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run actions/cache@caa296126883cff596d87d8935842f9db880ef25",
+              "seconds": 0
+            },
+            {
+              "name": "Post Cache patched xattr dependency artifacts",
+              "seconds": 1
+            },
+            {
+              "name": "Post Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 11
+            },
+            {
+              "name": "Post Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9",
+              "seconds": 1
+            },
+            {
+              "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 0
+            },
+            {
+              "name": "Complete job",
+              "seconds": 0
+            }
+          ]
+        },
+        {
+          "name": "Fedora 44 x86_64 RPM",
+          "conclusion": "success",
+          "seconds": 444,
+          "steps": [
+            {
+              "name": "Set up job",
+              "seconds": 3
+            },
+            {
+              "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 4
+            },
+            {
+              "name": "Run dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec",
+              "seconds": 8
+            },
+            {
+              "name": "Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9",
+              "seconds": 0
+            },
+            {
+              "name": "Prepare Fedora build dependencies",
+              "seconds": 40
+            },
+            {
+              "name": "Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 17
+            },
+            {
+              "name": "Restore only the patched xattr dependency before the RPM rebuild",
+              "seconds": 0
+            },
+            {
+              "name": "Source RPM tools",
+              "seconds": 15
+            },
+            {
+              "name": "Prepare immutable source RPM",
+              "seconds": 16
+            },
+            {
+              "name": "Build and install Fedora RPM",
+              "seconds": 321
+            },
+            {
+              "name": "Run actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+              "seconds": 4
+            },
+            {
+              "name": "Post Restore only the patched xattr dependency before the RPM rebuild",
+              "seconds": 2
+            },
+            {
+              "name": "Post Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 10
+            },
+            {
+              "name": "Post Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 0
+            },
+            {
+              "name": "Complete job",
+              "seconds": 0
+            }
+          ]
+        },
+        {
+          "name": "Core / ubuntu-24.04",
+          "conclusion": "success",
+          "seconds": 653,
+          "steps": [
+            {
+              "name": "Set up job",
+              "seconds": 1
+            },
+            {
+              "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 2
+            },
+            {
+              "name": "Run dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec",
+              "seconds": 9
+            },
+            {
+              "name": "Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9",
+              "seconds": 1
+            },
+            {
+              "name": "Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 4
+            },
+            {
+              "name": "Validate version and tag",
+              "seconds": 0
+            },
+            {
+              "name": "Formatting",
+              "seconds": 2
+            },
+            {
+              "name": "Run Linux core tests on up to four available CPUs",
+              "seconds": 0
+            },
+            {
+              "name": "Core behavior",
+              "seconds": 133
+            },
+            {
+              "name": "Native media backends",
+              "seconds": 110
+            },
+            {
+              "name": "Build Blood kernels",
+              "seconds": 17
+            },
+            {
+              "name": "Native media backends with Blood kernels",
+              "seconds": 226
+            },
+            {
+              "name": "Experimental Rust media backends",
+              "seconds": 108
+            },
+            {
+              "name": "CPU/X11 prototype",
+              "seconds": 28
+            },
+            {
+              "name": "Post Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 9
+            },
+            {
+              "name": "Post Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 1
+            },
+            {
+              "name": "Complete job",
+              "seconds": 0
+            }
+          ]
+        },
+        {
+          "name": "macOS arm64 native package",
+          "conclusion": "success",
+          "seconds": 521,
+          "steps": [
+            {
+              "name": "Set up job",
+              "seconds": 3
+            },
+            {
+              "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 4
+            },
+            {
+              "name": "Run dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec",
+              "seconds": 7
+            },
+            {
+              "name": "Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9",
+              "seconds": 0
+            },
+            {
+              "name": "Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 6
+            },
+            {
+              "name": "Stabilize tracked xattr source timestamps",
+              "seconds": 0
+            },
+            {
+              "name": "Cache patched xattr dependency artifacts",
+              "seconds": 1
+            },
+            {
+              "name": "Validate version and tag",
+              "seconds": 0
+            },
+            {
+              "name": "Build native desktop and remote agent",
+              "seconds": 384
+            },
+            {
+              "name": "Desktop behavior",
+              "seconds": 103
+            },
+            {
+              "name": "Package and verify macOS",
+              "seconds": 7
+            },
+            {
+              "name": "Run actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+              "seconds": 1
+            },
+            {
+              "name": "Post Cache patched xattr dependency artifacts",
+              "seconds": 1
+            },
+            {
+              "name": "Post Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 1
+            },
+            {
+              "name": "Complete job",
+              "seconds": 2
+            }
+          ]
+        }
+      ],
+      "tests_ran": 4776,
+      "tests_ignored": 355
+    },
+    {
+      "run_id": 51435102373,
+      "attempt": 1,
+      "url": "https://github.com/aaditagrawal/shadowroom/actions/runs/51435102373",
+      "head_sha": "1422bbc60124a243e5ed7cebab951c4fa633e1a1",
+      "conclusion": "failure",
+      "elapsed_seconds": 597,
+      "summed_job_seconds": 1988,
+      "jobs": [
+        {
+          "name": "Release preflight",
+          "conclusion": "success",
+          "seconds": 20,
+          "steps": [
+            {
+              "name": "Set up job",
+              "seconds": 2
+            },
+            {
+              "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 5
+            },
+            {
+              "name": "Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9",
+              "seconds": 2
+            },
+            {
+              "name": "Validate version, lockfiles and tag",
+              "seconds": 1
+            },
+            {
+              "name": "Release metadata, COPR safety and ABI regression tests",
+              "seconds": 1
+            },
+            {
+              "name": "Package script syntax",
+              "seconds": 0
+            },
+            {
+              "name": "Documentation links",
+              "seconds": 1
+            },
+            {
+              "name": "Plan native checks and exact-commit artifact reuse",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9",
+              "seconds": 1
+            },
+            {
+              "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 1
+            },
+            {
+              "name": "Complete job",
+              "seconds": 0
+            }
+          ]
+        },
+        {
+          "name": "Core / ubuntu-24.04",
+          "conclusion": "success",
+          "seconds": 501,
+          "steps": [
+            {
+              "name": "Set up job",
+              "seconds": 1
+            },
+            {
+              "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 2
+            },
+            {
+              "name": "Run dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec",
+              "seconds": 7
+            },
+            {
+              "name": "Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9",
+              "seconds": 1
+            },
+            {
+              "name": "Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 3
+            },
+            {
+              "name": "Validate version and tag",
+              "seconds": 0
+            },
+            {
+              "name": "Formatting",
+              "seconds": 2
+            },
+            {
+              "name": "Run Linux core tests on up to four available CPUs",
+              "seconds": 0
+            },
+            {
+              "name": "Core behavior",
+              "seconds": 90
+            },
+            {
+              "name": "Native media backends",
+              "seconds": 90
+            },
+            {
+              "name": "Build Blood kernels",
+              "seconds": 14
+            },
+            {
+              "name": "Native media backends with Blood kernels",
+              "seconds": 189
+            },
+            {
+              "name": "Experimental Rust media backends",
+              "seconds": 87
+            },
+            {
+              "name": "CPU/X11 prototype",
+              "seconds": 12
+            },
+            {
+              "name": "Post Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 0
+            },
+            {
+              "name": "Complete job",
+              "seconds": 0
+            }
+          ]
+        },
+        {
+          "name": "Public source bundle",
+          "conclusion": "success",
+          "seconds": 13,
+          "steps": [
+            {
+              "name": "Set up job",
+              "seconds": 2
+            },
+            {
+              "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 3
+            },
+            {
+              "name": "Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9",
+              "seconds": 1
+            },
+            {
+              "name": "Source archive and checksum",
+              "seconds": 2
+            },
+            {
+              "name": "Run actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+              "seconds": 2
+            },
+            {
+              "name": "Post Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 0
+            },
+            {
+              "name": "Complete job",
+              "seconds": 1
+            }
+          ]
+        },
+        {
+          "name": "Linux x86_64 / glibc 2.28",
+          "conclusion": "success",
+          "seconds": 349,
+          "steps": [
+            {
+              "name": "Set up job",
+              "seconds": 1
+            },
+            {
+              "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 2
+            },
+            {
+              "name": "Run dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec",
+              "seconds": 10
+            },
+            {
+              "name": "Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9",
+              "seconds": 1
+            },
+            {
+              "name": "Prepare public EL8 build image",
+              "seconds": 21
+            },
+            {
+              "name": "Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 9
+            },
+            {
+              "name": "Stabilize tracked xattr source timestamps",
+              "seconds": 0
+            },
+            {
+              "name": "Cache patched xattr dependency artifacts",
+              "seconds": 0
+            },
+            {
+              "name": "Run actions/cache@caa296126883cff596d87d8935842f9db880ef25",
+              "seconds": 1
+            },
+            {
+              "name": "Run actions/cache@caa296126883cff596d87d8935842f9db880ef25",
+              "seconds": 1
+            },
+            {
+              "name": "Linux package and headless display tools",
+              "seconds": 14
+            },
+            {
+              "name": "Validate version and tag",
+              "seconds": 0
+            },
+            {
+              "name": "Fetch verified public codec and AppImage sources",
+              "seconds": 1
+            },
+            {
+              "name": "Build Blood kernels",
+              "seconds": 14
+            },
+            {
+              "name": "Build native desktop and codecs on EL8",
+              "seconds": 258
+            },
+            {
+              "name": "Package Linux and AppImage",
+              "seconds": 8
+            },
+            {
+              "name": "Actual AppImage native smoke without FUSE",
+              "seconds": 2
+            },
+            {
+              "name": "Run actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+              "seconds": 1
+            },
+            {
+              "name": "Run actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+              "seconds": 1
+            },
+            {
+              "name": "Post Run actions/cache@caa296126883cff596d87d8935842f9db880ef25",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run actions/cache@caa296126883cff596d87d8935842f9db880ef25",
+              "seconds": 1
+            },
+            {
+              "name": "Post Cache patched xattr dependency artifacts",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 0
+            },
+            {
+              "name": "Complete job",
+              "seconds": 0
+            }
+          ]
+        },
+        {
+          "name": "Core / macos-15",
+          "conclusion": "failure",
+          "seconds": 258,
+          "steps": [
+            {
+              "name": "Set up job",
+              "seconds": 2
+            },
+            {
+              "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 3
+            },
+            {
+              "name": "Run dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec",
+              "seconds": 8
+            },
+            {
+              "name": "Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9",
+              "seconds": 1
+            },
+            {
+              "name": "Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 6
+            },
+            {
+              "name": "Validate version and tag",
+              "seconds": 1
+            },
+            {
+              "name": "Formatting",
+              "seconds": 2
+            },
+            {
+              "name": "Core behavior",
+              "seconds": 129
+            },
+            {
+              "name": "Native media backends",
+              "seconds": 101
+            },
+            {
+              "name": "Post Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 1
+            },
+            {
+              "name": "Complete job",
+              "seconds": 2
+            }
+          ]
+        },
+        {
+          "name": "Fedora 44 x86_64 RPM",
+          "conclusion": "success",
+          "seconds": 273,
+          "steps": [
+            {
+              "name": "Set up job",
+              "seconds": 2
+            },
+            {
+              "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 1
+            },
+            {
+              "name": "Run dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec",
+              "seconds": 7
+            },
+            {
+              "name": "Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9",
+              "seconds": 1
+            },
+            {
+              "name": "Prepare Fedora build dependencies",
+              "seconds": 30
+            },
+            {
+              "name": "Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 11
+            },
+            {
+              "name": "Restore only the patched xattr dependency before the RPM rebuild",
+              "seconds": 1
+            },
+            {
+              "name": "Source RPM tools",
+              "seconds": 5
+            },
+            {
+              "name": "Prepare immutable source RPM",
+              "seconds": 19
+            },
+            {
+              "name": "Build and install Fedora RPM",
+              "seconds": 189
+            },
+            {
+              "name": "Run actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+              "seconds": 3
+            },
+            {
+              "name": "Post Restore only the patched xattr dependency before the RPM rebuild",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 0
+            },
+            {
+              "name": "Complete job",
+              "seconds": 0
+            }
+          ]
+        },
+        {
+          "name": "macOS arm64 native package",
+          "conclusion": "success",
+          "seconds": 574,
+          "steps": [
+            {
+              "name": "Set up job",
+              "seconds": 4
+            },
+            {
+              "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 4
+            },
+            {
+              "name": "Run dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec",
+              "seconds": 7
+            },
+            {
+              "name": "Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9",
+              "seconds": 0
+            },
+            {
+              "name": "Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 7
+            },
+            {
+              "name": "Stabilize tracked xattr source timestamps",
+              "seconds": 1
+            },
+            {
+              "name": "Cache patched xattr dependency artifacts",
+              "seconds": 0
+            },
+            {
+              "name": "Validate version and tag",
+              "seconds": 1
+            },
+            {
+              "name": "Build native desktop and remote agent",
+              "seconds": 429
+            },
+            {
+              "name": "Desktop behavior",
+              "seconds": 109
+            },
+            {
+              "name": "Package and verify macOS",
+              "seconds": 7
+            },
+            {
+              "name": "Run actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+              "seconds": 2
+            },
+            {
+              "name": "Post Cache patched xattr dependency artifacts",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 1
+            },
+            {
+              "name": "Complete job",
+              "seconds": 1
+            }
+          ]
+        }
+      ],
+      "tests_ran": 4696,
+      "tests_ignored": 351
+    },
+    {
+      "run_id": 51442032088,
+      "attempt": 1,
+      "url": "https://github.com/aaditagrawal/shadowroom/actions/runs/51442032088",
+      "head_sha": "5185caa60bfa254f0aefdb204665bbe799bcb723",
+      "conclusion": "failure",
+      "elapsed_seconds": 386,
+      "summed_job_seconds": 1429,
+      "jobs": [
+        {
+          "name": "Release preflight",
+          "conclusion": "success",
+          "seconds": 14,
+          "steps": [
+            {
+              "name": "Set up job",
+              "seconds": 2
+            },
+            {
+              "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 3
+            },
+            {
+              "name": "Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9",
+              "seconds": 1
+            },
+            {
+              "name": "Run oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
+              "seconds": 2
+            },
+            {
+              "name": "Validate version, lockfiles and tag",
+              "seconds": 0
+            },
+            {
+              "name": "Release metadata, COPR safety and ABI regression tests",
+              "seconds": 1
+            },
+            {
+              "name": "Package script syntax",
+              "seconds": 0
+            },
+            {
+              "name": "Documentation links",
+              "seconds": 0
+            },
+            {
+              "name": "Plan native checks and exact-commit artifact reuse",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
+              "seconds": 1
+            },
+            {
+              "name": "Post Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 0
+            },
+            {
+              "name": "Complete job",
+              "seconds": 0
+            }
+          ]
+        },
+        {
+          "name": "macOS arm64 native package",
+          "conclusion": "success",
+          "seconds": 253,
+          "steps": [
+            {
+              "name": "Set up job",
+              "seconds": 2
+            },
+            {
+              "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 3
+            },
+            {
+              "name": "Run dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec",
+              "seconds": 5
+            },
+            {
+              "name": "Run oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
+              "seconds": 2
+            },
+            {
+              "name": "Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 12
+            },
+            {
+              "name": "Stabilize tracked xattr source timestamps",
+              "seconds": 0
+            },
+            {
+              "name": "Cache patched xattr dependency artifacts",
+              "seconds": 1
+            },
+            {
+              "name": "Validate version and tag",
+              "seconds": 0
+            },
+            {
+              "name": "Build native desktop, remote agent and desktop tests",
+              "seconds": 214
+            },
+            {
+              "name": "Desktop behavior",
+              "seconds": 2
+            },
+            {
+              "name": "Package and verify macOS",
+              "seconds": 6
+            },
+            {
+              "name": "Run actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+              "seconds": 2
+            },
+            {
+              "name": "Post Cache patched xattr dependency artifacts",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 1
+            },
+            {
+              "name": "Complete job",
+              "seconds": 1
+            }
+          ]
+        },
+        {
+          "name": "Fedora 44 x86_64 RPM",
+          "conclusion": "success",
+          "seconds": 277,
+          "steps": [
+            {
+              "name": "Set up job",
+              "seconds": 2
+            },
+            {
+              "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 2
+            },
+            {
+              "name": "Run dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec",
+              "seconds": 7
+            },
+            {
+              "name": "Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9",
+              "seconds": 1
+            },
+            {
+              "name": "Run oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
+              "seconds": 1
+            },
+            {
+              "name": "Prepare Fedora build dependencies",
+              "seconds": 29
+            },
+            {
+              "name": "Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 12
+            },
+            {
+              "name": "Restore only the patched xattr dependency before the RPM rebuild",
+              "seconds": 1
+            },
+            {
+              "name": "Source RPM tools",
+              "seconds": 6
+            },
+            {
+              "name": "Prepare immutable source RPM",
+              "seconds": 22
+            },
+            {
+              "name": "Build and install Fedora RPM",
+              "seconds": 188
+            },
+            {
+              "name": "Run actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+              "seconds": 3
+            },
+            {
+              "name": "Post Restore only the patched xattr dependency before the RPM rebuild",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 0
+            },
+            {
+              "name": "Complete job",
+              "seconds": 0
+            }
+          ]
+        },
+        {
+          "name": "Linux x86_64 / glibc 2.28",
+          "conclusion": "success",
+          "seconds": 369,
+          "steps": [
+            {
+              "name": "Set up job",
+              "seconds": 2
+            },
+            {
+              "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 2
+            },
+            {
+              "name": "Run dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec",
+              "seconds": 10
+            },
+            {
+              "name": "Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9",
+              "seconds": 1
+            },
+            {
+              "name": "Run oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
+              "seconds": 1
+            },
+            {
+              "name": "Prepare public EL8 build image",
+              "seconds": 29
+            },
+            {
+              "name": "Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 12
+            },
+            {
+              "name": "Stabilize tracked xattr source timestamps",
+              "seconds": 0
+            },
+            {
+              "name": "Cache patched xattr dependency artifacts",
+              "seconds": 2
+            },
+            {
+              "name": "Run actions/cache@caa296126883cff596d87d8935842f9db880ef25",
+              "seconds": 2
+            },
+            {
+              "name": "Run actions/cache@caa296126883cff596d87d8935842f9db880ef25",
+              "seconds": 1
+            },
+            {
+              "name": "Linux package and headless display tools",
+              "seconds": 15
+            },
+            {
+              "name": "Validate version and tag",
+              "seconds": 0
+            },
+            {
+              "name": "Fetch verified public codec and AppImage sources",
+              "seconds": 2
+            },
+            {
+              "name": "Build Blood kernels",
+              "seconds": 15
+            },
+            {
+              "name": "Build native desktop and codecs on EL8",
+              "seconds": 256
+            },
+            {
+              "name": "Package Linux and AppImage",
+              "seconds": 7
+            },
+            {
+              "name": "Actual AppImage native smoke without FUSE",
+              "seconds": 1
+            },
+            {
+              "name": "Run actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+              "seconds": 3
+            },
+            {
+              "name": "Run actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+              "seconds": 2
+            },
+            {
+              "name": "Post Run actions/cache@caa296126883cff596d87d8935842f9db880ef25",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run actions/cache@caa296126883cff596d87d8935842f9db880ef25",
+              "seconds": 0
+            },
+            {
+              "name": "Post Cache patched xattr dependency artifacts",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 1
+            },
+            {
+              "name": "Post Run oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 0
+            },
+            {
+              "name": "Complete job",
+              "seconds": 0
+            }
+          ]
+        },
+        {
+          "name": "Public source bundle",
+          "conclusion": "success",
+          "seconds": 15,
+          "steps": [
+            {
+              "name": "Set up job",
+              "seconds": 2
+            },
+            {
+              "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 3
+            },
+            {
+              "name": "Run oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
+              "seconds": 3
+            },
+            {
+              "name": "Source archive and checksum",
+              "seconds": 1
+            },
+            {
+              "name": "Run actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+              "seconds": 2
+            },
+            {
+              "name": "Post Run oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 1
+            },
+            {
+              "name": "Complete job",
+              "seconds": 0
+            }
+          ]
+        },
+        {
+          "name": "Core / macos-15",
+          "conclusion": "failure",
+          "seconds": 216,
+          "steps": [
+            {
+              "name": "Set up job",
+              "seconds": 2
+            },
+            {
+              "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 3
+            },
+            {
+              "name": "Run dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec",
+              "seconds": 8
+            },
+            {
+              "name": "Run oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
+              "seconds": 1
+            },
+            {
+              "name": "Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 10
+            },
+            {
+              "name": "Validate version and tag",
+              "seconds": 0
+            },
+            {
+              "name": "Formatting",
+              "seconds": 2
+            },
+            {
+              "name": "Run core tests on every CPU, with Linux temporary files in memory",
+              "seconds": 0
+            },
+            {
+              "name": "Core behavior",
+              "seconds": 94
+            },
+            {
+              "name": "Native media backends",
+              "seconds": 90
+            },
+            {
+              "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 2
+            },
+            {
+              "name": "Complete job",
+              "seconds": 1
+            }
+          ]
+        },
+        {
+          "name": "Core / ubuntu-24.04",
+          "conclusion": "success",
+          "seconds": 285,
+          "steps": [
+            {
+              "name": "Set up job",
+              "seconds": 1
+            },
+            {
+              "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 2
+            },
+            {
+              "name": "Run dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec",
+              "seconds": 8
+            },
+            {
+              "name": "Run oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
+              "seconds": 2
+            },
+            {
+              "name": "Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 4
+            },
+            {
+              "name": "Validate version and tag",
+              "seconds": 0
+            },
+            {
+              "name": "Formatting",
+              "seconds": 2
+            },
+            {
+              "name": "Run core tests on every CPU, with Linux temporary files in memory",
+              "seconds": 0
+            },
+            {
+              "name": "Core behavior",
+              "seconds": 54
+            },
+            {
+              "name": "Native media backends",
+              "seconds": 55
+            },
+            {
+              "name": "Build Blood kernels",
+              "seconds": 12
+            },
+            {
+              "name": "Native media backends with Blood kernels",
+              "seconds": 76
+            },
+            {
+              "name": "Experimental Rust media backends",
+              "seconds": 53
+            },
+            {
+              "name": "CPU/X11 prototype",
+              "seconds": 13
+            },
+            {
+              "name": "Post Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 1
+            },
+            {
+              "name": "Complete job",
+              "seconds": 0
+            }
+          ]
+        }
+      ],
+      "tests_ran": 4705,
+      "tests_ignored": 351
+    },
+    {
+      "run_id": 51445909760,
+      "attempt": 1,
+      "url": "https://github.com/aaditagrawal/shadowroom/actions/runs/51445909760",
+      "head_sha": "2113e924f5490f6742d2465391ef2b8d7bb33c0b",
+      "conclusion": "success",
+      "elapsed_seconds": 438,
+      "summed_job_seconds": 1479,
+      "jobs": [
+        {
+          "name": "Release preflight",
+          "conclusion": "success",
+          "seconds": 15,
+          "steps": [
+            {
+              "name": "Set up job",
+              "seconds": 2
+            },
+            {
+              "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 4
+            },
+            {
+              "name": "Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9",
+              "seconds": 1
+            },
+            {
+              "name": "Run oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
+              "seconds": 2
+            },
+            {
+              "name": "Validate version, lockfiles and tag",
+              "seconds": 0
+            },
+            {
+              "name": "Release metadata, COPR safety and ABI regression tests",
+              "seconds": 0
+            },
+            {
+              "name": "Package script syntax",
+              "seconds": 1
+            },
+            {
+              "name": "Documentation links",
+              "seconds": 0
+            },
+            {
+              "name": "Plan native checks and exact-commit artifact reuse",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 1
+            },
+            {
+              "name": "Complete job",
+              "seconds": 0
+            }
+          ]
+        },
+        {
+          "name": "macOS arm64 native package",
+          "conclusion": "success",
+          "seconds": 408,
+          "steps": [
+            {
+              "name": "Set up job",
+              "seconds": 2
+            },
+            {
+              "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 4
+            },
+            {
+              "name": "Run dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec",
+              "seconds": 8
+            },
+            {
+              "name": "Run oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
+              "seconds": 1
+            },
+            {
+              "name": "Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 19
+            },
+            {
+              "name": "Stabilize tracked xattr source timestamps",
+              "seconds": 0
+            },
+            {
+              "name": "Cache patched xattr dependency artifacts",
+              "seconds": 1
+            },
+            {
+              "name": "Validate version and tag",
+              "seconds": 0
+            },
+            {
+              "name": "Build native desktop, remote agent and desktop tests",
+              "seconds": 346
+            },
+            {
+              "name": "Desktop behavior",
+              "seconds": 4
+            },
+            {
+              "name": "Package and verify macOS",
+              "seconds": 11
+            },
+            {
+              "name": "Run actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+              "seconds": 3
+            },
+            {
+              "name": "Post Cache patched xattr dependency artifacts",
+              "seconds": 1
+            },
+            {
+              "name": "Post Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
+              "seconds": 1
+            },
+            {
+              "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 0
+            },
+            {
+              "name": "Complete job",
+              "seconds": 3
+            }
+          ]
+        },
+        {
+          "name": "Public source bundle",
+          "conclusion": "success",
+          "seconds": 16,
+          "steps": [
+            {
+              "name": "Set up job",
+              "seconds": 1
+            },
+            {
+              "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 6
+            },
+            {
+              "name": "Run oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
+              "seconds": 2
+            },
+            {
+              "name": "Source archive and checksum",
+              "seconds": 1
+            },
+            {
+              "name": "Run actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+              "seconds": 1
+            },
+            {
+              "name": "Post Run oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
+              "seconds": 1
+            },
+            {
+              "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 0
+            },
+            {
+              "name": "Complete job",
+              "seconds": 0
+            }
+          ]
+        },
+        {
+          "name": "Linux x86_64 / glibc 2.28",
+          "conclusion": "success",
+          "seconds": 342,
+          "steps": [
+            {
+              "name": "Set up job",
+              "seconds": 3
+            },
+            {
+              "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 1
+            },
+            {
+              "name": "Run dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec",
+              "seconds": 9
+            },
+            {
+              "name": "Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9",
+              "seconds": 1
+            },
+            {
+              "name": "Run oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
+              "seconds": 2
+            },
+            {
+              "name": "Prepare public EL8 build image",
+              "seconds": 22
+            },
+            {
+              "name": "Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 10
+            },
+            {
+              "name": "Stabilize tracked xattr source timestamps",
+              "seconds": 0
+            },
+            {
+              "name": "Cache patched xattr dependency artifacts",
+              "seconds": 1
+            },
+            {
+              "name": "Run actions/cache@caa296126883cff596d87d8935842f9db880ef25",
+              "seconds": 1
+            },
+            {
+              "name": "Run actions/cache@caa296126883cff596d87d8935842f9db880ef25",
+              "seconds": 2
+            },
+            {
+              "name": "Validate version and tag",
+              "seconds": 0
+            },
+            {
+              "name": "Fetch verified public codec and AppImage sources",
+              "seconds": 2
+            },
+            {
+              "name": "Cache Blood kernels",
+              "seconds": 0
+            },
+            {
+              "name": "Build Blood kernels",
+              "seconds": 16
+            },
+            {
+              "name": "Build native desktop and codecs on EL8",
+              "seconds": 252
+            },
+            {
+              "name": "Package Linux and AppImage",
+              "seconds": 7
+            },
+            {
+              "name": "Actual AppImage native smoke without FUSE",
+              "seconds": 3
+            },
+            {
+              "name": "Run actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+              "seconds": 2
+            },
+            {
+              "name": "Run actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+              "seconds": 1
+            },
+            {
+              "name": "Post Cache Blood kernels",
+              "seconds": 1
+            },
+            {
+              "name": "Post Run actions/cache@caa296126883cff596d87d8935842f9db880ef25",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run actions/cache@caa296126883cff596d87d8935842f9db880ef25",
+              "seconds": 1
+            },
+            {
+              "name": "Post Cache patched xattr dependency artifacts",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 1
+            },
+            {
+              "name": "Complete job",
+              "seconds": 0
+            }
+          ]
+        },
+        {
+          "name": "Fedora 44 x86_64 RPM",
+          "conclusion": "success",
+          "seconds": 247,
+          "steps": [
+            {
+              "name": "Set up job",
+              "seconds": 2
+            },
+            {
+              "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 2
+            },
+            {
+              "name": "Run dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec",
+              "seconds": 7
+            },
+            {
+              "name": "Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9",
+              "seconds": 0
+            },
+            {
+              "name": "Run oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
+              "seconds": 1
+            },
+            {
+              "name": "Prepare Fedora build dependencies",
+              "seconds": 39
+            },
+            {
+              "name": "Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 12
+            },
+            {
+              "name": "Restore only the patched xattr dependency before the RPM rebuild",
+              "seconds": 1
+            },
+            {
+              "name": "Source RPM tools",
+              "seconds": 5
+            },
+            {
+              "name": "Prepare immutable source RPM",
+              "seconds": 21
+            },
+            {
+              "name": "Build and install Fedora RPM",
+              "seconds": 151
+            },
+            {
+              "name": "Run actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+              "seconds": 3
+            },
+            {
+              "name": "Post Restore only the patched xattr dependency before the RPM rebuild",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 0
+            },
+            {
+              "name": "Complete job",
+              "seconds": 0
+            }
+          ]
+        },
+        {
+          "name": "Core / macos-15",
+          "conclusion": "success",
+          "seconds": 211,
+          "steps": [
+            {
+              "name": "Set up job",
+              "seconds": 2
+            },
+            {
+              "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 4
+            },
+            {
+              "name": "Run dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec",
+              "seconds": 9
+            },
+            {
+              "name": "Run oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
+              "seconds": 1
+            },
+            {
+              "name": "Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 10
+            },
+            {
+              "name": "Validate version and tag",
+              "seconds": 1
+            },
+            {
+              "name": "Formatting",
+              "seconds": 2
+            },
+            {
+              "name": "Run core tests on every CPU, with Linux temporary files in memory",
+              "seconds": 0
+            },
+            {
+              "name": "Core behavior",
+              "seconds": 90
+            },
+            {
+              "name": "Native media backends",
+              "seconds": 86
+            },
+            {
+              "name": "Post Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 1
+            },
+            {
+              "name": "Post Run oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 0
+            },
+            {
+              "name": "Complete job",
+              "seconds": 2
+            }
+          ]
+        },
+        {
+          "name": "Core / ubuntu-24.04",
+          "conclusion": "success",
+          "seconds": 240,
+          "steps": [
+            {
+              "name": "Set up job",
+              "seconds": 2
+            },
+            {
+              "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 2
+            },
+            {
+              "name": "Run dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec",
+              "seconds": 7
+            },
+            {
+              "name": "Run oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
+              "seconds": 1
+            },
+            {
+              "name": "Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 5
+            },
+            {
+              "name": "Validate version and tag",
+              "seconds": 0
+            },
+            {
+              "name": "Formatting",
+              "seconds": 1
+            },
+            {
+              "name": "Run core tests on every CPU, with Linux temporary files in memory",
+              "seconds": 0
+            },
+            {
+              "name": "Core behavior",
+              "seconds": 46
+            },
+            {
+              "name": "Native media backends",
+              "seconds": 46
+            },
+            {
+              "name": "Cache Blood kernels",
+              "seconds": 1
+            },
+            {
+              "name": "Build Blood kernels",
+              "seconds": 11
+            },
+            {
+              "name": "Native media backends with Blood kernels",
+              "seconds": 59
+            },
+            {
+              "name": "Experimental Rust media backends",
+              "seconds": 45
+            },
+            {
+              "name": "CPU/X11 prototype",
+              "seconds": 9
+            },
+            {
+              "name": "Post Cache Blood kernels",
+              "seconds": 1
+            },
+            {
+              "name": "Post Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
+              "seconds": 1
+            },
+            {
+              "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 0
+            },
+            {
+              "name": "Complete job",
+              "seconds": 0
+            }
+          ]
+        }
+      ],
+      "tests_ran": 4786,
+      "tests_ignored": 355
+    },
+    {
+      "run_id": 51447370033,
+      "attempt": 1,
+      "url": "https://github.com/aaditagrawal/shadowroom/actions/runs/51447370033",
+      "head_sha": "2113e924f5490f6742d2465391ef2b8d7bb33c0b",
+      "conclusion": "success",
+      "elapsed_seconds": 381,
+      "summed_job_seconds": 1470,
+      "jobs": [
+        {
+          "name": "Release preflight",
+          "conclusion": "success",
+          "seconds": 24,
+          "steps": [
+            {
+              "name": "Set up job",
+              "seconds": 3
+            },
+            {
+              "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 5
+            },
+            {
+              "name": "Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9",
+              "seconds": 2
+            },
+            {
+              "name": "Run oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
+              "seconds": 3
+            },
+            {
+              "name": "Validate version, lockfiles and tag",
+              "seconds": 0
+            },
+            {
+              "name": "Release metadata, COPR safety and ABI regression tests",
+              "seconds": 4
+            },
+            {
+              "name": "Package script syntax",
+              "seconds": 0
+            },
+            {
+              "name": "Documentation links",
+              "seconds": 0
+            },
+            {
+              "name": "Plan native checks and exact-commit artifact reuse",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
+              "seconds": 1
+            },
+            {
+              "name": "Post Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 1
+            },
+            {
+              "name": "Complete job",
+              "seconds": 0
+            }
+          ]
+        },
+        {
+          "name": "Core / macos-15",
+          "conclusion": "success",
+          "seconds": 226,
+          "steps": [
+            {
+              "name": "Set up job",
+              "seconds": 2
+            },
+            {
+              "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 4
+            },
+            {
+              "name": "Run dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec",
+              "seconds": 8
+            },
+            {
+              "name": "Run oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
+              "seconds": 2
+            },
+            {
+              "name": "Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 11
+            },
+            {
+              "name": "Validate version and tag",
+              "seconds": 1
+            },
+            {
+              "name": "Formatting",
+              "seconds": 4
+            },
+            {
+              "name": "Run core tests on every CPU, with Linux temporary files in memory",
+              "seconds": 0
+            },
+            {
+              "name": "Core behavior",
+              "seconds": 98
+            },
+            {
+              "name": "Native media backends",
+              "seconds": 89
+            },
+            {
+              "name": "Post Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 1
+            },
+            {
+              "name": "Complete job",
+              "seconds": 2
+            }
+          ]
+        },
+        {
+          "name": "Fedora 44 x86_64 RPM",
+          "conclusion": "success",
+          "seconds": 344,
+          "steps": [
+            {
+              "name": "Set up job",
+              "seconds": 2
+            },
+            {
+              "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 2
+            },
+            {
+              "name": "Run dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec",
+              "seconds": 9
+            },
+            {
+              "name": "Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9",
+              "seconds": 1
+            },
+            {
+              "name": "Run oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
+              "seconds": 2
+            },
+            {
+              "name": "Prepare Fedora build dependencies",
+              "seconds": 27
+            },
+            {
+              "name": "Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 12
+            },
+            {
+              "name": "Restore only the patched xattr dependency before the RPM rebuild",
+              "seconds": 0
+            },
+            {
+              "name": "Source RPM tools",
+              "seconds": 9
+            },
+            {
+              "name": "Prepare immutable source RPM",
+              "seconds": 27
+            },
+            {
+              "name": "Build and install Fedora RPM",
+              "seconds": 247
+            },
+            {
+              "name": "Run actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+              "seconds": 2
+            },
+            {
+              "name": "Post Restore only the patched xattr dependency before the RPM rebuild",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 1
+            },
+            {
+              "name": "Post Run oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 0
+            },
+            {
+              "name": "Complete job",
+              "seconds": 0
+            }
+          ]
+        },
+        {
+          "name": "Core / ubuntu-24.04",
+          "conclusion": "success",
+          "seconds": 249,
+          "steps": [
+            {
+              "name": "Set up job",
+              "seconds": 2
+            },
+            {
+              "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 4
+            },
+            {
+              "name": "Run dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec",
+              "seconds": 9
+            },
+            {
+              "name": "Run oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
+              "seconds": 1
+            },
+            {
+              "name": "Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 4
+            },
+            {
+              "name": "Validate version and tag",
+              "seconds": 0
+            },
+            {
+              "name": "Formatting",
+              "seconds": 1
+            },
+            {
+              "name": "Run core tests on every CPU, with Linux temporary files in memory",
+              "seconds": 0
+            },
+            {
+              "name": "Core behavior",
+              "seconds": 49
+            },
+            {
+              "name": "Native media backends",
+              "seconds": 50
+            },
+            {
+              "name": "Cache Blood kernels",
+              "seconds": 0
+            },
+            {
+              "name": "Native media backends with Blood kernels",
+              "seconds": 67
+            },
+            {
+              "name": "Experimental Rust media backends",
+              "seconds": 49
+            },
+            {
+              "name": "CPU/X11 prototype",
+              "seconds": 11
+            },
+            {
+              "name": "Post Cache Blood kernels",
+              "seconds": 1
+            },
+            {
+              "name": "Post Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 0
+            },
+            {
+              "name": "Complete job",
+              "seconds": 0
+            }
+          ]
+        },
+        {
+          "name": "Linux x86_64 / glibc 2.28",
+          "conclusion": "success",
+          "seconds": 268,
+          "steps": [
+            {
+              "name": "Set up job",
+              "seconds": 2
+            },
+            {
+              "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 2
+            },
+            {
+              "name": "Run dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec",
+              "seconds": 8
+            },
+            {
+              "name": "Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9",
+              "seconds": 1
+            },
+            {
+              "name": "Run oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
+              "seconds": 1
+            },
+            {
+              "name": "Prepare public EL8 build image",
+              "seconds": 24
+            },
+            {
+              "name": "Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 9
+            },
+            {
+              "name": "Stabilize tracked xattr source timestamps",
+              "seconds": 0
+            },
+            {
+              "name": "Cache patched xattr dependency artifacts",
+              "seconds": 1
+            },
+            {
+              "name": "Run actions/cache@caa296126883cff596d87d8935842f9db880ef25",
+              "seconds": 0
+            },
+            {
+              "name": "Run actions/cache@caa296126883cff596d87d8935842f9db880ef25",
+              "seconds": 1
+            },
+            {
+              "name": "Validate version and tag",
+              "seconds": 0
+            },
+            {
+              "name": "Fetch verified public codec and AppImage sources",
+              "seconds": 1
+            },
+            {
+              "name": "Cache Blood kernels",
+              "seconds": 1
+            },
+            {
+              "name": "Build native desktop and codecs on EL8",
+              "seconds": 201
+            },
+            {
+              "name": "Package Linux and AppImage",
+              "seconds": 6
+            },
+            {
+              "name": "Actual AppImage native smoke without FUSE",
+              "seconds": 4
+            },
+            {
+              "name": "Run actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+              "seconds": 1
+            },
+            {
+              "name": "Run actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+              "seconds": 1
+            },
+            {
+              "name": "Post Cache Blood kernels",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run actions/cache@caa296126883cff596d87d8935842f9db880ef25",
+              "seconds": 1
+            },
+            {
+              "name": "Post Run actions/cache@caa296126883cff596d87d8935842f9db880ef25",
+              "seconds": 0
+            },
+            {
+              "name": "Post Cache patched xattr dependency artifacts",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 1
+            },
+            {
+              "name": "Complete job",
+              "seconds": 0
+            }
+          ]
+        },
+        {
+          "name": "macOS arm64 native package",
+          "conclusion": "success",
+          "seconds": 346,
+          "steps": [
+            {
+              "name": "Set up job",
+              "seconds": 3
+            },
+            {
+              "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 3
+            },
+            {
+              "name": "Run dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec",
+              "seconds": 7
+            },
+            {
+              "name": "Run oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
+              "seconds": 2
+            },
+            {
+              "name": "Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 11
+            },
+            {
+              "name": "Stabilize tracked xattr source timestamps",
+              "seconds": 0
+            },
+            {
+              "name": "Cache patched xattr dependency artifacts",
+              "seconds": 0
+            },
+            {
+              "name": "Validate version and tag",
+              "seconds": 0
+            },
+            {
+              "name": "Build native desktop, remote agent and desktop tests",
+              "seconds": 301
+            },
+            {
+              "name": "Desktop behavior",
+              "seconds": 3
+            },
+            {
+              "name": "Package and verify macOS",
+              "seconds": 9
+            },
+            {
+              "name": "Run actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+              "seconds": 1
+            },
+            {
+              "name": "Post Cache patched xattr dependency artifacts",
+              "seconds": 1
+            },
+            {
+              "name": "Post Run Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
+              "seconds": 1
+            },
+            {
+              "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 0
+            },
+            {
+              "name": "Complete job",
+              "seconds": 2
+            }
+          ]
+        },
+        {
+          "name": "Public source bundle",
+          "conclusion": "success",
+          "seconds": 13,
+          "steps": [
+            {
+              "name": "Set up job",
+              "seconds": 1
+            },
+            {
+              "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 4
+            },
+            {
+              "name": "Run oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
+              "seconds": 2
+            },
+            {
+              "name": "Source archive and checksum",
+              "seconds": 1
+            },
+            {
+              "name": "Run actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+              "seconds": 2
+            },
+            {
+              "name": "Post Run oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
+              "seconds": 0
+            },
+            {
+              "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "seconds": 1
+            },
+            {
+              "name": "Complete job",
+              "seconds": 0
+            }
+          ]
+        }
+      ],
+      "tests_ran": 4786,
+      "tests_ignored": 355
+    }
+  ]
+}

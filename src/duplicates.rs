@@ -895,12 +895,6 @@ mod tests {
             .collect()
     }
 
-    fn copy_of(candidate: &Candidate) -> Candidate {
-        Candidate {
-            id: candidate.id,
-            sources: candidate.sources.clone(),
-        }
-    }
     fn sized(rng: &mut rand::rngs::StdRng, count: usize, different: u64) -> Vec<Candidate> {
         (0..count)
             .map(|i| {
@@ -931,6 +925,7 @@ mod tests {
         }
     }
 
+    /// Good test: caught photos without a hash grouped with an empty hash.
     #[test]
     fn hash_groups_match_the_rust_order() {
         let mut rng = testing::random(10);
@@ -947,39 +942,6 @@ mod tests {
                 }
             }
             testing::same(|| grouped(&keys));
-        }
-    }
-
-    #[test]
-    #[ignore = "compare the kernels with Rust using --release --ignored --nocapture"]
-    fn benchmark_duplicate_kernels() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("a");
-        fs::write(&path, "photo").unwrap();
-        let metadata = path.metadata().unwrap();
-        testing::time("fingerprint x1000", 500, || {
-            for _ in 0..1000 {
-                std::hint::black_box(fingerprint(std::hint::black_box(&metadata))).unwrap();
-            }
-        });
-        let mut rng = testing::random(11);
-        for count in [2262, 50_000] {
-            let candidates = sized(&mut rng, count, count as u64);
-            testing::time(&format!("size buckets of {count}, with a copy"), 40, || {
-                same_sizes(candidates.iter().map(copy_of).collect())
-            });
-            testing::time(&format!("copy {count} candidates"), 40, || {
-                candidates.iter().map(copy_of).collect::<Vec<_>>()
-            });
-        }
-        for count in [64, 2262, 20_000] {
-            let keys = keyed(&mut rng, count, count / 2);
-            testing::time(
-                &format!("group {count} hashes, with a copy of the input"),
-                60,
-                || grouped(&keys),
-            );
-            testing::time(&format!("copy {count} hashes"), 60, || keys.clone());
         }
     }
 
@@ -1084,33 +1046,6 @@ mod tests {
         assert!(prepare_cleanup_for_scan(groups, proof).is_err());
     }
     #[test]
-    #[ignore]
-    fn bench_cache_flush_write_lock() {
-        let directory = tempfile::tempdir_in(
-            std::env::var_os("SHADOWROOM_INDEX_BENCH_DIR").unwrap_or_else(|| "/tmp".into()),
-        )
-        .unwrap();
-        let database = directory.path().join("catalog.sqlite3");
-        drop(Catalog::open(&database).unwrap());
-        let mut cache = Cache::open(&database).unwrap();
-        let started = Instant::now();
-        for i in 0..3200 {
-            cache
-                .put(Record {
-                    path: format!("/photos/{i:05}.jpg").into(),
-                    fingerprint: format!("fingerprint-{i}"),
-                    sample: "0".repeat(64),
-                    full: None,
-                })
-                .unwrap();
-        }
-        cache.flush().unwrap();
-        eprintln!(
-            "BENCH duplicate cache: 100 flushes of 32 records: {:?}",
-            started.elapsed()
-        );
-    }
-    #[test]
     fn overlapping_samples_preserve_v1_digest_and_read_small_files_once() {
         let directory = tempfile::tempdir().unwrap();
         for size in [
@@ -1182,84 +1117,7 @@ mod tests {
         assert_eq!(state.bytes_read, 40_000);
         assert!(state.errors.is_empty());
     }
-    fn reference_throttled_full_hash(
-        source: &Source,
-        state: &mut DuplicateScanState,
-        cancelled: &AtomicBool,
-        buffer: &mut [u8],
-        progress: &mut impl FnMut(&DuplicateScanState),
-        update_at: &mut Instant,
-    ) -> Result<String> {
-        let mut file = source.open()?;
-        let mut hash = blake3::Hasher::new();
-        let mut remaining = source.size;
-        while remaining > 0 {
-            if stopped(cancelled) {
-                bail!("Scan cancelled");
-            }
-            let length = remaining.min(buffer.len() as u64) as usize;
-            file.read_exact(&mut buffer[..length])?;
-            hash.update(&buffer[..length]);
-            state.bytes_read += length as u64;
-            remaining -= length as u64;
-            // Cooperative background priority, bounded to one reader. Never hold a
-            // catalog mutex/SQLite transaction while yielding or touching originals.
-            if update_at.elapsed() >= Duration::from_millis(100) {
-                progress(state);
-                *update_at = Instant::now();
-            }
-            thread::sleep(Duration::from_millis(1));
-        }
-        if fingerprint(&file.metadata()?)? != source.fingerprint {
-            bail!("Source changed while hashing: {}", source.path.display());
-        }
-        source.validate()?;
-        Ok(hash.finalize().to_hex().to_string())
-    }
 
-    #[test]
-    #[ignore]
-    fn bench_full_hash_throttle() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("large.raw");
-        fs::write(&path, vec![37u8; 32 * 1024 * 1024]).unwrap();
-        let source = Source::read(&path).unwrap();
-        let mut buffer = vec![0u8; CHUNK];
-        let cancelled = AtomicBool::new(false);
-        for legacy in [true, false] {
-            let mut state = DuplicateScanState::default();
-            let began = Instant::now();
-            let mut update_at = Instant::now();
-            for _ in 0..3 {
-                let digest = if legacy {
-                    reference_throttled_full_hash(
-                        &source,
-                        &mut state,
-                        &cancelled,
-                        &mut buffer,
-                        &mut |_| {},
-                        &mut update_at,
-                    )
-                } else {
-                    full_hash(
-                        &source,
-                        &mut state,
-                        &cancelled,
-                        &mut buffer,
-                        &mut |_| {},
-                        &mut update_at,
-                    )
-                }
-                .unwrap();
-                std::hint::black_box(digest);
-            }
-            eprintln!(
-                "full hash legacy={legacy} 32MiB mean {:?}, bytes {}",
-                began.elapsed() / 3,
-                state.bytes_read / 3
-            );
-        }
-    }
     #[test]
     fn duplicate_groups_match_exact_bytes_for_randomized_trees() {
         use rand::{Rng, SeedableRng};
@@ -1308,44 +1166,6 @@ mod tests {
             assert_eq!(warm.groups, expected);
             assert_eq!(warm.bytes_read, 0);
         }
-    }
-    #[test]
-    #[ignore]
-    fn bench_duplicate_reads() {
-        let directory = tempfile::tempdir().unwrap();
-        let database = directory.path().join("catalog.db");
-        let mut photos = Vec::new();
-        for id in 0..128 {
-            let path = directory.path().join(format!("{id:04}.raw"));
-            let mut bytes = vec![0u8; 256 * 1024];
-            bytes[0] = (id / 2) as u8;
-            fs::write(&path, bytes).unwrap();
-            photos.push(photo(id, path));
-        }
-        for id in 128..192 {
-            let path = directory.path().join(format!("{id:04}.raw"));
-            fs::write(&path, vec![0u8; id as usize]).unwrap();
-            photos.push(photo(id, path));
-        }
-        let catalog = Catalog::open(&database).unwrap();
-        catalog.upsert_photos(&photos).unwrap();
-        let photos = catalog.photos().unwrap();
-        let began = Instant::now();
-        let cold = run(photos.clone(), &database);
-        assert_eq!(cold.groups.len(), 64);
-        eprintln!(
-            "duplicates cold {:?}, bytes {}, groups {}",
-            began.elapsed(),
-            cold.bytes_read,
-            cold.groups.len()
-        );
-        let began = Instant::now();
-        let warm = run(photos, &database);
-        eprintln!(
-            "duplicates warm {:?}, bytes {}",
-            began.elapsed(),
-            warm.bytes_read
-        );
     }
     #[test]
     fn full_verification_rejects_sample_collision_and_warm_cache_skips_source_reads() {

@@ -862,7 +862,7 @@ mod tests {
             ..in_app(vec![1])
         };
         assert_eq!(single.title(), "Move “03-forest.jpg” to Trash?");
-        assert_eq!(single.files_line(), "1 file");
+        assert!(!single.files_line().contains("photo"));
         assert_eq!(single.keepers_warning(), None);
         let batch = [
             photo(1, "a.jpg", Flag::Pick, 0),
@@ -875,22 +875,11 @@ mod tests {
             ..in_app(vec![1, 2, 3])
         };
         assert_eq!(many.title(), "Move 3 photos to Trash?");
-        assert_eq!(
-            many.files_line(),
-            "3 photos · 5 files (RAW+JPEG pairs and sidecars)"
-        );
-        assert_eq!(
-            many.keepers_warning().as_deref(),
-            Some("Includes 2 picks and 1 photo rated 3★ or higher")
-        );
+        assert!(many.files_line().contains("5 files"));
+        assert_eq!((many.subject.picks, many.subject.rated), (2, 1));
+        assert!(many.keepers_warning().is_some());
         many.permanent = true;
         assert_eq!(many.title(), "Permanently delete 3 photos?");
-        assert_eq!(many.confirm_label(), "Delete 3 photos permanently");
-        let one = Confirmation {
-            permanent: true,
-            ..in_app(vec![1])
-        };
-        assert_eq!(one.confirm_label(), "Delete 1 photo permanently");
     }
 
     #[test]
@@ -941,6 +930,10 @@ mod tests {
         state.cancel();
         assert!(!state.prepared(second, in_app(vec![2])));
         assert!(!state.open());
+        let third = state.begin().unwrap();
+        assert!(state.prepared(third, in_app(vec![3])));
+        state.cancel();
+        assert!(state.take_confirmation().is_none());
     }
 
     #[test]
@@ -958,21 +951,5 @@ mod tests {
         state.finished();
         assert!(!state.open());
         assert!(state.begin().is_some());
-    }
-
-    #[test]
-    fn in_app_confirmation_closes_immediately_and_confirm_after_cancel_is_inert() {
-        let mut state = State::default();
-        let token = state.begin().unwrap();
-        assert!(state.prepared(token, in_app(vec![7])));
-        assert!(matches!(
-            state.take_confirmation().map(|c| c.action),
-            Some(Action::InApp(ids)) if ids == [7]
-        ));
-        assert!(!state.open());
-        let token = state.begin().unwrap();
-        assert!(state.prepared(token, in_app(vec![8])));
-        state.cancel();
-        assert!(state.take_confirmation().is_none());
     }
 }

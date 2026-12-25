@@ -792,10 +792,6 @@ mod tests {
         draft.settings.ingest_restart_day_sequence = true;
         assert_eq!(draft.changed_count(), 1);
         assert_eq!(draft.patch()["ingest_restart_day_sequence"], true);
-        assert_eq!(
-            super::preferences::choice_group("ingest_restart_day_sequence"),
-            Some("pref-day-sequence")
-        );
         drop(draft);
         assert!(!base.ingest_restart_day_sequence);
     }

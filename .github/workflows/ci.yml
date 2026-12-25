@@ -37,6 +37,7 @@ jobs:
     outputs:
       dependency_key: ${{ steps.plan.outputs.dependency_key }}
       fedora_compile_key: ${{ steps.plan.outputs.fedora_compile_key }}
+      codecs_key: ${{ steps.plan.outputs.codecs_key }}
       reuse_run_id: ${{ steps.plan.outputs.reuse_run_id }}
       native: ${{ steps.plan.outputs.native }}
     steps:
@@ -49,14 +50,20 @@ jobs:
           version: '0.13.5'
           python-version: '3.12'
           enable-cache: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: '1.4.3'
+          no-cache: true
       - name: Validate version, lockfiles and tag
-        run: uv run --no-project python scripts/release-metadata.py
+        run: bun scripts/release-metadata.ts
       - name: Release metadata, COPR safety and ABI regression tests
-        run: uv run --no-project python -m unittest discover -s scripts/tests
+        run: |
+          uv run --no-project python -m unittest discover -s scripts/tests
+          bun test scripts/tests
       - name: Package script syntax
         run: for script in scripts/*.sh; do bash -n "$script" || exit; done
       - name: Documentation links
-        run: uv run --no-project python scripts/check-docs.py
+        run: bun scripts/check-docs.ts
       - name: Plan native checks and exact-commit artifact reuse
         id: plan
         env:
@@ -75,6 +82,8 @@ jobs:
         os: [ubuntu-24.04, macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
+    env:
+      MEDIA_TESTS: 'color:: codecs:: heif:: jxl:: media:: raw_render:: tiff_media::'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -83,43 +92,68 @@ jobs:
         with:
           toolchain: ${{ env.RUST_VERSION }}
           components: rustfmt
-      - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          version: '0.13.5'
-          python-version: '3.12'
-          enable-cache: false
+          bun-version: '1.4.3'
+          no-cache: true
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
         # Scheduling concurrency is not a compiler input; retain the warm cache namespace.
         env:
           CARGO_BUILD_JOBS: '2'
         with:
-          shared-key: core-${{ matrix.os }}
-          cache-on-failure: true
+          # v2: the macOS cache also holds the desktop's dependencies.
+          shared-key: core-v2-${{ matrix.os }}
+          # A cancelled build would save a partial cache under the final key, and
+          # GitHub never replaces it: every later run would then rebuild the rest.
+          cache-on-failure: false
           save-if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
       - name: Validate version and tag
-        run: uv run --no-project python scripts/release-metadata.py
+        run: bun scripts/release-metadata.ts
       - name: Formatting
         run: cargo fmt --all -- --check
-      - name: Run Linux core tests on up to four available CPUs
-        if: runner.os == 'Linux'
+      - name: Run core tests on every CPU, with Linux temporary files in memory
+        # Many tests wait for files rather than compute. macOS still covers a disk.
         run: |
-          cpus=$(nproc)
-          echo "RUST_TEST_THREADS=$((cpus < 4 ? cpus : 4))" >> "$GITHUB_ENV"
-      - name: Core behavior
-        run: cargo test --locked --no-default-features
-      - name: Native media backends
-        run: cargo test --locked --no-default-features --features native-color,native-codecs
+          echo "RUST_TEST_THREADS=$(getconf _NPROCESSORS_ONLN)" >> "$GITHUB_ENV"
+          if [ "$RUNNER_OS" = Linux ]; then
+            mkdir -p /dev/shm/tests
+            echo TMPDIR=/dev/shm/tests >> "$GITHUB_ENV"
+          fi
+      # Each test runs once per system, with the features that system ships. Only
+      # the media modules contain code that depends on features, so the other
+      # feature sets run just those (MEDIA_TESTS).
+      - name: Core, media and desktop tests
+        if: runner.os == 'macOS'
+        run: cargo test --locked --features runtime-shaders
+      - name: Cache Blood kernels
+        id: kernels
+        if: runner.os == 'Linux'
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: .local/kernels/x86_64-unknown-linux-gnu
+          # The compiler is pinned by the script and release-inputs.json.
+          key: kernels-ubuntu-24.04-${{ hashFiles('kernels/**', 'scripts/build-kernels.sh', 'packaging/release-inputs.json') }}
       - name: Build Blood kernels
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && steps.kernels.outputs.cache-hit != 'true'
         run: |
-          uv run --no-project python scripts/fetch-release-inputs.py --kind blood-linux-x86_64 --output .local/release-inputs
+          bun scripts/fetch-release-inputs.ts --kind blood-linux-x86_64 --output .local/release-inputs
           scripts/build-kernels.sh
-      - name: Native media backends with Blood kernels
+      # The Linux job below runs the desktop tests on its release build.
+      - name: Core and media tests with Blood kernels
         if: runner.os == 'Linux'
         run: cargo test --locked --no-default-features --features native-color,native-codecs,blood
-      - name: Experimental Rust media backends
+      - name: Media tests without Blood kernels, as in the Fedora package
+        # The same test program with the kernels switched off; nothing to compile.
         if: runner.os == 'Linux'
-        run: cargo test --locked --no-default-features --features rust-color,rust-heif
+        env:
+          SHADOWROOM_BLOOD: '0'
+        run: cargo test --locked --no-default-features --features native-color,native-codecs,blood --lib -- $MEDIA_TESTS
+      - name: Media tests with experimental Rust backends
+        if: runner.os == 'Linux'
+        run: cargo test --locked --no-default-features --features rust-color,rust-heif --lib -- $MEDIA_TESTS
+      - name: Media tests and agent without optional backends, as in docs/NETWORK.md
+        if: runner.os == 'Linux'
+        run: cargo test --locked --no-default-features --lib --bin shadowroom-remote -- $MEDIA_TESTS
       - name: CPU/X11 prototype
         if: runner.os == 'Linux'
         env:
@@ -149,6 +183,10 @@ jobs:
           version: '0.13.5'
           python-version: '3.12'
           enable-cache: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: '1.4.3'
+          no-cache: true
       - name: Prepare public EL8 build image
         id: builder
         uses: ./.github/actions/linux-builder
@@ -159,12 +197,14 @@ jobs:
         env:
           CARGO_BUILD_JOBS: '2'
         with:
-          shared-key: release-linux-el8-${{ steps.builder.outputs.packages }}-${{ hashFiles('packaging/linux/release.toml', 'packaging/linux/Containerfile', 'vendor/**', 'scripts/normalize-xattr-mtimes.py') }}
+          shared-key: release-linux-el8-${{ steps.builder.outputs.packages }}-${{ hashFiles('packaging/linux/release.toml', 'packaging/linux/Containerfile', 'vendor/**', 'scripts/normalize-xattr-mtimes.ts') }}
           workspaces: '. -> .local/ci-linux/target'
-          cache-on-failure: true
+          # A cancelled build would save a partial cache under the final key, and
+          # GitHub never replaces it: every later run would then rebuild the rest.
+          cache-on-failure: false
           save-if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
       - name: Stabilize tracked xattr source timestamps
-        run: uv run --no-project python scripts/normalize-xattr-mtimes.py
+        run: bun scripts/normalize-xattr-mtimes.ts
       - name: Cache patched xattr dependency artifacts
         # Key on the EL8 build inputs. A change to another job must not
         # invalidate xattr and force GPUI to recompile.
@@ -174,29 +214,39 @@ jobs:
             .local/ci-linux/target/release/deps/*xattr*
             .local/ci-linux/target/release/.fingerprint/xattr-*
             .local/ci-linux/target/release/build/xattr-*
-          key: xattr-v2-${{ steps.builder.outputs.packages }}-${{ runner.os }}-${{ runner.arch }}-el8-${{ env.RUST_VERSION }}-${{ needs.preflight.outputs.dependency_key }}-${{ hashFiles('packaging/linux/release.toml', 'vendor/**', 'packaging/linux/Containerfile', 'scripts/ci-linux-build.sh', 'scripts/normalize-xattr-mtimes.py') }}
+          key: xattr-v2-${{ steps.builder.outputs.packages }}-${{ runner.os }}-${{ runner.arch }}-el8-${{ env.RUST_VERSION }}-${{ needs.preflight.outputs.dependency_key }}-${{ hashFiles('packaging/linux/release.toml', 'vendor/**', 'packaging/linux/Containerfile', 'scripts/ci-linux-build.sh', 'scripts/normalize-xattr-mtimes.ts') }}
       - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         id: codecs
         with:
           path: .local/ci-linux/codecs
-          key: codecs-linux-x86_64-${{ steps.builder.outputs.packages }}-${{ hashFiles('packaging/linux/Containerfile', 'packaging/release-inputs.json', 'scripts/build-release-codecs.sh') }}
+          key: codecs-linux-x86_64-${{ steps.builder.outputs.packages }}-${{ needs.preflight.outputs.codecs_key }}
       - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: .local/ci-linux-tools/debs/*.deb
           key: linux-display-ubuntu-24.04-${{ hashFiles('scripts/ci-linux-tools.sh') }}
-      - name: Linux package and headless display tools
-        run: scripts/ci-linux-tools.sh
       - name: Validate version and tag
         id: release
-        run: uv run --no-project python scripts/release-metadata.py
+        run: bun scripts/release-metadata.ts
       - name: Fetch verified public codec and AppImage sources
-        run: uv run --no-project python scripts/fetch-release-inputs.py --output .local/release-inputs
+        run: bun scripts/fetch-release-inputs.ts --output .local/release-inputs
+      - name: Cache Blood kernels
+        id: kernels
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: .local/kernels/x86_64-unknown-linux-gnu
+          # The compiler is pinned by the script and release-inputs.json.
+          key: kernels-ubuntu-24.04-${{ hashFiles('kernels/**', 'scripts/build-kernels.sh', 'packaging/release-inputs.json') }}
       - name: Build Blood kernels
+        if: steps.kernels.outputs.cache-hit != 'true'
         run: |
-          uv run --no-project python scripts/fetch-release-inputs.py --kind blood-linux-x86_64 --output .local/release-inputs
+          bun scripts/fetch-release-inputs.ts --kind blood-linux-x86_64 --output .local/release-inputs
           scripts/build-kernels.sh
       - name: Build native desktop and codecs on EL8
-        run: scripts/ci-linux-build.sh
+        # Packaging needs the display tools; the build does not wait for them.
+        run: |
+          scripts/ci-linux-tools.sh > .local/ci-linux-tools.log 2>&1 & tools=$!
+          scripts/ci-linux-build.sh
+          wait "$tools" || { cat .local/ci-linux-tools.log; exit 1; }
       - name: Package Linux and AppImage
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/.local/ci-linux/target
@@ -210,7 +260,7 @@ jobs:
             --runtime-sha256 2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d \
             --runtime-metadata .local/release-inputs \
             --output "dist/Shadowroom-$RELEASE_VERSION-x86_64.AppImage"
-          uv run --no-project python scripts/release-checksums.py dist
+          bun scripts/release-checksums.ts dist
       - name: Actual AppImage native smoke without FUSE
         env:
           RELEASE_VERSION: ${{ steps.release.outputs.version }}
@@ -258,21 +308,22 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
         with:
           toolchain: ${{ env.RUST_VERSION }}
-      - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          version: '0.13.5'
-          python-version: '3.12'
-          enable-cache: false
+          bun-version: '1.4.3'
+          no-cache: true
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
         # Scheduling concurrency is not a compiler input; retain the warm cache namespace.
         env:
           CARGO_BUILD_JOBS: '2'
         with:
-          shared-key: release-macos-arm64-${{ hashFiles('vendor/**', 'scripts/normalize-xattr-mtimes.py') }}
-          cache-on-failure: true
+          shared-key: release-macos-arm64-${{ hashFiles('vendor/**', 'scripts/normalize-xattr-mtimes.ts') }}
+          # A cancelled build would save a partial cache under the final key, and
+          # GitHub never replaces it: every later run would then rebuild the rest.
+          cache-on-failure: false
           save-if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
       - name: Stabilize tracked xattr source timestamps
-        run: uv run --no-project python scripts/normalize-xattr-mtimes.py
+        run: bun scripts/normalize-xattr-mtimes.ts
       - name: Cache patched xattr dependency artifacts
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
@@ -282,19 +333,23 @@ jobs:
             target/release/build/xattr-*
           # A version-only bump must not invalidate this dependency and its
           # dependents on the macOS job that gates the Fedora release.
-          key: xattr-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-${{ env.MACOSX_DEPLOYMENT_TARGET }}-${{ needs.preflight.outputs.dependency_key }}-${{ hashFiles('vendor/**', '.github/workflows/ci.yml', 'scripts/package-macos.sh', 'scripts/normalize-xattr-mtimes.py') }}
+          key: xattr-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-${{ env.MACOSX_DEPLOYMENT_TARGET }}-${{ needs.preflight.outputs.dependency_key }}-${{ hashFiles('vendor/**', 'scripts/normalize-xattr-mtimes.ts') }}
       - name: Validate version and tag
-        run: uv run --no-project python scripts/release-metadata.py
+        run: bun scripts/release-metadata.ts
       - name: Build native desktop and remote agent
-        run: cargo build --locked --release --features runtime-shaders --bins
-      - name: Desktop behavior
-        run: cargo test --release --locked --features runtime-shaders --bin shadowroom
+        # The core job runs the desktop tests. A second, fully optimized copy of
+        # the application just for them made this the slowest job.
+        # main and tags build what users get: the application as one codegen unit,
+        # which mostly uses one CPU. Other builds never ship, so they split it.
+        env:
+          SPLIT: ${{ github.ref != 'refs/heads/main' && github.ref_type != 'tag' && 'profile.release.package.shadowroom.codegen-units=8' || '' }}
+        run: cargo build ${SPLIT:+--config "$SPLIT"} --release --locked --features runtime-shaders --bins
       - name: Package and verify macOS
         run: |
           scripts/package-macos.sh --no-build --runtime-shaders
           dist/Shadowroom-*/Shadowroom.app/Contents/MacOS/shadowroom --help
           dist/Shadowroom-*/Shadowroom.app/Contents/MacOS/shadowroom-remote --version
-          uv run --no-project python scripts/release-checksums.py dist
+          bun scripts/release-checksums.ts dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: shadowroom-macos-arm64
@@ -326,6 +381,10 @@ jobs:
           version: '0.13.5'
           python-version: '3.12'
           enable-cache: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: '1.4.3'
+          no-cache: true
       - name: Prepare Fedora build dependencies
         id: builder
         uses: ./.github/actions/linux-builder
@@ -339,7 +398,9 @@ jobs:
           # rust-cache tracks Cargo inputs separately for partial dependency reuse.
           shared-key: release-fedora44-${{ steps.builder.outputs.packages }}-${{ env.RUST_VERSION }}-${{ needs.preflight.outputs.fedora_compile_key }}
           workspaces: '. -> .local/ci-rpm/target'
-          cache-on-failure: true
+          # A cancelled build would save a partial cache under the final key, and
+          # GitHub never replaces it: every later run would then rebuild the rest.
+          cache-on-failure: false
           save-if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
       - name: Restore only the patched xattr dependency before the RPM rebuild
         id: rpm-xattr
@@ -356,8 +417,7 @@ jobs:
           sudo apt-get install --no-install-recommends -y rpm pigz
       - name: Prepare immutable source RPM
         run: |
-          uv run --no-project python scripts/release-metadata.py
-          uv run --no-project python scripts/rpm-test-prepare.py
+          bun scripts/release-metadata.ts
           bash scripts/rpm-build-srpm.sh --output "$PWD/.local/ci-rpm/sources"
       - name: Build and install Fedora RPM
         env:
@@ -383,15 +443,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          version: '0.13.5'
-          python-version: '3.12'
-          enable-cache: false
+          bun-version: '1.4.3'
+          no-cache: true
       - name: Source archive and checksum
         run: |
-          uv run --no-project python scripts/release-metadata.py
-          uv run --no-project python scripts/package-source.py
+          bun scripts/release-metadata.ts
+          scripts/package-source.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: shadowroom-source
@@ -425,6 +484,10 @@ jobs:
           version: '0.13.5'
           python-version: '3.12'
           enable-cache: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: '1.4.3'
+          no-cache: true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: shadowroom-*

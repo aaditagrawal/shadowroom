@@ -53,16 +53,8 @@ pub struct DecodedRaw {
 
 #[cfg(feature = "native-codecs")]
 mod native;
-/// Synthetic CFA-only DNG (no embedded preview) for tests outside this module.
-#[cfg(all(test, feature = "native-codecs"))]
-pub(crate) use native::tests::sensor_dng;
 #[cfg(feature = "native-codecs")]
 pub use native::{decode, decode_with_cancel, inspect};
-
-/// Test-only count of LibRaw identify (`libraw_open_buffer`) calls.
-#[cfg(test)]
-pub(crate) static LIBRAW_OPENS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
 
 /// A RAW source identified once by `inspect_source`. Admission reads `info`,
 /// and `render` reuses it instead of identifying the file again, so a sensor

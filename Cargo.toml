@@ -27,6 +27,8 @@ rust-heif = ["dep:heifer"]
 runtime-shaders = ["desktop", "gpui/runtime_shaders"]
 
 [dependencies]
+# Heavy Rust loops, optimized even in development and test builds.
+shadowroom-reference = { path = "crates/reference" }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
@@ -84,6 +86,15 @@ required-features = ["desktop"]
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# Development keeps checks and fast builds of the application, but not slow pixels.
+[profile.dev.package.shadowroom-reference]
+opt-level = 3
+
+# Tests spend most of their time decoding and comparing photos. Optimizing the
+# dependencies costs one longer first build; overflow and debug checks stay on.
+[profile.test.package."*"]
+opt-level = 3
 
 # Opt-in edit/run profile; retain app backtraces without generating full DWARF.
 # Keep ordinary dev builds available for inspecting variables in a debugger.

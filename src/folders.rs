@@ -511,24 +511,6 @@ mod tests {
         );
     }
 
-    #[test]
-    #[ignore = "compare the kernels with Rust using --release --ignored --nocapture"]
-    fn benchmark_folder_kernels() {
-        let old = Path::new("/home/me/Pictures/2026/2026-05-28 Harbour walk/Selects/IMG_1234.CR3");
-        let new = Path::new("/home/me/Pictures/2026/2026-05-28 Harbour/Selects/IMG_1234.CR3");
-        testing::time("rebase x1000", 500, || {
-            for _ in 0..1000 {
-                let from = Path::new("/home/me/Pictures/2026/2026-05-28 Harbour walk");
-                std::hint::black_box(rebase(old, from, std::hint::black_box(new))).unwrap();
-            }
-        });
-        testing::time("renamed component x1000", 500, || {
-            for _ in 0..1000 {
-                std::hint::black_box(renamed_component(old, std::hint::black_box(new))).unwrap();
-            }
-        });
-    }
-
     use crate::model::{Flag, Photo};
 
     fn photo(path: &Path) -> Photo {
@@ -618,6 +600,15 @@ mod tests {
         assert_eq!(deep.folder, new.join("Day 2").to_string_lossy());
         assert_eq!(deep.flag, Flag::Pick);
         assert_eq!(by_id(ids[&sibling]).path, sibling);
+        // The query above never selects the sibling, so check `rebase` itself.
+        assert!(
+            rebase(
+                Path::new("/p/20261/x"),
+                Path::new("/p/2026"),
+                Path::new("/p/t")
+            )
+            .is_none()
+        );
         let sources: Vec<String> = catalog
             .connection
             .lock()
@@ -798,16 +789,5 @@ mod tests {
         assert_eq!(pair("/p/a/1.jpg", "/p/a/2.jpg"), None);
         assert_eq!(pair("/p/a/1.jpg", "/p/b/c/1.jpg"), None);
         assert_eq!(pair("/media/card/1.jpg", "/home/me/Pictures/1.jpg"), None);
-    }
-
-    #[test]
-    fn rebase_only_matches_whole_components() {
-        let (from, to) = (Path::new("/p/2026"), Path::new("/p/2026 trip"));
-        assert_eq!(rebase(Path::new("/p/2026"), from, to).unwrap(), to);
-        assert_eq!(
-            rebase_str("/p/2026/a/b.jpg", from, to).unwrap(),
-            "/p/2026 trip/a/b.jpg"
-        );
-        assert!(rebase(Path::new("/p/20261/x"), from, to).is_none());
     }
 }

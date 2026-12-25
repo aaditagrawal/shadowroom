@@ -939,6 +939,7 @@ impl Workspace {
 mod tests {
     use super::{Block, CHAPTERS, Launch, Reader, launch};
 
+    /// Good test: caught a version bump without its release notes.
     #[test]
     fn release_notes_open_once_on_upgrade_and_never_on_a_downgrade() {
         assert_eq!(launch(None, "0.2.10", || false), Launch::First);

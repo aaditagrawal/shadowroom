@@ -668,7 +668,7 @@ mod tests {
     use super::*;
     use rusqlite::{Connection, StatementStatus};
 
-    fn seed_history(db: &Connection, count: usize, padding: usize) -> Result<()> {
+    fn seed_history(db: &Connection, count: usize) -> Result<()> {
         // Include ties and out-of-order rows so taking the largest IDs alone fails.
         db.execute(
             "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<?1)
@@ -676,8 +676,8 @@ mod tests {
                  mtime_ns,capture_kind,destinations,backups,job_id,imported_at,data)
              SELECT 'card','image','IMG'||n,10000+n,100000+n,'mtime','[]','[]',
                  'job-'||((n+99)/100),CASE WHEN n%10=0 THEN 0 ELSE n/4 END,
-                 json_object('receipt',n,'details',printf('%0*d',?2,0)) FROM seq",
-            params![count, padding],
+                 json_object('receipt',n) FROM seq",
+            [count],
         )?;
         db.execute(
             "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<?1)
@@ -715,7 +715,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("catalog.db");
         let catalog = Catalog::open(&path)?;
-        seed_history(&catalog.connection.lock().unwrap(), 2000, 0)?;
+        seed_history(&catalog.connection.lock().unwrap(), 2000)?;
         check_history(&catalog)?;
         // Reopen the same populated tables with the pre-index schema.
         catalog
@@ -738,7 +738,7 @@ mod tests {
         });
         {
             let db = catalog.connection.lock().unwrap();
-            seed_history(&db, 2, 0)?;
+            seed_history(&db, 2)?;
             db.execute_batch(
                 "UPDATE ingest_jobs SET options='{',counts='bad',errors='[';
                  UPDATE ingest_log SET data=json_object('receipt',id);",
@@ -775,33 +775,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "compares History before and after migration on 100,000 synthetic receipts"]
-    fn bench_ingest_history() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("catalog.db");
-        let catalog = Catalog::open(&path)?;
-        {
-            let db = catalog.connection.lock().unwrap();
-            db.execute_batch("DROP INDEX ingest_recent; DROP INDEX ingest_jobs_recent;")?;
-            seed_history(&db, 100_000, 1300)?;
-        }
-        let measure = |catalog: &Catalog, label: &str| -> Result<_> {
-            let expected = catalog.ingest_history(100)?;
-            for _ in 0..3 {
-                let start = std::time::Instant::now();
-                let page = catalog.ingest_history(100)?;
-                eprintln!("History {label}: {:?}", start.elapsed());
-                assert_eq!(page, expected);
-            }
-            Ok(expected)
-        };
-        let before = measure(&catalog, "unindexed")?;
-        drop(catalog);
-        assert_eq!(measure(&Catalog::open(&path)?, "indexed")?, before);
-        Ok(())
-    }
-
-    #[test]
     fn metadata_lookups_reuse_one_indexed_query_when_the_inputs_change() -> Result<()> {
         let mut db = Connection::open_in_memory()?;
         let tx = db.transaction()?;
@@ -814,7 +787,7 @@ mod tests {
              FROM seq;",
         )?;
         let mut lookup = tx.prepare_cached(METADATA_MATCH)?;
-        for index in 1..=512 {
+        for index in [1, 2, 255, 256, 257, 512] {
             let capture = (index % 2 == 0).then_some(2000 + index);
             let matched = lookup
                 .query_row(

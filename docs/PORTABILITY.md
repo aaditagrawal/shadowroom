@@ -120,7 +120,7 @@ resampling need further frontend work before it can replace GPUI.
 ## Enforced artifact baseline
 
 ```sh
-uv run --no-project python scripts/check-linux-abi.py /path/to/package --max-glibc 2.28 --report /tmp/linux-abi.json
+bun scripts/check-linux-abi.ts /path/to/package --max-glibc 2.28 --report /tmp/linux-abi.json
 ```
 
 The inspector checks ELF version-needs records in every packaged executable and

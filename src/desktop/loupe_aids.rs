@@ -739,16 +739,6 @@ mod tests {
     use shadowroom::workspace::Decision;
 
     #[test]
-    fn stamps_name_the_decision_in_capitals() {
-        assert_eq!(stamp_text(None, Some(Flag::Pick), None), Some("PICK"));
-        assert_eq!(stamp_text(None, Some(Flag::Reject), None), Some("REJECT"));
-        assert_eq!(stamp_text(Some(4), None, None), Some("★★★★"));
-        assert_eq!(stamp_text(Some(0), Some(Flag::None), None), Some("RESET"));
-        assert_eq!(stamp_text(None, None, Some(ColorLabel::Blue)), Some("BLUE"));
-        assert_eq!(stamp_text(None, None, None), None);
-    }
-
-    #[test]
     fn history_stamps_name_what_was_taken_back() {
         let base = Decision {
             id: 1,
@@ -767,5 +757,7 @@ mod tests {
         let rated = Decision { rating: 3, ..base };
         assert_eq!(history_stamp("UNDO", &rated, &base), "UNDO · ★★★");
         assert_eq!(history_stamp("UNDO", &base, &base), "UNDO");
+        // A reset is named as one, not as unflagging.
+        assert_eq!(stamp_text(Some(0), Some(Flag::None), None), Some("RESET"));
     }
 }

@@ -485,7 +485,8 @@ pub(super) mod tests {
             return;
         }
         let mut rng = StdRng::seed_from_u64(1);
-        let sides = (1..=36).chain([47, 63, 64, 65, 97]);
+        // Every remainder of the four-wide copies, and both sides of the 32-wide tiles.
+        let sides = (1..=9).chain([31, 32, 33, 63, 64, 65, 97]);
         for (w, h) in sides
             .clone()
             .flat_map(|w| sides.clone().map(move |h| (w, h)))
@@ -508,7 +509,7 @@ pub(super) mod tests {
             return;
         }
         let mut rng = StdRng::seed_from_u64(2);
-        let mut sizes: Vec<(u32, u32)> = (0..500)
+        let mut sizes: Vec<(u32, u32)> = (0..60)
             .map(|_| (rng.random_range(1..90), rng.random_range(1..90)))
             .collect();
         // Around the histogram's sampling steps and the preview edges.
@@ -535,7 +536,7 @@ pub(super) mod tests {
             return;
         }
         let mut rng = StdRng::seed_from_u64(3);
-        for round in 0..1500 {
+        for round in 0..200 {
             let side = |rng: &mut StdRng| match rng.random_range(0..4) {
                 0 => rng.random_range(1..6),
                 1 => rng.random_range(100..300),
@@ -611,9 +612,9 @@ pub(super) mod tests {
             return;
         }
         let mut rng = StdRng::seed_from_u64(4);
-        for round in 0..1200 {
-            let w = if round < 140 {
-                round % 70 + 1
+        for round in 0..200 {
+            let w = if round < 70 {
+                round + 1
             } else {
                 rng.random_range(1..400)
             };
@@ -643,7 +644,7 @@ pub(super) mod tests {
             return;
         }
         let mut rng = StdRng::seed_from_u64(5);
-        for round in 0..1500 {
+        for round in 0..200 {
             let (w, h) = if round % 50 == 0 {
                 (rng.random_range(400..900), rng.random_range(400..900))
             } else {

@@ -1284,18 +1284,6 @@ mod tests {
     }
 
     #[test]
-    fn catalog_restoration_requires_unchanged_membership_and_epoch() {
-        let saved = SavedCatalog {
-            selection: [1, 2].into_iter().collect(),
-            epoch: 5,
-            previous: None,
-        };
-        assert!(saved.reusable(5, false));
-        assert!(!saved.reusable(6, false));
-        assert!(!saved.reusable(5, true));
-    }
-
-    #[test]
     fn saved_catalog_tracks_visible_decisions_and_stops_after_a_view_change() {
         let mut photos: Vec<_> = (1..=3)
             .map(|id| Photo {
@@ -1328,6 +1316,7 @@ mod tests {
             photos[i].flag = flag;
             saved.record_visible_edit(epoch, before, was_reviewed, &photos[i]);
             assert!(saved.reusable(epoch + 1, false));
+            assert!(!saved.reusable(epoch + 1, true));
             let view = saved.previous.as_ref().unwrap();
             assert_eq!((view.reviewed, view.picks), (reviewed, picks));
             let actual = saved

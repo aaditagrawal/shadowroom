@@ -15,7 +15,7 @@ if [[ ! -x "$blood_dir/blood" ]]; then
     archive="$root/.local/release-inputs/blood-$version-linux-x86_64.tar.gz"
     [[ -f "$archive" ]] || {
         printf 'Blood %s is not in %s. On Linux x86_64, fetch the pinned compiler first:\n' "$version" "$toolchains" >&2
-        printf '%s\n' 'uv run --no-project python scripts/fetch-release-inputs.py --kind blood-linux-x86_64 --output .local/release-inputs' >&2
+        printf '%s\n' 'bun scripts/fetch-release-inputs.ts --kind blood-linux-x86_64 --output .local/release-inputs' >&2
         exit 1
     }
     sha256=$(sed -n "/\"name\": \"blood-$version-linux-x86_64.tar.gz\"/,/}/s/.*\"sha256\": \"\([0-9a-f]*\)\".*/\1/p" \

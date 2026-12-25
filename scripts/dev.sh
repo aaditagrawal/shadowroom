@@ -85,15 +85,15 @@ if [[ "$linker" != system ]]; then
         printf '%s\n' '--linker requires the cargo or mbx runner.' >&2
         exit 2
     fi
-    if command -v uv >/dev/null 2>&1; then
-        uv_bin=$(command -v uv)
-    elif [[ -x "$HOME/.local/bin/uv" ]]; then
-        uv_bin="$HOME/.local/bin/uv"
+    if command -v bun >/dev/null 2>&1; then
+        bun_bin=$(command -v bun)
+    elif [[ -x "$HOME/.bun/bin/bun" ]]; then
+        bun_bin="$HOME/.bun/bin/bun"
     else
-        printf '%s\n' 'uv is required for alternative linker builds.' >&2
+        printf '%s\n' 'Bun is required for alternative linker builds.' >&2
         exit 1
     fi
-    exec "$uv_bin" run --no-project python "$script_root/dev-link.py" \
+    exec "$bun_bin" "$script_root/dev-link.ts" \
         --runner "$runner" --profile "$profile" --linker "$linker" "$link_task" "$@"
 fi
 case "$task" in
