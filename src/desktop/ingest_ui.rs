@@ -2116,7 +2116,7 @@ impl Workspace {
     }
 
     /// A folder can be a mount root too. Only a device request limits the
-    /// scan to DCIM, PRIVATE and MP_ROOT.
+    /// scan to camera folders such as DCIM and AVCHD.
     pub(super) fn scan_for_import(&mut self, path: PathBuf, source: ImportSource) {
         if self.import_ui.request_scan(path.clone()) && !self.enqueue(source.command(path)) {
             self.import_ui

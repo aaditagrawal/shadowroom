@@ -1275,12 +1275,10 @@ fn run_catalog(
                     && settings.auto_discover_drives
                     && shutdown.is_empty()
                     && drive.removable
-                    && drive.photo_folders.iter().any(|p| {
-                        p.file_name().is_some_and(|n| {
-                            ["dcim", "private", "mp_root"]
-                                .contains(&n.to_string_lossy().to_ascii_lowercase().as_str())
-                        })
-                    })
+                    && drive
+                        .photo_folders
+                        .iter()
+                        .any(|p| crate::indexer::is_camera_folder(p))
                     && !roots.pending.contains(&drive.path)
                 {
                     let identity = drive.volume.clone();

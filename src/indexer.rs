@@ -1541,6 +1541,29 @@ pub struct Drive {
     #[serde(default)]
     pub volume: String,
 }
+
+// AVCHD camcorders can put BDMV/STREAM under either AVCHD or PRIVATE/AVCHD.
+// Keep the card scanner and automatic detection on the same set of roots.
+const CAMERA_FOLDERS: [&str; 4] = ["DCIM", "PRIVATE", "MP_ROOT", "AVCHD"];
+
+pub(crate) fn is_camera_folder(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| {
+        CAMERA_FOLDERS
+            .iter()
+            .any(|folder| name.eq_ignore_ascii_case(folder))
+    })
+}
+
+fn drive_photo_folders(root: &Path) -> Vec<PathBuf> {
+    // Discovery also runs while idle. Probe known names without listing the drive.
+    CAMERA_FOLDERS
+        .iter()
+        .flat_map(|name| [root.join(name), root.join(name.to_ascii_lowercase())])
+        .chain(["Pictures", "Photos", "photos"].map(|name| root.join(name)))
+        .filter(|path| path.symlink_metadata().is_ok_and(|m| m.is_dir()))
+        .collect()
+}
+
 /// Mounted source candidates only. Indexing a Drive.path scans the whole selected drive.
 pub fn discover_drives() -> Vec<Drive> {
     let mut paths: Vec<(PathBuf, bool)> = Vec::new();
@@ -1599,14 +1622,7 @@ pub fn discover_drives() -> Vec<Drive> {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        let photo_folders = [
-            "DCIM", "dcim", "Pictures", "Photos", "photos", "PRIVATE", "private", "MP_ROOT",
-            "mp_root",
-        ]
-        .iter()
-        .map(|p| path.join(p))
-        .filter(|p| p.is_dir())
-        .collect();
+        let photo_folders = drive_photo_folders(&path);
         let volume = crate::ingest::volume_identity(&path);
         drives.push(Drive {
             name,
@@ -1732,6 +1748,29 @@ fn unescape_mount(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn camcorder_without_dcim_is_detected_as_a_card() {
+        let card = tempfile::tempdir().unwrap();
+        let root = card.path();
+        fs::create_dir(root.join("Pictures")).unwrap();
+        let detected = || {
+            drive_photo_folders(root)
+                .iter()
+                .any(|p| is_camera_folder(p))
+        };
+        assert!(!detected());
+        #[cfg(unix)]
+        {
+            // The read-only scan skips directory symlinks, including at the root.
+            std::os::unix::fs::symlink(root.join("Pictures"), root.join("AVCHD")).unwrap();
+            assert!(!detected());
+            fs::remove_file(root.join("AVCHD")).unwrap();
+        }
+        fs::create_dir_all(root.join("AVCHD/BDMV/STREAM")).unwrap();
+        assert!(detected());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn drive_discovery_uses_backing_devices_even_under_media_mounts() {

@@ -818,10 +818,7 @@ fn scan_internal<'a>(
                 // excluded by name (such as a selected Screenshots folder).
                 if allowed(&entry)
                     && !selected.contains(entry.path())
-                    && (!card_root
-                        || ["dcim", "private", "mp_root"]
-                            .iter()
-                            .any(|name| entry.file_name().eq_ignore_ascii_case(name)))
+                    && (!card_root || indexer::is_camera_folder(entry.path()))
                 {
                     directories.push((entry.into_path(), volume));
                 }

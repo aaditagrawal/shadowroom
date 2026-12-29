@@ -971,26 +971,62 @@ fn card_scan_limits_camera_roots_while_folder_scan_includes_whole_source() {
     let f = Fixture::new();
     f.jpeg("outside.jpg");
     fs::create_dir(f.source.join("DCIM")).unwrap();
-    fs::create_dir(f.source.join("PRIVATE")).unwrap();
     fs::create_dir(f.source.join("MP_ROOT")).unwrap();
     fs::copy(
         f.source.join("outside.jpg"),
         f.source.join("DCIM/inside.jpg"),
     )
     .unwrap();
-    fs::write(f.source.join("PRIVATE/clip.mov"), b"video").unwrap();
+    // Good test: a camcorder can put AVCHD directly on the card, outside PRIVATE.
+    let clip = "AVCHD/BDMV/STREAM/00041.MTS";
+    for folder in ["AVCHD", "PRIVATE/AVCHD", "Other/AVCHD"] {
+        fs::create_dir_all(f.source.join(folder).join("BDMV/STREAM")).unwrap();
+    }
+    fs::write(f.source.join(clip), b"camcorder clip").unwrap();
+    fs::write(
+        f.source.join("PRIVATE/AVCHD/BDMV/STREAM/00042.m2ts"),
+        b"video",
+    )
+    .unwrap();
+    fs::write(
+        f.source.join("Other").join(clip),
+        b"not on the card timeline",
+    )
+    .unwrap();
     fs::write(f.source.join("MP_ROOT/clip2.mts"), b"video2").unwrap();
     let card = ingest::scan_card(&f.source, &f.catalog, |_| {}, &Control::default()).unwrap();
     assert!(card.card);
-    assert_eq!(card.groups.len(), 3);
-    assert!(
-        card.groups
-            .iter()
-            .all(|g| g.relative_path.components().count() == 2)
+    let mut paths: Vec<_> = card
+        .groups
+        .iter()
+        .map(|g| g.relative_path.as_path())
+        .collect();
+    paths.sort();
+    assert_eq!(
+        paths,
+        [
+            clip,
+            "DCIM/inside.jpg",
+            "MP_ROOT/clip2.mts",
+            "PRIVATE/AVCHD/BDMV/STREAM/00042.m2ts",
+        ]
+        .map(Path::new)
     );
     let folder = f.scan();
     assert!(!folder.card);
-    assert_eq!(folder.groups.len(), 4);
+    assert_eq!(folder.groups.len(), 6);
+
+    let mut options = f.options();
+    options.include_videos = true;
+    options.video_folder = "Videos".into();
+    let plan = ingest::plan(&card, options, SequenceState::default()).unwrap();
+    assert_eq!((plan.photos, plan.videos), (1, 3));
+    let report = execute(&plan, &f.catalog, &Control::default(), |_| {}).unwrap();
+    assert_eq!(report.progress.completed, 4);
+    assert_eq!(
+        fs::read(f.temp.path().join("library/Videos/00041.MTS")).unwrap(),
+        b"camcorder clip"
+    );
 }
 
 #[test]
