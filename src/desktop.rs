@@ -5745,6 +5745,12 @@ impl Workspace {
             Cmd::Clipping => self.toggle_clipping(),
             // Preferences-only: the open draft takes them before this match.
             Cmd::PeakingColor(_) | Cmd::PeakingSensitivity(_) => {}
+            Cmd::Inspector if self.import_ui.previewing_source() => {
+                self.ingest_action("preview:properties", cx);
+            }
+            Cmd::InspectorTab(true) if self.import_ui.previewing_source() => {
+                self.ingest_action("preview:show-properties", cx);
+            }
             Cmd::Inspector => {
                 let hidden = self.docks.inspector == 0.;
                 self.inspector = self.focus_mode || !self.inspector || hidden;

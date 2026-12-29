@@ -1,5 +1,5 @@
 //! Inspect a source in Import without adding it to the catalog. The grid owns
-//! focus, filters and checks. Only the view transform belongs to this page.
+//! focus, filters and checks. The preview owns its transform and Properties panel.
 use super::*;
 
 fn neighbour_budget(stats: &MediaStats, texture_bytes: usize, pressure: usize) -> Option<usize> {
@@ -49,6 +49,8 @@ fn grid_fit_budget(stats: &MediaStats, texture_bytes: usize, pressure: usize) ->
 pub(super) struct ImportLoupe {
     zoom: Option<f32>,
     pan: [f32; 2],
+    /// Follow the window size until the user explicitly toggles the panel.
+    properties: Option<bool>,
     geometry: Rc<Cell<PaneGeometry>>,
     prefetched: bool,
     requested: Option<PreviewKind>,
@@ -60,6 +62,7 @@ impl Default for ImportLoupe {
         Self {
             zoom: None,
             pan: [0.5; 2],
+            properties: None,
             geometry: Rc::default(),
             prefetched: false,
             requested: None,
@@ -69,6 +72,11 @@ impl Default for ImportLoupe {
 }
 
 impl ImportLoupe {
+    fn show_properties(&self, width: f32) -> bool {
+        self.properties
+            .unwrap_or(width >= ui::CENTER_MIN_WIDTH + ui::scaled(ui::INFO_MIN_WIDTH))
+    }
+
     fn kind(&self) -> PreviewKind {
         if self.zoom.is_some() {
             PreviewKind::Full
@@ -122,6 +130,10 @@ impl ImportLoupe {
 }
 
 impl ImportUi {
+    pub(in crate::desktop) fn previewing_source(&self) -> bool {
+        self.open && self.loupe.is_some() && !self.show_history && !self.deep.viewing
+    }
+
     /// Only immediate neighbours in the active filter can be prefetched.
     /// Camera movie thumbnails and clips retain their explicit play path.
     fn still_neighbours(&self, position: usize) -> [Option<usize>; 2] {
@@ -148,9 +160,13 @@ impl ImportUi {
 
     pub(super) fn preview_navigate(&mut self, key: &str) {
         let before = self.focused;
-        if self.loupe.is_some() && self.navigate(key, 1, false).is_some() && self.focused != before
-        {
-            self.loupe = Some(ImportLoupe::default());
+        let Some(view) = &self.loupe else { return };
+        let properties = view.properties;
+        if self.navigate(key, 1, false).is_some() && self.focused != before {
+            self.loupe = Some(ImportLoupe {
+                properties,
+                ..Default::default()
+            });
         }
     }
 }
@@ -291,6 +307,8 @@ impl Workspace {
         let Some(view) = &mut page.loupe else { return };
         match action {
             "close" => self.close_ingest_loupe(),
+            "properties" => view.properties = Some(!view.show_properties(self.center_size.0)),
+            "show-properties" => view.properties = Some(true),
             "left" | "right" | "up" | "down" | "home" | "end" => {
                 page.preview_navigate(action);
                 self.preload_ingest_loupe();
@@ -330,6 +348,7 @@ impl Workspace {
             "tab" | "j" => return false,
             "enter" if !event.is_held => "close",
             "space" if !event.is_held => "check",
+            "i" if !m.shift && !event.is_held => "properties",
             "p" if !m.shift && !event.is_held => {
                 self.open_video_player(None, cx);
                 return true;
@@ -356,6 +375,7 @@ impl Workspace {
         let ready = self.has_texture(photo, view.kind());
         Some(json!({
             "position": position, "filename":photo.filename,
+            "properties": view.show_properties(self.center_size.0),
             "available": !video || error.is_none() || ready || self.has_texture(photo, PreviewKind::Thumbnail),
             "video":video, "player":video && !photo.is_remote(),
             "source":match source {
@@ -475,6 +495,11 @@ impl Workspace {
         let page = &self.import_ui;
         let checked = page.selected.contains(&id);
         let narrow = self.center_size.0 < ui::scaled(610.);
+        let show_properties = page
+            .loupe
+            .as_ref()
+            .unwrap()
+            .show_properties(self.center_size.0);
         let control = |id: &'static str, label: &str, glyph, action: &str, tip: &str, key: &str| {
             self.button(
                 id,
@@ -557,7 +582,18 @@ impl Workspace {
                 .when(!narrow, |s| {
                     s.child(control("ingest-zoom-in", "", "zoom", "in", "Zoom in", "="))
                 })
-            });
+            })
+            .child(
+                self.toggle_button(
+                    "ingest-properties-toggle",
+                    if narrow { "" } else { "Properties" },
+                    "panel-right",
+                    Cmd::Inspector,
+                    show_properties,
+                    cx,
+                )
+                .tooltip(self.tip("Show or hide source properties", "I")),
+            );
         let mut pane = div()
             .id("ingest-preview-image")
             .relative()
@@ -591,6 +627,8 @@ impl Workspace {
         } else {
             zoom.map_or_else(|| "Fit".to_owned(), |z| format!("{:.0}%", z * 100.))
         };
+        let properties =
+            show_properties.then(|| self.ingest_properties(index, texture.as_ref().map(|t| &t.3)));
         if let Some((image, w, h, source, _, _)) = texture {
             if !loading {
                 let origin = if cell_source == IngestPreview::Thm {
@@ -676,10 +714,112 @@ impl Workspace {
             .flex()
             .flex_col()
             .child(header)
-            .child(pane)
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .min_h(px(0.))
+                    .child(pane)
+                    .children(properties),
+            )
             .child(footer)
             .children(neighbours)
             .into_any_element()
+    }
+
+    /// Read the scanned group, never the catalog selection or a movie's THM.
+    /// A decoded still can supply dimensions when the EXIF header did not.
+    fn ingest_properties(&self, index: usize, source: Option<&TextureSource>) -> AnyElement {
+        let group = &self.import_ui.items[index];
+        let photo = &group.photo;
+        // Opening the panel explicitly in a narrow window should still leave
+        // room to see the photo, even with the largest text setting.
+        let width = (self.center_size.0 - ui::CENTER_MIN_WIDTH)
+            .clamp(ui::scaled(ui::INFO_MIN_WIDTH), ui::scaled(ui::INFO_WIDTH))
+            .min((self.center_size.0 * 0.6).max(0.));
+        let mut body = div()
+            .id("ingest-properties")
+            .w(px(width))
+            .flex_shrink_0()
+            .h_full()
+            .overflow_y_scroll()
+            .bg(self.panel())
+            .border_l_1()
+            .border_color(self.border())
+            .p(px(ui::PANEL_INSET))
+            .child(
+                div()
+                    .id("ingest-properties-name")
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_size(ui::font(ui::text::TITLE))
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .tooltip(self.tip(&photo.filename, ""))
+                    .child(photo.filename.clone()),
+            );
+        let exposure = exposure_line(photo);
+        if !exposure.is_empty() {
+            body = body.child(div().pt(px(space::XS)).child(exposure.join("  ")));
+        }
+        body = body
+            .child(self.inspector_section("File"))
+            .child(self.metadata_row("Type", file_type(photo)))
+            .child(self.metadata_row("Size", copy::fmt_bytes(group.primary.size)));
+        if photo.width > 0 && photo.height > 0 {
+            body = body.child(
+                self.metadata_row("Dimensions", format!("{} × {}", photo.width, photo.height)),
+            );
+        } else if group.kind != "video"
+            && let Some(source) =
+                source.filter(|s| !s.camera_thumbnail && s.width > 0 && s.height > 0)
+        {
+            let label = if source.embedded_raw || group.companion.is_some() {
+                "Preview pixels"
+            } else {
+                "Dimensions"
+            };
+            body = body
+                .child(self.metadata_row(label, format!("{} × {}", source.width, source.height)));
+        }
+        body = body.child(self.metadata_row("Folder", photo_folder(photo)));
+        if let Some(pair) = &group.companion {
+            let name = pair.path.file_name().unwrap_or_default().to_string_lossy();
+            body = body.child(self.metadata_row("Paired with", name.into_owned()));
+        }
+        if !group.sidecars.is_empty() {
+            body = body.child(self.metadata_row("Sidecars", copy::count(group.sidecars.len())));
+        }
+        if group.companion.is_some() || !group.sidecars.is_empty() {
+            body = body.child(self.metadata_row("Total size", copy::fmt_bytes(group.bytes())));
+        }
+        if let Some(time) = photo.capture_short() {
+            body = body
+                .child(self.inspector_section("Capture"))
+                .child(self.metadata_row("Captured", time));
+            if let Some(offset) = &photo.captured_offset {
+                body = body.child(self.metadata_row("UTC offset", offset.clone()));
+            }
+        } else {
+            let time = self.import_ui.cells[index]
+                .wall_time
+                .format("%Y-%m-%d %H:%M:%S");
+            body = body.child(self.metadata_row("Modified", time.to_string()));
+        }
+        if !photo.camera.is_empty() || !photo.lens.is_empty() || !group.make.is_empty() {
+            body = body.child(self.inspector_section("Equipment"));
+            for (name, value) in [
+                ("Make", &group.make),
+                ("Camera", &photo.camera),
+                ("Lens", &photo.lens),
+            ] {
+                if !value.trim().is_empty() {
+                    body = body.child(self.metadata_row(name, value.clone()));
+                }
+            }
+        }
+        body.into_any_element()
     }
 
     /// As in Review, prepare a decoded Fit's display copy and atlas upload

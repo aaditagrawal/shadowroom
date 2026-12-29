@@ -74,6 +74,7 @@ uv run --no-project python scripts/native-extended.py \
   --binary target/release/shadowroom --agent target/release/shadowroom-remote
 uv run --no-project python scripts/native-path-picker.py --binary target/release/shadowroom
 uv run --no-project python scripts/native-import-preferences.py --binary target/release/shadowroom
+uv run --no-project python scripts/native-import-loupe.py --binary target/release/shadowroom
 uv run --no-project python scripts/native-feedback.py \
   --binary target/release/shadowroom
 uv run --no-project python scripts/native-reset.py \
@@ -118,6 +119,10 @@ planner that shares its safety rules. Neither is needed to run the application.
 Shift+Up/Down selection with real XTEST events. It additionally needs xdotool,
 ImageMagick, and Tesseract; an authenticated Xvfb with a software Vulkan driver
 provides repeatable input delivery when a compositor restricts injection.
+
+`native-import-loupe.py` uses the same tools to check the visible Properties
+panel against a RAW file with a smaller JPEG companion. It also checks zoom,
+filtered navigation, preserved checks and read-only sources.
 
 `native-feedback.py` uses the same X11/XTEST, ImageMagick and Tesseract setup to
 exercise the startup guide, selected Review subset, draggable Catalog/import

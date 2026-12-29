@@ -82,7 +82,7 @@ fn guide_sections() -> Vec<(&'static str, String)> {
         (
             "1. Open or import photos",
             format!(
-                "{folder} ({}) scans one or more folders together, including subfolders. {import} ({}) scans a mounted card. Choose Photos or Videos. D checks for exact copies and updates New. Shift-click or use Shift+arrows to highlight a range, then press Space to change its checks. Double-click a tile or press Enter to preview it. Z zooms in on a photo. On a video, use Open in Player or press P to watch the original clip. Esc returns to the grid. Set naming and video folders in {settings} → Import. Press J for this shoot’s job code. Check the destination and click Import to copy and verify. {open} ({}) lets you review a folder in place without copying. Use Import Picks from This Card to copy just your picks.",
+                "{folder} ({}) scans one or more folders together, including subfolders. {import} ({}) scans a mounted card. Choose Photos or Videos. D checks for exact copies and updates New. Shift-click or use Shift+arrows to highlight a range, then press Space to change its checks. Double-click a tile or press Enter to preview it. I shows or hides Properties. Z zooms in on a photo. On a video, use Open in Player or press P to watch the original clip. Esc returns to the grid. Set naming and video folders in {settings} → Import. Press J for this shoot’s job code. Check the destination and click Import to copy and verify. {open} ({}) lets you review a folder in place without copying. Use Import Picks from This Card to copy just your picks.",
                 shortcut("⌘I"),
                 shortcut("⌘⇧I"),
                 shortcut("⌘O"),
