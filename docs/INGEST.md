@@ -31,8 +31,10 @@ checks and copy verification cover the whole selection. Choose library, backup
 and video destinations outside every selected folder. For a single card's
 **Cull in place first** and **Eject** actions, scan that card on its own.
 
-A card scan only searches `DCIM`, `PRIVATE` and
-`MP_ROOT`. Linux checks the device for removable media or a USB connection.
+A card scan only searches `DCIM`, `PRIVATE`, `MP_ROOT` and `AVCHD`. A camcorder
+card can contain just `AVCHD/BDMV/STREAM` with numbered `.MTS` clips. Automatic
+discovery recognizes this layout even without a `DCIM` folder. Linux checks
+the device for removable media or a USB connection.
 An internal disk mounted under `/mnt`, `/media` or `/run/media` stays out of
 **Drives**. Use **Import from Folder…** to access it.
 
@@ -110,6 +112,13 @@ before copying. Click a detail or press **Z** for 100%, drag to pan, and use
 move through the filtered items. **Space** toggles the current check and
 **Esc** returns to the grid at that item. Previewing leaves the originals
 untouched and adds nothing to the catalog.
+
+**Properties** on the right follows the current item. Press **I** to hide or
+show the panel. It starts closed when the preview needs the space. Check the
+source folder, format, size and dimensions, plus the exposure, camera and
+lens when available. **Modified** means the file timestamp was used because
+the camera supplied no capture time. For a pair, **Size** refers to the
+original and **Total size** includes the companion and any sidecars.
 
 ### Check different cards for the same photos
 
