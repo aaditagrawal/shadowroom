@@ -166,6 +166,7 @@ def main():
         preview(filename="A.ORF", ready=True, zoom=None, properties=True)
         info = right_panel("fit")
         s.require("atlas" in info and "6384" in info, f"Missing RAW properties: {info}")
+        s.require(card.name.lower() in info, f"Source folder clipped: {info}")
         click(790, 402)
         preview(ready=True, zoom=1)
         capture("detail")

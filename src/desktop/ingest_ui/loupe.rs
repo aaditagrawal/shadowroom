@@ -783,7 +783,11 @@ impl Workspace {
             body = body
                 .child(self.metadata_row(label, format!("{} × {}", source.width, source.height)));
         }
-        body = body.child(self.metadata_row("Folder", photo_folder(photo)));
+        // Keep the card's last directory visible even on long mount paths.
+        let folder = photo_folder(photo);
+        let row_chars = ((width - 2. * ui::PANEL_INSET - space::MD) / ui::scaled(7.4)) as usize;
+        let short = copy::middle_path(&folder, row_chars.saturating_sub("Folder".len()));
+        body = body.child(self.metadata_row_with_tip("Folder", &short, &folder));
         if let Some(pair) = &group.companion {
             let name = pair.path.file_name().unwrap_or_default().to_string_lossy();
             body = body.child(self.metadata_row("Paired with", name.into_owned()));

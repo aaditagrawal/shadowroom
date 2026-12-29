@@ -12553,6 +12553,9 @@ impl Workspace {
         }
     }
     fn metadata_row(&self, name: &str, value: String) -> AnyElement {
+        self.metadata_row_with_tip(name, &value, &value)
+    }
+    fn metadata_row_with_tip(&self, name: &str, value: &str, tip: &str) -> AnyElement {
         div()
             .flex()
             .items_start()
@@ -12575,12 +12578,8 @@ impl Workspace {
                     .whitespace_normal()
                     .line_clamp(1)
                     .text_right()
-                    .child(if value.is_empty() {
-                        "—".into()
-                    } else {
-                        value.clone()
-                    })
-                    .tooltip(self.tip(&value, "")),
+                    .child(if value.is_empty() { "—" } else { value }.to_owned())
+                    .tooltip(self.tip(tip, "")),
             )
             .into_any_element()
     }
