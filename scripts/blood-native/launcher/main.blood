@@ -57,7 +57,7 @@ priv fn launch() -> u8 needs { Posix, std.sys.Process, std.sys.Env, std.sys.Fs, 
     let invocation = word.to_str()?
     let (program, skip) = launch_program(std.path.file_name(invocation) ?? "", std.sys.Env.arg(0) ?? "")
     if program == .Version {
-        std.sys.Stdio.write_out("Shadowroom 0.1.0 (Blood)\n")?
+        std.sys.Stdio.write_out("Shadowroom 0.3.0 (Blood)\n")?
         return 0
     }
     if program == .Help {

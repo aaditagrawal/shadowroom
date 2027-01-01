@@ -1,6 +1,6 @@
 # Shadowroom changelog
 
-## Unreleased · Blood desktop for Linux x86-64
+## 0.3.0 · Blood desktop preview for Linux x86-64
 
 Start with **Ctrl+O** for an existing shoot or **Ctrl+Shift+I** for a card. Press **F1** to see the shortcuts again. An empty window now explains how to get from a camera card to a set of keepers. Opening a folder takes you straight to your photos.
 
@@ -38,6 +38,6 @@ Start with **Ctrl+O** for an existing shoot or **Ctrl+Shift+I** for a card. Pres
 
 The desktop, engine, MCP server, network helper, launcher, optional catalog inspector and first-party native adapters are written in Blood. The Linux build uses the pinned [Mail-0 BloodUI](https://github.com/Mail-0/BloodUI/tree/150b63f09a00503fe28c4d69764e4e62eab9f5c6) window host. It no longer builds a Rust application or requires Cargo.
 
-The [module map](docs/BLOOD.md) describes the native libraries, ABI declarations and SDK hooks. HEIC and video playback depend on the codecs installed on the machine. This source build carries no new performance claims or published package version.
+The [module map](docs/BLOOD.md) describes the native libraries, ABI declarations and SDK hooks. HEIC and video playback depend on the codecs installed on the machine. No speed change was measured for this release.
 
 [Feedback and follow-ups](docs/FEEDBACK.md) · [Desktop controls](desktop-blood/README.md) · [Build and verification](docs/BUILD.md)

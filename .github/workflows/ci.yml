@@ -29,12 +29,17 @@ jobs:
           version: '0.13.5'
           python-version: '3.12'
           enable-cache: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: '1.4.3'
+          no-cache: true
       - name: Validate the Blood manifests, locks and tag
         run: uv run --no-project python scripts/release-metadata.py
       - name: Check metadata, publisher safeguards, documentation and ABI helpers
         run: |
           uv run --no-project python -m unittest discover -s scripts/tests
-          uv run --no-project python scripts/check-docs.py
+          bun test scripts/tests
+          bun scripts/check-docs.ts
       - name: Check build and launcher syntax
         run: |
           for file in scripts/*.sh desktop-blood/tests/ui-workflows *-blood/build.sh scripts/blood-native/{archive,build,compiler,desktop-input,launchers,linux-input,live,prepare,run,smoke,sqlite,test-launchers,verify,workflows,renderer/{build,cc}}; do

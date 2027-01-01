@@ -1,4 +1,10 @@
-# Shadowroom 0.2.26
+# Shadowroom 0.2.27
+
+**Import clips from older camcorders.** [Import from Card](import.md#pick-the-source) finds `.MTS` clips in `AVCHD/BDMV/STREAM` even on cards with no `DCIM` folder. Choose **Videos** to copy just the clips.
+
+**Check properties before copying.** Double-click a photo in [Import](import.md#choose-what-to-copy) or press **Enter**. The panel on the right shows file details and available camera settings as you step through the shoot. Press **I** to hide or show it.
+
+## Shadowroom 0.2.26
 
 **See sharp previews sooner on Linux.** The AppImage and the Linux archive prepare large JPEGs and TIFFs faster and use less CPU while you browse. 16-bit TIFFs and TIFFs with a color profile gain the most. Your photos look the same. This needs a computer with AVX2, which most made since 2015 have. Older ones keep working at the previous speed.
 

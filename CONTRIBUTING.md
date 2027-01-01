@@ -19,7 +19,8 @@ make test
 make build
 make verify
 uv run --no-project python -m unittest discover -s scripts/tests
-uv run --no-project python scripts/check-docs.py
+bun test scripts/tests
+bun scripts/check-docs.ts
 ```
 
 For a review of native dependencies or a clean build measurement, see [disk use and reproducible builds](README.md#disk-use-and-reproducible-builds). Leave the pinned compiler and lockfile in place unless the change deliberately updates the corresponding verification steps. Run development scripts with uv for Python and Bun for TypeScript.
@@ -37,7 +38,7 @@ The guide documents the earlier release series. If you change its chapters in [d
 ```sh
 bun scripts/build-guide.ts
 bun scripts/build-guide.ts --check
-uv run --no-project python scripts/check-docs.py
+bun scripts/check-docs.ts
 ```
 
 ## Source layout

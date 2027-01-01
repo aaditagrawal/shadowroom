@@ -234,13 +234,16 @@ def exercise(binary, root, player_failure):
         preview(direct, video=True, source="video", ready=True, player=True)
         displayed("video-poster", green)
         key("Right")
-        preview(camera, video=True, source="thm", ready=True, player=True)
+        preview(
+            camera, video=True, source="thm", ready=True, player=True, properties=True
+        )
         displayed("camera-poster", magenta)
         s.require(not launched.exists(), "Preview launched an external application")
         print("PASS video grid and loupe show the decoded frame and camera THM")
 
         if player_failure:
-            xd("mousemove", "--window", window, 1200, 67, "click", 1)  # Open in Player
+            # Open in Player sits immediately to the left of Properties.
+            xd("mousemove", "--window", window, 1090, 67, "click", 1)
         else:
             key("p")
         expected = b"1\0" + os.fsencode(camera) + b"\0"
@@ -262,7 +265,7 @@ def exercise(binary, root, player_failure):
             )
             key("Escape")
             s.wait_for(lambda: not run.state()["error"], 5, "dismiss player error")
-            preview(camera, ready=True)
+            preview(camera, ready=True, properties=True)
             print(
                 "PASS Open in Player reports the launch failure and keeps the preview"
             )

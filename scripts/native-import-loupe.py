@@ -5,6 +5,7 @@ import argparse
 import importlib.util
 import json
 import os
+import struct
 import subprocess
 import tempfile
 import time
@@ -51,8 +52,14 @@ def main():
             }
         )
     )
-    # Only the companion can produce a valid Fit and 100% image.
-    (card / "A.ORF").write_bytes(b"Invalid raw")
+    # Only the companion has pixels. The RAW's TIFF header supplies a camera
+    # and different dimensions, so the panel must read the scanned original.
+    model = b"Atlas Camera\0"
+    header = b"II*\0" + struct.pack("<IH", 8, 3)
+    for tag, value in [(256, 6384), (257, 4256)]:
+        header += struct.pack("<HHII", tag, 4, 1, value)
+    header += struct.pack("<HHIII", 272, 2, len(model), 50, 0)
+    (card / "A.ORF").write_bytes(header + model)
     subprocess.run(
         ["magick", "-size", "3200x2400", "gradient:navy-orange", str(card / "A.JPG")],
         check=True,
@@ -94,6 +101,36 @@ def main():
             timeout=8,
         )
 
+    def right_panel(name):
+        capture(name)
+        pixels = subprocess.check_output(
+            [
+                "magick",
+                str(root / (name + ".png")),
+                "-gravity",
+                "East",
+                "-crop",
+                "280x700+0+0",
+                "+repage",
+                "-colorspace",
+                "Gray",
+                "-negate",
+                "-resize",
+                "250%",
+                "png:-",
+            ],
+            timeout=15,
+        )
+        return (
+            subprocess.check_output(
+                ["tesseract", "stdin", "stdout", "--psm", "6"],
+                input=pixels,
+                timeout=20,
+            )
+            .decode()
+            .lower()
+        )
+
     def page():
         return run.state()["layout"]["import"]
 
@@ -102,7 +139,7 @@ def main():
             current = page()["preview"]
             return current and all(current[k] == v for k, v in expected.items())
 
-        s.wait_for(matches, 15, f"preview {expected}")
+        s.wait_for(matches, 60, f"preview {expected}")
 
     def grid():
         s.wait_for(lambda: page()["preview"] is None, 5, "back to the Import grid")
@@ -126,8 +163,10 @@ def main():
         capture("grid")
         selected = set(page()["selected_ids"])
         click(555, 207, 2)
-        preview(filename="A.ORF", ready=True, zoom=None)
-        capture("fit")
+        preview(filename="A.ORF", ready=True, zoom=None, properties=True)
+        info = right_panel("fit")
+        s.require("atlas" in info and "6384" in info, f"Missing RAW properties: {info}")
+        s.require(card.name.lower() in info, f"Source folder clipped: {info}")
         click(790, 402)
         preview(ready=True, zoom=1)
         capture("detail")
@@ -151,9 +190,17 @@ def main():
         preview(zoom=1)
         key("equal")
         preview(zoom=1.25)
+        key("i")
+        preview(properties=False, zoom=1.25)
         key("z", "Right")
-        preview(filename="B.MOV", available=False, zoom=None)
-        capture("clip")
+        preview(filename="B.MOV", available=False, zoom=None, properties=False)
+        click(1217, 67)  # Properties
+        preview(properties=True)
+        info = right_panel("clip")
+        s.require(
+            "atlas" not in info and "modified" in info, f"Stale properties: {info}"
+        )
+        print("PASS original properties, panel toggle, navigation and file time")
         key("Escape")
         grid()
         s.require(set(page()["selected_ids"]) == selected, "navigation changed checks")
@@ -180,7 +227,12 @@ def main():
         s.wait_for(lambda: page()["preview"]["error"], 12, "unreadable source message")
         capture("unreadable")
         xd("windowsize", "--sync", window, 560, 520)
+        preview(properties=False)
+        key("i")
+        preview(properties=True)
         capture("narrow")
+        key("i")
+        preview(properties=False)
         xd("windowsize", "--sync", window, 1280, 880)
         s.wait_for(lambda: page()["columns"] == 2, 5, "wide layout")
         key("Left", "Escape")

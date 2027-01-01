@@ -44,6 +44,7 @@ Shadowroom receives normal keyboard shortcuts from the focused application windo
 | Ctrl+O or Cmd+O | Open Folder…: cull a folder where it is; nothing is copied |
 | Ctrl+I or Cmd+I | Import from Folder… opens the source picker, even with a mounted card or another scan open |
 | Ctrl+Shift+I or Cmd+Shift+I | Import from Card… scans a mounted card, or asks for a folder when no card is available |
+| I in an Import preview | Show or hide the current file’s Properties panel |
 | P in a video preview in Import | Open the original clip in the default video player |
 | Ctrl+E or Cmd+E | Export the current photo or selection, regardless of flags |
 | Ctrl+Shift+E or Cmd+Shift+E | Export picks in the current view |

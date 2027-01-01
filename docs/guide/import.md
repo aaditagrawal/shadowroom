@@ -8,7 +8,7 @@ Import makes verified copies. If you already like where the files live, use **Ct
 
 - **One folder.** Press **Ctrl+I** and choose it. This works for an internal disk, a mounted drive or a download. To reuse a folder from Catalog, right-click it and choose **Import from This Folder…**.
 - **Several folders.** Press **Ctrl+K**, find **Import from Multiple Folders…** and tick each folder. Double-click to browse. Your checks stay as you move between locations. Press **Ctrl+Enter** in the picker to scan them together. A subfolder included twice appears only once.
-- **Camera card.** Press **Ctrl+Shift+I** or click a specific card under **Drives**. A card scan looks in `DCIM`, `PRIVATE` and `MP_ROOT`. To include files elsewhere, choose the folder instead.
+- **Camera card.** Press **Ctrl+Shift+I** or click a specific card under **Drives**. A card scan looks in `DCIM`, `PRIVATE`, `MP_ROOT` and `AVCHD`. This includes camcorder clips in `AVCHD/BDMV/STREAM` and `PRIVATE/AVCHD/BDMV/STREAM`. To include files elsewhere, choose the folder instead.
 
 Folder scans include subfolders. Leave the source connected while you review and copy. If you switch to another tab, **M** brings you back to Import with your checks intact.
 
@@ -27,7 +27,7 @@ On Linux a card can have a filesystem ID (UUID). It lets Shadowroom remember the
 1. Choose **All media**, **Photos** or **Videos**. Choose **New** to hide previous imports, or **All** to include them. A RAW and its paired JPEG share one check and count as one photo.
 2. Hover over a day or session on the left to see its photo and video counts. Click the row to check or uncheck that session. A dash means some items are checked. Open **Gap** and choose a longer interval if one shoot has been split into several.
 3. Use the **− / +** slider at the bottom to resize thumbnails. Drag the knob, press **Ctrl+plus** or **Ctrl+minus**, or hold **Ctrl** and scroll over the pictures. Catalog and Import share the size and remember it next time.
-4. Click a photo or move with the arrow keys. **Enter** or a double-click opens the preview. Press **Z** to check focus, drag to pan and **Esc** to return.
+4. Click a photo or move with the arrow keys. **Enter** or a double-click opens the preview. The **Properties** panel on the right shows the file details and any camera settings recorded with the photo. Use **I** to hide or show it. It starts closed in a narrow window. Press **Z** to check focus, drag to pan and **Esc** to return.
 
 **Import only copies checked items in the current filter.** Hidden items remember their checks. To copy photos and videos together, switch back to **All media** and check that **Options** allows videos. Check the count and size on the Import button.
 

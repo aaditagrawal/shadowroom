@@ -318,7 +318,7 @@ priv fn dialog_name(dialog: Dialog) -> str {
 pub fn Live.workspace(mut l: Live, s: State) -> str {
     let d = Doc {}
     d.str("app", "Shadowroom")
-    d.str("version", "0.1.0")
+    d.str("version", "0.3.0")
     d.str("edition", "blood")
     d.str("view", view_name(s.mode))
     d.str("zoom", if s.zoom > 0.0 { "full" } else { "fit" })

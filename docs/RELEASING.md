@@ -6,6 +6,15 @@ Use the [Linux build steps](BUILD.md) to prepare a clean distribution. The [CI w
 
 The [Fedora packages](FEDORA.md) use a joint source RPM for the two applications and the shared graphics runtime. Rebuild and exercise all three packages before uploading. Verify the signed packages from the repository after publication. A source archive contains no account credentials.
 
+To publish a version:
+
+1. Set the same version in `desktop-blood/package.blood`, `ax_classes.blood`, `live.blood` and the launcher. Write `docs/releases/v<VERSION>.md` and update the changelog.
+2. Merge after Native checks passes, then wait for the run on `main`.
+3. Push the tag `v<VERSION>` on that commit. The preflight job rejects a tag that differs from the desktop manifest.
+4. Download the `shadowroom-blood-source` artifact from the tag run. Verify its checksum and attach both files to a GitHub prerelease with the written notes.
+
+Do not attach compiled programs. They contain BloodUI, whose repository had no distribution license when checked. The Fedora packages use an independent adapter and are built separately. Tags do not publish automatically, and the older COPR workflow only runs by hand for Rust releases.
+
 ## Previous Rust releases
 
 The following record applies to older release tags only. Build the current edition with the instructions above.
@@ -38,9 +47,8 @@ controller input, or macOS notarization. Record the systems actually tested.
    photos cleared for redistribution. Update [image credits](images/README.md).
 4. Generate SHA-256 checksums for the archives. Inspect archive contents for local
    profiles, machine addresses, private photographs, build logs, and experiments.
-   `uv run --no-project python scripts/package-source.py` creates a source tarball
-   and checksum from tracked files under an explicit public-file list, excluding
-   untracked screenshots and build/local artifacts.
+   `scripts/package-source.sh` creates a source tarball and checksum from the
+   committed tree, so untracked screenshots and build/local artifacts stay out.
 5. On macOS, apply the intended distribution identity and notarization process
    before describing an artifact as signed/notarized for distribution.
 
