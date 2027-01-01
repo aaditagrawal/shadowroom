@@ -72,7 +72,10 @@ jobs:
           python-version: '3.12'
           enable-cache: false
       - name: Build the Blood launcher and applications and exercise all desktop workflows
-        run: bash scripts/ci-fedora-build.sh
+        run: |
+          # The checkout belongs to the runner's user, while this container runs as root.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          bash scripts/ci-fedora-build.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: shadowroom-blood-source
