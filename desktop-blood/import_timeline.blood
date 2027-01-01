@@ -1,0 +1,179 @@
+/// The import timeline is a second view of the visible files, independent of
+/// their grid order. Checks always belong to the original Photo.
+namespace shadowroom.desktop
+
+pub struct TimeSection {
+    pub day: bool
+    pub label: str
+    pub first: u64
+    pub end: u64
+}
+
+pub struct ImportTimes {
+    pub open: Option<bool> = .None
+    pub gap: u64 = 60
+    pub boundary: u64 = 0
+    pub serial: u64 = 0
+    pub requested: u64 = 0
+    pub loading: bool = false
+    pub stamps: Map<str, (i64, str)> = Map.new()
+    /// Full scan order. Filtering hides rows but never splits a session.
+    pub captures: Vec<(i64, u64, str, str)> = []
+    /// Positions in shown, ordered by capture time.
+    pub order: Vec<u64> = []
+    pub rows: Vec<TimeSection> = []
+}
+
+pub const TIME_HEADER: f32 = 104.0
+pub const TIME_ROW: f32 = 35.0
+
+pub fn State.has_times(s: State) -> bool {
+    s.mode == .Import && !s.net.active && !s.photos.is_empty() && s.has("timeline")
+}
+
+pub fn State.times_visible(s: State) -> bool {
+    s.has_times() && !s.import_preview && (s.times.open ?? (s.width >= 920.0))
+}
+
+pub fn State.times_width(s: State) -> f32 {
+    if s.times_visible() { std.num.clamp(s.width - 308.0, 212.0, 248.0) } else { 0.0 }
+}
+
+pub fn State.reset_times(mut s: State) {
+    s.times = ImportTimes { serial: s.times.serial + 1, gap: s.times.gap, open: s.times.open }
+}
+
+/// Queue a single read per source. A second reader remains available for
+/// foreground preview data while timestamps are being collected from the card.
+pub fn State.request_times(mut s: State) {
+    if !s.times_visible() || s.times.loading || s.loading || s.quitting || s.folder.is_empty() { return }
+    if s.times.boundary != (if s.shoot_day { s.day_start } else { 0 }) { s.group_times() }
+    let n = s.times.requested
+    if n > s.other_sources.len() { return }
+    let args: Vec<str> = ["timeline"]
+    if n == 0 && s.card_source { args.push("--card") }
+    args.push(if n == 0 { s.folder.clone() } else { s.other_sources[n - 1].clone() })
+    s.times.requested += 1
+    s.times.loading = true
+    s.times.serial += 1
+    // Dialog plan tokens change independently of reads on this source.
+    s.ops.push(.Library(LibraryJob { kind: "timeline", args, folder: s.folder.clone(), token: s.times.serial }))
+}
+
+pub fn State.time_result(mut s: State, job: LibraryJob, text: str, error: str) {
+    if s.mode != .Import || job.folder != s.folder || !s.times.loading || job.token != s.times.serial { return }
+    s.times.loading = false
+    s.times.captures = []
+    let lines = if error.is_empty() { text.lines() } else { [] }
+    for row in lines {
+        let parts = row.split("\t")
+        if parts.len() != 3 || !parts[2].starts_with("/") || parts[1].len() != 19 { continue }
+        let ms: Option<i64> = try std.num.parse_i64(parts[0])
+        if ms is .Some(value) { s.times.stamps.insert(parts[2].clone(), (value, parts[1].clone())) }
+    }
+    if s.times.requested > s.other_sources.len() { s.group_times() }
+    s.dirty = true
+}
+
+/// Sort once per scan or change of shoot-day boundary. Keep the full order
+/// even when some of these photos are hidden by New or the media filter.
+priv fn State.order_captures(mut s: State, boundary: u64) {
+    s.times.boundary = boundary
+    let ordered: Vec<(i64, u64, str, str)> = []
+    for i in 0..s.photos.len() {
+        if s.photos[i].trashed { continue }
+        let .Some(stamp) = s.times.stamps.lookup(s.photos[i].path) else { continue }
+        let parts = stamp.1.split(" ")
+        if parts.len() != 2 || parts[0].len() != 10 { continue }
+        let clock = parts[1].split(":")
+        if clock.len() != 3 { continue }
+        let day = parts[0].clone()
+        let hour = std.num.parse_u64(clock[0]) ?? 24
+        if hour < boundary && (try std.time.parse_date(day)) is .Ok(date) {
+            if std.time.add_days_checked(date, -1) is .Some(before) { day = std.time.format_date(before) }
+        }
+        ordered.push((stamp.0, i, day, "${clock[0]}:${clock[1]}"))
+    }
+    ordered.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    s.times.captures = move ordered
+}
+
+pub fn State.group_times(mut s: State) {
+    s.times.order = []
+    s.times.rows = []
+    if s.mode != .Import || s.times.loading || s.times.requested <= s.other_sources.len() { return }
+    let boundary = if s.shoot_day { s.day_start } else { 0 }
+    if s.times.captures.is_empty() || s.times.boundary != boundary { s.order_captures(boundary) }
+    let positions = Vec.with_capacity<u64>(s.photos.len())
+    for _ in 0..s.photos.len() { positions.push(std.u64.MAX) }
+    for k in 0..s.shown.len() { positions[s.shown[k]] = k }
+    let first: u64 = 0
+    while first < s.times.captures.len() {
+        let day = s.times.captures[first].2.clone()
+        let day_row = s.times.rows.len()
+        let day_start = s.times.order.len()
+        while first < s.times.captures.len() && s.times.captures[first].2 == day {
+            let start = s.times.order.len()
+            let from = ""
+            let last = ""
+            loop {
+                let i = s.times.captures[first].1
+                if i < positions.len() && positions[i] != std.u64.MAX {
+                    s.times.order.push(positions[i])
+                    last = s.times.captures[first].3.clone()
+                    if from.is_empty() { from = last.clone() }
+                }
+                first += 1
+                if first == s.times.captures.len() || s.times.captures[first].2 != day { break }
+                let gap = std.i64.saturating_sub(s.times.captures[first].0, s.times.captures[first - 1].0)
+                if gap > s.times.gap.to_i64() * 60_000 { break }
+            }
+            let stop = s.times.order.len()
+            if stop == start { continue }
+            if s.times.rows.len() == day_row {
+                s.times.rows.push(TimeSection { day: true, label: day.clone(), first: day_start, end: stop })
+            } else { s.times.rows[day_row].end = stop }
+            let label = if from == last { from } else { "$from – $last" }
+            s.times.rows.push(TimeSection { day: false, label, first: start, end: stop })
+        }
+    }
+    s.side_scroll = 0.0
+}
+
+pub fn State.time_count(s: State, row: TimeSection) -> u64 {
+    let n: u64 = 0
+    for j in row.first..row.end {
+        let k = s.times.order[j]
+        if s.photos[s.shown[k]].checked_in { n += 1 }
+    }
+    n
+}
+
+pub fn State.time_action(mut s: State, name: str, arg: str) {
+    if !s.has_times() || s.import_preview { return }
+    let n = std.num.parse_u64(arg) ?? 0
+    match name {
+        "time-panel" => {
+            s.times.open = .Some(!s.times_visible())
+            s.side_scroll = 0.0
+            s.reveal()
+        }
+        "time-gap" => if n == 15 || n == 30 || n == 60 || n == 120 {
+            if n != s.times.gap {
+                s.times.gap = n
+                s.group_times()
+                s.remember()
+            }
+        }
+        "time-check" => if s.times_visible() && n < s.times.rows.len() {
+            let row = s.times.rows[n].clone()
+            let on = s.time_count(row) != row.end - row.first
+            for j in row.first..row.end {
+                let i = s.shown[s.times.order[j]]
+                s.photos[i].checked_in = on
+            }
+            s.go(s.times.order[row.first], false)
+        }
+        _ => {}
+    }
+}

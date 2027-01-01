@@ -1,0 +1,54 @@
+namespace shadowroom.sqlite
+
+fn run(db: Database, sql: str) needs { Native } fails { Error } {
+    let s = db.prepare(sql)?
+    defer s.finish()
+    let _ = s.next(db)?
+}
+
+test "values survive storing and reading" {
+    provide { Native } {
+        let db = Database.open(":memory:", true)?
+        defer db.close()
+        run(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT)")?
+        let long = std.text.repeat("é/", 400)
+        let names: Vec<str> = ["", "it's \"quoted\"; DROP TABLE t", "short", "inside\0text", long]
+        for i in 0..names.len() {
+            let s = db.prepare("INSERT INTO t VALUES(?1, ?2)")?
+            defer s.finish()
+            s.bind_int(db, 1, i.to_i64() - 1)?
+            s.bind_text(db, 2, names[i])?
+            assert !s.next(db)?
+        }
+        run(db, "INSERT INTO t VALUES(9, NULL)")?
+        let rows = db.prepare("SELECT id, name FROM t ORDER BY id")?
+        defer rows.finish()
+        for i in 0..names.len() {
+            assert rows.next(db)?
+            assert rows.int(0) == i.to_i64() - 1
+            assert !rows.is_null(1)
+            assert rows.text(1) == names[i]
+        }
+        assert rows.next(db)?
+        assert rows.is_null(1)
+        assert !rows.next(db)?
+    }
+}
+
+test "bad SQL and bad values are errors" {
+    provide { Native } {
+        let db = Database.open(":memory:", true)?
+        defer db.close()
+        for sql in ["SELEC", "", "SELECT 1\0; SELECT 2", "SELECT 1; SELECT 2", "SELECT * FROM missing"] {
+            let failed = run(db, sql) catch { Error { code, .. } => { assert code != 0; continue } }
+            assert false
+        }
+        run(db, "CREATE TABLE t(id INTEGER PRIMARY KEY)")?
+        run(db, "INSERT INTO t VALUES(1)")?
+        let twice = db.prepare("INSERT INTO t VALUES(1)")?
+        defer twice.finish()
+        let code = 0i32
+        let _ = twice.next(db) catch { Error { code: c, .. } => { code = c; false } }
+        assert code == 1555
+    }
+}

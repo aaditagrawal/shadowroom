@@ -353,7 +353,7 @@ def exercise(binary, root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--binary", type=Path, default=Path("target/release/shadowroom")
+        "--binary", type=Path, default=Path("scripts/blood-native/run")
     )
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()

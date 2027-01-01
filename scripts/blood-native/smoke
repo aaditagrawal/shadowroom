@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# The test never connects to a user's active display, D-Bus session or library.
+set -euo pipefail
+umask 077
+here=$(dirname "$(realpath "$0")")
+root=$(cd "$here/../.." && pwd)
+app=shadowroom
+# Keep paths to the registry and its private Unix sockets well below Linux's limit.
+work=$(mktemp -d /tmp/bui-test.XXXXXXXX)
+trap 'rm -rf -- "$work"' EXIT
+export XDG_RUNTIME_DIR="$work/runtime"
+mkdir "$XDG_RUNTIME_DIR"
+unset AT_SPI_BUS_ADDRESS DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS NO_AT_BRIDGE
+export NO_AT_BRIDGE=0
+export GIO_USE_VFS=local GSETTINGS_BACKEND=memory
+if [[ -f /usr/share/vulkan/icd.d/lvp_icd.x86_64.json ]]; then
+    export VK_DRIVER_FILES=${VK_DRIVER_FILES:-/usr/share/vulkan/icd.d/lvp_icd.x86_64.json}
+fi
+# A private accessibility registry avoids contacting the login desktop.
+# shellcheck disable=SC2016
+dbus-run-session -- xvfb-run -a -s '-screen 0 1540x1020x24 -nolisten tcp -noreset -dpi 96' bash -eu -c '
+    # Set a persistent controller keysym only on this disposable Xvfb.
+    # With the default evdev layout, FK13 is XF86Tools. A temporary remap
+    # by xdotool can disappear before the host has read the key event.
+    xmodmap -e "keycode 191 = F13"
+    export AT_SPI_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS"
+    /usr/libexec/at-spi2-registryd >"$3/registry.log" 2>&1 &
+    registry=$!
+    trap "kill $registry 2>/dev/null || true" EXIT
+    gdbus wait --session --timeout=8 org.a11y.atspi.Registry
+    uv run --no-project --python /usr/bin/python3 python "$1/scripts/blood-native/ui_test.py" "$1" "$2" "$3"
+' smoke "$root" "$app" "$work"

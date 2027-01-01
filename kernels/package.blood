@@ -1,5 +1,5 @@
-/// Shadowroom's functional core, exported to the Rust application as one C library.
-/// Each folder is one area with a wrapper of the same name in `src/kernels/`.
+/// Shared Blood algorithms for Shadowroom. The standalone package also
+/// exports the sr_* interface for callers that use a static library.
 Package {
     name: "shadowroom"
     src: "."

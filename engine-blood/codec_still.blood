@@ -1,0 +1,376 @@
+/// Optional system decoders shared by the engine and the read-only remote.
+/// All handles are scoped to a decode. Only versioned libraries and literal
+/// entry points are admitted. No codec is needed just to list or copy a file.
+namespace shadowroom.decode
+
+@derive(Copy, Eq, Show)
+pub enum Failure { Missing, MissingPlugin, Unsupported, Damaged }
+
+/// A preview is one complete JPEG, never the rest of the RAW file. Keep the
+/// scan and the number of attempted headers bounded even on damaged cards.
+pub const RAW_PREFIX: u64 = 128 * 1_048_576
+pub const MAX_JPEG: u64 = 32 * 1_048_576
+
+@derive(Copy)
+pub struct Embedded { pub at: u64, pub end: u64, pub w: u64, pub h: u64 }
+
+/// Walk the segment lengths before each scan. APP1 can contain a second
+/// JPEG and its own end marker. Entropy bytes can have stuffing and restarts.
+priv fn jpeg_end(d: [u8]) -> u64 {
+    let at: u64 = 2
+    let scan = false
+    let has_entropy = false
+    let offset: [u64; 1] = [0]
+    while at + 1 < d.len() {
+        if scan {
+            if shadowroom.ingest.jpeg_marker(d[at..], mut offset) != 1 { return 0 }
+            // A camera can leave an intact SOS and EOI around an empty
+            // scan. Its header must not supply the preview dimensions.
+            if offset[0] > 0 { has_entropy = true }
+            at += offset[0]
+        }
+        if d[at] != 255 { return 0 }
+        while at < d.len() && d[at] == 255 { at += 1 }
+        if at == d.len() { return 0 }
+        let code = d[at]
+        at += 1
+        if code == 0xd9 { return if has_entropy { at } else { 0 } }
+        if code == 0 || code == 0xd8 { return 0 }
+        if code == 1 || (code >= 0xd0 && code <= 0xd7) { continue }
+        if at + 2 > d.len() { return 0 }
+        let length = std.bytes.load_u16_be(d, at).to_u64()
+        if length < 2 || length > d.len() - at { return 0 }
+        at += length
+        scan = code == 0xda
+    }
+    0
+}
+
+/// Use the same camera rendering at every zoom level. If its entropy is
+/// unreadable the caller can still try the next complete preview.
+pub fn embedded(d: [u8], caps: image.Caps) -> Vec<Embedded> {
+    let out: Vec<Embedded> = []
+    let n = std.num.min<u64>(d.len(), RAW_PREFIX)
+    let cursor: u64 = 0
+    for _ in 0..64 {
+        if cursor + 3 > n { break }
+        let at = std.bytes.find(d, cursor, n, b"\xff\xd8\xff")
+        if at >= n { break }
+        let length = jpeg_end(d[at..std.num.min<u64>(n, at + MAX_JPEG)])
+        if length == 0 { cursor = at + 3; continue }
+        cursor = at + length
+        let .Ok(info) = try image.inspect(d[at..cursor], caps) else { continue }
+        let w = info.w.to_u64()
+        let h = info.h.to_u64()
+        if at == 0 || std.num.max<u64>(w, h) >= 64 { out.push(Embedded { at, end: cursor, w, h }) }
+    }
+    out.sort_by { (a: Embedded, b: Embedded) -> Ordering => (b.w * b.h).cmp(a.w * a.h) }
+    out
+}
+
+/// Eighths of each dimension. An edge of zero requests every pixel.
+pub fn jpeg_scale(w: u64, h: u64, edge: u64) -> u32 {
+    if edge == 0 { return 8 }
+    let long = std.num.max<u64>(w, h)
+    for s in [1u32, 2, 4] { if (long * s.to_u64() + 7) / 8 >= edge { return s } }
+    8
+}
+
+/// Choose a reduced IDCT only when it still covers the requested edge.
+pub fn jpeg(d: [u8], caps: image.Caps, w: u64, h: u64, edge: u64) -> image.Image fails { image.Error } {
+    image.jpeg_decode_with(d, caps, image.JpegOptions { scale: jpeg_scale(w, h, edge) })?
+}
+
+test "JPEG reduction rounds up, never undershoots the edge and preserves Full" {
+    assert jpeg_scale(2000, 3001, 376) == 1
+    assert jpeg_scale(3001, 2000, 377) == 2
+    assert jpeg_scale(2000, 3001, 752) == 4
+    assert jpeg_scale(3001, 2000, 1502) == 8
+    assert jpeg_scale(3001, 2000, 0) == 8
+}
+
+test "camera JPEG spans skip nested APP images, stuffed bytes, restarts and multiple scans" {
+    let d = b"\xff\xd8\xff\xe1\0\x08\xff\xd8\xff\xd9QQ\xff\xda\0\x02a\xff\0b\xff\xd2c\xff\xda\0\x02d\xff\xff\xd9RAW"
+    assert jpeg_end(d) == d.len() - 3
+    for end in 0..d.len() - 3 { assert jpeg_end(d[..end]) == 0 }
+    assert jpeg_end(b"\xff\xd8\xff\xe1\x00\x01\xff\xd9") == 0
+    assert jpeg_end(b"\xff\xd8\xff\xda\0\x02\xff\xd9") == 0
+    assert jpeg_end(b"\xff\xd8\xff\xda\0\x02cut\xff\xd8\xff\xd9") == 0
+}
+
+@repr(C)
+priv struct HeifError { code: i32, subcode: i32, message: u64 }
+
+@repr(C)
+priv struct JxlFormat {
+    channels: u32 = 4
+    kind: i32 = 2   // JXL_TYPE_UINT8
+    endian: i32 = 0
+    alignment: u64 = 0
+}
+
+pub shareable extern service Native {
+    priv fn open(name: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    priv fn lookup(lib: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    priv fn close(lib: u64) -> i32 = "dlclose"
+    priv fn copy(@ptr mut dst: [u8], src: u64, count: u64) -> u64 = "memcpy"
+    @indirect priv fn allocate(fp: u64) -> u64
+    @indirect priv fn release(fp: u64, handle: u64)
+    @indirect priv fn get(fp: u64, handle: u64) -> i32
+    @indirect priv fn request(fp: u64, handle: u64, what: i32) -> i32
+    @indirect priv fn input(fp: u64, handle: u64, data: [u8]) -> i32
+
+    @indirect priv fn heif_input(fp: u64, ctx: u64, data: [u8], options: u64) -> HeifError
+    @indirect priv fn heif_primary(fp: u64, ctx: u64, @ptr mut result: [u64]) -> HeifError
+    @indirect priv fn heif_decode(fp: u64, handle: u64, @ptr mut result: [u64], space: i32, layout: i32, options: u64) -> HeifError
+    @indirect priv fn heif_plane(fp: u64, image: u64, channel: i32, @ptr mut stride: [i32]) -> u64
+
+    @indirect priv fn jxl_create(fp: u64, manager: u64) -> u64
+    @indirect priv fn jxl_info(fp: u64, decoder: u64, @ptr mut fields: [u32]) -> i32
+    @indirect priv fn jxl_size(fp: u64, decoder: u64, format: JxlFormat, @ptr mut size: [u64]) -> i32
+    @indirect priv fn jxl_output(fp: u64, decoder: u64, format: JxlFormat, mut pixels: [u8]) -> i32
+
+    @indirect priv fn raw_init(fp: u64, flags: u32) -> u64
+    @indirect priv fn raw_gain(fp: u64, ctx: u64, index: i32) -> f32
+    @indirect priv fn raw_float(fp: u64, ctx: u64, index: i32, value: f32)
+    @indirect priv fn raw_setting(fp: u64, ctx: u64, value: i32)
+    @indirect priv fn raw_bitmap(fp: u64, ctx: u64, @ptr mut error: [i32]) -> u64
+    @indirect priv fn threads(fp: u64, count: i32)
+}
+
+priv fn open(names: [std.ffi.CStr]) -> u64 needs { Native } fails { Failure } {
+    for name in names {
+        // RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE on Linux. Balance every
+        // dlopen, but keep codecs with persistent worker threads mapped.
+        let lib = Native.open(name, 0x1002)
+        if lib != 0 { return lib }
+    }
+    fail .Missing
+}
+
+priv fn close(lib: u64) needs { Native } { let _ = Native.close(lib) }
+
+priv fn symbol(lib: u64, name: std.ffi.CStr) -> u64 needs { Native } fails { Failure } {
+    let ptr = Native.lookup(lib, name)
+    if ptr == 0 { fail .Missing }
+    ptr
+}
+
+priv fn extent(w: u64, h: u64, limit: u64) -> u64 fails { Failure } {
+    if w == 0 || h == 0 || w > 100_000 || h > 100_000 || w * h > limit { fail .Damaged }
+    w * h * 4
+}
+
+priv fn heif_ok(err: HeifError) fails { Failure } {
+    if err.code == 0 { return }
+    if err.code == 11 && err.subcode == 6003 { fail .MissingPlugin }
+    if err.code == 3 || err.code == 4 { fail .Unsupported }
+    fail .Damaged
+}
+
+test "distinguish a missing HEIF plugin from unsupported or damaged data" {
+    assert (try heif_ok(HeifError { code: 11, subcode: 6003, message: 0 })) is .Err(.MissingPlugin)
+    assert (try heif_ok(HeifError { code: 4, subcode: 0, message: 0 })) is .Err(.Unsupported)
+    assert (try heif_ok(HeifError { code: 2, subcode: 0, message: 0 })) is .Err(.Damaged)
+}
+
+/// Request upright, interleaved RGBA. Never copy row padding.
+pub fn heif(data: [u8], limit: u64) -> image.Image needs { Native } fails { Failure } {
+    if data.is_empty() { fail .Damaged }
+    let lib = open([c"libheif.so.1"])?
+    defer close(lib)
+    let free = symbol(lib, c"heif_context_free")?
+    let ctx = Native.allocate(symbol(lib, c"heif_context_alloc")?)
+    if ctx == 0 { fail .Damaged }
+    defer Native.release(free, ctx)
+    heif_ok(Native.heif_input(symbol(lib, c"heif_context_read_from_memory_without_copy")?, ctx, data, 0))?
+    let drop_handle = symbol(lib, c"heif_image_handle_release")?
+    let result: [u64; 1] = [0]
+    heif_ok(Native.heif_primary(symbol(lib, c"heif_context_get_primary_image_handle")?, ctx, mut result))?
+    let handle = result[0]
+    if handle == 0 { fail .Damaged }
+    defer Native.release(drop_handle, handle)
+    // Reject oversized declared images before asking plugins for pixel storage.
+    let width = Native.get(symbol(lib, c"heif_image_handle_get_width")?, handle)
+    let height = Native.get(symbol(lib, c"heif_image_handle_get_height")?, handle)
+    if width <= 0 || height <= 0 { fail .Damaged }
+    let _ = extent(width.to_u64(), height.to_u64(), limit)?
+    let release = symbol(lib, c"heif_image_release")?
+    result[0] = 0
+    heif_ok(Native.heif_decode(symbol(lib, c"heif_decode_image")?, handle, mut result, 1, 11, 0))?
+    let bitmap = result[0]
+    if bitmap == 0 { fail .Damaged }
+    defer Native.release(release, bitmap)
+    let w = Native.request(symbol(lib, c"heif_image_get_width")?, bitmap, 10)
+    let h = Native.request(symbol(lib, c"heif_image_get_height")?, bitmap, 10)
+    if w <= 0 || h <= 0 { fail .Damaged }
+    let n = extent(w.to_u64(), h.to_u64(), limit)?
+    let row = w.to_u64() * 4
+    let stride: [i32; 1] = [0]
+    let plane = Native.heif_plane(symbol(lib, c"heif_image_get_plane_readonly")?, bitmap, 10, mut stride)
+    if plane == 0 || stride[0] <= 0 || stride[0].to_u64() < row { fail .Damaged }
+    let pixels = Vec.filled<u8>(n, 0)
+    for y in 0..h.to_u64() {
+        let _ = Native.copy(mut pixels[y * row..(y + 1) * row], plane + y * stride[0].to_u64(), row)
+    }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels }
+}
+
+/// The outer frame owns the output until after JxlDecoderDestroy, including
+/// on failure. An inspection stops at BASIC_INFO without allocating pixels.
+pub fn jxl(data: [u8], limit: u64, inspect: bool) -> image.Image needs { Native } fails { Failure } {
+    if data.is_empty() { fail .Damaged }
+    let out = image.Image { w: 0, h: 0, pixels: [] }
+    jxl_into(data, limit, inspect, mut out)?
+    out
+}
+
+priv fn jxl_into(data: [u8], limit: u64, inspect: bool, mut out: image.Image) needs { Native } fails { Failure } {
+    let lib = open([c"libjxl.so.0.13", c"libjxl.so.0.12", c"libjxl.so.0.11", c"libjxl.so.0.10", c"libjxl.so.0.9", c"libjxl.so.0.8"])?
+    defer close(lib)
+    let destroy = symbol(lib, c"JxlDecoderDestroy")?
+    let decoder = Native.jxl_create(symbol(lib, c"JxlDecoderCreate")?, 0)
+    if decoder == 0 { fail .Damaged }
+    defer Native.release(destroy, decoder)
+    let process = symbol(lib, c"JxlDecoderProcessInput")?
+    if Native.request(symbol(lib, c"JxlDecoderSubscribeEvents")?, decoder, 0x40 | 0x1000) != 0 ||
+        Native.input(symbol(lib, c"JxlDecoderSetInput")?, decoder, data) != 0 { fail .Damaged }
+    Native.release(symbol(lib, c"JxlDecoderCloseInput")?, decoder)
+    let expected: u64 = 0
+    for _ in 0..3 {
+        match Native.get(process, decoder) {
+            0x40 => {
+                // BasicInfo begins with have_container, xsize, ysize.
+                // Reserve the entire struct, including size and version padding.
+                let info: [u32; 256] = [0; 256]
+                if expected != 0 || Native.jxl_info(symbol(lib, c"JxlDecoderGetBasicInfo")?, decoder, mut info) != 0 { fail .Damaged }
+                expected = extent(info[1].to_u64(), info[2].to_u64(), limit)?
+                out.w = info[1]
+                out.h = info[2]
+                if inspect { return }
+            },
+            5 => {
+                if expected == 0 || !out.pixels.is_empty() { fail .Damaged }
+                let format = JxlFormat {}
+                let size: [u64; 1] = [0]
+                if Native.jxl_size(symbol(lib, c"JxlDecoderImageOutBufferSize")?, decoder, format, mut size) != 0 || size[0] != expected { fail .Damaged }
+                out.pixels = Vec.filled<u8>(expected, 0)
+                if Native.jxl_output(symbol(lib, c"JxlDecoderSetImageOutBuffer")?, decoder, format, mut out.pixels) != 0 { fail .Damaged }
+            },
+            0x1000 | 0 => {
+                if out.pixels.is_empty() { fail .Damaged }
+                return
+            },
+            _ => fail .Damaged,
+        }
+    }
+    fail .Damaged
+}
+
+// A development can consume ten bytes per sensor pixel. Serialize it across
+// all workers of this process, without lock files or mutable global state.
+pub shareable service Sensor {
+    fn read(data: [u8], inspect: bool) -> image.Image fails { Failure }
+}
+
+pub layer Sensor.Live: Sensor needs { Native } {
+    let gate: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+    defer release_gate(move gate)
+    fn read(data: [u8], inspect: bool) -> image.Image fails { Failure } {
+        let loaded: Result<image.Image, Failure> = gate.with { _ => try raw(data, inspect) }
+        loaded?
+    }
+}
+
+priv fn release_gate(move gate: std.sync.Mutex<bool>) {
+    let _ = std.sync.Mutex.into_inner(move gate)
+}
+
+priv fn raw(data: [u8], inspect: bool) -> image.Image needs { Native } fails { Failure } {
+    if data.is_empty() { fail .Damaged }
+    let lib = open([c"libraw_r.so.25", c"libraw_r.so.24", c"libraw_r.so.23"])?
+    defer close(lib)
+    let threads = Native.lookup(lib, c"omp_set_num_threads")
+    if threads != 0 { Native.threads(threads, 4) }
+    let release = symbol(lib, c"libraw_close")?
+    let context = Native.raw_init(symbol(lib, c"libraw_init")?, 0)
+    if context == 0 { fail .Damaged }
+    defer Native.release(release, context)
+    let code = Native.input(symbol(lib, c"libraw_open_buffer")?, context, data)
+    // LIBRAW_FILE_UNSUPPORTED says the installed library rejected this
+    // camera or file variant. It does not mean the library is missing.
+    if code == -2 { fail .Unsupported }
+    if code != 0 { fail .Damaged }
+    let w = Native.get(symbol(lib, c"libraw_get_raw_width")?, context)
+    let h = Native.get(symbol(lib, c"libraw_get_raw_height")?, context)
+    if w <= 0 || h <= 0 || w > 65535 || h > 65535 { fail .Damaged }
+    let _ = extent(w.to_u64(), h.to_u64(), 160_000_000)?
+    if inspect { return image.Image { w: w.to_u32(), h: h.to_u32(), pixels: [] } }
+    if Native.get(symbol(lib, c"libraw_unpack")?, context) != 0 { fail .Damaged }
+    let gain = symbol(lib, c"libraw_get_cam_mul")?
+    let gains: [f32; 4] = [0.0; 4]
+    let known = true
+    for i in 0..4 {
+        gains[i] = Native.raw_gain(gain, context, i.to_i32())
+        if i == 3 && !(gains[i] > 0.0) { gains[i] = gains[1] }
+        known = known && gains[i] > 0.0 && gains[i] < 1_000_000.0
+    }
+    // Camera white balance, or LibRaw's daylight fallback. No frame-relative
+    // auto-brightening, so the series can be judged at a common exposure.
+    if known {
+        let set = symbol(lib, c"libraw_set_user_mul")?
+        for i in 0..4 { Native.raw_float(set, context, i.to_i32(), gains[i]) }
+    }
+    Native.raw_setting(symbol(lib, c"libraw_set_demosaic")?, context, 0)
+    Native.raw_setting(symbol(lib, c"libraw_set_output_color")?, context, 1)
+    Native.raw_setting(symbol(lib, c"libraw_set_output_bps")?, context, 8)
+    let gamma = symbol(lib, c"libraw_set_gamma")?
+    Native.raw_float(gamma, context, 0, 1.0 / 2.4)
+    Native.raw_float(gamma, context, 1, 12.92)
+    Native.raw_setting(symbol(lib, c"libraw_set_no_auto_bright")?, context, 1)
+    if Native.get(symbol(lib, c"libraw_dcraw_process")?, context) != 0 { fail .Damaged }
+    let clear = symbol(lib, c"libraw_dcraw_clear_mem")?
+    let status: [i32; 1] = [0]
+    let bitmap = Native.raw_bitmap(symbol(lib, c"libraw_dcraw_make_mem_image")?, context, mut status)
+    if bitmap == 0 { fail .Damaged }
+    defer Native.release(clear, bitmap)
+    if status[0] != 0 { fail .Damaged }
+    raw_rgba(bitmap)?
+}
+
+priv fn raw_rgba(bitmap: u64) -> image.Image needs { Native } fails { Failure } {
+    // The Linux libraw_processed_image_t header ends in an inline byte array.
+    let header: [u8; 16] = [0; 16]
+    let _ = Native.copy(mut header, bitmap, 16)
+    let h = std.bytes.load_u16_le(header, 4).to_u64()
+    let w = std.bytes.load_u16_le(header, 6).to_u64()
+    let channels = std.bytes.load_u16_le(header, 8).to_u64()
+    let n = extent(w, h, 160_000_000)?
+    if std.bytes.load_u32_le(header, 0) != 2 || std.bytes.load_u16_le(header, 10) != 8 ||
+        (channels != 3 && channels != 1) || std.bytes.load_u32_le(header, 12).to_u64() != w * h * channels { fail .Damaged }
+    let pixels = Vec.filled<u8>(n, 255)
+    // One scan chunk at a time, without a second full-frame copy.
+    let chunk: [u8; 12288] = [0; 12288]
+    let at: u64 = 0
+    while at < w * h {
+        let count = std.num.min<u64>(4096, w * h - at)
+        let _ = Native.copy(mut chunk, bitmap + 16 + at * channels, count * channels)
+        for i in 0..count {
+            let dst = (at + i) * 4
+            let src = i * channels
+            pixels[dst] = chunk[src]
+            pixels[dst + 1] = chunk[src + (channels - 1) / 2]
+            pixels[dst + 2] = chunk[src + channels - 1]
+        }
+        at += count
+    }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels }
+}
+
+test "validate extents before sizing decoder buffers" {
+    assert extent(100_000, 1600, 160_000_000)? == 640_000_000
+    assert (try extent(0, 1, 160_000_000)) is .Err(.Damaged)
+    assert (try extent(100_001, 1, 160_000_000)) is .Err(.Damaged)
+    assert (try extent(100_000, 1601, 160_000_000)) is .Err(.Damaged)
+    assert (try extent(std.u64.MAX, std.u64.MAX, 400_000_000)) is .Err(.Damaged)
+}

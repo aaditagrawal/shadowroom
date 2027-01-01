@@ -1,0 +1,267 @@
+/// FFmpeg and ffprobe read a single verified descriptor, never a pathname
+/// from a camera card. Both tools run with explicit format and codec lists,
+/// time and memory limits, and a bounded output channel.
+namespace shadowroom.engine
+
+@repr(C)
+priv struct ResourceLimit { soft: u64, hard: u64 }
+
+pub shareable extern service Video {
+    priv fn executable(path: std.ffi.CStr, mode: i32) -> i32 = "access"
+    priv fn open(path: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 = "open"
+    priv fn close(fd: i32) -> i32 = "close"
+    priv fn stat(fd: i32, mut value: std.sys.CStat) -> i32 = "fstat"
+    priv fn prefix(fd: i32, mut bytes: [u8], offset: i64) -> i64 = "pread"
+    priv fn pipe(@ptr mut ends: [i32], flags: i32) -> i32 = "pipe2"
+    priv fn fork() -> i32 = "fork"
+    priv fn limit(resource: i32, pair: ResourceLimit) -> i32 = "setrlimit"
+    priv fn empty_mask(@ptr mut set: [u64]) -> i32 = "sigemptyset"
+    priv fn mask(how: i32, @ptr set: [u64], old: u64) -> i32 = "sigprocmask"
+    priv fn signal(number: i32, action: u64) -> u64 = "signal"
+    priv fn duplicate(fd: i32, command: i32, ...minimum: i32) -> i32 = "fcntl"
+    priv fn change_dir(path: std.ffi.CStr) -> i32 = "chdir"
+    priv fn attach(source: i32, target: i32) -> i32 = "dup2"
+    priv fn close_range(first: u32, last: u32, flags: i32) -> i32 = "close_range"
+    priv fn execute(path: std.ffi.CStr, @ptr argv: [u64], @ptr env: [u64]) -> i32 = "execve"
+    priv fn exit(status: i32) = "_exit"
+    priv fn poll(mut item: std.os.PollFd, count: u64, timeout: i32) -> i32 fails { std.os.Errno } = "poll"
+    priv fn read(fd: i32, mut bytes: [u8]) -> i64 fails { std.os.Errno } = "read"
+    priv fn wait(child: i32, @ptr mut status: [i32], flags: i32) -> i32 fails { std.os.Errno } = "waitpid"
+    priv fn kill(child: i32, signal: i32) -> i32 = "kill"
+    priv fn clock(kind: i32, mut value: std.os.Timespec) -> i32 = "clock_gettime"
+}
+
+/// Identify only actual media containers. AVCHD's 192-byte transport packets
+/// carry a four-byte timestamp before the 188-byte MPEG-TS packet.
+priv fn video_container(d: [u8]) -> str {
+    if d.len() < 400 { return "" }
+    for box in [b"ftyp", b"moov", b"mdat", b"wide", b"free", b"skip"] {
+        if d[4..8] == box { return "mov" }
+    }
+    if d[..16] == b"\x30\x26\xb2\x75\x8e\x66\xcf\x11\xa6\xd9\0\xaa\0\x62\xce\x6c" { return "asf" }
+    if d[..4] == b"RIFF" && d[8..12] == b"AVI " { return "avi" }
+    if d[..4] == b"\x1a\x45\xdf\xa3" { return "matroska" }
+    if d[..4] == b"\x06\x0e\x2b\x34" { return "mxf" }
+    if d[..4] == b"\0\0\x01\xba" { return "mpeg" }
+    if (d[0] == 0x47 && d[188] == 0x47) || (d[4] == 0x47 && d[196] == 0x47) { return "mpegts" }
+    ""
+}
+
+priv fn video_args(format: str, edge: u64) -> Vec<str> {
+    let args: Vec<str> = if edge == 0 { ["/usr/bin/ffprobe"] } else { ["/usr/bin/ffmpeg", "-nostdin", "-filter_threads", "1"] }
+    for arg in [
+        "-v", "error", "-cpucount", "1", "-max_alloc", "67108864",
+        "-threads", "1", "-max_pixels", "16777216", "-probesize", "2097152", "-analyzeduration",
+        "500000", "-max_streams", "16", "-max_probe_packets", "128", "-protocol_whitelist", "fd", "-format_whitelist",
+        "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,mpeg,mxf,asf", "-codec_whitelist",
+        "mpeg1video,mpeg2video,mpeg4,h263,h264,libopenh264,hevc,mjpeg,mjpegb,prores,dnxhd,vp8,vp9,av1,libdav1d,libaom-av1,vc1,wmv1,wmv2,wmv3,ffv1,rawvideo,dvvideo",
+    ] { args.push(arg.clone()) }
+    if format == "mov" {
+        for arg in ["-enable_drefs", "0", "-use_absolute_path", "0"] { args.push(arg.clone()) }
+    }
+    args.push("-f")
+    args.push(format.clone())
+    if edge == 0 {
+        for arg in [
+            "-select_streams", "V:0", "-show_entries",
+            "stream=width,height,duration,codec_name,avg_frame_rate:stream_side_data=rotation:stream_tags=rotate,creation_time:format=duration:format_tags=creation_time",
+            "-of", "default=noprint_wrappers=1", "-i", "fd:",
+        ] { args.push(arg.clone()) }
+    } else {
+        for arg in [
+            "-i", "fd:", "-map", "0:V:0", "-an", "-sn", "-dn", "-frames:v", "1", "-vf",
+            "scale=w='min(iw,${edge})':h='min(ih,${edge})':force_original_aspect_ratio=decrease:flags=fast_bilinear",
+            "-threads", "1", "-c:v", "ppm", "-pix_fmt", "rgb24", "-f", "image2pipe", "pipe:1",
+        ] { args.push(arg.clone()) }
+    }
+    args
+}
+
+priv fn set_video_limit(resource: i32, maximum: u64) -> bool needs { Video } {
+    Video.limit(resource, ResourceLimit { soft: maximum, hard: maximum }) == 0
+}
+
+// Only stack state, literals and system calls in the child. Other threads
+// could hold a lock in the allocator or in a codec at fork time.
+priv fn video_child(file: i32, pipe: i32, tool: std.ffi.CStr, argv: [u64], env: [u64]) needs { Video } {
+    // Linux RLIMIT_DATA, AS, CPU, CORE and FSIZE.
+    if !set_video_limit(2, 512 * 1_048_576) || !set_video_limit(9, 768 * 1_048_576) ||
+       !set_video_limit(0, 4) || !set_video_limit(4, 0) || !set_video_limit(1, 0) {
+        Video.exit(126)
+    }
+    let mask: [u64; 16] = [0; 16]
+    if Video.empty_mask(mut mask) != 0 || Video.mask(std.sys.SIG_SETMASK, mask, 0) != 0 { Video.exit(126) }
+    let _ = Video.signal(std.os.SIGPIPE, 0)
+    // F_DUPFD above stderr first: even if stdin or stdout were closed when
+    // the engine started, reassignment cannot clobber either source.
+    let input = Video.duplicate(file, 0, 10)
+    let output = Video.duplicate(pipe, 0, 10)
+    let quiet = Video.open(c"/dev/null", std.os.O_WRONLY, 0)
+    if input < 0 || output < 0 || quiet < 0 || Video.change_dir(c"/") != 0 ||
+       Video.attach(quiet, 2) < 0 || Video.attach(input, 0) < 0 || Video.attach(output, 1) < 0 { Video.exit(126) }
+    if Video.close_range(3, std.u32.MAX, 0) != 0 {
+        for fd in 3..1024 { let _ = Video.close(fd.to_i32()) }
+    }
+    // Other preview workers can occupy every descriptor below 32 at fork.
+    // Impose RLIMIT_NOFILE only once the three intended streams are in place.
+    if !set_video_limit(7, 32) { Video.exit(126) }
+    let _ = Video.execute(tool, argv, env)
+    Video.exit(127)
+}
+
+priv fn video_now_ms() -> i64 needs { Video } {
+    let stamp = std.os.Timespec { sec: 0, nsec: 0 }
+    if Video.clock(1, mut stamp) < 0 { return -1 }
+    stamp.sec * 1000 + stamp.nsec / 1_000_000
+}
+
+priv fn video_collect(fd: i32, deadline: i64, mut output: [u8]) -> Option<u64> needs { Video } {
+    let used: u64 = 0
+    while used < output.len() {
+        let now = video_now_ms()
+        if now < 0 || now >= deadline { return .None }
+        let item = std.os.PollFd { fd, events: std.os.POLLIN, revents: 0 }
+        let ready = Video.poll(mut item, 1, (deadline - now).to_i32()) catch { e => {
+            if e.code == std.os.EINTR { continue }
+            return .None
+        } }
+        if ready == 0 { return .None }
+        let got = Video.read(fd, mut output[used..]) catch { e => {
+            if e.code == std.os.EINTR { continue }
+            return .None
+        } }
+        if got == 0 { return .Some(used) }
+        used += got.to_u64()
+    }
+    .None
+}
+
+priv fn video_reap(child: i32, deadline: i64, success: bool) -> bool needs { Video } {
+    let status: [i32; 1] = [0]
+    let wait = success
+    loop {
+        let now = video_now_ms()
+        if !wait || now < 0 || now >= deadline {
+            let _ = Video.kill(child, 9)
+            wait = false
+        }
+        let result = Video.wait(child, mut status, if wait { 1 } else { 0 }) catch { e => {
+            if e.code == std.os.EINTR { continue }
+            return false
+        } }
+        if result != 0 { return wait && result == child && status[0] == 0 }
+        // An EOF does not prove exit. Avoid blocking forever on a stalled
+        // tool that has closed stdout while still holding a process slot.
+        let idle = std.os.PollFd { fd: -1, events: 0, revents: 0 }
+        let _ = Video.poll(mut idle, 0, 1) ?? 0
+    }
+}
+
+priv fn video_close(fd: i32) needs { Video } { let _ = Video.close(fd) }
+
+/// Zero edge requests a metadata report, otherwise a single PPM frame.
+priv fn video_bytes(path: str, edge: u64) -> Vec<u8> needs { Video } fails { Problem } {
+    if path.is_empty() || path.len() > 4096 || edge > 4096 { fail damaged_media(path, .Video) }
+    let tool = if edge == 0 { c"/usr/bin/ffprobe" } else { c"/usr/bin/ffmpeg" }
+    if Video.executable(tool, 1) != 0 { fail missing_decoder(path, .Video) }
+    let file = provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path) catch { _ => fail damaged_media(path, .Video) }
+        Video.open(name, std.sys.open_flags(.ReadNonBlockNoFollow) | std.os.O_CLOEXEC, 0)
+    }
+    if file < 0 { fail damaged_media(path, .Video) }
+    defer video_close(file)
+    let facts = std.sys.zero_stat()
+    let head: [u8; 400] = [0; 400]
+    if Video.stat(file, mut facts) != 0 || std.sys.stat_mode(facts) & 0xf000 != 0x8000 ||
+        Video.prefix(file, mut head, 0) != 400 { fail damaged_media(path, .Video) }
+    let format = video_container(head)
+    if format.is_empty() { fail damaged_media(path, .Video) }
+    let limit = if edge == 0 { 16_384u64 } else { edge * edge * 3 + 64 }
+    let output = Vec.filled<u8>(limit + 1, 0)
+    let ends: [i32; 2] = [-1, -1]
+    if Video.pipe(mut ends, std.os.O_CLOEXEC) != 0 { fail damaged_media(path, .Video) }
+    defer video_close(ends[0])
+    let child = provide { std.mem.Arena } {
+        let argv: Vec<u64> = []
+        for arg in video_args(format, edge) {
+            let text = std.ffi.CStr.from_str(arg) catch { _ => {
+                video_close(ends[1])
+                fail damaged_media(path, .Video)
+            } }
+            argv.push(text.as_ptr())
+        }
+        argv.push(0)
+        let env: [u64; 3] = [c"MALLOC_ARENA_MAX=1".as_ptr(), c"OPENBLAS_NUM_THREADS=1".as_ptr(), 0]
+        let pid = Video.fork()
+        if pid == 0 { video_child(file, ends[1], tool, argv, env) }
+        pid
+    }
+    video_close(ends[1])
+    if child < 0 { fail damaged_media(path, .Video) }
+    let deadline = video_now_ms() + 6000
+    let count = video_collect(ends[0], deadline, mut output)
+    if !video_reap(child, deadline, count.is_some()) { fail damaged_media(path, .Video) }
+    let .Some(used) = count else { fail damaged_media(path, .Video) }
+    output.truncate(used)
+    output
+}
+
+priv fn ppm_number(data: [u8], mut at: u64) -> u64 {
+    let start = at
+    let value: u64 = 0
+    while at < data.len() && data[at] >= '0' && data[at] <= '9' {
+        if at - start >= 5 { return 0 }
+        value = value * 10 + (data[at] - '0').to_u64()
+        at += 1
+    }
+    value
+}
+
+priv fn video_pixels(data: [u8], edge: u64) -> Option<image.Image> {
+    if data.len() < 14 || data[..3] != b"P6\n" { return .None }
+    let at: u64 = 3
+    let w = ppm_number(data, mut at)
+    if w == 0 || w > edge || at >= data.len() || data[at] != ' ' { return .None }
+    at += 1
+    let h = ppm_number(data, mut at)
+    if h == 0 || h > edge || at + 5 > data.len() || data[at..at + 5] != b"\n255\n" { return .None }
+    at += 5
+    if at + w * h * 3 != data.len() { return .None }
+    let pixels = Vec.filled<u8>(w * h * 4, 255)
+    for i in 0..w * h {
+        pixels[i * 4] = data[at + i * 3]
+        pixels[i * 4 + 1] = data[at + i * 3 + 1]
+        pixels[i * 4 + 2] = data[at + i * 3 + 2]
+    }
+    .Some(image.Image { w: w.to_u32(), h: h.to_u32(), pixels })
+}
+
+pub fn video_still(path: str, edge: u64) -> image.Image needs { Video } fails { Problem } {
+    let limit = std.num.clamp<u64>(edge, 1, 4096)
+    let bytes = video_bytes(path, limit)?
+    let .Some(result) = video_pixels(bytes, limit) else { fail damaged_media(path, .Video) }
+    move result
+}
+
+test "accept camcorder transport streams with and without AVCHD timestamps" {
+    let head: [u8; 400] = [0; 400]
+    assert video_container(head) == ""
+    head[4] = 0x47
+    head[196] = 0x47
+    assert video_container(head) == "mpegts"
+    assert video_container(head[..399]) == ""
+    head[4] = 0
+    head[0] = 0x47
+    head[188] = 0x47
+    assert video_container(head) == "mpegts"
+}
+
+test "never treat extra data or oversized output as a decoded frame" {
+    let data = b"P6\n1 1\n255\n\x0a\x7f\xff"
+    let .Some(frame) = video_pixels(data, 1) else { assert false; return }
+    assert frame.pixels == [10u8, 127, 255, 255]
+    assert video_pixels(data[..13], 1).is_none()
+    assert video_pixels(b"P6\n1 1\n255\n1234", 1).is_none()
+    assert video_pixels(b"P6\n2 1\n255\n123456", 1).is_none()
+    assert video_pixels(b"P6\n1 1\n65535\n123456", 1).is_none()
+}

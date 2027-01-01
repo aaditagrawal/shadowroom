@@ -1,0 +1,384 @@
+/// `shadowroom-engine`: the application backend as a command line program.
+namespace shadowroom.engine
+
+pub fn main() -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let args = std.os.args()
+    provide { std.Unsafe } {
+        provide { shadowroom.eyes.Libm, shadowroom.sqlite.Native, SystemCodecs, std.tasks.PoolTasks } {
+            try { run(args)? } catch { e => { std.sys.Stdio.eprintln(e.text); 1 } }
+        }
+    }
+}
+
+pub fn say(text: str) needs { std.sys.Stdio } fails { Problem } {
+    std.sys.Stdio.write_out(std.bytes.of_str(text)) catch { e => fail problem(e) }
+}
+
+priv fn need(args: [str], low: u64, high: u64, usage: str) fails { Problem } {
+    let n = args.len() - 1
+    if n < low || n > high { fail Problem { text: "Usage: shadowroom-engine ${usage}" } }
+}
+
+pub const ANY: u64 = 1_000_000
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Process, shadowroom.eyes.Libm, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Codecs, shadowroom.sqlite.Native } fails { Problem } {
+    let command = if args.len() > 0 { args[0].clone() } else { "help" }
+    match command {
+        "list" | "trash-list" => {
+            need(args, 1, 5, "list [--card] [--labels] [--trash] [--grouped] FOLDER")?
+            let labels = command == "trash-list"
+            let trash_only = labels
+            let grouped = false
+            let card = false
+            for option in args.view_of()[1..args.len() - 1] {
+                match option {
+                    "--labels" => { labels = true },
+                    "--trash" => { trash_only = true },
+                    "--card" => { card = true },
+                    "--grouped" => { grouped = true },
+                    _ => fail Problem { text: "Unknown list option ${option}" },
+                }
+            }
+            list(args[args.len() - 1], labels, trash_only, grouped, card)?
+        },
+        "set" => {
+            need(args, 3, 3, "set FILE RATING FLAG")?
+            decide([Edit { path: args[1].clone(), change: Change {
+                rating: .Some(parse_number(args[2], 0, 5, "The rating")?.to_i64()), flag: .Some(flag_number(args[3])?),
+            } }])?
+        },
+        "label" => {
+            need(args, 2, 2, "label FILE LABEL")?
+            decide([Edit { path: args[1].clone(), change: Change { label: .Some(label_number(args[2])?) } }])?
+        },
+        "mark" => {
+            need(args, 4, ANY, "mark RATING FLAG LABEL FILE...")?
+            let edits: Vec<Edit> = []
+            for f in args.view_of()[4..args.len()] { edits.push(Edit { path: f.clone(), change: change_of(args[1], args[2], args[3])? }) }
+            decide(edits)?
+        },
+        "apply" => {
+            need(args, 0, 0, "apply < ROWS")?
+            apply()?
+        },
+        "eyes" => {
+            let i: u64 = 1
+            let sensitivity = "medium"; let reject = ""; let boxes = false
+            while i < args.len() && args[i].starts_with("--") {
+                if args[i] == "--boxes" { boxes = true; i += 1; continue }
+                let value = option_value(args, i)?
+                match args[i] {
+                    "--sensitivity" => { sensitivity = value },
+                    "--reject" => { reject = value },
+                    other => fail Problem { text: "Unknown option ${other}" },
+                }
+                i += 2
+            }
+            if i >= args.len() { fail Problem { text: "Usage: shadowroom-engine eyes [--boxes] [--sensitivity low|medium|high] [--reject better|always] FOLDER|FILE..." } }
+            eyes(args.view_of()[i..args.len()], sensitivity, reject, boxes)?
+        },
+        "preview" => {
+            need(args, 3, 3, "preview INPUT NEW_OUTPUT_PNG MAX_EDGE")?
+            write_preview(args[1], args[2], parse_number(args[3], 1, 16384, "The size")?)?
+            0
+        },
+        "play" => { need(args, 1, 1, "play FILE")?; play(args[1])? },
+        "info" => { need(args, 1, 1, "info FILE")?; info(args[1])? },
+        "export" => { export_command(args)? },
+        "xmp" => {
+            need(args, 2, ANY, "xmp DESTINATION FILE...")?
+            if args[2] == "--files-stdin" {
+                need(args, 3, 3, "xmp DESTINATION --files-stdin COUNT")?
+                write_xmp(args[1], read_selection(args[3])?)?
+            } else { write_xmp(args[1], args[2..args.len()])? }
+        },
+        "trash" => {
+            need(args, 1, ANY, "trash [--app|--pairs] FILE...")?
+            if args[1] == "--app" || args[1] == "--pairs" {
+                need(args, 2, ANY, "trash [--app|--pairs] FILE...")?
+                if args[1] == "--app" { app_trash(args[2..args.len()], true)? }
+                else { cleanup(args[2..args.len()], "trash")? }
+            } else { trash(args[1..args.len()])? }
+        },
+        "app-trash" | "restore" => {
+            need(args, 1, ANY, "${command} FILE...")?
+            app_trash(args[1..args.len()], command == "app-trash")?
+        },
+        "rename" => { need(args, 2, 2, "rename FILE NEW_NAME")?; move_files(args[1..2], args[2], true)? },
+        "rename-batch" => { batch_moves(args)? },
+        "move" => { need(args, 2, ANY, "move DESTINATION_FOLDER FILE...")?; move_files(args[2..args.len()], args[1], false)? },
+        "rename-folder" | "move-folder" => {
+            need(args, 2, 2, "${command} FOLDER NEW_NAME_OR_PARENT")?
+            move_folder(args[1], args[2], command == "rename-folder")?
+        },
+        "undo-move" => {
+            need(args, 0, 2, "undo-move [--expect ABS_NEW_PATH]")?
+            if args.len() != 1 && (args.len() != 3 || args[1] != "--expect" || !std.path.is_abs(args[2])) {
+                fail Problem { text: "Usage: shadowroom-engine undo-move [--expect ABS_NEW_PATH]" }
+            }
+            reverse_move(if args.len() == 3 { args[2] } else { "" })?
+        },
+        "related" => { need(args, 1, ANY, "related FILE...")?; cleanup(args[1..args.len()], "related")? },
+        "delete" => {
+            need(args, 2, ANY, "delete --permanent FILE...")?
+            if args[1] != "--permanent" { fail Problem { text: "Permanent deletion requires --permanent" } }
+            cleanup(args[2..args.len()], "delete")?
+        },
+        "duplicates" => duplicate_command(args)?,
+        "index" => { need(args, 1, 1, "index FOLDER")?; index(args[1])? },
+        "check-copies" => check_copies(args)?,
+        "timeline" => {
+            need(args, 1, 2, "timeline [--card] FOLDER")?
+            if args.len() == 3 && args[1] != "--card" { fail Problem { text: "Use timeline [--card] FOLDER" } }
+            timeline(args[args.len() - 1], args.len() == 3)?
+        },
+        "drives" => {
+            need(args, 0, 1, "drives [--cards]")?
+            if args.len() > 1 && args[1] != "--cards" { fail Problem { text: "Use drives [--cards]" } }
+            drives(args.len() > 1)?
+        },
+        "groups" => {
+            need(args, 2, 4, "groups FOLDER time|visual|burst|pairs [GAP_MS] [DISTANCE]")?
+            let gap = if args.len() > 3 { parse_number(args[3], 1, 3_600_000, "The gap")? } else { 1500 }
+            let distance = if args.len() > 4 { parse_number(args[4], 0, 64, "The distance")? } else { 10 }
+            groups(args[1], args[2], gap, distance)?
+        },
+        "thumbs" => {
+            need(args, 3, 3, "thumbs FOLDER CACHE_FOLDER MAX_EDGE")?
+            thumbs(args[1], args[2], parse_number(args[3], 1, 16384, "The size")?)?
+        },
+        "cameras" => { need(args, 1, 1, "cameras FOLDER")?; browse(args[1], Query { cameras: true })? },
+        "browse" => {
+            need(args, 1, 11, "browse FOLDER [--filter all|picks|rejects|unrated|trash] [--camera NAME] [--stars N] [--label NAME] [--text TEXT]")?
+            let q = Query {}
+            let i: u64 = 2
+            while i < args.len() {
+                let value = option_value(args, i)?
+                match args[i] {
+                    "--filter" => {
+                        if value != "all" && value != "picks" && value != "rejects" && value != "unrated" && value != "trash" { fail Problem { text: "The filter must be all, picks, rejects, unrated or trash" } }
+                        q.filter = value
+                    },
+                    "--stars" => { q.stars = parse_number(value, 0, 5, "The rating")?.to_i64() },
+                    "--label" => { q.label = label_number(value)? },
+                    "--text" => { q.text = value },
+                    "--camera" => { q.camera = value },
+                    other => fail Problem { text: "Unknown option ${other}" },
+                }
+                i += 2
+            }
+            browse(args[1], q)?
+        },
+        "import" => { import_command(args)? },
+        "mark-imported" | "unmark-imported" => {
+            need(args, 1, ANY, "${command} FILE...")?
+            if args[1] == "--files-stdin" {
+                need(args, 2, 2, "${command} --files-stdin COUNT")?
+                mark_imported(read_selection(args[2])?, command == "unmark-imported")?
+            } else { mark_imported(args[1..args.len()], command == "unmark-imported")? }
+        },
+        "history" => {
+            need(args, 0, 1, "history [LIMIT]")?
+            history(if args.len() == 2 { parse_number(args[1], 1, 10000, "The limit")? } else { 100 })?
+        },
+        "undo" | "redo" => {
+            need(args, 0, 0, command)?
+            let db = open_store()?
+            defer db.close()
+            let restored = step_history(db, command == "undo")?
+            for r in restored { say("${r.decision.rating}\t${r.decision.flag}\t${LABELS[r.decision.label.to_u64()]}\t${r.path}\n")? }
+            if restored.len() == 0 { std.sys.Stdio.eprintln("Nothing to ${command}"); 1 } else { 0 }
+        },
+        "export-controls" | "patch-via" | "mcp-config" => control_command(args)?,
+        "catalog" => { need(args, 1, 1, "catalog SHADOWROOM_CATALOG")?; catalog(args[1], false, false)? },
+        "import-catalog" => {
+            need(args, 1, 2, "import-catalog [--with-history] SHADOWROOM_CATALOG")?
+            if args.len() == 3 && args[1] != "--with-history" { fail Problem { text: "Unknown catalog option ${args[1]}" } }
+            catalog(args[args.len() - 1], true, args.len() == 3)?
+        },
+        "features" => { say("export-controls\npatch-via\nmcp-config\nlabel\nexport\ninfo\ntrash\nthumbs\nindex\nbrowse\nimport\nundo\nredo\nxmp\nduplicates\nduplicate-guard\ngroups\ndrives\nmark\napply\neyes\nvideo\nraw\ncatalog\nimport-catalog\napp-trash\nrestore\ntrash-list\nrelated\ndelete\ncameras\npairs\ngrouped-list\neye-boxes\neye-cache\nplay\nvideo-info\nrename\nmove\nrename-batch\nrename-folder\nmove-folder\nundo-move\nundo-move-expect\nimport-plan\nimport-history\nimport-only\nimport-stdin\nfiles-stdin\nbackup\nsequence\nvideo-folder\ngroup-cache\nrelink-index\nimport-catalog-history\nmark-imported\nunmark-imported\ndeep-check\ncopy-report\ncard-roots\ntimeline\n")?; 0 },
+        "help" | "--help" | "-h" => { say(HELP)?; 0 },
+        _ => { std.sys.Stdio.eprintln("Unknown command ${command}\n${HELP}"); 2 },
+    }
+}
+
+priv fn flag_number(text: str) -> i64 fails { Problem } {
+    match text { "-1" => -1, "0" => 0, "1" => 1, _ => fail Problem { text: "The flag must be -1, 0 or 1" } }
+}
+
+/// What three columns ask for. A dash keeps the value.
+priv fn change_of(rating: str, flag: str, label: str) -> Change fails { Problem } {
+    let c = Change {}
+    if rating != "-" { c.rating = .Some(parse_number(rating, 0, 5, "The rating")?.to_i64()) }
+    if flag != "-" { c.flag = .Some(flag_number(flag)?) }
+    if label != "-" { c.label = .Some(label_number(label)?) }
+    c
+}
+
+/// Reads RATING, FLAG, LABEL and PATH, as `list --labels` prints them, and saves all rows or none.
+priv fn apply() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, shadowroom.sqlite.Native } fails { Problem } {
+    let input = std.sys.Stdio.read_all_bytes(67_108_864) catch { e => fail problem(e) }
+    let text = std.text.from_utf8_slice(input.view_of()) catch { _ => fail Problem { text: "The rows are not UTF-8" } }
+    // A cut-off list must not pass for a complete one.
+    if text != "" && !text.ends_with("\n") { fail Problem { text: "The last row is incomplete. Nothing was changed." } }
+    let edits: Vec<Edit> = []
+    let row: u64 = 0
+    for line in std.text.split(text, "\n") {
+        row += 1
+        if line == "" { continue }
+        let f = std.text.split(line, "\t")
+        if f.len() != 4 { fail Problem { text: "Row ${row} needs RATING, FLAG, LABEL and PATH. Nothing was changed." } }
+        let c = change_of(f[0], f[1], f[2]) catch { e => fail Problem { text: "Row ${row}: ${e.text}. Nothing was changed." } }
+        if !std.path.is_abs(f[3]) { fail Problem { text: "Row ${row} needs an absolute path. Nothing was changed." } }
+        edits.push(Edit { path: f[3].clone(), change: c })
+    }
+    decide(edits)?
+}
+
+priv fn export_command(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, shadowroom.sqlite.Native } fails { Problem } {
+    let pairs = args.len() > 1 && args[1] == "--pairs"
+    let first: u64 = if pairs { 2 } else { 1 }
+    need(args, first + 1, ANY, "export [--pairs] DESTINATION FILE...")?
+    if args[first + 1] == "--files-stdin" {
+        need(args, first + 2, first + 2, "export [--pairs] DESTINATION --files-stdin COUNT")?
+        return export(args[first], read_selection(args[first + 2])?, pairs)?
+    }
+    export(args[first], args[first + 1..args.len()], pairs)?
+}
+
+priv fn option_value(args: [str], at: u64) -> str fails { Problem } {
+    if at + 1 >= args.len() { fail Problem { text: "${args[at]} needs a value" } }
+    args[at + 1].clone()
+}
+
+priv const HELP: str = r#"Usage: shadowroom-engine COMMAND
+
+Review
+  list [--card] [--labels] [--trash] [--grouped] FOLDER
+                                    RATING FLAG [LABEL] PATH per photo or video
+  set FILE RATING FLAG              stars 0 to 5, flag -1 reject, 0 none, 1 pick
+  label FILE LABEL                  none, red, yellow, green, blue or purple
+  mark RATING FLAG LABEL FILE...    change a batch atomically, - keeps a value
+  apply                             the same for rows on standard input, in the
+                                    form that list --labels prints
+  undo, redo                        step through the last changes
+  eyes [--boxes] [--sensitivity low|medium|high] [--reject better|always] FOLDER|FILE...
+                                    CLOSED FACES CONFIDENCE PATH per photo
+                                    --boxes gives LEFT TOP WIDTH HEIGHT CLOSED
+                                    CONFIDENCE PATH per face, edges scaled 0–10000
+  preview INPUT NEW_PNG MAX_EDGE    write an upright preview or video still
+  thumbs FOLDER CACHE MAX_EDGE      list PNG SOURCE for each cached preview
+  info FILE                         dimensions, camera data and video duration
+  play FILE                         launch a local video in the external player
+Library
+  index FOLDER                      remember camera data, adopt XMP decisions
+  cameras FOLDER                    indexed CAMERA and PATH
+  browse FOLDER [--filter all|picks|rejects|unrated|trash] [--camera NAME] [--stars N] [--label NAME] [--text TEXT]
+  duplicates [--review] FOLDER      exact media sets, optionally with edit signatures
+  duplicates --plan FOLDER          preview SIGNATURE KEEP COPY rows from stdin
+  duplicates --trash FOLDER GUARD   move verified copies from that plan to Trash
+  duplicates --app-trash FOLDER GUARD
+                                    hide verified copies in the catalog instead
+  groups FOLDER time|visual|burst|pairs [GAP_MS] [DISTANCE]
+  check-copies SOURCE LIBRARY|--quick [--card] [--source FOLDER]
+                                    compare complete photo groups without copying
+                                    --quick only checks unchanged copy receipts
+  timeline [--card] FOLDER          capture milliseconds, camera date and path per shot
+  drives [--cards]                  list PATH PHOTO_FOLDER for removable drives
+                                    --cards lists PATH and all camera folder names
+Files
+  import SOURCE LIBRARY [--card] [--dry-run] [--deep-check] [--folder TEMPLATE] [--name TEMPLATE] [--job NAME]
+          [--source FOLDER] [--backup FOLDER] [--video-folder FOLDER] [--skip-videos]
+          [--day-start HOUR] [--shoot-day] [--restart-day] [--collision suffix|skip]
+          [--only FILE...]          put --only last, selections include companions
+          [--only-stdin COUNT]      or send COUNT absolute paths, each ending in LF
+                                    --card scans DCIM, AVCHD, PRIVATE and MP_ROOT on SOURCE
+                                    repeat --source or --backup for additional folders
+                                    --dry-run prints NEW or SEEN, SOURCE, DESTINATION
+                                    --deep-check also searches for unrecorded copies
+  Templates combine {YYYY} {MM} {DD} {date} {time} {job} {original} {camera}
+  {seq_session:4} {seq_day:3} {seq_stored:5} {letter} and other camera fields.
+  Use a stem for --name. The engine appends the original extensions.
+  history [LIMIT]                   recorded import time, bytes, BLAKE3, source and destination
+  mark-imported FILE...             skip unchanged groups without copying
+  unmark-imported FILE...           clear manual import marks
+  export [--pairs] DESTINATION FILE...
+  Use --files-stdin COUNT in place of FILE... for export, xmp, mark-imported
+  or unmark-imported. Send one absolute path per line, including a final LF.
+                                    verify copies with their sidecars
+                                    --pairs includes both RAW and JPEG or HEIF
+  xmp DESTINATION FILE...           decisions as XMP files
+  rename FILE NEW_NAME              keep extensions, pairs, sidecars and decisions
+  rename-batch [--dry-run] [--name TEMPLATE] [--job CODE]
+          [--root FOLDER --folder TEMPLATE] [--day-start HOUR] [--shoot-day] FILE...
+  move DESTINATION_FOLDER FILE...   relocate selected groups on this filesystem
+  rename-folder FOLDER NEW_BASENAME
+  move-folder FOLDER NEW_PARENT
+  undo-move [--expect ABS_NEW_PATH] reverse the last unchanged move or rename
+  related FILE...                   list media, pairs and shared/owned sidecars
+  trash [--pairs] FILE...           move to the desktop Trash
+  trash --app FILE...               hide in Shadowroom without moving originals
+  trash-list FOLDER                 in-app Trash with labels
+  restore FILE...                   return files from in-app Trash
+  delete --permanent FILE...        permanently remove media, pairs and own sidecars
+Rust catalog, always read from a private copy
+  catalog FILE                      check it and count its tables
+  import-catalog [--with-history] FILE
+                                    adopt stars, flags, labels and in-app Trash
+                                    --with-history includes import records and counters
+Integrations
+  export-controls NEW_FILE.json     export Creator Micro keyboard assignments
+  patch-via BACKUP NEW_FILE [LAYER] update a copy of an original Creator Micro layout
+  mcp-config LAUNCHER               print the MCP client configuration
+
+Decisions are kept in SHADOWROOM_STATE_DIR, or in shadowroom-blood below the
+user data folder. Columns are separated by tabs.
+"#
+
+pub fn decide(edits: [Edit]) -> u8 needs { std.sys.Env, std.sys.Fs, shadowroom.sqlite.Native } fails { Problem } {
+    let all: Vec<Edit> = []
+    // Files of a batch mostly share a folder, so look each folder up once.
+    let folders = Map.new<str, str>()
+    for e in edits {
+        let path = real_file_in(e.path, mut folders)?
+        if !kind_of(path).is_photo() && kind_of(path) != .Video { fail Problem { text: "${path}: not a photo or video" } }
+        all.push(Edit { path, change: e.change })
+    }
+    let paths: Vec<str> = []
+    for e in all { paths.push(e.path.clone()) }
+    let pairs = partners_in(paths)?
+    let paired: Vec<Edit> = []
+    for e in all {
+        if pairs.lookup(e.path) is .Some(other) { paired.push(Edit { path: other.clone(), change: e.change.clone() }) }
+        paired.push(e.clone())
+    }
+    let db = open_store()?
+    defer db.close()
+    change(db, paired, pairs)?
+    0
+}
+
+pub fn warn_all(warnings: [str]) needs { std.sys.Stdio } { for w in warnings { std.sys.Stdio.eprintln("Warning: ${w}") } }
+
+priv fn list(folder: str, labels: bool, trash_only: bool, grouped: bool, card: bool) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, shadowroom.sqlite.Native } fails { Problem } {
+    let root = real_folder(folder)?
+    let found = scan_source(root, card) { k => k.is_photo() || k == .Video }?
+    let db = open_store()?
+    defer db.close()
+    let known = decisions_under(db, root)?
+    if grouped { found.files = primary_media(found.files) }
+    let pairs = pair_map(found.files)
+    let out = std.bytes.Bytes.new()
+    for path in found.files {
+        if grouped && kind_of(path) != .Raw && pairs.contains(path) { continue }
+        let d = known.lookup(path) ?? known.lookup(pairs.lookup(path) ?? "") ?? Decision {}
+        if (d.trashed != 0) != trash_only { continue }
+        out.push_str("${d.rating}\t${d.flag}\t")
+        if labels { out.push_str("${LABELS[d.label.to_u64()]}\t") }
+        out.push_str(path)
+        out.push_byte('\n')
+    }
+    warn_all(found.warnings)
+    std.sys.Stdio.write_out(out) catch { e => fail problem(e) }
+    0
+}

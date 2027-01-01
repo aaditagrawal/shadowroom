@@ -24,7 +24,7 @@ s = extended.smoke
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", default="target/release/shadowroom")
+    parser.add_argument("--binary", default="scripts/blood-native/run")
     parser.add_argument("--output")
     args = parser.parse_args()
     binary = pathlib.Path(args.binary).resolve()

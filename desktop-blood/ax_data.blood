@@ -1,0 +1,91 @@
+namespace shadowroom.desktop
+
+// Adapted from Photonic for Shadowroom under Apache-2.0.
+
+priv const AX_FOCUS: u64 = 1
+priv const AX_CHECKED: u64 = 2
+priv const AX_DISABLED: u64 = 4
+priv const AX_SELECTED: u64 = 8
+priv const AX_INVOKE: u64 = 16
+priv const AX_INDETERMINATE: u64 = 32
+priv const AX_ENTRY: u64 = 3
+priv const AX_SLIDER: u64 = 7
+priv const AX_APP: u64 = 13
+priv const AX_FRAME: u64 = 14
+priv const AX_TEXT_LIMIT: u64 = 16384
+
+priv fn ax_bool(flag: bool) -> i32 { if flag { 1 } else { 0 } }
+
+priv fn ax_word(ptr: u64) -> u64 needs { Ax } {
+    let value: [u64; 1] = [0]
+    let _ = Ax.word(mut value, ptr, 8)
+    value[0]
+}
+
+priv fn ax_write(ptr: u64, value: u64) needs { Ax } {
+    if ptr != 0 { let _ = Ax.put_word(ptr, [value], 8) }
+}
+
+priv fn ax_integer(ptr: u64, value: i32) needs { Ax } {
+    if ptr != 0 { let _ = Ax.put_integer(ptr, [value], 4) }
+}
+
+// Only ATK's get_root callback lacks a receiver. Use a GLib quark for
+// that pointer. The service owns all per-window state, including the queue.
+priv fn ax_root() -> u64 needs { Ax } {
+    Ax.state(Ax.util_type(), Ax.quark(c"shadowroom-ax-root"))
+}
+
+priv fn ax_set_root(ptr: u64) needs { Ax } {
+    Ax.put_state(Ax.util_type(), Ax.quark(c"shadowroom-ax-root"), ptr)
+}
+
+@inline(always)
+priv fn ax_find(s: AxSession, id: u64) -> u64 needs { Ax } {
+    if s.nodes == 0 { 0 } else { Ax.lookup(s.nodes, id) }
+}
+
+priv fn ax_at(ptr: u64) -> AxNode needs { Ax } {
+    let n = AxNode {}
+    if ptr == 0 { n.defunct = 1; return n }
+    let _ = Ax.node(mut n, ptr, std.mem.size_of<AxNode>())
+    n
+}
+
+priv fn ax_node(obj: u64) -> AxNode needs { Ax } {
+    ax_at(if obj == 0 { 0 } else { Ax.data(obj, c"shadowroom-ax-node") })
+}
+
+priv fn ax_store(obj: u64, n: AxNode) needs { Ax } {
+    ax_store_at(Ax.data(obj, c"shadowroom-ax-node"), n)
+}
+
+priv fn ax_store_at(address: u64, n: AxNode) needs { Ax } {
+    let _ = Ax.put_node(address, n, std.mem.size_of<AxNode>())
+}
+
+priv fn ax_children(nodes: u64) -> AxArray needs { Ax } {
+    let a = AxArray {}
+    if nodes != 0 { let _ = Ax.array(mut a, nodes, std.mem.size_of<AxArray>()) }
+    a
+}
+
+priv fn ax_child(a: AxArray, index: u64) -> u64 needs { Ax } {
+    if index < a.count.to_u64() { ax_word(a.data + 8 * index) } else { 0 }
+}
+
+@c_fn("photo_ax_cb_dispose")
+pub fn ax_cb_dispose(ptr: u64) needs { Ax } {
+    let n = ax_at(ptr)
+    if n.text != 0 { Ax.free(n.text) }
+    if n.children != 0 {
+        let a = ax_children(n.children)
+        for i in 0..a.count.to_u64() {
+            let child = ax_child(a, i)
+            Ax.set_parent(child, 0)
+            Ax.release(child)
+        }
+        Ax.free_array(n.children)
+    }
+    Ax.free(ptr)
+}

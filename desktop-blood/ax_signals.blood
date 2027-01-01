@@ -1,0 +1,58 @@
+namespace shadowroom.desktop
+
+// Adapted from Photonic for Shadowroom under Apache-2.0.
+
+// g_signal_emitv takes a contiguous GValue array. Only the slots required
+// by the ATK signal are initialized, and each releases its own references.
+priv fn ax_emit(obj: u64, name: std.ffi.CStr, known: u32, mut args: AxSignal) needs { Ax } {
+    Ax.init_instance(mut args.source, obj)
+    let signal: [u32; 1] = [known]
+    let detail: [u32; 1] = [0]
+    if known != 0 || Ax.parse(name, args.source.kind, mut signal, mut detail, 1) != 0 {
+        Ax.emit(args, signal[0], detail[0], 0)
+    }
+    Ax.unset(mut args.source)
+    if args.a.kind != 0 { Ax.unset(mut args.a) }
+    if args.b.kind != 0 { Ax.unset(mut args.b) }
+}
+
+priv fn ax_signal(obj: u64, name: std.ffi.CStr) needs { Ax } {
+    let args = AxSignal {}
+    ax_emit(obj, name, 0, mut args)
+}
+
+priv fn ax_child_changed(parent: u64, index: u32, child: u64, add: bool) needs { Ax } {
+    let args = AxSignal {}
+    let _ = Ax.init(mut args.a, Ax.lookup_type(c"guint"))
+    Ax.set_uint(mut args.a, index)
+    let _ = Ax.init(mut args.b, Ax.lookup_type(c"gpointer"))
+    Ax.set_pointer(mut args.b, child)
+    ax_emit(parent, if add { c"children-changed::add" } else { c"children-changed::remove" }, 0, mut args)
+}
+
+priv fn ax_moved(s: AxSession, obj: u64, rect: AxRect) needs { Ax } {
+    let args = AxSignal {}
+    let _ = Ax.init(mut args.a, Ax.rect_type())
+    Ax.set_rect(mut args.a, rect)
+    ax_emit(obj, c"bounds-changed", s.bounds_signal, mut args)
+}
+
+priv fn ax_value_changed(s: AxSession, obj: u64, value: f64) needs { Ax } {
+    let args = AxSignal {}
+    let _ = Ax.init(mut args.a, s.number_type)
+    Ax.set_double(mut args.a, value)
+    let _ = Ax.init(mut args.b, s.string_type)
+    ax_emit(obj, c"value-changed", s.value_signal, mut args)
+}
+
+priv fn ax_text_changed(obj: u64, name: std.ffi.CStr, at: i32, count: i32) needs { Ax } {
+    let args = AxSignal {}
+    let kind = Ax.lookup_type(c"gint")
+    let _ = Ax.init(mut args.a, kind)
+    Ax.set_int(mut args.a, at)
+    if count >= 0 {
+        let _ = Ax.init(mut args.b, kind)
+        Ax.set_int(mut args.b, count)
+    }
+    ax_emit(obj, name, 0, mut args)
+}

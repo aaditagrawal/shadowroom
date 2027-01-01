@@ -1,0 +1,52 @@
+/// The engine and read-only remote use the same still decoders. Only the
+/// engine can start a local video tool or read the eye detector models.
+namespace shadowroom.engine
+
+pub bundle Codecs = { shadowroom.decode.Native, shadowroom.decode.Sensor, Video }
+pub bundle SystemCodecs = { shadowroom.decode.Native, shadowroom.decode.Sensor.Live, Video }
+
+/// The model assets are embedded as constants in the private build stage.
+pub fn model_file(which: u32) -> Vec<u8> {
+    let bytes = if which == 1 { YUNET_BASE64 } else { FACE_MESH_BASE64 }
+    std.enc.base64_decode_vec(std.bytes.of_str(bytes), .Standard) ?? []
+}
+
+test "embedded models match the original upstream assets byte for byte" {
+    assert std.enc.hex_str(std.crypto.sha256(model_file(1))) == "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4"
+    assert std.enc.hex_str(std.crypto.sha256(model_file(2))) == "c7d54204ce0448474c7f3fa9af494787c0965cbdd6f20fc72867e43046bd43d5"
+}
+
+pub fn system_decode(path: str, kind: Kind, data: [u8]) -> image.Image needs { Codecs } fails { Problem } {
+    try {
+        match kind {
+            .Heif => shadowroom.decode.heif(data, caps().max_pixels)?,
+            .Jxl => shadowroom.decode.jxl(data, caps().max_pixels, false)?,
+            .Raw => shadowroom.decode.Sensor.read(data, false)?,
+            _ => fail shadowroom.decode.Failure.Unsupported,
+        }
+    } catch {
+        shadowroom.decode.Failure.Missing => fail missing_decoder(path, kind),
+        shadowroom.decode.Failure.MissingPlugin => fail Problem { text: "${path}: libheif has no decoder for this image. HEIC usually requires an HEVC plugin." },
+        shadowroom.decode.Failure.Unsupported => fail Problem { text: "${path}: the decoder does not support this ${kind.name()} file" },
+        shadowroom.decode.Failure.Damaged => fail damaged_media(path, kind),
+    }
+}
+
+priv fn missing_decoder(path: str, kind: Kind) -> Problem {
+    Problem { text: "${path}: no ${kind.name()} decoder is installed for this file" }
+}
+
+priv fn damaged_media(path: str, kind: Kind) -> Problem {
+    Problem { text: "${path}: damaged, incomplete or unsupported ${kind.name()} file" }
+}
+
+/// Read the sensor or JPEG XL header without unpacking a full frame.
+priv fn codec_dimensions(kind: Kind, data: [u8]) -> Option<(u64, u64)> needs { Codecs } {
+    let header = match kind {
+        .Jxl => try shadowroom.decode.jxl(data, caps().max_pixels, true),
+        .Raw => try shadowroom.decode.Sensor.read(data, true),
+        _ => return .None,
+    }
+    let .Ok(info) = move header else { return .None }
+    .Some((info.w.to_u64(), info.h.to_u64()))
+}

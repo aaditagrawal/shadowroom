@@ -1,0 +1,65 @@
+/// Private camera metadata saved while a scan is in progress. This file
+/// cannot publish photos, hide removals or advance the revision cursor.
+namespace shadowroom.remote
+
+priv const SCAN_ROWS: u64 = 32_768
+
+struct ScanDraft {
+    file: str
+    data: Snapshot
+    dirty: bool = false
+    next: u64 = 128
+    enabled: bool = true
+}
+
+/// A new device, mount, catalog revision or metadata schema invalidates the
+/// draft. A missing, damaged or unwritable scratch file is only a cache miss.
+fn scan_draft(r: Root, device: str, version: u64) -> ScanDraft needs { Sys } {
+    let scope = std.json.encode<Vec<str>>([device.clone(), r.history.clone(), "${r.revision}",
+        "${r.folder.dev}", "${r.folder.inode}", "${version}"])
+    let empty = Snapshot { device: digest(std.bytes.of_str(scope)), root: r.id.clone(),
+        volume: r.volume.clone(), revision: 1, history: "scan-v1" }
+    let draft = ScanDraft { file: "${r.manifest}.scan-v1", data: empty.clone() }
+    let info = try std.sys.Fs.lstat(draft.file)
+    if info is .Err(e) { draft.enabled = e.kind == .NotFound; return draft }
+    if info is .Ok(st) {
+        if st.kind != .File || st.nlink != 1 || st.mode & 63 != 0 { draft.enabled = false; return draft }
+    }
+    let ok = draft.data.load(draft.file) ?? false
+    if !ok || draft.data.revision != 1 || draft.data.history != "scan-v1" || draft.data.rows.len() > SCAN_ROWS {
+        draft.data = empty
+    }
+    while draft.next <= draft.data.rows.len() { draft.next *= 2 }
+    draft
+}
+
+fn ScanDraft.flush(mut d: ScanDraft) needs { Sys } {
+    if !d.enabled || !d.dirty { return }
+    d.data.save(d.file) catch { Fault { .. } => { d.enabled = false; return } }
+    d.dirty = false
+}
+
+/// Checkpoint at increasing intervals to bound the total work per scan.
+fn ScanDraft.add(mut d: ScanDraft, row: Record) -> bool needs { Sys } {
+    if !d.enabled || d.data.rows.len() >= SCAN_ROWS { return false }
+    let saved = row.clone()
+    saved.revision = 1
+    // Never import a decision, id or analysis result from unpublished work.
+    saved.photo.decision = Decision {}
+    saved.photo.id = 0
+    saved.photo.dhash = .None
+    d.data.rows.insert(row.key.path.clone(), move saved)
+    d.dirty = true
+    if d.data.rows.len() < d.next { return false }
+    d.flush()
+    d.next *= 2
+    true
+}
+
+fn ScanDraft.clear(d: ScanDraft) needs { Sys } {
+    if d.enabled {
+        std.sys.Fs.remove(d.file) catch { err => if err.kind != .NotFound {
+            std.sys.Stdio.eprintln("Could not remove completed scan checkpoint: ${err.kind.message()}")
+        } }
+    }
+}

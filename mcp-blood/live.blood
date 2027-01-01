@@ -1,0 +1,70 @@
+/// The running desktop as a second way to work. Its private folder names a loopback port and a key;
+/// both are read again for each call, so a desktop that was restarted is found.
+namespace shadowroom.mcp
+
+priv const CONNECT: std.os.Timespec = std.os.Timespec { sec: 1, nsec: 0 }
+/// The desktop answers within 20 s, also to say that it could not.
+priv const PATIENCE: u64 = 23_000_000_000
+
+/// The folder that holds `automation.json`, by the desktop's own rules.
+pub fn live_folder() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("SHADOWROOM_CONFIG_DIR") is .Some(dir) { return dir }
+    if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(dir) { return std.path.join(dir, "shadowroom-blood") }
+    std.path.join(std.path.join(std.sys.Env.var_non_empty("HOME") ?? "/", ".config"), "shadowroom-blood")
+}
+
+priv fn not_running() -> Problem { Problem { text: "Shadowroom is not running, or its automation is off. Open the desktop app and try again, or start this server with --folder /path/to/photos to work without it." } }
+
+/// Wait until the socket can go on, or fail at the deadline.
+priv fn wait_for(mut poller: std.sys.Poller, until: u64) needs { std.sys.Poll, std.sys.Clock } fails { Problem } {
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until { fail Problem { text: "The desktop did not answer in time. Read workspace_state before repeating a change." } }
+        let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(std.num.min(until - now, 1_000_000_000)))
+        if !events.is_empty() { return }
+    }
+}
+
+/// One request to the desktop and its answer, always a JSON object.
+pub fn live_call(folder: str, name: str, args: std.json.Value) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let path = std.path.join(folder, LIVE_MANIFEST)
+    if (try std.sys.Fs.lstat(path)) is .Err(_) { fail not_running() }
+    check_private(path)?
+    let text = std.sys.Fs.read_text(path) catch { _ => fail not_running() }
+    let (port, token) = read_live_manifest(text)?
+    let request = std.bytes.Bytes.new()
+    request.push_str("{\"token\":${quoted(token)},\"method\":${quoted(name)},\"params\":${args.encode()}}\n")
+    if request.len() > LIVE_REQUEST_LIMIT { fail Problem { text: "The request is too large for the desktop; use fewer ids per call" } }
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(CONNECT)) catch { _ => fail not_running() }
+    defer std.sys.Net.close_quiet(move fd)
+    let lost = Problem { text: "The connection to the desktop was lost. Read workspace_state before repeating a change." }
+    std.sys.Net.set_nonblocking(fd, true) catch { _ => fail lost }
+    let until = std.sys.Clock.now() + PATIENCE
+    let poller = std.sys.Poll.open() catch { _ => fail lost }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable)) catch { _ => fail lost }
+    let sent: u64 = 0
+    while sent < request.len() {
+        match try std.sys.Net.send_from(fd, request, sent) {
+            .Ok(n) => { sent += n }
+            .Err(e) => if e.kind is .WouldBlock { wait_for(mut poller, until)? } else { fail lost }
+        }
+    }
+    let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable)) catch { _ => fail lost }
+    let got = std.bytes.Bytes.new()
+    loop {
+        match try std.sys.Net.recv_upto(fd, mut got, 65536) {
+            .Ok(n) => if n == 0 { break }
+            .Err(e) => if e.kind is .WouldBlock { wait_for(mut poller, until)? } else { fail lost }
+        }
+        if got.len() > LIVE_RESPONSE_LIMIT { fail Problem { text: "The desktop's answer is too large; use smaller library pages" } }
+        if got.len() > 0 && got.byte(got.len() - 1) == '\n' { break }
+    }
+    let said = got.to_str() ?? ""
+    let answer = std.json.Value.parse(said) catch { _ => fail lost }
+    if answer.get_view("error") is .Some(e) { fail Problem { text: e.as_str() ?? e.encode() } }
+    let .Some(result) = answer.get_view("result") else { fail lost }
+    if result.is_object() { result.encode() } else { "{\"value\":${result.encode()}}" }
+}

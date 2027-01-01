@@ -1,0 +1,326 @@
+/// What each tool does. Arguments have passed their schema before they get here.
+namespace shadowroom.mcp
+
+priv fn number(args: std.json.Value, key: str) -> Option<i64> {
+    if args.get_view(key) is .Some(v) { v.as_i64() } else { .None }
+}
+
+priv fn text(args: std.json.Value, key: str) -> Option<str> {
+    if args.get_view(key) is .Some(v) { v.as_str() } else { .None }
+}
+
+priv fn yes(args: std.json.Value, key: str) -> bool {
+    if args.get_view(key) is .Some(v) { v.as_bool() ?? false } else { false }
+}
+
+pub fn call(mut s: Session, name: str, args: std.json.Value) -> str needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    match name {
+        "workspace_state" => { ready(mut s)?; state(s) },
+        "library_list" => {
+            if (number(args, "offset") ?? 0) == 0 { refresh(mut s)? } else { ready(mut s)? }
+            page(s, args)
+        },
+        "photo_get" => { ready(mut s)?; photo_get(s, (number(args, "id") ?? 0).to_u64())? },
+        "select" => { ready(mut s)?; select(mut s, args)? },
+        "rate" => decide(mut s, args, number(args, "rating"), .None, .None)?,
+        "flag" => {
+            let flag: i64 = match text(args, "flag") ?? "" { "pick" => 1, "reject" => -1, _ => 0 }
+            decide(mut s, args, .None, .Some(flag), .None)?
+        },
+        "label" => decide(mut s, args, .None, .None, text(args, "label"))?,
+        "undo" => step_back(mut s, false)?,
+        "redo" => step_back(mut s, true)?,
+        "filter" => { ready(mut s)?; filter(mut s, args)? },
+        "command" => command(mut s, text(args, "name") ?? "", args)?,
+        "group" => group(mut s, args)?,
+        "duplicates" => duplicates(mut s, args)?,
+        "export_picks" | "export_xmp" => export(mut s, name, args)?,
+        _ => fail Problem { text: "Unknown tool: ${name}" },
+    }
+}
+
+priv fn flag_name(flag: i64) -> str { if flag > 0 { "Pick" } else if flag < 0 { "Reject" } else { "None" } }
+
+/// Labels as the desktop writes them: None, Red, ...
+priv fn label_name(label: str) -> str {
+    match label {
+        "red" => "Red", "yellow" => "Yellow", "green" => "Green", "blue" => "Blue", "purple" => "Purple", _ => "None",
+    }
+}
+
+/// The members of a photo without the braces, so that metadata can follow.
+priv fn members(p: Photo) -> str {
+    let name = std.path.file_name(p.path) catch { _ => "" }
+    let folder = std.path.parent(p.path) catch { _ => "" }
+    "\"id\":${p.id},\"path\":${quoted(p.path)},\"filename\":${quoted(name)},\"folder\":${quoted(folder)},\"rating\":${p.marks.rating},\"flag\":\"${flag_name(p.marks.flag)}\",\"label\":\"${label_name(p.marks.label)}\""
+}
+
+priv fn index_text(s: Session, shown: Vec<u64>) -> str {
+    for i in 0..shown.len() { if s.photos[shown[i]].id == s.current { return "${i}" } }
+    "null"
+}
+
+priv fn state(s: Session) -> str {
+    let seen = visible(s)
+    let current = if s.current == 0 { "null" } else { "${s.current}" }
+    let scope = if s.scope == "" { "null" } else { quoted(s.scope) }
+    let many = [std.json.encode<Vec<u64>>(g) for g in s.groups if g.len() > 1]
+    let listed = [many[i].clone() for i in 0..std.num.min<u64>(many.len(), 200)]
+    let grouping = "\"grouping\":\"${s.grouping}\",\"gap_ms\":${s.gap_ms},\"threshold\":${s.threshold},\"group_count\":${s.groups.len()},\"stack_count\":${many.len()},\"groups\":[${std.text.join(listed, ",")}]"
+    "{\"app\":\"Shadowroom\",\"mode\":\"offline\",\"root\":${quoted(s.root)},\"total\":${s.photos.len()},\"filtered_count\":${seen.len()},\"filter\":\"${s.filter}\",\"min_rating\":${s.min_rating},\"folder\":${scope},\"selected_id\":${current},\"selected_index\":${index_text(s, seen)},\"selection\":${std.json.encode<Vec<u64>>(s.selection)},${grouping},\"duplicates_only\":${s.duplicates_only},\"duplicate_scan\":${s.duplicates},\"undo_steps\":${s.done.len()},\"redo_steps\":${s.undone.len()},\"persistence\":${SAVED},\"warning_count\":${s.warning_count},\"warnings\":${std.json.encode<Vec<str>>(s.warnings)}}"
+}
+
+priv fn page(s: Session, args: std.json.Value) -> str {
+    let all = (text(args, "scope") ?? "filtered") == "all"
+    let rows = if all { [i for i in 0..s.photos.len()] } else { visible(s) }
+    // An offset above the signed range is past the end as well.
+    let offset = if args.get_view("offset") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+    let limit = (number(args, "limit") ?? 200).to_u64()
+    let first = std.num.min<u64>(offset, rows.len())
+    let end = std.num.min<u64>(first + limit, rows.len())
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"photos\":[")
+    for i in first..end {
+        if i > first { out.push_byte(',') }
+        out.push_byte('{')
+        out.push_str(members(s.photos[rows[i]]))
+        out.push_byte('}')
+    }
+    let next = if end < rows.len() { "${end}" } else { "null" }
+    out.push_str("],\"total\":${rows.len()},\"offset\":${offset},\"next_offset\":${next}}")
+    out.to_str() catch { _ => "{}" }
+}
+
+/// Metadata lines of the engine under the names the desktop uses.
+priv fn details(lines: str) -> str {
+    let out = ""
+    for line in lines.split("\n") {
+        let f = line.split("\t")
+        if f.len() != 2 { continue }
+        let value = f[1].clone()
+        let key = match f[0] {
+            "bytes" => "size_bytes", "focal" => "focal_length", "width" => "width", "height" => "height",
+            "iso" => "iso", "aperture" => "aperture", "format" => "format", "make" => "make", "camera" => "camera",
+            "lens" => "lens", "shutter" => "shutter", "taken" => "taken", _ => "",
+        }
+        if key == "" { continue }
+        let plain = match key {
+            "aperture" => value.replace("f/", ""),
+            "focal_length" => value.replace(" mm", ""),
+            _ => value.clone(),
+        }
+        let numeric = key == "aperture" || key == "focal_length"
+        let whole = key == "size_bytes" || key == "width" || key == "height" || key == "iso"
+        let shown = if whole { "${std.num.parse_u64(plain) catch { _ => 0 }}" }
+            else if numeric { std.json.Value.from_f64(std.num.parse_f64(plain) catch { _ => 0.0 }).encode() }
+            else { quoted(value) }
+        out.push(",\"${key}\":${shown}")
+    }
+    out
+}
+
+priv fn photo_get(s: Session, id: u64) -> str needs { std.sys.Process } fails { Problem } {
+    let p = s.photos[position(s, id)?].clone()
+    let problem = "null"
+    let more = ""
+    let ran = try run_engine(s.engine, ["info", p.path.clone()], REPLY_LIMIT, 20)
+    match ran {
+        .Ok(r) => { if r.ok { more = details(r.out) } else { problem = quoted(clip(r.err.trim(), 1000)) } },
+        .Err(e) => { problem = quoted(e.text) },
+    }
+    "{\"photo\":{${members(p)}${more}},\"unsaved\":false,\"metadata_error\":${problem}}"
+}
+
+priv fn accepted(s: Session) -> str { "{\"accepted\":true,\"state\":${state(s)}}" }
+
+priv fn select(mut s: Session, args: std.json.Value) -> str fails { Problem } {
+    let seen = visible(s)
+    let ids: Vec<u64> = []
+    if number(args, "id") is .Some(id) { ids.push(id.to_u64()) }
+    else if args.get_view("ids").is_some() { ids = chosen(s, args)? }
+    else if args.get_view("index") is .Some(v) {
+        let at = v.as_u64() ?? 0
+        if at >= seen.len() { fail Problem { text: "Index is outside filtered results" } }
+        ids.push(s.photos[seen[at]].id)
+    } else { fail Problem { text: "select requires id, ids or index" } }
+    let open = Set.new<u64>()
+    for i in seen { let _ = open.insert(s.photos[i].id) }
+    for id in ids {
+        let _ = position(s, id)?
+        if !open.contains(id) { fail Problem { text: "Photo ${id} is excluded by the current filter" } }
+    }
+    if !yes(args, "extend") { s.selection = [] }
+    let have = Set.new<u64>()
+    for id in s.selection { let _ = have.insert(id) }
+    for id in ids { if have.insert(id) { s.selection.push(id) } }
+    s.current = ids[0]
+    accepted(s)
+}
+
+priv fn filter(mut s: Session, args: std.json.Value) -> str needs { std.sys.Fs } fails { Problem } {
+    let scope = s.scope.clone()
+    if yes(args, "clear_folder") { scope = "" }
+    else if text(args, "folder") is .Some(asked) {
+        if !std.path.is_abs(asked) { fail Problem { text: "folder must be an absolute path" } }
+        scope = std.sys.Fs.resolve(asked) catch { e => fail Problem { text: "folder: ${e.kind.message()}" } }
+        if !is_within(scope, s.root) { fail Problem { text: "folder must lie inside ${s.root}" } }
+    }
+    s.scope = scope
+    // As on the desktop, this one does not stay when it is left out.
+    s.duplicates_only = yes(args, "duplicates_only")
+    check_duplicates(mut s)
+    if text(args, "filter") is .Some(f) { s.filter = f }
+    if number(args, "min_rating") is .Some(n) { s.min_rating = n }
+    // As on the desktop, hidden photos do not stay selected.
+    let open = Set.new<u64>()
+    for i in visible(s) { let _ = open.insert(s.photos[i].id) }
+    s.selection = [id for id in s.selection if open.contains(id)]
+    if !open.contains(s.current) { s.current = 0 }
+    accepted(s)
+}
+
+priv fn command(mut s: Session, name: str, args: std.json.Value) -> str needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    if name == "refresh" { refresh(mut s)?; return accepted(s) }
+    if name == "reset_decision" { return decide(mut s, args, .Some(0), .Some(0), .Some("none"))? }
+    ready(mut s)?
+    let seen = visible(s)
+    if seen.len() == 0 { fail Problem { text: "No photographs are visible" } }
+    if name == "select_all" {
+        s.selection = [s.photos[i].id for i in seen]
+        if s.current == 0 { s.current = s.selection[0] }
+        return accepted(s)
+    }
+    if name.ends_with("_group") { step_group(mut s, seen, name == "next_group"); return accepted(s) }
+    let forward = name.starts_with("next")
+    let fresh = name.ends_with("_unreviewed")
+    let at: i64 = if forward { -1 } else { seen.len().to_i64() }
+    for i in 0..seen.len() { if s.photos[seen[i]].id == s.current { at = i.to_i64() } }
+    while true {
+        at = if forward { at + 1 } else { at - 1 }
+        if at < 0 || at >= seen.len().to_i64() { fail Problem { text: "There is no ${name.replace("_", " ")} photograph" } }
+        let p = s.photos[seen[at.to_u64()]].clone()
+        if fresh && (p.marks.rating != 0 || p.marks.flag != 0) { continue }
+        s.current = p.id
+        s.selection = [p.id]
+        return accepted(s)
+    }
+    accepted(s)
+}
+
+/// Selects the first visible photo of the next group that has one. As on the
+/// desktop, nothing happens without groups or beyond the last one.
+priv fn step_group(mut s: Session, seen: Vec<u64>, forward: bool) {
+    let open = Set.new<u64>()
+    for i in seen { let _ = open.insert(s.photos[i].id) }
+    let groups = if s.duplicates_only { s.sets.clone() } else { s.groups.clone() }
+    let n = groups.len().to_i64()
+    let at: i64 = if s.current > 0 { n } else if forward { -1 } else { n }
+    if s.current > 0 {
+        for i in 0..groups.len() { if groups[i].contains(s.current) { at = i.to_i64() } }
+        if at == n { return }
+    }
+    while true {
+        at = if forward { at + 1 } else { at - 1 }
+        if at < 0 || at >= n { return }
+        for id in groups[at.to_u64()] {
+            if open.contains(id) { s.current = id; s.selection = [id]; return }
+        }
+    }
+}
+
+/// Groups the folder by capture time, by likeness or by both. The engine reads the photos only.
+priv fn group(mut s: Session, args: std.json.Value) -> str needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    refresh(mut s)?
+    let mode = text(args, "mode") ?? "off"
+    let gap = number(args, "gap_ms") ?? s.gap_ms
+    let threshold = number(args, "threshold") ?? s.threshold
+    let groups: Vec<Vec<u64>> = []
+    if mode != "off" {
+        let r = run_engine(s.engine, ["groups", s.root.clone(), mode.clone(), "${gap}", "${threshold}"], LIST_LIMIT, 300)?
+        if !r.ok { fail Problem { text: "Grouping: ${reason(r)}" } }
+        // The rows come in photo order, so the groups are mixed.
+        let number_of = Map.new<str, str>()
+        for line in r.out.split("\n") {
+            let f = line.split("\t")
+            if f.len() == 2 { number_of.insert(f[1].clone(), f[0].clone()) }
+        }
+        let place = Map.new<str, u64>()
+        for p in s.photos {
+            if number_of.lookup(p.path) is .Some(key) {
+                if place.lookup(key) is .Some(at) { groups[at].push(p.id); continue }
+                place.insert(key, groups.len())
+            }
+            groups.push([p.id])
+        }
+    }
+    s.grouping = mode
+    s.gap_ms = gap
+    s.threshold = threshold
+    s.groups = groups
+    accepted(s)
+}
+
+/// Finds files with equal bytes. The engine reads them; nothing is written.
+priv fn duplicates(mut s: Session, args: std.json.Value) -> str needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let some = args.get_view("ids").is_some()
+    if (text(args, "action") ?? "") == "status" {
+        ready(mut s)?
+        check_duplicates(mut s)
+        if some { fail Problem { text: "duplicates.ids is only valid for action=scan" } }
+        return "{\"scan\":${s.duplicates},\"duplicates_only\":${s.duplicates_only}}"
+    }
+    refresh(mut s)?
+    let wanted = Set.new<u64>()
+    if some { for id in chosen(s, args)? { let _ = wanted.insert(id) } }
+    let sources = Map.new<u64, str>()
+    for p in s.photos { sources.insert(p.id, source_of(p.path)) }
+    let r = run_engine(s.engine, ["duplicates", s.root.clone()], LIST_LIMIT, 300)?
+    if !r.ok { fail Problem { text: "Duplicate scan: ${clip(r.err.trim(), 1000)}" } }
+    let groups: Vec<Vec<u64>> = []
+    let last = ""
+    for line in r.out.split("\n") {
+        let f = line.split("\t")
+        if f.len() != 2 { continue }
+        // A photo that came after the listing has no ID yet and is left out.
+        let id = s.ids.lookup(f[1]) ?? 0
+        if f[0] != last { groups.push([]); last = f[0].clone() }
+        let at = groups.len() - 1
+        if id > 0 && (!some || wanted.contains(id)) { groups[at].push(id) }
+    }
+    let sets = [g.clone() for g in groups if g.len() > 1]
+    s.sets = sets.clone()
+    s.sources = sources
+    let photos: u64 = 0
+    for g in sets { photos += g.len() }
+    let listed = [std.json.encode<Vec<u64>>(sets[i]) for i in 0..std.num.min<u64>(sets.len(), 1000)]
+    s.duplicates = "{\"phase\":\"completed\",\"groups\":[${std.text.join(listed, ",")}],\"total_groups\":${sets.len()},\"total_photos\":${photos},\"extra_copies\":${photos - sets.len()}}"
+    "{\"accepted\":true,\"scan\":${s.duplicates}}"
+}
+
+/// Copies picks or writes sidecars below the export folder. The engine
+/// verifies copies and never replaces a file.
+priv fn export(mut s: Session, name: str, args: std.json.Value) -> str needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    refresh(mut s)?
+    let asked = text(args, "destination") ?? ""
+    if !std.path.is_abs(asked) { fail Problem { text: "destination must be an absolute path" } }
+    let to = std.sys.Fs.resolve(asked) catch { e => fail Problem { text: "destination: ${e.kind.message()}" } }
+    if !is_within(to, s.exports) { fail Problem { text: "destination must lie inside ${s.exports}" } }
+    if is_within(to, s.root) { fail Problem { text: "destination must lie outside the photo folder" } }
+    let picks = name == "export_picks"
+    let wanted = Set.new<u64>()
+    let every = picks && !args.get_view("ids").is_some()
+    if !every { for id in chosen(s, args)? { let _ = wanted.insert(id) } }
+    let command = if picks { "export" } else { "xmp" }
+    let run: Vec<str> = [command.clone(), to.clone()]
+    for p in s.photos {
+        if picks && p.marks.flag != 1 { continue }
+        if every || wanted.contains(p.id) { run.push(p.path.clone()) }
+    }
+    let count = run.len() - 2
+    if count == 0 { fail Problem { text: "None of these photographs is picked" } }
+    if count > 1000 { fail Problem { text: "${count} photographs are picked; pass at most 1000 ids per call" } }
+    let r = run_engine(s.engine, run, LIST_LIMIT, 1800)?
+    let files = [f.clone() for f in r.out.split("\n") if f != ""]
+    if !r.ok { fail Problem { text: "Export incomplete, ${files.len()} files were written: ${clip(r.err.trim(), 4000)}" } }
+    "{\"accepted\":true,\"completed\":true,\"photos\":${count},\"destination\":${quoted(to)},\"files\":${std.json.encode<Vec<str>>(files)}}"
+}

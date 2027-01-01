@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Verify the exact release executables against generated photos and protocol peers.
+set -euo pipefail
+umask 077
+here=$(dirname "$(realpath "$0")")
+root=$(cd "$here/../.." && pwd)
+app=shadowroom
+bin="$root/target/blood-native/bin"
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/$app-verify.XXXXXXXX")
+trap 'rm -rf -- "$scratch"' EXIT
+export TMPDIR=$scratch
+export PHOTONIC_ENGINE_CACHE="$scratch/previews" SHADOWROOM_STATE_DIR="$scratch/state"
+cd "$root"
+for file in "$bin/$app" "$bin/$app-launch" "$bin/$app-engine" "$bin/$app-remote" "$bin/$app-mcp" "$bin/libwebgpu_dawn.so"; do
+    test -x "$file" || { echo "Missing program or runtime $file" >&2; exit 1; }
+    links=$(ldd "$file")
+    if [[ $links == *'not found'* || $links == *libwgpu_native* || $links == *libgpui* ]]; then
+        echo "Unexpected library for $file" >&2
+        exit 1
+    fi
+done
+uv run --no-project python scripts/audit-blood.py --binaries "$bin" > "$scratch/inventory.json"
+"$here/test-launchers"
+uv run --no-project python "$here/test-controller.py" "$bin/$app-engine"
+uv run --no-project python mcp-blood/check.py "$bin/$app-mcp" "$bin/$app-engine"
+uv run --script remote-blood/check.py "$bin/$app-remote" "$scratch"
+uv run --script engine-blood/tests/test_engine.py "$bin/$app-engine"
+"$here/live"
+"$here/smoke"

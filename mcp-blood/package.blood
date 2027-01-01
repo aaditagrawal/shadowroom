@@ -1,0 +1,7 @@
+/// Shadowroom's MCP stdio server without Rust and without a network listener.
+/// It works on one folder the user names, through the Blood engine.
+Package {
+    name: "shadowroom"
+    src: "."
+    entry: "shadowroom.mcp.main"
+}

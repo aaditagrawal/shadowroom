@@ -1,0 +1,45 @@
+/// Runs that report, stop, pause and fail, with small programs in place of the engine.
+namespace shadowroom.desktop
+
+priv fn last(ran: std.sync.Channel<LiveRan>) -> LiveRan fails { std.sync.ChannelClosed } {
+    loop {
+        let r = ran.recv()?
+        if r.done { return r }
+    }
+}
+
+test "a run answers with its rows, its error or that it was stopped" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let ran: std.sync.Channel<LiveRan> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move ran)
+        let orders: std.sync.Channel<LiveOrder> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move orders)
+        let got: Vec<LiveRan> = []
+        scope {
+            let w = fork { live_worker(orders, ran, "/bin/sh", "/nonexistent") }
+            let _ = orders.send(.Run(LiveRun { serial: 1, args: ["-c", "printf '1\t/etc/passwd\n'; echo note >&2"], sizes: true }))
+            let _ = orders.send(.Run(LiveRun { serial: 2, args: ["-c", "echo why >&2; exit 3"] }))
+            let _ = orders.send(.Run(LiveRun { serial: 3, program: "/no/such/program", args: [] }))
+            for _ in 0..3 { if (try last(ran)) is .Ok(r) { got.push(r.clone()) } }
+            let _ = orders.send(.Run(LiveRun { serial: 4, args: ["-c", "echo first; exec sleep 30"] }))
+            let _ = orders.send(.Run(LiveRun { serial: 5, args: ["-c", "echo never"] }))
+            let _ = ran.recv() ?? LiveRan { serial: 0 }
+            let _ = orders.send(.Stop(5))
+            let _ = orders.send(.Pause(4))
+            let _ = orders.send(.Stop(4))
+            for _ in 0..2 { if (try last(ran)) is .Ok(r) { got.push(r.clone()) } }
+            // More on both outputs than a pipe holds.
+            let _ = orders.send(.Run(LiveRun { serial: 6, args: ["-c", "seq 20000; seq 20000 >&2"] }))
+            if (try last(ran)) is .Ok(r) { got.push(r.clone()) }
+            orders.close()
+            w.join_ok()
+        }
+        assert got.len() == 6
+        assert got[0].error == "" && got[0].said == "note" && got[0].out.starts_with("1\t/etc/passwd\t") && !got[0].out.contains("\t0\t")
+        assert got[1].error == "why" && !got[1].stopped
+        assert got[2].error.contains("Could not start")
+        assert got[3].serial == 5 && got[3].stopped && got[3].out == ""
+        assert got[4].serial == 4 && got[4].stopped && got[4].out == "first\n"
+        assert got[5].error == "" && got[5].lines == 20000
+    }
+}

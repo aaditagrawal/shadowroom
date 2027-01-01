@@ -1,0 +1,153 @@
+/// Panel geometry is in logical pixels. The chosen widths survive a temporarily smaller window.
+namespace shadowroom.desktop
+
+pub const MIN_THUMB: f32 = 110.0
+pub const MAX_THUMB: f32 = 420.0
+
+pub fn State.thumbnail_size(mut s: State, width: f32) {
+    let next = std.num.clamp(width, MIN_THUMB, MAX_THUMB)
+    if next == s.thumb { return }
+    s.thumb = next
+    s.reveal()
+    s.dirty = true
+}
+
+pub fn State.drag_thumbnail(mut s: State, x: f32, width: f32) {
+    let ratio = std.num.clamp((x - 5.0) / std.num.max(1.0, width - 10.0), 0.0, 1.0)
+    s.thumbnail_size((MIN_THUMB + ratio * (MAX_THUMB - MIN_THUMB) + 0.5).to_u64().to_f32())
+}
+
+/// The grid and its scrollbar share a pixel offset. Dragging tracks the original
+/// grab point, including when the thumb is clamped to its minimum height.
+@derive(Copy)
+pub struct GridScroll {
+    pub limit: f32
+    pub thumb: f32
+    pub travel: f32
+    pub top: f32
+}
+
+pub fn State.grid_scroll(s: State) -> GridScroll {
+    let h = s.center_height()
+    let limit = s.max_scroll()
+    let thumb = std.num.clamp(h * h / (h + limit), 28.0, h)
+    let travel = h - thumb
+    let top = if limit > 0.0 { std.num.clamp(s.scroll / limit, 0.0, 1.0) * travel } else { 0.0 }
+    GridScroll { limit, thumb, travel, top }
+}
+
+pub fn GridScroll.grab(bar: GridScroll, y: f32) -> f32 {
+    if y < bar.top || y > bar.top + bar.thumb { 0.5 } else { (y - bar.top) / bar.thumb }
+}
+
+pub fn State.drag_grid(mut s: State, y: f32, grab: f32) {
+    let bar = s.grid_scroll()
+    if bar.travel <= 0.0 { return }
+    s.scroll = std.num.clamp((y - grab * bar.thumb) / bar.travel, 0.0, 1.0) * bar.limit
+    s.dirty = true
+}
+
+pub fn State.panel_room(s: State) -> f32 {
+    if s.mode == .Import { s.center_height() } else { std.num.max(1.0, s.height - BAR_H - STATUS_H) }
+}
+
+pub fn panel_min(side: bool) -> f32 { if side { 196.0 } else { INFO_W } }
+
+pub fn State.side_width(s: State) -> f32 {
+    let other = if s.info_visible() { INFO_W } else { 0.0 }
+    std.num.clamp(s.side_w, panel_min(true), std.num.clamp(s.width - other - 416.0, panel_min(true), 400.0))
+}
+
+pub fn State.panel_max(s: State, side: bool) -> f32 {
+    let other = if side { if s.info_visible() { INFO_W } else { 0.0 } } else if s.side_visible() { s.side_width() } else { 0.0 }
+    std.num.clamp(s.width - other - 416.0, panel_min(side), if side { 400.0 } else { 480.0 })
+}
+
+pub fn State.panel_width(s: State, side: bool) -> f32 {
+    if side { s.side_width() } else { std.num.clamp(s.info_w, INFO_W, s.panel_max(false)) }
+}
+
+pub fn State.resize_panel(mut s: State, side: bool, to: f32) {
+    let width = std.num.clamp(to, panel_min(side), s.panel_max(side))
+    if side { s.side_w = width } else { s.info_w = width }
+    s.scroll = std.num.clamp(s.scroll, 0.0, s.max_scroll())
+    s.reveal()
+    s.dirty = true
+}
+
+pub fn State.scroll_panel(mut s: State, side: bool, by: f32) {
+    if side { s.side_scroll = std.num.clamp(s.side_scroll + by, 0.0, s.side_limit) }
+    else { s.info_scroll = std.num.clamp(s.info_scroll + by, 0.0, s.info_limit) }
+    s.dirty = true
+}
+
+/// Keyboard traversal includes clipped rows and reveals the next one before it gets focus.
+pub fn State.reveal_control(mut s: State, c: Control) {
+    if c.area != 1 && c.area != 3 { return }
+    if c.id == "size-side" || c.id == "size-info" { return }
+    let side = c.area == 1
+    let offset = if side { s.side_scroll } else { s.info_scroll }
+    let top = c.panel_y - offset
+    let inset: f32 = if c.id.starts_with("time-check:") { TIME_HEADER } else { 4.0 }
+    if top < inset { s.scroll_panel(side, top - inset) }
+    else if top + 38.0 > s.panel_room() { s.scroll_panel(side, top + 38.0 - s.panel_room()) }
+}
+
+pub fn State.panel_key(mut s: State, key: str, controls: Vec<Control>) -> bool {
+    if s.focus == "thumbnail-size" {
+        let width = match key {
+            "left" | "down" => s.thumb - 10.0
+            "right" | "up" => s.thumb + 10.0
+            "pageup" => s.thumb + 40.0
+            "pagedown" => s.thumb - 40.0
+            "home" => MIN_THUMB
+            "end" => MAX_THUMB
+            "enter" | "space" => 205.0
+            _ => { return false }
+        }
+        s.thumbnail_size(width)
+        s.remember()
+        return true
+    }
+    if s.focus == "grid-scroll" {
+        let amount = match key {
+            "up" | "left" => -s.grid().pitch
+            "down" | "right" => s.grid().pitch
+            "pageup" => -s.center_height()
+            "pagedown" | "space" => s.center_height()
+            "home" => -s.max_scroll()
+            "end" => s.max_scroll()
+            _ => { return false }
+        }
+        s.scroll_by(amount)
+        return true
+    }
+    if s.focus == "size-side" || s.focus == "size-info" {
+        let side = s.focus == "size-side"
+        let width = s.panel_width(side)
+        let value = match key {
+            "left" => width - 12.0
+            "right" => width + 12.0
+            "home" => panel_min(side)
+            "end" => s.panel_max(side)
+            "enter" | "space" => if side { SIDE_W } else { INFO_W }
+            _ => { return false }
+        }
+        s.resize_panel(side, value)
+        s.remember()
+        return true
+    }
+    if key != "pageup" && key != "pagedown" && key != "home" && key != "end" { return false }
+    if s.focus == "import-properties" && s.properties_visible() {
+        let page = std.num.max(32.0, s.center_height() - 32.0)
+        s.scroll_panel(false, match key { "pageup" => -page, "pagedown" => page, "home" => -s.info_limit, _ => s.info_limit })
+        return true
+    }
+    for c in controls {
+        if c.id != s.focus || (c.area != 1 && c.area != 3) { continue }
+        let amount = std.num.max(32.0, s.panel_room() - 52.0)
+        s.scroll_panel(c.area == 1, match key { "pageup" => -amount, "pagedown" => amount, "home" => -100000.0, _ => 100000.0 })
+        return true
+    }
+    false
+}

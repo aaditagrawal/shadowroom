@@ -1,0 +1,178 @@
+/// A duplicate scan belongs to exactly one folder. Keepers are local to the
+/// current scan, and choosing one never changes a star, flag or label.
+namespace shadowroom.desktop
+
+pub fn State.duplicate_folder(s: State) -> str {
+    if s.scope.is_empty() { s.folder.clone() } else { s.scope.clone() }
+}
+
+pub fn State.reset_duplicates(mut s: State) {
+    if s.checking == .Some(.Duplicates) {
+        s.gen += 1
+        s.checking = .None
+    }
+    s.duplicate_scope = s.scope.clone()
+    s.checked[0] = false
+    s.duplicate_keepers = Map.new()
+    s.copies_only = false
+    for p in mut s.photos { p.copies = 0; p.copy_signature = 0 }
+    if s.filter == .Duplicates { s.filter = .All }
+}
+
+pub fn State.show_duplicate_sets(mut s: State) {
+    s.filter = .Duplicates
+    s.copies_only = false
+    s.camera = .None
+    s.min_rating = 0
+    s.imported_only = false
+    s.refresh_view()
+}
+
+pub fn State.duplicate_summary(s: State) -> str {
+    let sets = Set.new<u64>()
+    let n: u64 = 0
+    for p in s.photos {
+        if p.copies == 0 || p.trashed || !s.in_scope(p) { continue }
+        let _ = sets.insert(p.copies)
+        n += 1
+    }
+    let extras = n - sets.len()
+    "$n photo${plural(n)} · ${sets.len()} set${plural(sets.len())} · $extras extra ${if extras == 1 { "copy" } else { "copies" }}"
+}
+
+priv fn prefer_copy(a: Photo, b: Photo, chosen: str) -> bool {
+    if a.path == chosen { return true }
+    if b.path == chosen { return false }
+    if a.flag != b.flag { return a.flag > b.flag }
+    if a.rating != b.rating { return a.rating > b.rating }
+    if (a.label != 0) != (b.label != 0) { return a.label != 0 }
+    a.path.cmp(b.path) == .Less
+}
+
+priv struct DuplicatePlan {
+    files: Vec<str> = []
+    rows: str = ""
+    report: Vec<str> = []
+    protected: u64 = 0
+}
+
+/// Keep the primary and its edits together. An exact RAW or video match
+/// with different sidecars is shown for manual review and never bulk moved.
+priv fn State.duplicate_plan(s: State, describe: bool) -> DuplicatePlan {
+    let sets = Map.new<u64, Vec<u64>>()
+    let order: Vec<u64> = []
+    for i in 0..s.photos.len() {
+        let group = s.photos[i].copies
+        if group == 0 || s.photos[i].trashed || !s.in_scope(s.photos[i]) { continue }
+        let members = sets.remove(group) ?? []
+        if members.is_empty() { order.push(group) }
+        members.push(i)
+        sets.insert(group, move members)
+    }
+    order.sort()
+    let result = DuplicatePlan {}
+    let rows = std.bytes.Bytes.new()
+    for group in order {
+        let members = sets.remove(group) ?? []
+        if members.len() < 2 { continue }
+        let choice = s.duplicate_keepers.lookup(group) ?? ""
+        let keep = members[0]
+        for i in members {
+            if prefer_copy(s.photos[i], s.photos[keep], choice) { keep = i }
+        }
+        if describe { result.report.push("Set $group · Keep · ${s.photos[keep].path}") }
+        for i in members {
+            if i == keep { continue }
+            let signature = s.photos[i].copy_signature
+            if signature == 0 || signature != s.photos[keep].copy_signature {
+                result.protected += 1
+                if describe { result.report.push("Review edits · ${s.photos[i].path}") }
+                continue
+            }
+            result.files.push(s.photos[i].path.clone())
+            rows.push_str("$signature\t${s.photos[keep].path}\t${s.photos[i].path}\n")
+            if describe { result.report.push("Extra copy · ${s.photos[i].path}") }
+        }
+    }
+    result.rows = rows.to_str() ?? ""
+    result
+}
+
+pub fn State.duplicates_action(mut s: State, name: str) {
+    if name == "duplicate-rescan" {
+        if s.checking.is_some() { s.say("Wait for the current check to finish", .Quiet); return }
+        s.reset_duplicates()
+        s.refresh_view()
+    }
+    if !s.check_done(.Duplicates) { s.check(.Duplicates); return }
+    if name == "duplicate-keep" {
+        let .Some(i) = s.active() else { return }
+        let group = s.photos[i].copies
+        if group == 0 || s.photos[i].trashed || !s.in_scope(s.photos[i]) { return }
+        s.duplicate_keepers.insert(group, s.photos[i].path.clone())
+        s.say("Keeping ${s.photos[i].name} in set $group", .Good)
+        return
+    }
+    let chosen = s.duplicate_plan(name == "duplicate-keepers")
+    if name == "duplicate-keepers" { s.report(s.duplicate_summary(), move chosen.report); return }
+    if !s.has("duplicate-guard") { s.say("Update the engine and scan again to verify edits and keepers", .Bad); return }
+    if chosen.files.is_empty() || chosen.rows.is_empty() {
+        s.say(if chosen.protected > 0 { "Review the copies with different edits before removing any files" } else { "No extra copies in this folder" }, .Quiet)
+        return
+    }
+    if name == "duplicate-trash" {
+        if s.mode == .Import { s.say("Review the folder in Catalog first", .Quiet); return }
+        let action = if s.app_trash { "app-trash" } else { "trash" }
+        if !s.has(action) { s.say("This engine cannot use that Trash destination", .Bad); return }
+        s.confirm_selection(action, chosen.files, chosen.rows)
+        return
+    }
+    let selected = Set.new<str>()
+    for path in chosen.files { let _ = selected.insert(path.clone()) }
+    s.set_mode(.Catalog)
+    s.show_duplicate_sets()
+    let found = false
+    for k in 0..s.shown.len() {
+        let i = s.shown[k]
+        s.photos[i].picked = selected.contains(s.photos[i].path)
+        if !found && s.photos[i].picked { s.cursor = k; s.anchor = k; found = true }
+    }
+    s.reveal()
+    let extra = if chosen.protected == 0 { "" } else { " · ${chosen.protected} left for review" }
+    s.say("Selected ${selected.len()} extra ${if selected.len() == 1 { "copy" } else { "copies" }}$extra", .Good)
+}
+
+/// A missing or partial plan cannot turn into a regular Trash command.
+pub fn State.receive_duplicate_plan(mut s: State, job: LibraryJob, text: str) {
+    let guard = ""
+    let wanted = Set.new<str>()
+    for path in s.plan { let _ = wanted.insert(path.clone()) }
+    let valid = job.input == s.duplicate_input && job.args.len() == 3 && job.args[2] == s.duplicate_folder()
+    for row in text.lines() {
+        let fields = row.split("\t")
+        if fields.len() != 2 { valid = false; break }
+        if fields[0] == "guard" && guard.is_empty() {
+            guard = fields[1].clone()
+            continue
+        }
+        if !fields[1].starts_with("/") { valid = false; break }
+        let label = match fields[0] {
+            "media" => {
+                if !wanted.remove(fields[1]) { valid = false }
+                "Extra copy"
+            }
+            "keep" => "Stays · Keeper"
+            "pair" => "Pair"
+            "shared" => "Stays"
+            "sidecar" => if s.intent == "app-trash" { "Stays" } else { "Sidecar" }
+            _ => { valid = false; "" }
+        }
+        s.details.push("$label · ${fields[1]}")
+    }
+    if !valid || !wanted.is_empty() || guard.len() != 64 {
+        s.input_error = "The duplicate list changed. Scan again before moving any copies."
+        return
+    }
+    let action = if s.intent == "app-trash" { "--app-trash" } else { "--trash" }
+    s.planned_args = ["duplicates", action, s.duplicate_folder(), guard]
+}

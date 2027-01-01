@@ -1,0 +1,83 @@
+namespace shadowroom.desktop
+
+test "mount discovery advertises every camera tree without replacing the active library" {
+    let s = State {}
+    s.features = ["drives", "card-roots", "import-only"]
+    s.load("/library", [Photo { name: "one.jpg", path: "/library/one.jpg" }])
+    s.detect_cards("/media/CAM A\tAVCHD · dCiM\nignore\nrelative\tAVCHD\n")
+    assert s.detected_cards == [("/media/CAM A", "AVCHD · dCiM")]
+    assert s.folder == "/library" && s.photos.len() == 1 && !s.card_source
+    s.run("choose:drives")
+    let .Library(job) = s.ops[s.ops.len() - 1].clone() else { assert false; return }
+    assert job.args == ["drives", "--cards"]
+    s.library_result(job, "/media/CAM A\tAVCHD · dCiM\n", "")
+    assert s.drives == s.detected_cards
+    s.run("card:/media/CAM A")
+    assert s.mode == .Import && s.loading
+    assert s.ops[s.ops.len() - 1] is .OpenCard(_)
+    s.detect_cards("")
+    assert s.detected_cards.is_empty()
+}
+
+test "a card stays scoped through planning, copying and refresh, never a startup folder" {
+    let s = State {}
+    s.features = ["import-only", "card-roots"]
+    s.load("/library", [])
+    s.set_mode(.Import)
+    let path = "/media/CAM/AVCHD/BDMV/STREAM/00041.MTS"
+    s.load_source("/media/CAM", [Photo { path: path.clone(), name: "00041.MTS" }], true)
+    assert s.card_source && s.recent == ["/library"]
+    assert s.settings_text().starts_with("folder\t/library\n")
+    for dry in [true, false] {
+        let args = s.import_args("/dest", [path.clone()], dry)
+        assert args.contains("--card") && args.contains("--only")
+        assert args[args.len() - 1] == path && args.contains("--dry-run") == dry
+    }
+    s.run("refresh")
+    let .RefreshSources { roots, card, .. } = s.ops[s.ops.len() - 1].clone() else { assert false; return }
+    assert card && roots == ["/media/CAM"]
+    s.load("/library", [])
+    assert !s.card_source && !s.import_args("/dest", [path], true).contains("--card")
+}
+
+test "refresh keeps checks by full path, refuses partial scans and leaves arrivals unchecked" {
+    let s = State { features: ["grouped-list", "import-only"] }
+    s.set_mode(.Import)
+    s.load_source("/card", [Photo { name: "A.jpg", path: "/card/DCIM/A.jpg", checked_in: false }], true)
+    s.add_source("/other")
+    s.library_result(latest_job(s), "0\t0\tnone\t/other/A.jpg\n", "")
+    s.go(1, false)
+    s.set_import_preview(true)
+    s.import_properties = .Some(false)
+    let roots: Vec<str> = ["/card", "/other"]
+    let before = s.source_revision
+    s.run("refresh")
+    s.receive_refresh(roots, true, [], 0, "Other card unavailable")
+    assert s.photos.len() == 2 && s.import_files() == ["/other/A.jpg"] && s.source_revision == before
+    assert !s.loading && s.import_preview && s.tone == .Bad
+    s.run("refresh")
+    s.receive_refresh(roots, true, [
+        Photo { name: "A.jpg", path: "/card/DCIM/A.jpg" }
+        Photo { name: "B.jpg", path: "/card/DCIM/B.jpg" }
+        Photo { name: "A.jpg", path: "/other/A.jpg" }
+    ], 2, "")
+    assert s.other_sources == ["/other"] && s.primary_count == 2 && s.cursor == 2
+    assert s.import_files() == ["/other/A.jpg"] && s.import_preview && !s.properties_visible()
+    assert s.card_source && s.source_revision > before && !s.loading
+    s.run("drop-sources")
+    assert s.photos.len() == 2 && s.import_files().is_empty()
+}
+
+test "reused card paths never accept an earlier preview" {
+    let shelf = Shelf {}
+    shelf.use_source(1)
+    let file = "/media/card/DCIM/IMG_0001.JPG"
+    let first = shelf.want(file, .Large, .None)
+    let stale = shelf.texs[first].key.clone()
+    shelf.texs[first].load = .Ready
+    shelf.use_source(1)
+    assert shelf.ready(file, .Large) == .Some(first)
+    shelf.use_source(2)
+    let next = shelf.want(file, .Large, .None)
+    assert next == first && shelf.ready(file, .Large).is_none() && !shelf.index.contains(stale)
+}

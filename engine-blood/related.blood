@@ -1,0 +1,287 @@
+/// One pass over each selected folder identifies camera pairs and shared sidecars.
+namespace shadowroom.engine
+
+priv fn parent_of(path: str) -> str { std.path.parent(path) ?? "/" }
+priv fn leaf_of(path: str) -> str { std.path.file_name(path) ?? "" }
+
+priv fn media_path(path: str) -> bool { let k = kind_of(path); k.is_photo() || k == .Video }
+
+priv fn owner_stem(path: str) -> str {
+    let base = stem(path)
+    if (kind_of(path) == .Sidecar && media_path(base)) || (extension(path) == "lrv" && kind_of(base) == .Video) {
+        stem(base)
+    } else { base }
+}
+
+priv fn media_key(path: str) -> str {
+    std.path.join(parent_of(path), std.text.lower(owner_stem(path)))
+}
+
+/// At most one JPEG (preferred) or HEIF per RAW. An ambiguous extra image
+/// stays independent, and thus protects shared sidecars during cleanup.
+priv fn pair_map(paths: [str]) -> Map<str, str> {
+    let raw = Map.new<str, str>()
+    let companions = Map.new<str, str>()
+    for path in paths {
+        let kind = kind_of(path)
+        if kind != .Raw && kind != .Jpeg && kind != .Heif { continue }
+        let key = media_key(path)
+        if kind == .Raw {
+            if !raw.contains(key) { raw.insert(key, path.clone()) }
+        } else if !companions.contains(key) || (kind == .Jpeg && kind_of(companions.lookup(key) ?? "") == .Heif) {
+            companions.insert(key, path.clone())
+        }
+    }
+    let result = Map.new<str, str>()
+    for k in raw.keys_view() {
+        if companions.lookup(k) is .Some(other) {
+            let original = raw.lookup(k) ?? ""
+            result.insert(original.clone(), other.clone())
+            result.insert(other.clone(), original.clone())
+        }
+    }
+    result
+}
+
+priv fn entries_in(folder: str) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
+    let entries: Vec<str> = []
+    for item in std.sys.Fs.list(folder) catch { e => fail problem(e) } {
+        if !skipped(item.name) && plain_name(item.name) && kind_of(item.name) != .Other
+            && (item.kind == .File || kind_of(item.name) == .Sidecar) {
+            entries.push(std.path.join(folder, item.name))
+        }
+    }
+    entries.sort()
+    entries
+}
+
+priv fn partners_in(paths: [str]) -> Map<str, str> needs { std.sys.Fs } fails { Problem } {
+    pair_map(nearby_media(paths, false)?)
+}
+
+priv fn nearby_media(paths: [str], videos: bool) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
+    let folders = Set.new<str>()
+    let all: Vec<str> = []
+    for p in paths {
+        let k = kind_of(p)
+        if k != .Raw && k != .Jpeg && k != .Heif && !(videos && k == .Video) { continue }
+        let folder = parent_of(p)
+        if !folders.insert(folder.clone()) { continue }
+        for f in entries_in(folder)? { all.push(f.clone()) }
+    }
+    all
+}
+
+/// Camera thumbnails may affect a video preview, never its decisions.
+priv fn preview_links(paths: [str]) -> Map<str, str> {
+    let links = pair_map(paths)
+    let thumbs = Map.new<str, str>()
+    for p in paths {
+        if extension(p) != "thm" { continue }
+        let key = std.path.join(parent_of(p), std.text.lower(stem(p)))
+        if !thumbs.contains(key) { thumbs.insert(key, p.clone()) }
+    }
+    if thumbs.len() > 0 {
+        for p in paths {
+            if kind_of(p) != .Video { continue }
+            let name = std.path.join(parent_of(p), std.text.lower(leaf_of(p)))
+            let other = thumbs.lookup(name) ?? thumbs.lookup(media_key(p)) ?? ""
+            if other != "" { links.insert(p.clone(), other) }
+        }
+    }
+    links
+}
+
+priv fn primary_shots(paths: [str]) -> Vec<str> {
+    let paired = pair_map(paths)
+    let out: Vec<str> = []
+    for f in paths { if kind_of(f) == .Raw || !paired.contains(f) { out.push(f.clone()) } }
+    out
+}
+
+priv fn print_pairs(paths: [str]) -> u8 needs { std.sys.Stdio } fails { Problem } {
+    let paired = pair_map(paths)
+    let n: u64 = 0
+    for path in paths {
+        if kind_of(path) == .Raw && paired.lookup(path) is .Some(other) {
+            n += 1
+            say("${n}\t${path}\n${n}\t${other}\n")?
+        }
+    }
+    0
+}
+
+priv struct MediaSet {
+    lead: str
+    media: Vec<str>
+    sidecars: Vec<str>
+    shared: Vec<str>
+}
+
+priv fn files_by_stem(paths: [str]) -> Map<str, Vec<str>> {
+    let sets = Map.new<str, Vec<str>>()
+    for p in paths {
+        let key = media_key(p)
+        let items = sets.remove(key) ?? []
+        items.push(p.clone())
+        sets.insert(key, items)
+    }
+    sets
+}
+
+priv fn sidecar_matches(sidecar: str, media: str) -> bool {
+    if extension(sidecar) == "lrv" && kind_of(media) != .Video { return false }
+    let base = std.text.lower(stem(sidecar))
+    base == std.text.lower(stem(media)) || base == std.text.lower(leaf_of(media))
+}
+
+/// Use the same ownership rules for duplicate review, file operations and
+/// import. The caller indexes the containing folders once for an entire job.
+priv fn media_set(path: str, selected: Set<str>, pairs: Map<str, str>, siblings: [str]) -> MediaSet needs { std.sys.Fs } fails { Problem } {
+    let media: Vec<str> = []
+    let sidecars: Vec<str> = []
+    let shared: Vec<str> = []
+    let lead = path.clone()
+    let others: Vec<str> = []
+    let with_video = false
+    for s in siblings {
+        if selected.contains(s) && kind_of(s) == .Video && extension(s) != "lrv" { with_video = true; break }
+    }
+    for s in siblings {
+        if !media_path(s) || (with_video && extension(s) == "lrv" && !selected.contains(s)) { continue }
+        if selected.contains(s) || selected.contains(pairs.lookup(s) ?? "") {
+            media.push(s.clone())
+            if kind_of(s) == .Raw { lead = s.clone() }
+        } else { others.push(s.clone()) }
+    }
+    if !media.contains(path) { fail Problem { text: "${path}: the file disappeared or is hidden" } }
+    for s in siblings {
+        let proxy = with_video && extension(s) == "lrv" && !selected.contains(s)
+        if kind_of(s) != .Sidecar && !proxy { continue }
+        let belongs = false; let keep = false
+        for p in media { if sidecar_matches(s, p) { belongs = true; break } }
+        if !belongs { continue }
+        for o in others { if sidecar_matches(s, o) { keep = true; break } }
+        if keep { shared.push(s.clone()) }
+        else { let _ = stat_file(s)?; sidecars.push(s.clone()) }
+    }
+    MediaSet { lead, media, sidecars, shared }
+}
+
+/// Full-extension sidecars only follow their owner. A short sidecar also
+/// shared with another sibling stays in its original place.
+priv fn selected_groups(files: [str]) -> Vec<MediaSet> needs { std.sys.Fs } fails { Problem } {
+    let selected = Set.new<str>()
+    let folders = Set.new<str>()
+    let roots = Map.new<str, str>()
+    let paths: Vec<str> = []
+    for f in files {
+        let p = real_file_in(f, mut roots)?
+        if !media_path(p) { fail Problem { text: "${p}: select a local photo or video" } }
+        let _ = selected.insert(p.clone())
+        let folder = parent_of(p)
+        if folders.insert(folder.clone()) {
+            for item in entries_in(folder)? { paths.push(item.clone()) }
+        }
+    }
+    let pairs = pair_map(paths)
+    let sets = files_by_stem(paths)
+    let done = Set.new<str>()
+    let groups: Vec<MediaSet> = []
+    for path in selected.items_view() {
+        let key = media_key(path)
+        if !done.insert(key.clone()) { continue }
+        groups.push(media_set(path, selected, pairs, sets.lookup(key) ?? [])?)
+    }
+    // A selected item removed between resolution and listing cannot silently
+    // reduce the scope of an operation on a batch.
+    let present = Set.new<str>()
+    for group in groups { for p in group.media { let _ = present.insert(p.clone()) } }
+    for p in selected.items_view() { if !present.contains(p) { fail Problem { text: "${p}: file unavailable" } } }
+    groups
+}
+
+priv fn app_trash(files: [str], hide: bool) -> u8 needs { std.sys.Env, std.sys.Fs, shadowroom.sqlite.Native } fails { Problem } {
+    let edits: Vec<Edit> = []
+    for f in files {
+        edits.push(Edit { path: f.clone(), change: Change { trashed: .Some(if hide { 1 } else { 0 }) } })
+    }
+    decide(edits)?
+}
+
+priv struct Member { path: str, role: str, stamp: std.sys.Stat }
+
+priv fn check_member(item: Member) needs { std.sys.Fs } fails { Problem } {
+    let now = std.sys.Fs.lstat(item.path) catch { e => fail problem(e) }
+    if now.kind != .File || !unchanged(item.stamp, now) {
+        fail Problem { text: "${item.path}: this file has changed. Review the selection again." }
+    }
+}
+
+/// Physical cleanup is always explicit. A failed Trash operation is never
+/// retried as a deletion. Shared sidecars are listed and left in place.
+priv fn cleanup(files: [str], action: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, shadowroom.sqlite.Native } fails { Problem } {
+    let groups = selected_groups(files)?
+    let selected = Set.new<str>()
+    for f in files { let _ = selected.insert(real_file(f)?) }
+    let items: Vec<Member> = []
+    for g in groups {
+        for s in g.shared { if action == "related" { say("shared\t${s}\n")? } }
+        for s in g.sidecars { items.push(Member { path: s.clone(), role: "sidecar", stamp: stat_file(s)? }) }
+        for p in g.media {
+            if !selected.contains(p) { items.push(Member { path: p.clone(), role: "pair", stamp: stat_file(p)? }) }
+        }
+        for p in g.media {
+            if selected.contains(p) { items.push(Member { path: p.clone(), role: "media", stamp: stat_file(p)? }) }
+        }
+    }
+    if action == "related" {
+        for item in items { say("${item.role}\t${item.path}\n")? }
+        return 0
+    }
+    for item in items { check_member(item)? }
+    if action != "delete" {
+        for item in items {
+            check_member(item)?
+            trash_one(item.path, true)?
+        }
+        return 0
+    }
+    let db = open_store()?
+    defer db.close()
+    // Stage all SQL first so a busy or invalid store cannot cause a partial
+    // cleanup. A filesystem failure stops the batch immediately.
+    db.run("BEGIN IMMEDIATE") catch { e => fail db_problem(e) }
+    errdefer { db.rollback_on_error() }
+    for item in items {
+        for table in ["decisions", "history", "imports", "import_log", "files", "identities", "eye_cache"] {
+            write_row(db, "DELETE FROM ${table} WHERE path=?1", [item.path.clone()])?
+        }
+    }
+    for item in items { check_member(item)? }
+    for item in items {
+        check_member(item)?
+        std.sys.Fs.remove(item.path) catch { e => fail problem(e) }
+    }
+    db.run("COMMIT") catch { e => fail db_problem(e) }
+    0
+}
+
+/// A low-resolution camera proxy is visible as a standalone clip only when
+/// there is no primary video beside it.
+priv fn primary_media(paths: [str]) -> Vec<str> {
+    let primary = Set.new<str>()
+    for p in paths {
+        if kind_of(p) == .Video && extension(p) != "lrv" {
+            let _ = primary.insert(media_key(p))
+            let _ = primary.insert(std.path.join(parent_of(p), std.text.lower(leaf_of(p))))
+        }
+    }
+    let files: Vec<str> = []
+    for p in paths {
+        if !media_path(p) { continue }
+        if extension(p) == "lrv" && primary.contains(std.path.join(parent_of(p), std.text.lower(stem(p)))) { continue }
+        files.push(p.clone())
+    }
+    files
+}

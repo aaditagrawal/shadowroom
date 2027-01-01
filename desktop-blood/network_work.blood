@@ -1,0 +1,99 @@
+/// One worker per desktop owns the client cache. Preview requests, catalog reads and
+/// local decision writes execute in order, including when the host is unavailable.
+namespace shadowroom.desktop
+
+priv fn net_cancel(serial: u64, mut current: u64, revisions: std.sync.Channel<u64>, jobs: std.sync.Channel<NetJob>) -> bool {
+    loop {
+        let .Ok(value) = revisions.try_recv() else { break }
+        current = std.num.max(current, value)
+    }
+    jobs.is_closed() || serial < current
+}
+
+priv fn net_call(client: str, cache: str, job: NetJob, mut current: u64, revisions: std.sync.Channel<u64>, jobs: std.sync.Channel<NetJob>) -> Result<str, str> needs { std.sys.Process } {
+    let read = job.verb != "decide"
+    if read && net_cancel(job.serial, mut current, revisions, jobs) { return .Err("Cancelled") }
+    if !std.path.is_abs(job.host) || !std.path.is_abs(cache) || (job.verb != "roots" && job.root.is_empty()) ||
+        ((job.verb == "decide" || job.verb == "preview") && !remote_relative(job.path)) {
+        return .Err("Missing or invalid network source")
+    }
+    let cmd = std.sys.command(client)
+    let args = job.args(cache)
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    let started: Option<std.sys.IoChild> = try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())
+    let .Some(child) = move started else { return .Err("Could not start shadowroom-remote") }
+    child.close_stdin()
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    loop {
+        if read && net_cancel(job.serial, mut current, revisions, jobs) {
+            std.sys.IoChild.abort(move child)
+            return .Err("Cancelled")
+        }
+        match try child.read_stdout_within(mut out, 65_000_000) {
+            .Ok(n) => if n == 0 { break }
+            .Err(e) => if !(e.kind is .TimedOut) {
+                std.sys.IoChild.abort(move child)
+                return .Err("The network helper stopped responding")
+            }
+        }
+        while (try child.read_stderr_within(mut err, 0)) is .Ok(n) { if n == 0 || err.len() > 1_000_000 { break } }
+        if out.len() > 64_000_000 || err.len() > 1_000_000 {
+            std.sys.IoChild.abort(move child)
+            return .Err("The network reply was too large")
+        }
+    }
+    while (try child.read_stderr_within(mut err, 10_000_000)) is .Ok(n) { if n == 0 || err.len() > 1_000_000 { break } }
+    if err.len() > 1_000_000 {
+        std.sys.IoChild.abort(move child)
+        return .Err("The network diagnostic output was too large")
+    }
+    let ended: Option<std.sys.Exit> = try child.wait()
+    if ended != .Some(std.sys.Exit.Code(0)) {
+        let why = (err.to_str() ?? "").trim()
+        return .Err(if why.is_empty() { "The network helper did not finish" } else { why.lines()[0].clone() })
+    }
+    .Ok(out.to_str() ?? "")
+}
+
+priv fn net_jpeg(cache: str, device: str, text: str) -> Option<str> needs { std.sys.Fs } {
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(text)
+    let .Some(row) = move parsed else { return .None }
+    let .Some(name) = row.get_view("path") else { return .None }
+    let .Some(id) = row.get_view("device_id") else { return .None }
+    if id.as_str() != .Some(device.clone()) { return .None }
+    let path = name.as_str() ?? ""
+    if !path.starts_with("$cache/") || !path.ends_with(".jpg") || path.split("/").contains("..") { return .None }
+    let .Ok(stamp) = try std.sys.Fs.lstat(path) else { return .None }
+    if stamp.kind != .File || stamp.len == 0 || stamp.len > 64_000_000 { return .None }
+    let .Ok(real) = try std.sys.Fs.resolve(path) else { return .None }
+    if !real.starts_with("$cache/") { return .None }
+    .Some(real)
+}
+
+pub fn network_worker(jobs: std.sync.Channel<NetJob>, done: std.sync.Channel<Done>, revisions: std.sync.Channel<u64>, client: str, cache: str, program: str) needs { std.sys.Process, std.sys.Fs } {
+    let current: u64 = 0
+    loop {
+        let next = try jobs.recv()
+        let .Ok(job) = move next else { return }
+        let result = net_call(client, cache, job, mut current, revisions, jobs)
+        if job.verb == "decide" {
+            let error = if result is .Err(e) { e.clone() } else { "" }
+            let _ = done.send(.Marked { files: [job.original.clone()], parts: 7, error })
+        } else if job.preview is .Some(p) {
+            if result is .Ok(text) && net_jpeg(cache, job.device, text) is .Some(path) {
+                let input = p.clone()
+                input.path = path
+                let _ = done.send(preview(program, input))
+            } else {
+                let _ = done.send(.Preview { slot: p.slot.clone(), width: 0, height: 0, bmp: [], bins: [], error: "Network preview unavailable" })
+            }
+        } else {
+            let reply = match move result {
+                .Ok(text) => parse_network(job, text)
+                .Err(error) => NetReply { error }
+            }
+            let _ = done.send(.Network { job, reply })
+        }
+    }
+}

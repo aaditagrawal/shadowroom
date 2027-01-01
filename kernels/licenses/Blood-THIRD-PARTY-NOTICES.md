@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-Blood is released under the MIT License (see [LICENSE](LICENSE)). It also incorporates or derives
+Blood is released under the MIT License (see [LICENSE](Blood-MIT.txt)). It also incorporates or derives
 from the following third-party works. Each entry lists the files involved, the upstream
 copyright notice, and the license that applies.
 
@@ -8,7 +8,7 @@ copyright notice, and the license that applies.
 
 Unicode character data and property tables used by `std/unicode.blood`, `std/unicode_tests.blood`,
 and `pkg/regex/` are Copyright © 1991-2026 Unicode, Inc.
-Licensed under the Unicode License V3; the full text is in [UNICODE-LICENSE.txt](UNICODE-LICENSE.txt)
+Licensed under the Unicode License V3; the full text is in [UNICODE-LICENSE.txt](Blood-UNICODE-LICENSE.txt)
 (copied into each packaged tool release archive).
 
 ## notcurses — Apache License 2.0

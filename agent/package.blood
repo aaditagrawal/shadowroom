@@ -1,0 +1,16 @@
+/// Standalone, read-only catalog inspector. The remote server is built from remote-blood.
+Package {
+    name: "shadowroom"
+    src: "."
+    entry: "shadowroom.agent.main"
+    toolchain: "0.0.23"
+    ffi: Ffi {
+        symbols: ["sqlite3_*", "memcpy", "strnlen", "getuid", "geteuid", "lstat", "renameat2", "renamex_np"]
+        common: Link {
+            c_sources: ["sqlite/vendor/sqlite3.c"]
+            include_dirs: ["sqlite/vendor"]
+            c_flags: ["-DSQLITE_THREADSAFE=1", "-DSQLITE_DEFAULT_FOREIGN_KEYS=1", "-DSQLITE_ENABLE_STAT4", "-DHAVE_USLEEP=1", "-DHAVE_ISNAN", "-DHAVE_LOCALTIME_R", "-DSQLITE_OMIT_LOAD_EXTENSION"]
+        }
+        linux: Link { libs: ["m"] }
+    }
+}

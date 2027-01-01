@@ -1,0 +1,152 @@
+/// Colour profiles. Cameras and phones save Adobe RGB and Display P3 pictures
+/// with a small matrix profile; those are turned into sRGB for the screen.
+/// Table profiles, such as those of printers, are left as they are.
+namespace shadowroom.picture
+
+priv const SRGB_FROM_D50: [f64; 9] = [
+    3.1338561, -1.6168667, -0.4906146,
+    -0.9787684, 1.9161415, 0.0334540,
+    0.0719453, -0.2289914, 1.4052427,
+]
+
+priv fn be32(d: [u8], at: u64) -> u64 { if d.len() < 4 || at > d.len() - 4 { 0 } else { std.bytes.load_u32_be(d, at).to_u64() } }
+priv fn be16(d: [u8], at: u64) -> u64 { if d.len() < 2 || at > d.len() - 2 { 0 } else { std.bytes.load_u16_be(d, at).to_u64() } }
+
+/// A signed number with 16 fraction bits.
+priv fn fixed(d: [u8], at: u64) -> f64 {
+    let n = be32(d, at)
+    (if n >= 0x8000_0000 { n.to_f64() - 4294967296.0 } else { n.to_f64() }) / 65536.0
+}
+
+/// The offset of a tag's data, 0 when it is missing.
+priv fn tag(icc: [u8], name: u64) -> u64 {
+    let count = std.num.min<u64>(be32(icc, 128), 100)
+    for i in 0..count { if be32(icc, 132 + i * 12) == name { return be32(icc, 136 + i * 12) } }
+    0
+}
+
+/// Linear light for a coded value from 0 to 1. Returns false for an unknown curve.
+priv fn curve(icc: [u8], at: u64, x: f64, mut y: f64) -> bool {
+    let kind = be32(icc, at)
+    if kind == 0x63757276 {
+        let count = be32(icc, at + 8)
+        if count == 0 { y = x; return true }
+        if count == 1 { y = std.f64.pow(x, be16(icc, at + 12).to_f64() / 256.0); return true }
+        if count > 65536 || at + 12 + count * 2 > icc.len() { return false }
+        let place = x * (count - 1).to_f64()
+        let low = std.num.min<u64>(place.to_u64(), count - 2)
+        let a = be16(icc, at + 12 + low * 2).to_f64()
+        let b = be16(icc, at + 14 + low * 2).to_f64()
+        y = (a + (b - a) * (place - low.to_f64())) / 65535.0
+        return true
+    }
+    if kind != 0x70617261 { return false }
+    let form = be16(icc, at + 8)
+    let p: [f64; 7] = [0.0; 7]
+    for i in 0..7u64 { p[i] = fixed(icc, at + 12 + i * 4) }
+    let g = p[0]; let a = p[1]; let b = p[2]; let c = p[3]
+    let bent = std.f64.pow(std.f64.max(a * x + b, 0.0), g)
+    match form {
+        0 => { y = std.f64.pow(x, g) },
+        1 => { y = if a * x + b >= 0.0 { bent } else { 0.0 } },
+        2 => { y = if a * x + b >= 0.0 { bent + c } else { c } },
+        3 => { y = if x >= p[4] { bent } else { c * x } },
+        4 => { y = if x >= p[4] { bent + p[5] } else { c * x + p[6] } },
+        _ => return false,
+    }
+    true
+}
+
+priv fn encode(x: f64) -> f64 {
+    if x <= 0.0031308 { x * 12.92 } else { 1.055 * std.f64.pow(x, 1.0 / 2.4) - 0.055 }
+}
+
+/// Changes RGBA pixels from the profile's colours to sRGB. Anything but a
+/// valid RGB matrix profile leaves them alone.
+pub fn to_srgb(mut px: [u8], icc: [u8]) {
+    if icc.len() < 200 || be32(icc, 16) != 0x52474220 || be32(icc, 20) != 0x58595a20 { return }
+    if be32(icc, 36) != 0x61637370 { return }
+    let m: [f64; 9] = [0.0; 9]
+    let linear: Vec<f64> = Vec.filled(768, 0.0)
+    let names: [u64; 3] = [0x7258595a, 0x6758595a, 0x6258595a]
+    let curves: [u64; 3] = [0x72545243, 0x67545243, 0x62545243]
+    for c in 0..3u64 {
+        let at = tag(icc, names[c]); let shape = tag(icc, curves[c])
+        if at == 0 || shape == 0 || be32(icc, at) != 0x58595a20 { return }
+        for row in 0..3u64 {
+            for k in 0..3u64 { m[row * 3 + c] += SRGB_FROM_D50[row * 3 + k] * fixed(icc, at + 8 + k * 4) }
+        }
+        for v in 0..256u64 {
+            let y: f64 = 0.0
+            if !curve(icc, shape, v.to_f64() / 255.0, mut y) { return }
+            linear[c * 256 + v] = y
+        }
+    }
+    // An sRGB profile changes nothing worth the time.
+    let same = true
+    for v in 0..256u64 {
+        for row in 0..3u64 {
+            let sum = 0.0
+            for c in 0..3u64 { sum += m[row * 3 + c] * linear[c * 256 + v] }
+            let code = encode(std.f64.clamp(sum, 0.0, 1.0)) * 255.0
+            if std.f64.abs(code - v.to_f64()) > 1.0 { same = false }
+        }
+    }
+    for i in 0..9u64 { if std.f64.abs(m[i] - (if i % 4 == 0 { 1.0 } else { 0.0 })) > 0.004 { same = false } }
+    if same { return }
+    let codes: Vec<u8> = Vec.filled(4097, 0)
+    // The square root spreads the table's steps evenly over what the eye sees.
+    for i in 0..4097u64 { let x = i.to_f64() / 4096.0; codes[i] = (encode(x * x) * 255.0 + 0.5).to_u8() }
+    let i: u64 = 0
+    while i + 4 <= px.len() {
+        let r = linear[px[i].to_u64()]; let g = linear[256 + px[i + 1].to_u64()]; let b = linear[512 + px[i + 2].to_u64()]
+        for row in 0..3u64 {
+            let x = std.f64.clamp(m[row * 3] * r + m[row * 3 + 1] * g + m[row * 3 + 2] * b, 0.0, 1.0)
+            px[i + row] = codes[(std.f64.sqrt(x) * 4096.0 + 0.5).to_u64()]
+        }
+        i += 4
+    }
+}
+
+/// The colour profile of a picture file, or nothing.
+pub fn profile(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let n = d.len()
+    if n < 32 { return out }
+    if d[0] == 255 && d[1] == 0xd8 {
+        // Large profiles come in numbered parts, which every encoder writes in order.
+        let at: u64 = 2
+        while at + 18 < n && d[at] == 255 {
+            let code = d[at + 1]
+            if code == 255 { at += 1; continue }
+            if code == 0xda || code == 0xd9 { break }
+            let size = be16(d, at + 2)
+            if size < 2 || size > n - at - 2 { break }
+            if code == 0xe2 && size > 16 && d[at + 4..at + 16] == b"ICC_PROFILE\0" {
+                for b in d[at + 18..at + 2 + size] { out.push(b) }
+            }
+            at += 2 + size
+        }
+    } else if d[0..4] == b"\x89PNG" {
+        let at: u64 = 8
+        while at + 12 <= n {
+            let size = be32(d, at)
+            if size > n - at - 12 || d[at + 4..at + 8] == b"IDAT" { break }
+            if d[at + 4..at + 8] == b"iCCP" {
+                let body = d[at + 8..at + 8 + size]
+                let name = std.bytes.find_byte(body, 0, size, 0)
+                if name + 2 < size { return std.compress.deflate.inflate_zlib(body[name + 2..size], std.compress.deflate.Options { max_out: 4_194_304 }) ?? [] }
+            }
+            at += 12 + size
+        }
+    } else if d[0..4] == b"RIFF" {
+        let at: u64 = 12
+        while at + 8 <= n {
+            let size = std.bytes.load_u32_le(d, at + 4).to_u64()
+            if size > n - at - 8 { break }
+            if d[at..at + 4] == b"ICCP" { return d[at + 8..at + 8 + size].to_vec() }
+            at += 8 + size + (size & 1)
+        }
+    }
+    out
+}

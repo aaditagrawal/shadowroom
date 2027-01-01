@@ -1,0 +1,414 @@
+/// Keyboard routing. Order matters: quit, then a waiting quit, then dialogs, then focus, then views.
+namespace shadowroom.desktop
+
+/// A control drawn this frame, in Tab order. Buttons, keys and assistive technology share `id`.
+pub struct Control {
+    pub id: str
+    pub label: str
+    pub role: Role
+    pub on: bool = false
+    pub mixed: bool = false
+    pub disabled: bool = false
+    /// 0 bars, 1 library, 2 photos, 3 inspector, 4 dialog; F6 moves between them.
+    pub area: u64 = 0
+    pub panel_y: f32 = 0.0
+}
+
+@derive(Copy, Eq)
+pub enum Role { Button, Label, TextInput, Image, ListItem, Checkbox, Slider, MenuItem, Status, Dialog, Heading, Tab }
+
+priv fn State.move_focus(mut s: State, controls: Vec<Control>, back: bool) {
+    let stops: Vec<u64> = []
+    for i in 0..controls.len() {
+        let c = controls.get_view(i)
+        let .Some(control) = c else { continue }
+        if control.disabled || control.role is .Label | .Image | .Status | .Dialog | .Heading { continue }
+        stops.push(i)
+    }
+    if stops.is_empty() { return }
+    let at: Option<u64> = .None
+    for k in 0..stops.len() { if controls[stops[k]].id == s.focus { at = .Some(k) } }
+    let n = stops.len()
+    let next = if at is .Some(k) { if back { (k + n - 1) % n } else { (k + 1) % n } } else if back { n - 1 } else { 0 }
+    s.focus = controls[stops[next]].id.clone()
+    s.reveal_control(controls[stops[next]])
+    s.focus_visible = true
+    s.dirty = true
+}
+
+priv fn State.next_area(mut s: State, controls: Vec<Control>, back: bool) {
+    let area: u64 = 2
+    for c in controls { if c.id == s.focus && s.focus_visible { area = c.area } }
+    for step in 1..5 {
+        let to = if back { (area + 4 - step) % 4 } else { (area + step) % 4 }
+        if to == 2 {
+            s.focus = ""
+            s.focus_visible = false
+            s.dirty = true
+            return
+        }
+        for c in controls {
+            if c.area == to && !c.disabled && !(c.role is .Label | .Image | .Status | .Heading) {
+                s.focus = c.id.clone()
+                s.reveal_control(c)
+                s.focus_visible = true
+                s.dirty = true
+                return
+            }
+        }
+    }
+}
+
+pub fn State.detail_count(s: State) -> u64 {
+    if s.dialog == .Help { return help_count() }
+    if s.dialog is .Trash | .Confirm | .Report { return s.details.len() }
+    s.rows().len()
+}
+
+priv fn State.dialog_key(mut s: State, k: bloodui.Keystroke, controls: Vec<Control>) {
+    let primary = k.modifiers.control || k.modifiers.platform
+    let lists = s.dialog is .Palette | .Search | .Folder | .Export | .Ratings | .Choices
+    let typing = s.typing()
+    s.dirty = true
+    if k.key == "tab" {
+        s.move_focus(controls, k.modifiers.shift)
+        return
+    }
+    if primary && !k.modifiers.alt && k.key == "," {
+        if s.in_preferences() {
+            if s.token_return.is_some() { s.leave_tokens("close") }
+            s.close_preferences()
+        } else if s.mode == .Import && (s.dialog is .Entry | .Folder | .Export) { s.begin_preferences(true) }
+        return
+    }
+    if primary && s.preferences.leaving.is_some() { return }
+    if primary && s.in_preferences() && s.token_return.is_none() && (k.key == "s" || k.key == "enter") {
+        if s.dialog == .Entry {
+            s.accept_entry()
+            if s.dialog == .Entry { return }
+        }
+        if k.key == "s" { s.apply_draft() } else { s.finish_preferences(true) }
+        return
+    }
+    if s.dialog == .Choices && s.choices == "photo" && s.mode == .Import {
+        if k.key == "menu" || (k.key == "f10" && k.modifiers.shift) { s.run("close"); return }
+        if k.key == "space" && !s.focus_visible { s.run(if s.clip_visible() { "video:play" } else { "import-check" }); return }
+        if k.key == "i" && !primary && s.import_preview { s.run("import-properties"); return }
+        if k.key == "v" { s.run("video:play"); return }
+    } else if s.dialog == .Choices && s.choices == "photo" {
+        let cmd = match k.key {
+            "menu" => "close"
+            "f10" => if k.modifiers.shift { "close" } else { "" }
+            "p" => "flag:1"
+            "x" => "flag:-1"
+            "u" => "flag:0"
+            "r" => "reset"
+            "s" => "mode:survey"
+            "c" => "mode:compare"
+            "l" => "mode:review"
+            "delete" => if k.modifiers.shift { "delete" } else { "trash" }
+            "0" | "1" | "2" | "3" | "4" | "5" => "rate:${k.key}"
+            "6" | "7" | "8" | "9" => "label:${(std.num.parse_u64(k.key) ?? 5) - 5}"
+            _ => ""
+        }
+        if !cmd.is_empty() { s.run(cmd); return }
+    }
+    if s.focus_visible && !s.focus.is_empty() && s.focus != "field" && (k.key == "enter" || k.key == "space") {
+        let id = s.focus.clone()
+        s.run(id)
+        return
+    }
+    if s.dialog == .Report && s.copies.visible {
+        if k.key == "v" && !primary { s.run("copy-skips"); return }
+        if k.key == "c" && primary { s.run("copy-path"); return }
+        if k.key == "u" && !primary && !s.copies.skipped_only { s.run("copy-uncheck"); return }
+        if k.key == "z" && primary { s.run("copy-undo"); return }
+        if k.key == "enter" && !s.copies.running { s.run("copy-jump:${s.choice}"); return }
+    }
+    if typing && k.key != "enter" && (!s.focus_visible || s.focus == "field") && s.edit_key(k) { return }
+    if s.dialog == .Entry && k.key == "enter" { s.accept_entry(); return }
+    if lists || (s.dialog is .Confirm | .Trash | .Report | .Help) {
+        let n = s.detail_count()
+        let last = if n == 0 { 0 } else { n - 1 }
+        let wrap = s.dialog == .Choices
+        let moved = true
+        match k.key {
+            "down" => { s.choice = if wrap && s.choice >= last { 0 } else { std.num.min(s.choice + 1, last) } }
+            "up" => { s.choice = if s.choice > 0 { s.choice - 1 } else if wrap { last } else { 0 } }
+            "pagedown" => { s.choice = std.num.min(s.choice + 8, last) }
+            "pageup" => { s.choice = if s.choice < 8 { 0 } else { s.choice - 8 } }
+            "home" => { s.choice = 0 }
+            "end" => { s.choice = last }
+            _ => { moved = false }
+        }
+        if moved {
+            if lists || s.copies.visible { s.focus_visible = false; s.focus = "" }
+            return
+        }
+        if lists && k.key == "enter" {
+            if primary && (s.dialog is .Folder | .Export) {
+                s.run("use-folder")
+                return
+            }
+            if (s.dialog is .Folder | .Export) && s.query.starts_with("/") {
+                let typed = s.query.clone()
+                s.run("browse:$typed")
+                return
+            }
+            let rows = s.rows()
+            if s.choice < rows.len() {
+                let id = rows[s.choice].2.clone()
+                s.run(id)
+            }
+            return
+        }
+    }
+    if typing {
+        let _ = s.edit_key(k)
+        return
+    }
+    if k.key == "enter" && !s.in_preferences() { s.run("close"); return }
+    if s.dialog == .Help && (k.key == "f1" || k.key_char == .Some("?")) { s.run("close") }
+}
+
+/// Handle one key press. `controls` are those on screen, in Tab order.
+pub fn State.key(mut s: State, k: bloodui.Keystroke, controls: Vec<Control>) {
+    if is_quit(k) {
+        s.request_quit()
+        return
+    }
+    if s.typing() { s.reset_caret() }
+    let m = k.modifiers
+    let primary = m.control || m.platform
+    if k.key == "escape" {
+        s.dirty = true
+        if s.quitting {
+            // Closing also queues failed saves again.
+            s.run("close")
+            s.say("Shadowroom stays open", .Quiet)
+        } else if s.net.busy && (s.dialog == .None || (s.dialog == .Choices && s.choices == "network")) {
+            s.cancel_network()
+        } else if s.dialog != .None {
+            s.run("close")
+        } else if s.mode == .Import && s.import_preview {
+            s.set_import_preview(false)
+        } else if s.tone == .Bad && !s.notice.is_empty() {
+            s.notice = ""
+        } else if s.focus_visible {
+            s.focus_visible = false
+            s.focus = ""
+        } else if s.focus_mode {
+            s.focus_mode = false
+        } else if (s.mode == .Catalog || s.mode == .Import) && s.selected_count() > 1 {
+            s.go(s.cursor, false)
+        } else if s.zoom > 0.0 {
+            s.run("zoom")
+        } else if s.mode != .Catalog { s.run("mode:catalog") }
+        return
+    }
+    if s.quitting && s.dialog != .Unsaved { return }
+    if s.dialog != .None {
+        s.dialog_key(k, controls)
+        return
+    }
+    let key = k.key.clone()
+    if primary && !m.alt {
+        let id = if m.shift {
+            match key { "z" => "redo", "e" => "export-picks", "c" => "copy", "i" => "choose:drives", _ => "" }
+        } else {
+            match key {
+                "z" => "undo"
+                "y" => "redo"
+                "k" => "palette"
+                "f" => "search"
+                "o" => "open-folder"
+                "i" => "import-source"
+                "enter" => if s.mode == .Import { "export-all" } else { "" }
+                "e" => "export"
+                "b" => if s.has_times() && !s.import_preview { "time-panel" } else { "sidebar" }
+                "a" => "select-all"
+                "c" => "copy"
+                "r" => "refresh"
+                "," => "preferences"
+                "." => "focus-mode"
+                "=" | "+" => "bigger"
+                "-" => "smaller"
+                _ => ""
+            }
+        }
+        if !id.is_empty() { s.run(id) }
+        return
+    }
+    if m.alt {
+        match key {
+            "0" => s.run("zoom-to:0")
+            "left" | "right" | "up" | "down" => if s.zoom > 0.0 {
+                let dx = s.preview_width() / (if s.mode == .Compare { 6.0 } else { 3.0 })
+                let dy = s.center_height() / 3.0
+                if key == "left" { s.pan_x += dx }
+                if key == "right" { s.pan_x -= dx }
+                if key == "up" { s.pan_y += dy }
+                if key == "down" { s.pan_y -= dy }
+                s.dirty = true
+            }
+            "1" => s.run("zoom-to:100")
+            "2" => s.run("zoom-to:200")
+            "4" => s.run("zoom-to:400")
+            _ => {}
+        }
+        return
+    }
+    if key == "f6" {
+        s.next_area(controls, m.shift)
+        return
+    }
+    if key == "tab" {
+        if s.mode == .Compare && !m.shift && !s.focus_visible {
+            s.select_side(!s.on_left)
+            s.dirty = true
+        } else { s.move_focus(controls, m.shift) }
+        return
+    }
+    if s.focus_visible && !s.focus.is_empty() {
+        if s.panel_key(key, controls) { return }
+        if s.focus == "timeline" && (key == "left" || key == "right") {
+            s.run(if key == "left" { "video:back" } else { "video:forward" })
+            return
+        }
+        if s.focus.starts_with("info-tab:") && (key == "left" || key == "right") {
+            s.info_tab = key == "right"
+            s.info_scroll = 0.0
+            s.focus = if s.info_tab { "info-tab:info" } else { "info-tab:culling" }
+            s.dirty = true
+            return
+        }
+        if key == "enter" || key == "space" {
+            let id = s.focus.clone()
+            s.run(id)
+            return
+        }
+        if key == "down" || key == "up" {
+            s.move_focus(controls, key == "up")
+            return
+        }
+        // A navigation key that reaches the filmstrip returns Space and Enter to the image.
+        // Slider, timeline and tab-specific keys have already been handled above.
+        if key is "left" | "right" | "home" | "end" | "pageup" | "pagedown" {
+            s.focus_visible = false
+            s.focus = ""
+            s.dirty = true
+        }
+    }
+    if s.clip_visible() {
+        match key {
+            "space" | "v" => { s.run("video:play"); return }
+            "left" | "right" => if m.shift || (s.focus_visible && s.focus == "timeline") {
+                s.run(if key == "left" { "video:back" } else { "video:forward" })
+                return
+            }
+            "," | "." => { s.run(if key == "," { "video:previous" } else { "video:frame" }); return }
+            "p" => if s.mode == .Import { s.run("video:external"); return }
+            _ => {}
+        }
+    }
+    let grid = s.mode == .Catalog || (s.mode == .Import && !s.import_preview)
+    if s.mode == .Import {
+        match key {
+            "space" => { s.run("import-check"); return }
+            "enter" => { s.run("import-preview"); return }
+            "i" => { if !m.shift && s.import_preview { s.run("import-properties") }; return }
+            "up" | "down" => if s.import_preview { s.step(if key == "up" { -1 } else { 1 }, false); return }
+            "j" => { s.run("edit:job"); return }
+            "d" => { s.run("deep-check"); return }
+            "delete" | "backspace" => { return }
+            _ => {}
+        }
+    }
+    let cols = if grid { s.grid().cols.to_i64() } else { 1 }
+    let page = if grid { cols * std.num.max(1, (s.center_height() / s.grid().pitch).to_i64()) } else { 9 }
+    match key {
+        "left" => s.step(-1, m.shift)
+        "right" => s.step(1, m.shift)
+        "up" => if grid { s.step_row(-cols, m.shift) }
+        "down" => if grid { s.step_row(cols, m.shift) }
+        "pageup" => s.step(-page, m.shift)
+        "pagedown" => s.step(page, m.shift)
+        "home" => if s.zoom > 0.0 && !grid {
+            s.pan_x = 0.0
+            s.pan_y = 0.0
+            s.dirty = true
+        } else { s.go(0, m.shift) }
+        "end" => if !s.shown.is_empty() { s.go(s.shown.len() - 1, m.shift) }
+        "enter" => if grid && !s.shown.is_empty() { s.set_mode(.Review) }
+        "space" => if grid { if !s.shown.is_empty() { s.set_mode(.Review) } } else { s.run("zoom") }
+        "delete" | "backspace" => s.run(if m.shift && key == "delete" { "delete" } else { "trash" })
+        "f2" => if m.shift { s.run("edit:rename") }
+        "f10" => if m.shift { s.run("choose:photo") }
+        "menu" => s.run("choose:photo")
+        "b" => s.run(if m.shift { "swap" } else { "pin" })
+        "f13" => s.run("flag:1")
+        "f14" => s.run("flag:-1")
+        "f15" => s.run("flag:0")
+        "f16" | "f17" => if s.active() is .Some(i) {
+            let r = std.num.clamp(s.photos[i].rating + (if key == "f17" { 1 } else { -1 }), 0, 5)
+            s.run("rate:$r")
+        }
+        "f18" => s.run("mode:catalog")
+        "f19" => s.run("mode:review")
+        "f20" => s.run("mode:compare")
+        "f21" => s.run("zoom")
+        "f22" => s.run("histogram")
+        "f23" => s.run("burst:previous")
+        "f24" => s.run("burst:next")
+        "f1" => s.run("help")
+        "[" => s.run("burst:previous")
+        "]" => s.run("burst:next")
+        "p" => if m.shift { s.resolve() } else { s.run("flag:1") }
+        "x" => s.run("flag:-1")
+        "u" => s.run("flag:0")
+        "r" => s.run("reset")
+        "0" | "1" | "2" | "3" | "4" | "5" => s.run("rate:$key")
+        "6" => s.run("label:1")
+        "7" => s.run("label:2")
+        "8" => s.run("label:3")
+        "9" => s.run("label:4")
+        "v" => s.run("video:play")
+        "m" => s.run("mode:import")
+        "g" => s.run("mode:catalog")
+        "l" | "e" => s.run("mode:review")
+        "c" => s.run(if m.shift { "compare-sync" } else { "mode:compare" })
+        "s" => s.run("mode:survey")
+        "z" => if !grid { s.run("zoom") }
+        "=" | "+" => s.run(if grid { "bigger" } else { "zoom-in" })
+        "-" => s.run(if grid { "smaller" } else { "zoom-out" })
+        "f" => s.run("peaking")
+        "j" => s.run("clipping")
+        "h" => s.run("histogram")
+        "i" => s.run("inspector")
+        "a" => if m.shift { s.run("auto") }
+        "?" => s.run("help")
+        _ => {}
+    }
+}
+
+priv fn State.step_row(mut s: State, by: i64, extend: bool) {
+    if s.shown.is_empty() { return }
+    let to = s.cursor.to_i64() + by
+    // Past the last full row, land on the last photo; above the first row, stay put.
+    if to < 0 { return }
+    let cols = s.grid().cols
+    let last = s.shown.len() - 1
+    if to.to_u64() > last && s.cursor / cols == last / cols { return }
+    s.go(to.to_u64(), extend)
+}
+
+/// A held button must not decide an entire shoot, toggle playback or repeatedly
+/// open a dialog. Keep typing, navigation and incremental zoom repeatable.
+pub fn State.ignore_repeat(s: State, k: bloodui.Keystroke) -> bool {
+    if s.typing() { return false }
+    if k.key == "p" && k.modifiers.shift { return true }
+    if s.dialog != .None { return k.key == "enter" || k.key == "space" }
+    if k.modifiers.alt || k.modifiers.control || k.modifiers.platform { return false }
+    if k.key is "i" | "enter" | "space" | "v" | "z" | "f" | "j" | "f21" { return true }
+    s.mode == .Import && k.key == "d"
+}

@@ -1,0 +1,177 @@
+/// Read-only copy reports. New is based on complete groups, never on a
+/// filename, a matching preview or the fact that a copy was planned.
+namespace shadowroom.engine
+
+priv const COPY_STAMPS: str = "CREATE TABLE IF NOT EXISTS copy_stamps(source TEXT PRIMARY KEY, original TEXT NOT NULL, destination TEXT NOT NULL, verified TEXT NOT NULL, hash TEXT NOT NULL) WITHOUT ROWID"
+
+priv fn file_identity(s: std.sys.Stat) -> str {
+    "${s.dev}/${s.inode}/${s.len}/${s.modified.ns}/${s.changed.ns}"
+}
+
+/// Store the two file identities in the receipt transaction. A new inode,
+/// metadata change, moved file or missing member invalidates a quick match.
+priv fn remember_copy(db: shadowroom.sqlite.Database, out: OutputFile, verified: std.sys.Stat)
+    needs { shadowroom.sqlite.Native } fails { Problem } {
+    write_row(db, "INSERT OR REPLACE INTO copy_stamps(source,original,destination,verified,hash) VALUES(?1,?2,?3,?4,?5)",
+        [out.input.path.clone(), file_identity(out.input.stamp), out.path.clone(), file_identity(verified), out.input.hash.clone()])?
+}
+
+priv fn quick_copies(db: shadowroom.sqlite.Database, groups: [MediaSet]) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, shadowroom.sqlite.Native } fails { Problem } {
+    let lookup = db.prepare("SELECT c.original,c.destination,c.verified FROM copy_stamps c JOIN imports i ON i.path=c.destination AND i.hash=c.hash WHERE c.source=?1") catch { e => fail db_problem(e) }
+    defer lookup.finish()
+    for group in groups {
+        let files = group.media.clone()
+        for path in group.sidecars { files.push(path.clone()) }
+        let first = ""
+        let complete = true
+        for path in files {
+            lookup.again()
+            lookup.bind_text(db, 1, path) catch { e => fail db_problem(e) }
+            let found = lookup.next(db) catch { e => fail db_problem(e) }
+            if !found { complete = false; break }
+            let dest = lookup.text(1)
+            if !plain_name(dest) || !std.path.is_abs(dest) || (real_file(dest) ?? "") != dest { complete = false; break }
+            let .Ok(original) = try stat_file(path) else { complete = false; break }
+            let .Ok(copy) = try stat_file(dest) else { complete = false; break }
+            if file_identity(original) != lookup.text(0) || file_identity(copy) != lookup.text(2) ||
+                (copy.dev == original.dev && copy.inode == original.inode) { complete = false; break }
+            if first.is_empty() { first = dest.clone() }
+            else if media_key(first) != media_key(dest) { complete = false; break }
+        }
+        if complete && !first.is_empty() { say("KNOWN\t${group.lead}\t${first}\n")? }
+    }
+    0
+}
+
+/// The reason is empty only when every source member has its own identical
+/// copy. A changed edit or a linked file is a reason to keep showing the shot.
+priv fn copy_problem(original: [InputFile], copy: [InputFile]) -> str needs { std.sys.Fs } {
+    for member in original {
+        let matched = false
+        for other in copy {
+            if std.text.ascii_lower_str(member.suffix) != std.text.ascii_lower_str(other.suffix) { continue }
+            if member.hash != other.hash { return "${leaf_of(member.path)} differs from the library copy" }
+            if member.stamp.dev == other.stamp.dev && member.stamp.inode == other.stamp.inode {
+                return "${leaf_of(member.path)} shares its file with the source"
+            }
+            let .Ok(now) = try stat_file(other.path) else { return "Library copy is no longer available" }
+            if !unchanged(now, other.stamp) { return "Library copy changed during the check" }
+            matched = true
+            break
+        }
+        if !matched { return "Missing ${leaf_of(member.path)} in the library" }
+        let .Ok(before) = try stat_file(member.path) else { return "Source file is no longer available" }
+        if !unchanged(before, member.stamp) { return "Source changed during the check" }
+    }
+    ""
+}
+
+priv fn report_skip(mut skipped_paths: Set<str>, path: str, reason: str) needs { std.sys.Stdio } fails { Problem } {
+    if !skipped_paths.insert(path.clone()) { return }
+    let why = if plain_name(reason) { reason.clone() } else { "Could not verify this location" }
+    say("SKIPPED\t${path}\t${why}\n")?
+}
+
+/// Include stale receipts and indexed paths, even if a moved copy was found
+/// elsewhere. Each skipped location is counted once, separately from photos.
+priv fn missing_copies(db: shadowroom.sqlite.Database, root: str, sizes: Set<str>, mut skipped_paths: Set<str>)
+    needs { std.sys.Stdio, std.sys.Fs, shadowroom.sqlite.Native } fails { Problem } {
+    let rows = db.prepare("SELECT path,size FROM imports UNION ALL SELECT path,size FROM files") catch { e => fail db_problem(e) }
+    defer rows.finish()
+    while rows.next(db) catch { e => fail db_problem(e) } {
+        let p = rows.text(0)
+        if !is_within(p, root) || !plain_name(p) || std.path.normalize(p) != p || !kind_of(p).is_photo() { continue }
+        let size = rows.int(1)
+        if !sizes.contains("${size}/${extension(p)}") { continue }
+        let .Ok(stamp) = try std.sys.Fs.lstat(p) else {
+            report_skip(mut skipped_paths, p, "Recorded copy is missing or inaccessible")?
+            continue
+        }
+        if stamp.kind != .File || (real_file(p) ?? "") != p {
+            report_skip(mut skipped_paths, p, "Recorded path is no longer a regular local file")?
+        } else if size < 0 || stamp.len != size.to_u64() {
+            report_skip(mut skipped_paths, p, "Recorded file size changed")?
+        }
+    }
+}
+
+priv fn compare_copies(db: shadowroom.sqlite.Database, root: str, groups: [MediaSet]) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, shadowroom.sqlite.Native } fails { Problem } {
+    let sizes = Set.new<str>()
+    for group in groups {
+        for member in group.media {
+            if (try stat_file(member)) is .Ok(s) { let _ = sizes.insert("${s.len}/${extension(member)}") }
+        }
+    }
+    let skipped_paths = Set.new<str>()
+    missing_copies(db, root, sizes, mut skipped_paths)?
+    let found = scan(root) { k => k.is_photo() || k == .Sidecar }?
+    for warning in found.warnings {
+        let at = warning.find(": ") ?? warning.len()
+        if at < warning.len() { report_skip(mut skipped_paths, warning[0..at].clone(), warning[at + 2..warning.len()].clone())? }
+    }
+    let candidates = Map.new<str, Vec<u64>>()
+    let possible = Set.new<str>()
+    let copies: Vec<Vec<InputFile>> = []
+    for group in grouped_inputs(found.files, Set.new<str>(), false) {
+        let lead = group.lead
+        let s = stat_file(lead) catch { e => { report_skip(mut skipped_paths, lead, e.text)?; continue } }
+        if !sizes.contains("${s.len}/${extension(lead)}") { continue }
+        let files = prepared(group) catch { e => { report_skip(mut skipped_paths, lead, e.text)?; continue } }
+        let _ = possible.insert("${files[0].stamp.len}/${extension(lead)}")
+        let hash = files[0].hash
+        let matches = candidates.remove(hash) ?? []
+        matches.push(copies.len())
+        candidates.insert(hash.clone(), move matches)
+        copies.push(move files)
+    }
+    for group in groups {
+        let lead = group.lead
+        let stamp = stat_file(lead) catch { _ => { say("REVIEW\t${lead}\tSource is no longer available\n")?; continue } }
+        // Open even an unmatched photo to distinguish a disconnected card
+        // from a new file. Only hash when there is a plausible library lead.
+        if !possible.contains("${stamp.len}/${extension(lead)}") {
+            let _ = file_start(lead, 1) catch { _ => { say("REVIEW\t${lead}\tSource could not be read\n")?; continue } }
+            say("REVIEW\t${lead}\tNo copy of this size and type found\n")?
+            continue
+        }
+        let files = prepared(group) catch { _ => { say("REVIEW\t${lead}\tSource could not be verified\n")?; continue } }
+        let reason = "No complete copy found"
+        let exact = ""
+        if candidates.get_view_str(files[0].hash) is .Some(indices) {
+            for index in indices.view_of() {
+                let other = copies[index]
+                reason = copy_problem(files, other)
+                if reason.is_empty() { exact = other[0].path.clone(); break }
+            }
+        }
+        if !exact.is_empty() { say("EXACT\t${lead}\t${exact}\n")? }
+        else { say("REVIEW\t${lead}\t${reason}\n")? }
+    }
+    0
+}
+
+priv fn check_copies(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, shadowroom.sqlite.Native } fails { Problem } {
+    need(args, 2, ANY, "check-copies SOURCE LIBRARY|--quick [--card] [--source FOLDER]")?
+    let quick = args[2] == "--quick"
+    let sources: Vec<str> = [real_folder(args[1])?]
+    let card = false
+    let i: u64 = 3
+    while i < args.len() {
+        if args[i] == "--card" { card = true; i += 1; continue }
+        if args[i] != "--source" { fail Problem { text: "Expected --card or --source FOLDER" } }
+        sources.push(real_folder(option_value(args, i)?)?)
+        i += 2
+    }
+    let db = planning_store()?
+    defer db.close()
+    if quick && (number(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='copy_stamps'") catch { e => fail db_problem(e) }) == 0 { return 0 }
+    let groups = import_groups(sources, ImportOptions { with_videos: quick }, card)?
+    if quick { return quick_copies(db, groups)? }
+    let root = real_folder(args[2])?
+    for source in sources {
+        if overlaps(root, source) { fail Problem { text: "Choose a library separate from every source folder" } }
+    }
+    compare_copies(db, root, groups)?
+}

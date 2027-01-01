@@ -21,7 +21,7 @@ smoke = extended.smoke
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", default="target/release/shadowroom")
+    parser.add_argument("--binary", default="scripts/blood-native/run")
     parser.add_argument(
         "--photos",
         required=True,

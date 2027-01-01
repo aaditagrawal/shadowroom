@@ -1,0 +1,102 @@
+namespace shadowroom.desktop
+
+priv fn burst_session() -> State {
+    let s = sample(13)
+    s.features = ["mark", "groups"]
+    s.checked[1] = true
+    s.auto_advance = true
+    for i in 0..12 { s.photos[i].burst = i / 3 + 1 }
+    s.photos[2].rating = 4
+    s.photos[3].flag = 1
+    for i in 6..9 { s.photos[i].flag = -1 }
+    s.refilter(.Some(0))
+    s
+}
+
+test "Shift+P counts bursts once, preserves ratings and advances past settled groups" {
+    for mode in [Mode.Review, Mode.Survey] {
+        let s = burst_session()
+        assert s.count(.Unresolved) == 2
+        s.set_mode(mode)
+        s.go(1, false)
+        press(mut s, "shift-p")
+        assert s.photos[1].flag == 1 && s.photos[0].flag == -1 && s.photos[2].flag == 0 && s.photos[2].rating == 4
+        assert s.photos[3].flag == 1 && s.photos[4].flag == 0 && s.photos[6].flag == -1
+        assert s.current() == .Some(9) && s.count(.Unresolved) == 1
+        assert s.undo_title() == "Undo burst decision"
+        s.run("undo")
+        assert s.current() == .Some(1) && s.photos[1].flag == 0 && s.photos[0].flag == 0 && s.count(.Unresolved) == 2
+        assert s.undo.is_empty()
+    }
+}
+
+test "unresolved filtering moves to the next group even as the current one drops out" {
+    let s = burst_session()
+    s.run("filter:unresolved")
+    assert s.shown == [0, 1, 2, 9, 10, 11]
+    s.set_mode(.Review)
+    s.go(2, false)
+    s.run("resolve")
+    assert s.current() == .Some(9) && s.shown == [9, 10, 11] && s.count(.Unresolved) == 1
+    s.run("undo")
+    assert s.current() == .Some(2) && s.photos[2].rating == 4 && s.shown.len() == 6
+    s.invalidate_groups()
+    assert s.filter == .All && s.count(.Unresolved) == 0
+}
+
+test "Shift+P respects explicit selections, a pinned left pane and manual advance" {
+    let s = burst_session()
+    s.set_mode(.Review)
+    s.auto_advance = false
+    s.run("resolve")
+    assert s.current() == .Some(0)
+    s.run("undo")
+    s.auto_advance = true
+    s.photos[2].rating = 0
+    s.go(1, true)
+    s.run("resolve")
+    assert s.current() == .Some(1) && s.photos[2].flag == 0
+    s.run("undo")
+    s.go(0, false)
+    s.set_mode(.Compare)
+    s.select_side(true)
+    s.run("resolve")
+    assert s.active() == .Some(0) && s.current() == .Some(1) && s.photos[2].flag == 0
+    assert s.ignore_repeat(bloodui.Keystroke { key: "p", modifiers: bloodui.Modifiers { shift: true } })
+    assert !s.ignore_repeat(bloodui.Keystroke { key: "right", modifiers: bloodui.Modifiers { shift: true } })
+}
+
+test "large burst decisions require confirmation, recheck their snapshot and undo in one step" {
+    let s = sample(1000)
+    s.features = ["mark", "groups"]
+    s.checked[1] = true
+    for p in mut s.photos { p.burst = 1 }
+    s.set_mode(.Review)
+    s.run("resolve")
+    assert s.dialog == .Confirm && s.plan.len() == 1000 && s.undo.is_empty() && s.pending == 0
+    press(mut s, "enter")
+    assert s.dialog == .None && s.photos[1].flag == 0 && s.pending == 0
+    s.run("resolve")
+    s.photos[10].rating = 2
+    s.run("confirm")
+    assert s.photos[1].flag == 0 && s.undo.is_empty()
+    s.photos[10].rating = 0
+    s.run("resolve")
+    s.run("confirm")
+    assert s.photos[0].flag == 1 && s.photos[999].flag == -1 && s.undo.len() == 1
+    s.run("undo")
+    assert s.photos[0].flag == 0 && s.photos[999].flag == 0 && s.undo.is_empty()
+}
+
+test "a long burst in Survey never spills into the next shoot" {
+    let s = sample(18)
+    s.features = ["mark", "groups"]
+    s.checked[1] = true
+    for i in 0..14 { s.photos[i].burst = 1 }
+    for i in 14..18 { s.photos[i].burst = 2 }
+    s.go(13, false)
+    s.set_mode(.Survey)
+    assert s.survey().len() == 12
+    s.run("resolve")
+    assert s.photos[13].flag == 1 && s.photos[14].flag == 0 && s.photos[0].flag == 0
+}

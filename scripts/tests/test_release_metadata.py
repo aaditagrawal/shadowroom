@@ -1,42 +1,56 @@
-"""Keep every lockfile in sync with the released path dependency."""
+"""Release metadata is taken from the desktop and all components are pinned."""
 
 import importlib.util
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location(
-    "release_metadata", Path(__file__).resolve().parents[1] / "release-metadata.py"
+    "metadata", ROOT / "scripts/release-metadata.py"
 )
+if SPEC is None or SPEC.loader is None:
+    raise ImportError("Could not load scripts/release-metadata.py")
 metadata = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(metadata)
 
 
-class ReleaseMetadataTests(unittest.TestCase):
-    def check_versions(self, root_version, prototype_version):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            for relative, version in (
-                ("Cargo.lock", root_version),
-                ("tools/compat-desktop/Cargo.lock", prototype_version),
-            ):
-                path = root / relative
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(
-                    f'[[package]]\nname = "shadowroom"\nversion = "{version}"\n'
-                )
-            metadata.validate_lockfiles(root, "0.1.6")
+class ReleaseTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name)
+        paths = list(metadata.LOCKS)
+        for name in ("desktop", "engine", "remote", "mcp"):
+            paths.extend([f"{name}-blood/package.blood", f"{name}-blood/build.sh"])
+        for relative in paths:
+            path = self.base / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / relative, path)
 
-    def test_matching_lockfiles(self):
-        self.check_versions("0.1.6", "0.1.6")
+    def test_release_tag_and_archive(self):
+        version = metadata.check_release(self.base)
+        self.assertEqual(metadata.check_release(self.base, f"v{version}"), version)
+        with self.assertRaisesRegex(SystemExit, "Release tag"):
+            metadata.check_release(self.base, "v999.9.9")
 
-    def test_stale_prototype_names_the_lockfile(self):
-        with self.assertRaisesRegex(SystemExit, "tools/compat-desktop/Cargo.lock"):
-            self.check_versions("0.1.6", "0.1.4")
+    def test_changed_and_missing_locks(self):
+        for name in metadata.LOCKS:
+            with self.subTest(name=name):
+                path = self.base / name
+                path.write_bytes(path.read_bytes() + b"\n")
+                with self.assertRaisesRegex(SystemExit, name):
+                    metadata.check_release(self.base)
+                path.unlink()
+                with self.assertRaisesRegex(SystemExit, name):
+                    metadata.check_release(self.base)
+                shutil.copyfile(ROOT / name, path)
 
-    def test_stale_root_names_the_lockfile(self):
-        with self.assertRaisesRegex(SystemExit, "^Cargo.lock"):
-            self.check_versions("0.1.5", "0.1.6")
+    def test_wrong_program(self):
+        (self.base / "mcp-blood/package.blood").write_text('Package { entry: "bogus" }')
+        with self.assertRaisesRegex(SystemExit, "mcp"):
+            metadata.check_release(self.base)
 
 
 if __name__ == "__main__":

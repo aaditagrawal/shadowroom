@@ -1,0 +1,1856 @@
+/// What automation can do with the running desktop. Every request is answered on the window's thread
+/// from `State`, as a key press would be: decisions take the same path to the same writer, and
+/// anything slow is handed to a `live_worker` and reported by `workspace_state` or `ingest_status`.
+namespace shadowroom.desktop
+
+/// Work that can be asked about later. `state` is queued, running, paused, completed, failed or cancelled.
+pub struct LiveJob {
+    pub id: u64
+    pub serial: u64 = 0
+    pub kind: str
+    pub state: str = "queued"
+    pub error: str = ""
+    pub place: str = ""
+    pub gen: u64 = 0
+    /// Engine calls still to make, and files the finished ones reported.
+    pub calls: Vec<Vec<str>> = []
+    pub input: str = ""
+    pub at: u64 = 0
+    pub completed: u64 = 0
+    pub total: u64 = 0
+    pub summary: str = ""
+    pub out: str = ""
+    /// Photos a duplicate check is limited to; empty is the whole folder.
+    pub only: Vec<str> = []
+}
+
+pub struct LiveItem {
+    pub path: str
+    pub size: u64 = 0
+    pub modified: u64 = 0
+    pub rating: i64 = 0
+    pub flag: i64 = 0
+    pub seen: Option<bool> = .None
+}
+
+/// An import that was looked at but not started.
+pub struct LivePlan {
+    pub state: str = "planning"
+    pub error: str = ""
+    pub source: str = ""
+    pub library: str = ""
+    pub args: Vec<str> = []
+    pub input: str = ""
+    pub files: u64 = 0
+    pub videos: u64 = 0
+    pub bytes: u64 = 0
+    pub fresh: u64 = 0
+    pub seen: u64 = 0
+    pub checked: bool = false
+    /// Photos that were imported before still miss a backup copy.
+    pub repairs: bool = false
+    pub examples: Vec<(str, str)> = []
+}
+
+pub struct Live {
+    /// Numbers for paths. A photo keeps its number while the desktop runs.
+    pub ids: Map<str, u64> = Map.new()
+    pub paths: Vec<str> = []
+    places: Map<str, u64> = Map.new()
+    places_gen: u64 = 0
+    places_len: u64 = 0
+    next: u64 = 0
+    pub opening: Option<LiveJob> = .None
+    opened: Option<Vec<Photo>> = .None
+    pub open_error: str = ""
+    pub duplicates: Option<LiveJob> = .None
+    pub exports: Vec<LiveJob> = []
+    pub scan: Option<LiveJob> = .None
+    pub items: Vec<LiveItem> = []
+    pub plan: Option<LivePlan> = .None
+    plan_serial: u64 = 0
+    pub copies: Vec<LiveJob> = []
+    pub ejected: Option<LiveJob> = .None
+    pub history: Option<LiveJob> = .None
+    pub marking: Option<LiveJob> = .None
+    /// photo_get requests that wait for metadata: request, photo, latest answer.
+    pub waiting: Vec<(u64, str, u64)> = []
+    /// Accepted exports and imports, counted in `State.pending` too, so quitting waits for them.
+    pub holding: u64 = 0
+    pub replies: Vec<LiveReply> = []
+    /// The configuration folder; empty until what is kept there was read.
+    pub folder: str = ""
+    pub hosts: Vec<RemoteHost> = []
+    /// Requests whose answer waits for a file.
+    pub saving_files: Vec<LiveSaving> = []
+    /// Where the user was last time, until the first folder is open.
+    pub restore: str = ""
+    view_kept: str = ""
+    view_seen: str = ""
+    view_at: u64 = 0
+    view_serial: u64 = 0
+    /// For the reading, the copying and the exporting worker.
+    pub orders: [Vec<LiveOrder>; 3] = [[], [], []]
+}
+
+/// What follows once a file is written.
+pub enum LiveAfter { Theme, Hosts(Vec<RemoteHost>) }
+
+pub struct LiveSaving {
+    pub serial: u64
+    /// The request that gets `reply`.
+    pub ask: u64
+    pub work: LiveFile
+    pub reply: str = ""
+    pub after: LiveAfter
+}
+
+priv const READING: u64 = 0
+priv const COPYING: u64 = 1
+priv const EXPORTING: u64 = 2
+priv const KEPT_JOBS: u64 = 20
+/// Most bytes of file names in one engine call, well below the system's limit.
+priv const MOST_ARGS: u64 = 1_000_000
+priv const INFO_WAIT: u64 = 3_000_000_000
+/// How long a view stays before it is written down.
+priv const VIEW_WAIT: u64 = 1_000_000_000
+
+/// A JSON object, written member by member.
+pub struct Doc { text: str = "", }
+
+pub fn Doc.raw(mut d: Doc, key: str, value: str) {
+    d.text = if d.text.is_empty() { "${quoted(key)}:$value" } else { "${d.text},${quoted(key)}:$value" }
+}
+pub fn Doc.str(mut d: Doc, key: str, value: str) { d.raw(key, quoted(value)) }
+pub fn Doc.num(mut d: Doc, key: str, value: u64) { d.raw(key, "$value") }
+pub fn Doc.yes(mut d: Doc, key: str, value: bool) { d.raw(key, "$value") }
+/// null for an empty text.
+pub fn Doc.maybe(mut d: Doc, key: str, value: str) { d.raw(key, if value.is_empty() { "null" } else { quoted(value) }) }
+pub fn Doc.done(d: Doc) -> str { "{${d.text}}" }
+
+pub fn json_list(items: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(items[i])
+    }
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}
+
+priv fn numbers(ids: Vec<u64>) -> str {
+    let out: Vec<str> = []
+    for n in ids { out.push("$n") }
+    json_list(out)
+}
+
+pub fn whole(args: std.json.Value, key: str, otherwise: u64) -> u64 {
+    if args.get_view(key) is .Some(v) { v.as_u64() ?? otherwise } else { otherwise }
+}
+
+pub fn is_true(args: std.json.Value, key: str) -> bool { if args.get_view(key) is .Some(v) { v.as_bool() ?? false } else { false } }
+
+pub fn refuse(text: str) fails { Problem } { fail Problem { text: text.clone() } }
+
+/// `path` is `folder` or lies inside it.
+pub fn inside(folder: str, path: str) -> bool {
+    path == folder || folder == "/" || (path.len() > folder.len() && path.starts_with(folder) && path.byte(folder.len()) == '/')
+}
+
+/// An absolute path without `.`, `..`, doubled or final slashes.
+pub fn plain_path(path: str) -> str fails { Problem } {
+    if !path.starts_with("/") { refuse("An absolute path is required")? }
+    let out = ""
+    for part in path.split("/") {
+        if part == ".." || part == "." { refuse("The path must not contain . or .. parts")? }
+        for b in std.bytes.of_str(part) { if b < 32 { refuse("The path must not contain control characters")? } }
+        if !part.is_empty() { out = "$out/$part" }
+    }
+    if out.is_empty() { "/" } else { out }
+}
+
+pub fn view_name(mode: Mode) -> str { match mode { .Import => "import", .Catalog => "grid", .Review => "loupe", .Compare => "compare", .Survey => "survey" } }
+
+pub fn live_filter_name(filter: Filter) -> str {
+    match filter { .All => "all", .Picks => "picks", .Unreviewed => "unrated", .Rejects => "rejects", .Stars => "stars", .Label => "label", .Duplicates => "duplicates", .Bursts => "bursts", .Unresolved => "unresolved", .Eyes => "eyes", .Trash => "trash", .Videos => "videos", .Photos => "photos" }
+}
+
+priv fn filter_from(name: str) -> Filter { match name { "picks" => .Picks, "unrated" => .Unreviewed, "rejects" => .Rejects, "trash" => .Trash, _ => .All } }
+
+priv fn flag_name(flag: i64) -> str { if flag > 0 { "pick" } else if flag < 0 { "reject" } else { "none" } }
+
+pub fn Live.id_of(mut l: Live, path: str) -> u64 {
+    if l.ids.lookup(path) is .Some(id) { return id }
+    l.paths.push(path.clone())
+    let id = l.paths.len()
+    l.ids.insert(path.clone(), id)
+    id
+}
+
+/// Where the photo is in the open folder, or None once it is not there.
+priv fn Live.place(mut l: Live, s: State, id: u64) -> Option<u64> {
+    if id == 0 || id > l.paths.len() { return .None }
+    if l.places_gen != s.gen || l.places_len != s.photos.len() {
+        l.places.clear()
+        for i in 0..s.photos.len() { l.places.insert(s.photos[i].path.clone(), i) }
+        l.places_gen = s.gen
+        l.places_len = s.photos.len()
+    }
+    let path = l.paths[id - 1].clone()
+    if l.places.lookup(path) is .Some(i) { if i < s.photos.len() && s.photos[i].path == path { return .Some(i) } }
+    s.index_of(path)
+}
+
+priv fn Live.known(mut l: Live, s: State, id: u64) -> u64 fails { Problem } {
+    let .Some(i) = l.place(s, id) else { fail Problem { text: "Unknown photo ID: $id" } }
+    i
+}
+
+/// Explicit IDs, or what the window has selected.
+priv fn Live.targets(mut l: Live, s: State, args: std.json.Value) -> Vec<u64> fails { Problem } {
+    let out: Vec<u64> = []
+    if args.get_view("ids") is .Some(ids) {
+        let taken: Set<u64> = Set.new()
+        for k in 0..ids.len() {
+            let id = if ids.at_view(k) is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+            let i = l.known(s, id)?
+            if taken.insert(i) { out.push(i) }
+        }
+    } else { out = s.targets() }
+    if out.is_empty() { refuse("No photographs selected")? }
+    out
+}
+
+priv fn Live.numbers_of(mut l: Live, s: State, at: Vec<u64>) -> str {
+    let ids: Vec<u64> = []
+    for i in at { ids.push(l.id_of(s.photos[i].path)) }
+    numbers(ids)
+}
+
+/// Saves the writer still has, without the copies that automation started.
+priv fn Live.saving(l: Live, s: State) -> u64 { if s.pending > l.holding { s.pending - l.holding } else { 0 } }
+
+pub fn Live.persistence(mut l: Live, s: State) -> str {
+    let unsaved: Vec<u64> = []
+    for p in s.unsaved { unsaved.push(l.id_of(p)) }
+    let waiting = l.saving(s)
+    let d = Doc {}
+    d.str("state", if !unsaved.is_empty() { "failed" } else if waiting > 0 { "pending" } else { "durable" })
+    d.num("pending_batches", waiting)
+    d.raw("unsaved_ids", numbers(unsaved))
+    d.done()
+}
+
+priv fn job_text(j: LiveJob) -> str {
+    let d = Doc {}
+    d.num("id", j.id)
+    d.str("kind", j.kind)
+    d.str("state", j.state)
+    d.str("path", j.place)
+    d.num("completed", j.completed)
+    d.num("total", j.total)
+    d.maybe("summary", j.summary)
+    d.maybe("error", j.error)
+    d.done()
+}
+
+priv fn job_or_null(j: Option<LiveJob>) -> str { if j is .Some(job) { job_text(job) } else { "null" } }
+
+priv fn Live.duplicate_text(mut l: Live, s: State) -> str {
+    let sets: Map<u64, Vec<u64>> = Map.new()
+    let order: Vec<u64> = []
+    for p in s.photos {
+        if p.copies == 0 || p.trashed || !s.in_scope(p) { continue }
+        let members = sets.remove(p.copies) ?? []
+        if members.is_empty() { order.push(p.copies) }
+        members.push(l.id_of(p.path))
+        sets.insert(p.copies, move members)
+    }
+    let photos: u64 = 0
+    let groups: Vec<str> = []
+    for k in order {
+        let members = sets.remove(k) ?? []
+        photos += members.len()
+        groups.push(numbers(members))
+    }
+    let phase = if s.checking == .Some(.Duplicates) { "running" } else if l.duplicates is .Some(j) { j.state.clone() } else if s.check_done(.Duplicates) { "completed" } else { "" }
+    if phase.is_empty() { return "null" }
+    let d = Doc {}
+    if l.duplicates is .Some(j) {
+        d.num("job_id", j.id)
+        d.str("scope", if j.only.is_empty() { "library" } else { "selection" })
+        d.maybe("error", j.error)
+    }
+    d.str("phase", phase)
+    d.num("total_groups", order.len())
+    d.num("total_photos", photos)
+    d.num("extra_copies", photos - order.len())
+    d.raw("groups", json_list(groups))
+    d.done()
+}
+
+priv fn Live.group_text(mut l: Live, s: State) -> (u64, str) {
+    let order: Vec<u64> = []
+    let sets: Map<u64, Vec<u64>> = Map.new()
+    for p in s.photos {
+        if p.burst == 0 || p.trashed { continue }
+        if !sets.contains(p.burst) { order.push(p.burst); sets.insert(p.burst, []) }
+        let members = sets.lookup(p.burst) ?? []
+        members.push(l.id_of(p.path))
+        sets.insert(p.burst, move members)
+    }
+    let out: Vec<str> = []
+    let count: u64 = 0
+    for k in order {
+        let members = sets.lookup(k) ?? []
+        if members.len() < 2 { continue }
+        count += 1
+        if out.len() < 200 { out.push(numbers(members)) }
+    }
+    (count, json_list(out))
+}
+
+priv fn dialog_name(dialog: Dialog) -> str {
+    match dialog { .None => "", .Folder => "folder", .Export => "export", .Help => "getting_started", .Palette => "palette", .Search => "search", .Trash => "deletion", .Preferences => "preferences", .Ratings => "rating_filter", .Unsaved => "unsaved_decisions", .Choices => "choices", .Entry => "entry", .Confirm => "confirmation", .Report => "report" }
+}
+
+pub fn Live.workspace(mut l: Live, s: State) -> str {
+    let d = Doc {}
+    d.str("app", "Shadowroom")
+    d.str("version", "0.1.0")
+    d.str("edition", "blood")
+    d.str("view", view_name(s.mode))
+    d.str("zoom", if s.zoom > 0.0 { "full" } else { "fit" })
+    d.raw("zoom_percent", if s.zoom > 0.0 { "${(s.zoom * 100.0).to_u64()}" } else { "null" })
+    d.raw("selected_id", if s.current() is .Some(i) { "${l.id_of(s.photos[i].path)}" } else { "null" })
+    d.num("selected_index", s.cursor)
+    let chosen: Vec<u64> = []
+    for i in s.shown { if s.photos[i].picked && chosen.len() < 1000 { chosen.push(l.id_of(s.photos[i].path)) } }
+    d.raw("selection", numbers(chosen))
+    d.num("selection_count", s.selected_count())
+    let reference = if s.mode == .Compare { s.left.clone() } else { s.pin.clone() }
+    d.raw("reference_id", if reference is .Some(path) { "${l.id_of(path)}" } else { "null" })
+    d.raw("focused_id", if s.active() is .Some(i) { "${l.id_of(s.photos[i].path)}" } else { "null" })
+    let total: u64 = 0
+    let trashed: u64 = 0
+    for p in s.photos { if p.trashed { trashed += 1 } else { total += 1 } }
+    d.num("total", total)
+    d.num("trash_count", trashed)
+    d.num("filtered_count", s.shown.len())
+    d.str("filter", live_filter_name(s.filter))
+    d.yes("duplicates_only", s.filter == .Duplicates || s.copies_only)
+    d.raw("min_rating", "${s.min_rating}")
+    d.maybe("library", s.folder)
+    d.maybe("folder", s.scope)
+    d.raw("camera_filter", if s.camera is .Some(c) { quoted(c) } else { "null" })
+    d.str("grouping", s.group_mode)
+    d.str("grouping_state", if s.checking == .Some(.Bursts) { "running" } else if s.group_mode == "off" { "off" } else if s.check_done(.Bursts) { "ready" } else { "idle" })
+    let groups = l.group_text(s)
+    d.num("group_count", groups.0)
+    d.raw("groups", groups.1)
+    d.raw("duplicate_scan", l.duplicate_text(s))
+    d.str("theme", s.palette_name())
+    d.yes("sidebar", s.sidebar)
+    d.yes("inspector", s.inspector)
+    d.yes("import_preview", s.mode == .Import && s.import_preview)
+    d.yes("import_properties", s.properties_visible())
+    d.yes("histogram", s.histogram)
+    d.str("inspector_tab", if s.info_tab { "info" } else { "review" })
+    d.yes("auto_advance", s.auto_advance)
+    d.yes("focus_mode", s.focus_mode)
+    d.yes("compare_sync", s.compare_sync)
+    d.yes("focus_peaking", s.peaking)
+    d.yes("clipping", s.clipping)
+    d.maybe("overlay", dialog_name(s.dialog))
+    d.yes("deletion_open", s.dialog is .Trash | .Confirm)
+    d.yes("indexing", s.loading || s.indexing)
+    d.raw("import", if l.opening is .Some(j) { job_text(j) } else { "null" })
+    d.maybe("import_error", l.open_error)
+    d.maybe("notice", s.notice)
+    d.maybe("error", if s.tone == .Bad { s.notice.clone() } else { "" })
+    d.raw("persistence", l.persistence(s))
+    let net = Doc {}
+    net.yes("active", s.net.active)
+    net.yes("busy", s.net.busy)
+    if s.net.active {
+        net.yes("offline", s.net.offline)
+        net.str("root", s.net.root)
+        net.str("title", s.net.title)
+        net.num("photos", s.net.count)
+        net.num("offset", s.net.offset)
+    }
+    d.raw("network", net.done())
+    let jobs: Vec<str> = []
+    for j in l.exports { jobs.push(job_text(j)) }
+    d.raw("export_jobs", json_list(jobs))
+    d.raw("eject", job_or_null(l.ejected))
+    d.num("undo_steps", s.undo.len())
+    d.num("redo_steps", s.redo.len())
+    d.yes("closing", s.quitting)
+    d.maybe("quit_prompt", if s.dialog == .Unsaved { "Some decisions are not saved" } else { "" })
+    d.done()
+}
+
+priv fn is_number(text: str) -> bool {
+    if text.is_empty() || text.len() > 15 { return false }
+    for b in std.bytes.of_str(text) { if b < '0' || b > '9' { return false } }
+    text == "0" || !text.starts_with("0")
+}
+
+priv fn Live.photo_doc(mut l: Live, s: State, i: u64) -> Doc {
+    let id = l.id_of(s.photos[i].path)
+    let p = s.photos.get_view(i)
+    let d = Doc {}
+    let .Some(photo) = p else { return d }
+    d.num("id", id)
+    d.str("path", photo.path)
+    d.str("filename", photo.name)
+    d.str("folder", parent_of(photo.path))
+    d.raw("rating", "${photo.rating}")
+    d.str("flag", flag_name(photo.flag))
+    d.str("label", LABELS[photo.label])
+    d.yes("trashed", photo.trashed)
+    d.str("kind", if is_video(photo.path) { "video" } else { "photo" })
+    d.maybe("camera", photo.camera)
+    d.maybe("taken", photo.taken)
+    d.raw("duplicate_group", if photo.copies > 0 { "${photo.copies}" } else { "null" })
+    d.raw("group", if photo.burst > 0 { "${photo.burst}" } else { "null" })
+    d
+}
+
+priv fn Live.library(mut l: Live, s: State, args: std.json.Value) -> str {
+    let offset = whole(args, "offset", 0)
+    let limit = std.num.min(whole(args, "limit", 200), 1000)
+    let rows: Vec<str> = []
+    let total: u64 = 0
+    if text_of(args, "scope") == "all" {
+        for i in 0..s.photos.len() {
+            if s.photos[i].trashed { continue }
+            if total >= offset && rows.len() < limit { rows.push(l.photo_doc(s, i).done()) }
+            total += 1
+        }
+    } else {
+        total = s.shown.len()
+        for k in std.num.min(offset, total)..std.num.min(std.num.min(offset, total) + limit, total) { rows.push(l.photo_doc(s, s.shown[k]).done()) }
+    }
+    let next = std.num.min(offset, total) + rows.len()
+    let d = Doc {}
+    d.raw("photos", json_list(rows))
+    d.num("total", total)
+    d.num("offset", offset)
+    d.raw("next_offset", if next < total { "$next" } else { "null" })
+    d.done()
+}
+
+priv fn Live.photo_text(mut l: Live, s: State, i: u64) -> str {
+    let photo = l.photo_doc(s, i)
+    if !s.photos[i].info.is_empty() {
+        let info = Doc {}
+        for row in s.photos[i].info { if is_number(row.1) { info.raw(row.0, row.1) } else { info.str(row.0, row.1) } }
+        photo.raw("metadata", info.done())
+    } else { photo.raw("metadata", "null") }
+    let d = Doc {}
+    d.raw("photo", photo.done())
+    d.yes("unsaved", s.unsaved.contains(s.photos[i].path))
+    d.done()
+}
+
+pub fn Live.settings(mut l: Live, s: State) -> str {
+    let d = Doc {}
+    d.str("theme", s.palette_name())
+    d.str("theme_mode", if s.theme_from == .User { "manual" } else { "system" })
+    d.yes("auto_advance", s.auto_advance)
+    d.yes("show_inspector", s.inspector)
+    d.yes("show_sidebar", s.sidebar)
+    d.yes("show_histogram", s.histogram)
+    d.num("text_size", if s.text_chosen { s.text_size } else { 0 })
+    d.num("thumbnail_size", s.thumb.to_u64())
+    let themes: Vec<str> = []
+    for k in 0..4 { themes.push(quoted(theme_name(k))) }
+    for t in s.themes { themes.push(quoted(t.name)) }
+    d.raw("themes", json_list(themes))
+    d.num("sidebar_width", s.side_w.to_u64())
+    d.num("inspector_width", s.info_w.to_u64())
+    d.str("trash_mode", if s.app_trash { "in_app" } else { "system" })
+    d.str("ingest_folder_template", if s.dated { s.targets_folder.clone() } else { "" })
+    d.str("ingest_file_template", s.naming)
+    d.str("ingest_video_folder", s.video_folder)
+    let backups: Vec<str> = []
+    if s.backup != "" { backups.push(quoted(s.backup)) }
+    for path in s.other_backups { backups.push(quoted(path)) }
+    d.raw("ingest_backup_roots", json_list(backups))
+    d.num("ingest_day_start_hour", s.day_start)
+    d.str("ingest_collision", if s.skip_collisions { "skip" } else { "suffix" })
+    d.yes("ingest_group_by_shoot_day", s.shoot_day)
+    d.yes("ingest_restart_day_sequence", s.restart_day)
+    d.str("view_mode", view_name(s.mode))
+    d.str("filter", live_filter_name(s.filter))
+    d.raw("min_rating", "${s.min_rating}")
+    d.str("grouping_mode", s.group_mode)
+    d.num("burst_gap_ms", s.group_gap)
+    d.num("visual_threshold", s.group_distance)
+    d.raw("last_photo_id", if s.current() is .Some(i) { "${l.id_of(s.photos[i].path)}" } else { "null" })
+    d.done()
+}
+
+priv fn Live.accepted(mut l: Live, s: State) -> str {
+    let d = Doc {}
+    d.yes("accepted", true)
+    d.raw("workspace", l.workspace(s))
+    d.raw("persistence", l.persistence(s))
+    d.done()
+}
+
+pub fn calm(s: State) fails { Problem } {
+    if s.changing_files { refuse("Photos are being moved or renamed; try again when that has finished")? }
+    if s.loading { refuse("A folder is being opened; poll workspace_state and try again")? }
+}
+
+pub enum LiveChoice { Rating(i64), Flag(i64), Label(u64), Reset }
+
+/// One decision for many photos: changed in the window now, saved by the writer, undone as one step.
+priv fn Live.decide(mut l: Live, mut s: State, args: std.json.Value, what: LiveChoice) -> str fails { Problem } {
+    calm(s)?
+    if what is .Label(_) { if !s.has("label") { refuse("This engine build has no color labels")? } }
+    if s.mode == .Import { refuse("Leave Import before changing decisions")? }
+    let at = l.targets(s, args)?
+    for i in at { if s.photos[i].trashed { refuse("Photo ${l.id_of(s.photos[i].path)} is in Trash; restore it first")? } }
+    let changes: Vec<Change> = []
+    for i in at {
+        let old = (s.photos[i].rating, s.photos[i].flag, s.photos[i].label)
+        let now: (i64, i64, u64) = match what {
+            .Rating(n) => (n, old.1, old.2)
+            .Flag(n) => (old.0, n, old.2)
+            .Label(n) => (old.0, old.1, n)
+            .Reset => (0, 0, old.2)
+        }
+        if old.0 == now.0 && old.1 == now.1 && old.2 == now.2 { continue }
+        s.photos[i].rating = now.0
+        s.photos[i].flag = now.1
+        s.photos[i].label = now.2
+        changes.push(Change { path: s.photos[i].path.clone(), before: old, after: now })
+    }
+    let ids = l.numbers_of(s, at)
+    s.save_all(changes)
+    if !changes.is_empty() {
+        s.say("${changes.len()} photo${plural(changes.len())} changed by automation", .Good)
+        s.undo.push(move changes)
+        s.redo = []
+        let keep = s.current()
+        s.refilter(keep)
+        if s.current() != keep { s.pick_only(); s.reveal() }
+    }
+    let d = Doc {}
+    d.yes("accepted", true)
+    d.raw("changed_ids", ids)
+    d.raw("persistence", l.persistence(s))
+    d.done()
+}
+
+priv fn Live.trash(mut l: Live, mut s: State, args: std.json.Value) -> str fails { Problem } {
+    calm(s)?
+    let away = is_true(args, "trashed")
+    let action = if away { "app-trash" } else { "restore" }
+    if !s.has(action) { refuse("This engine build has no in-app Trash")? }
+    if s.mode == .Import { refuse("Source files stay in place during Import")? }
+    if !s.unsaved.is_empty() { refuse("Retry unsaved decisions before changing Trash")? }
+    let at = l.targets(s, args)?
+    let files: Vec<str> = []
+    let bytes: u64 = 0
+    for i in at {
+        if s.photos[i].trashed == away { continue }
+        files.push(s.photos[i].path.clone())
+        bytes += s.photos[i].path.len() + 1
+    }
+    if bytes > MOST_ARGS { refuse("Too many photos for one Trash change; use smaller groups")? }
+    let ids = l.numbers_of(s, at)
+    let before = s.pending
+    if !files.is_empty() {
+        s.trash_files(files, action)
+        if s.pending == before { refuse("The Trash change was not accepted: ${s.notice}")? }
+    }
+    let d = Doc {}
+    d.yes("accepted", true)
+    d.raw("changed_ids", ids)
+    d.yes("trashed", away)
+    d.yes("originals_untouched", true)
+    d.raw("persistence", l.persistence(s))
+    d.done()
+}
+
+priv fn Live.job(mut l: Live, kind: str, place: str) -> LiveJob {
+    l.next += 1
+    LiveJob { id: l.next, serial: l.next, kind: kind.clone(), place: place.clone() }
+}
+
+priv fn Live.start_check(mut l: Live, mut s: State, move only: Vec<str>) -> str fails { Problem } {
+    calm(s)?
+    if !s.has("duplicates") { refuse("This engine build cannot look for duplicates")? }
+    if s.checking.is_some() { refuse("Another check is still running")? }
+    if s.folder.is_empty() || s.photos.is_empty() { refuse("Open a folder with photos first")? }
+    let job = l.job("duplicates", s.duplicate_folder())
+    job.state = "running"
+    job.gen = s.gen
+    job.total = if only.is_empty() { s.count(.All) } else { only.len() }
+    job.only = move only
+    let args = check_args(.Duplicates, job.place, s.check_options())
+    l.orders[READING].push(.Run(LiveRun { serial: job.serial, args }))
+    let filtered = s.filter == .Duplicates || s.copies_only
+    s.reset_duplicates()
+    if filtered { s.refresh_view() }
+    s.checking = .Some(.Duplicates)
+    s.say("Looking for exact copies. Nothing is changed", .Quiet)
+    let d = Doc {}
+    d.yes("accepted", true)
+    d.num("job_id", job.id)
+    d.str("state", "queued")
+    d.yes("originals_untouched", true)
+    l.duplicates = .Some(move job)
+    d.done()
+}
+
+priv fn Live.duplicate_call(mut l: Live, mut s: State, args: std.json.Value) -> str fails { Problem } {
+    let action = text_of(args, "action")
+    if action == "status" {
+        let d = Doc {}
+        d.raw("scan", l.duplicate_text(s))
+        d.yes("duplicates_only", s.filter == .Duplicates || s.copies_only)
+        return d.done()
+    }
+    if action == "cancel" {
+        let .Some(j) = l.duplicates else { fail Problem { text: "No duplicate scan started by automation is running" } }
+        if j.state != "running" { refuse("No duplicate scan started by automation is running")? }
+        l.orders[READING].push(.Stop(j.serial))
+        return l.accepted(s)
+    }
+    let only: Vec<str> = []
+    if has_arg(args, "ids") { for i in l.targets(s, args)? { only.push(s.photos[i].path.clone()) } }
+    l.start_check(mut s, move only)?
+}
+
+priv fn Live.select(mut l: Live, mut s: State, args: std.json.Value) fails { Problem } {
+    let chosen: Vec<u64> = []
+    if has_arg(args, "id") { chosen.push(l.known(s, whole(args, "id", 0))?) }
+    else if has_arg(args, "ids") { chosen = l.targets(s, args)? }
+    else {
+        let at = whole(args, "index", 0)
+        if at >= s.shown.len() { refuse("Index is outside filtered results")? }
+        chosen.push(s.shown[at])
+    }
+    let places: Map<u64, u64> = Map.new()
+    for k in 0..s.shown.len() { places.insert(s.shown[k], k) }
+    for i in chosen { if !places.contains(i) { refuse("Photo ${l.id_of(s.photos[i].path)} is excluded by the current filter")? } }
+    if s.mode == .Compare { s.select_side(false) }
+    s.go(places.lookup(chosen[0]) ?? 0, is_true(args, "extend"))
+    if chosen.len() > 1 { for i in chosen { s.photos[i].picked = true } }
+}
+
+/// The next photo in view without a flag and a rating.
+pub fn unreviewed(mut s: State, back: bool) {
+    let k = s.cursor
+    loop {
+        if back { if k == 0 { break }; k -= 1 } else { k += 1; if k >= s.shown.len() { break } }
+        let i = s.shown[k]
+        if s.photos[i].flag == 0 && s.photos[i].rating == 0 { s.go(k, false); return }
+    }
+    s.say("No unreviewed photo that way", .Quiet)
+}
+
+priv fn Live.command(mut l: Live, mut s: State, mut shelf: Shelf, args: std.json.Value) fails { Problem } {
+    let name = text_of(args, "name")
+    match name {
+        "next" => s.step(1, false)
+        "previous" => s.step(-1, false)
+        "next_group" => s.run("burst:next")
+        "previous_group" => s.run("burst:previous")
+        "next_unreviewed" => unreviewed(mut s, false)
+        "previous_unreviewed" => unreviewed(mut s, true)
+        "toggle_histogram" => s.run("histogram")
+        "toggle_inspector" => s.run(if s.import_preview { "import-properties" } else { "inspector" })
+        "toggle_sidebar" => s.run("sidebar")
+        "toggle_auto_advance" => s.run("auto")
+        "toggle_focus" => s.run("focus-mode")
+        "toggle_histogram_log" => { s.log_scale = !s.log_scale }
+        "toggle_focus_peaking" => s.run("peaking")
+        "toggle_clipping" => s.run("clipping")
+        "toggle_palette" => s.run(if s.dialog == .Palette { "close" } else { "palette" })
+        "toggle_preferences" => s.run("preferences")
+        "select_all" => s.run("select-all")
+        "refresh" => {
+            calm(s)?
+            if s.net.active { refuse("Use remote_sync to read changes from the host")? }
+            if !s.unsaved.is_empty() { refuse("Retry unsaved decisions before reading the folder again")? }
+            if s.folder.is_empty() { refuse("No folder is open")? }
+            s.run("refresh")
+        }
+        "retry_saves" => { if s.dialog == .Unsaved { s.dialog = .None }; s.retry() }
+        "retry_preview" => if s.active() is .Some(i) {
+            let path = s.photos[i].path.clone()
+            for t in mut shelf.texs { if t.path == path && t.load == .Failed { t.load = .Wanted } }
+        }
+        "show_duplicates" => {
+            if !s.check_done(.Duplicates) { refuse("Scan for duplicates first")? }
+            s.check(.Duplicates)
+        }
+        "scan_duplicates_in_view" => {
+            let only: Vec<str> = []
+            for i in s.shown { only.push(s.photos[i].path.clone()) }
+            if only.is_empty() { refuse("No photos in this view")? }
+            let _ = l.start_check(mut s, move only)?
+        }
+        "open_folder_picker" => s.run("open-folder")
+        "toggle_compare_sync" => {
+            if s.mode != .Compare { refuse("Open the compare view first")? }
+            s.run("compare-sync")
+        }
+        "open_theme_picker" => {
+            if s.dialog != .None { refuse("Close the current dialog before opening the themes")? }
+            s.run("choose:themes")
+        }
+        "reset_layout" => {
+            s.sidebar = true
+            s.inspector = true
+            s.focus_mode = false
+            s.resize_panel(true, SIDE_W)
+            s.resize_panel(false, INFO_W)
+            s.remember()
+        }
+        "resize_catalog" | "resize_inspector" => {
+            let side = name == "resize_catalog"
+            if s.mode == .Import { refuse("Leave Import before resizing a panel")? }
+            if s.dialog != .None { refuse("Close the current dialog before resizing a panel")? }
+            s.focus_mode = false
+            if side { s.sidebar = true } else { s.inspector = true }
+            if !(if side { s.side_visible() } else { s.info_visible() }) { refuse("The window is too narrow for this panel")? }
+            s.focus = if side { "size-side" } else { "size-info" }
+            s.focus_visible = true
+        }
+        "show_appearance" => if s.dialog != .Preferences { s.open_dialog(.Preferences) }
+        "show_rating_filter" => {
+            if s.dialog != .None && s.dialog != .Ratings { refuse("Close the current dialog before opening the rating filter")? }
+            s.open_dialog(.Ratings)
+        }
+        "close_overlay" => s.run("close")
+        "getting_started" => s.run("help")
+        "resolve_burst" => {
+            calm(s)?
+            if !(s.mode is .Compare | .Survey | .Review) { refuse("Open the photo in the loupe, compare or survey view first")? }
+            s.run("resolve")
+        }
+        "show_full_folder" => { s.scope = ""; s.imported_only = false; s.refresh_view() }
+        _ => refuse("Unknown command")?
+    }
+}
+
+priv fn Live.set_filter(mut l: Live, mut s: State, args: std.json.Value) fails { Problem } {
+    let copies = is_true(args, "duplicates_only")
+    let name = text_of(args, "filter")
+    let folder = ""
+    if !is_true(args, "clear_folder") && has_arg(args, "folder") {
+        folder = plain_path(text_of(args, "folder"))?
+        if s.folder.is_empty() || !inside(s.folder, folder) { refuse("The folder is not part of the open folder")? }
+    }
+    if copies {
+        if !s.check_done(.Duplicates) { refuse("Scan for duplicates first")? }
+        if name == "trash" { refuse("duplicates_only leaves out photos in Trash; use filter=trash alone")? }
+    }
+    if name != "" { s.filter = filter_from(name) }
+    // Without another filter the copies stand together, as in the window's own Duplicates filter.
+    if copies { if s.filter is .All | .Trash { s.filter = .Duplicates } } else if s.filter == .Duplicates { s.filter = .All }
+    s.copies_only = copies && s.filter != .Duplicates
+    if s.filter == .Trash { s.set_mode(.Catalog) }
+    if has_arg(args, "min_rating") { s.min_rating = whole(args, "min_rating", 0).to_i64() }
+    if is_true(args, "clear_folder") { s.scope = ""; s.imported_only = false } else if folder != "" { s.scope = if folder == s.folder { "" } else { folder }; s.imported_only = false }
+    s.refresh_view()
+}
+
+priv fn regroup(mut s: State, mode: str, gap: u64, distance: u64) fails { Problem } {
+    if mode == s.group_mode && gap == s.group_gap && distance == s.group_distance && (mode == "off" || s.check_done(.Bursts) || s.checking == .Some(.Bursts)) { return }
+    if s.net.active { refuse("Photos of a network library cannot be grouped")? }
+    if s.checking.is_some() && s.checking != .Some(.Bursts) { refuse("Another check is still running")? }
+    if mode != "off" && !s.has("groups") { refuse("This engine build cannot group photos")? }
+    s.group_gap = gap
+    s.group_distance = distance
+    s.regroup(mode)
+}
+
+priv fn Live.change_settings(mut l: Live, mut s: State, patch: std.json.Value) -> str fails { Problem } {
+    let regrouped = has_arg(patch, "grouping_mode") || has_arg(patch, "burst_gap_ms") || has_arg(patch, "visual_threshold")
+    let chosen: Option<u64> = .None
+    if has_arg(patch, "last_photo_id") { chosen = .Some(l.known(s, whole(patch, "last_photo_id", 0))?) }
+    if has_arg(patch, "theme") && text_of(patch, "theme_mode") == "system" { refuse("theme needs theme_mode manual")? }
+    let theme: Option<u64> = .None
+    if has_arg(patch, "theme") {
+        let name = text_of(patch, "theme")
+        for k in 0..4 { if theme_name(k) == name { theme = .Some(k) } }
+        for k in 0..s.themes.len() { if s.themes[k].name == name { theme = .Some(k + 4) } }
+        if theme.is_none() { refuse("Unknown theme: ${shortened(name, 200)}")? }
+    }
+    let naming = text_of(patch, "ingest_file_template")
+    if has_arg(patch, "ingest_file_template") && !valid_name(naming) { refuse("The file name template is not valid: ${shortened(naming, 200)}")? }
+    for key in ["ingest_folder_template", "ingest_video_folder"] {
+        let value = text_of(patch, key)
+        for b in std.bytes.of_str(value) { if b < 32 { refuse("$key must not contain control characters")? } }
+        if value.split("/").contains("..") || (key == "ingest_folder_template" && value.starts_with("/")) { refuse("$key must stay inside the library")? }
+    }
+    let backups: Vec<str> = []
+    if patch.get_view("ingest_backup_roots") is .Some(roots) { backups = folder_list(roots)? }
+    // The only part that can be refused comes first, so a refused request changes nothing.
+    if regrouped {
+        let mode = if has_arg(patch, "grouping_mode") { text_of(patch, "grouping_mode") } else { s.group_mode.clone() }
+        regroup(mut s, mode, whole(patch, "burst_gap_ms", s.group_gap), whole(patch, "visual_threshold", s.group_distance))?
+    }
+    let system = s.system
+    if text_of(patch, "theme_mode") == "system" { s.theme_from = .System }
+    if text_of(patch, "theme_mode") == "manual" { s.theme_from = .User }
+    if theme is .Some(k) {
+        s.theme = k
+        s.theme_from = .User
+        s.preferred_theme = ""
+    }
+    if has_arg(patch, "text_size") {
+        let n = whole(patch, "text_size", 0)
+        s.text_chosen = n != 0
+        if n != 0 { s.text_size = n }
+    }
+    s.follow(system)
+    if has_arg(patch, "auto_advance") { s.auto_advance = is_true(patch, "auto_advance") }
+    if has_arg(patch, "show_inspector") { s.inspector = is_true(patch, "show_inspector") }
+    if has_arg(patch, "show_sidebar") { s.sidebar = is_true(patch, "show_sidebar") }
+    if has_arg(patch, "show_histogram") { s.histogram = is_true(patch, "show_histogram") }
+    if has_arg(patch, "thumbnail_size") { s.thumb = whole(patch, "thumbnail_size", 205).to_f32() }
+    if has_arg(patch, "sidebar_width") { s.resize_panel(true, whole(patch, "sidebar_width", 224).to_f32()) }
+    if has_arg(patch, "inspector_width") { s.resize_panel(false, whole(patch, "inspector_width", 288).to_f32()) }
+    if has_arg(patch, "trash_mode") { s.app_trash = text_of(patch, "trash_mode") == "in_app" }
+    if has_arg(patch, "ingest_folder_template") {
+        s.dated = text_of(patch, "ingest_folder_template") != ""
+        if s.dated { s.targets_folder = text_of(patch, "ingest_folder_template") }
+    }
+    if has_arg(patch, "ingest_file_template") { s.naming = naming }
+    if has_arg(patch, "ingest_video_folder") { s.video_folder = text_of(patch, "ingest_video_folder") }
+    if has_arg(patch, "ingest_backup_roots") {
+        s.backup = if backups.is_empty() { "" } else { backups[0].clone() }
+        s.other_backups = []
+        for k in 1..std.num.max(backups.len(), 1u64) { s.other_backups.push(backups[k].clone()) }
+    }
+    if has_arg(patch, "ingest_day_start_hour") { s.day_start = whole(patch, "ingest_day_start_hour", 0) }
+    if has_arg(patch, "ingest_collision") { s.skip_collisions = text_of(patch, "ingest_collision") == "skip" }
+    if has_arg(patch, "ingest_group_by_shoot_day") { s.shoot_day = is_true(patch, "ingest_group_by_shoot_day") }
+    if has_arg(patch, "ingest_restart_day_sequence") { s.restart_day = is_true(patch, "ingest_restart_day_sequence") }
+    if has_arg(patch, "min_rating") { s.min_rating = whole(patch, "min_rating", 0).to_i64() }
+    if has_arg(patch, "filter") { s.filter = filter_from(text_of(patch, "filter")); s.copies_only = false }
+    if has_arg(patch, "filter") || has_arg(patch, "min_rating") { s.refresh_view() }
+    if chosen is .Some(i) { for k in 0..s.shown.len() { if s.shown[k] == i { s.go(k, false); break } } }
+    if has_arg(patch, "view_mode") { s.set_mode(mode_from(text_of(patch, "view_mode"))) }
+    s.reveal()
+    s.remember()
+    let d = Doc {}
+    d.yes("accepted", true)
+    d.raw("settings", l.settings(s))
+    d.raw("restart_required", "[]")
+    d.str("settings_save", "pending")
+    d.raw("decision_persistence", l.persistence(s))
+    d.done()
+}
+
+/// Plain absolute paths, each one once.
+priv fn folder_list(items: std.json.Value) -> Vec<str> fails { Problem } {
+    let out: Vec<str> = []
+    for k in 0..items.len() {
+        let path = plain_path(if items.at_view(k) is .Some(v) { v.as_str() ?? "" } else { "" })?
+        if out.contains(path) { refuse("A backup folder is named twice: $path")? }
+        out.push(path)
+    }
+    out
+}
+
+priv fn mode_from(name: str) -> Mode { match name { "loupe" => .Review, "compare" => .Compare, "survey" => .Survey, _ => .Catalog } }
+
+priv fn cache_text(shelf: Shelf) -> str {
+    let counts: [u64; 4] = [0; 4]
+    let bytes: u64 = 0
+    for t in shelf.texs {
+        match t.load {
+            .Wanted => { counts[0] += 1 }
+            .Loading => { counts[1] += 1 }
+            .Ready => { counts[2] += 1; bytes += (t.w * t.h * 4.0).to_u64() }
+            .Failed => { counts[3] += 1 }
+        }
+    }
+    let d = Doc {}
+    d.num("queued", counts[0])
+    d.num("active", counts[1])
+    d.num("ready", counts[2])
+    d.num("errors", counts[3])
+    d.num("textures", shelf.texs.len())
+    d.num("gpu_pixel_bytes_estimate", bytes)
+    d.num("frames_drawn", shelf.frame)
+    d.done()
+}
+
+/// Engine calls for `files`, cut below the system's limit for one command line.
+pub fn calls_for(head: Vec<str>, files: Vec<str>) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    let one = head.clone()
+    let bytes: u64 = 0
+    for f in files {
+        if bytes + f.len() > MOST_ARGS {
+            out.push(move one)
+            one = head.clone()
+            bytes = 0
+        }
+        bytes += f.len() + 1
+        one.push(f.clone())
+    }
+    if one.len() > head.len() { out.push(move one) }
+    out
+}
+
+priv fn Live.export(mut l: Live, mut s: State, picks: bool, args: std.json.Value) -> str fails { Problem } {
+    calm(s)?
+    if !s.has(if picks { "export" } else { "xmp" }) { refuse("This engine build cannot do that export")? }
+    if !s.unsaved.is_empty() { refuse("Retry failed decisions before exporting")? }
+    let destination = plain_path(text_of(args, "destination"))?
+    let files: Vec<str> = []
+    if has_arg(args, "ids") {
+        for i in l.targets(s, args)? { if !picks || s.photos[i].flag > 0 { files.push(s.photos[i].path.clone()) } }
+    } else {
+        for p in s.photos { if !p.trashed && (!picks || p.flag > 0) { files.push(p.path.clone()) } }
+    }
+    if files.is_empty() { refuse(if picks { "No picked photographs to export" } else { "No photographs to export" })? }
+    let job = l.job(if picks { "picks" } else { "xmp" }, destination)
+    job.total = files.len()
+    job.calls = calls_for(if picks { ["export", "--pairs", destination.clone()] } else { ["xmp", destination.clone()] }, files)
+    let d = Doc {}
+    d.yes("accepted", true)
+    d.num("job_id", job.id)
+    d.str("state", "queued")
+    d.num("photos", files.len())
+    l.exports.push(move job)
+    l.hold(mut s)
+    d.raw("persistence", l.persistence(s))
+    d.done()
+}
+
+/// Count work that quitting has to wait for.
+priv fn Live.hold(mut l: Live, mut s: State) {
+    s.pending += 1
+    l.holding += 1
+}
+
+priv fn Live.release(mut l: Live, mut s: State) {
+    l.holding -= 1
+    finish(mut s)
+}
+
+priv fn list_args(s: State, folder: str, trash: bool) -> Vec<str> {
+    // `has` answers for the open library, which may be a network one.
+    let args: Vec<str> = ["list"]
+    if s.features.contains("grouped-list") { args.push("--grouped") }
+    if s.features.contains("label") { args.push("--labels") }
+    if trash { args.push("--trash") }
+    args.push(folder.clone())
+    args
+}
+
+priv fn Live.open(mut l: Live, mut s: State, path: str) fails { Problem } {
+    calm(s)?
+    if !s.unsaved.is_empty() { refuse("Retry unsaved decisions before opening another folder")? }
+    let folder = plain_path(path)?
+    l.open_error = ""
+    if s.mode == .Import { s.set_mode(.Catalog) }
+    s.say("Opening ${base_name(folder)}…", .Quiet)
+    s.loading = true
+    if folder == s.folder {
+        // Through the writer, behind the saves of the same photos.
+        s.ops.push(.Open(folder))
+        return
+    }
+    let job = l.job("open", folder)
+    job.state = "running"
+    job.gen = s.gen
+    l.orders[READING].push(.Run(LiveRun { serial: job.serial, args: list_args(s, folder, false) }))
+    l.opening = .Some(move job)
+    l.opened = .None
+}
+
+priv fn busy_copy(l: Live) -> Option<u64> {
+    for k in 0..l.copies.len() { if l.copies[k].state == "running" || l.copies[k].state == "paused" { return .Some(k) } }
+    .None
+}
+
+priv fn saved(l: Live, s: State, what: str) fails { Problem } {
+    if !s.unsaved.is_empty() || l.saving(s) > 0 { refuse("Wait for cull decisions to finish saving before $what")? }
+}
+
+priv fn option_text(options: std.json.Value, key: str, otherwise: str) -> str { if has_arg(options, key) { text_of(options, key) } else { otherwise.clone() } }
+
+priv fn Live.make_plan(mut l: Live, mut s: State, options: std.json.Value) fails { Problem } {
+    saved(l, s, "planning")?
+    let .Some(scan) = l.scan else { fail Problem { text: "Scan a card or folder first" } }
+    if scan.state == "running" { refuse("Wait for the scan to finish")? }
+    if scan.state != "completed" { refuse("The last scan did not finish; scan again")? }
+    if !s.has("import") { refuse("This engine build cannot import")? }
+    let source = scan.place.clone()
+    let root = option_text(options, "library_root", s.last_destination)
+    if root.is_empty() { refuse("library_root is required")? }
+    let library = plain_path(root)?
+    if inside(source, library) || inside(library, source) { refuse("The library and the source must be separate folders")? }
+    let args: Vec<str> = ["import", source.clone(), library.clone()]
+    let folder = option_text(options, "folder_template", if s.dated { s.targets_folder } else { "" })
+    if folder != "" { args.push("--folder"); args.push(folder) }
+    let name = option_text(options, "file_template", s.naming)
+    if name != "" { args.push("--name"); args.push(name) }
+    let job = option_text(options, "job_code", s.job_code)
+    if job != "" { args.push("--job"); args.push(job) }
+    let backups: Vec<str> = []
+    if options.get_view("backup_roots") is .Some(roots) { backups = folder_list(roots)? } else {
+        if s.backup != "" { backups.push(plain_path(s.backup)?) }
+        for path in s.other_backups { if !backups.contains(path) { backups.push(plain_path(path)?) } }
+    }
+    if !backups.is_empty() && !s.has("backup") { refuse("This engine build cannot write a backup copy")? }
+    for backup in backups {
+        if inside(source, backup) || inside(backup, source) || backup == library { refuse("The backup needs a folder of its own: $backup")? }
+        args.push("--backup")
+        args.push(backup.clone())
+    }
+    let videos = option_text(options, "video_folder", s.video_folder)
+    if videos != "" {
+        if !s.has("backup") { refuse("This engine build cannot use a separate video folder")? }
+        args.push("--video-folder")
+        args.push(videos)
+    }
+    let hour = whole(options, "day_start_hour", s.day_start)
+    if hour > 0 {
+        if !s.has("backup") { refuse("This engine build cannot change the start of the day")? }
+        args.push("--day-start")
+        args.push("$hour")
+    }
+    let days = if has_arg(options, "group_by_shoot_day") { is_true(options, "group_by_shoot_day") } else { s.shoot_day }
+    let restart = if has_arg(options, "restart_day_sequence") { is_true(options, "restart_day_sequence") } else { s.restart_day }
+    let skip = if has_arg(options, "collision") { text_of(options, "collision") == "skip" } else { s.skip_collisions }
+    if (days || restart || skip) && !s.has("sequence") { refuse("This engine build cannot group by shoot day, restart numbers or skip collisions")? }
+    if days { args.push("--shoot-day") }
+    if restart { args.push("--restart-day") }
+    if skip { args.push("--collision"); args.push("skip") }
+    let with_videos = !has_arg(options, "include_videos") || is_true(options, "include_videos")
+    let selection = text_of(options, "selection")
+    let stars = whole(options, "min_rating", 0).to_i64()
+    let only: Option<Set<u64>> = .None
+    if options.get_view("selected_ids") is .Some(ids) {
+        let wanted: Set<u64> = Set.new()
+        for k in 0..ids.len() {
+            let id = if ids.at_view(k) is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+            if id >= l.items.len() { refuse("Unknown scan item: $id")? }
+            let _ = wanted.insert(id)
+        }
+        only = .Some(move wanted)
+    }
+    let plan = LivePlan { source, library }
+    let files: Vec<str> = []
+    let bytes: u64 = 0
+    for k in 0..l.items.len() {
+        let item = l.items.get_view(k)
+        let .Some(x) = item else { continue }
+        let video = is_video(x.path)
+        if (video && !with_videos) || x.rating < stars { continue }
+        if (selection == "picks" && x.flag <= 0) || (selection == "except_rejects" && x.flag < 0) || (selection == "rated" && x.rating == 0) { continue }
+        if only is .Some(wanted) { if !wanted.contains(k) { continue } }
+        files.push(x.path.clone())
+        bytes += x.path.len() + 1
+        plan.bytes += x.size
+        if video { plan.videos += 1 }
+    }
+    if files.is_empty() { refuse("No scanned photo fits these options")? }
+    plan.files = files.len()
+    if s.has("import-stdin") {
+        args.push("--only-stdin")
+        args.push("${files.len()}")
+        plan.input = import_rows(files)
+    } else if s.has("import-only") && bytes <= MOST_ARGS {
+        args.push("--only")
+        for f in files { args.push(f.clone()) }
+    } else if s.has("import-only") || files.len() < l.items.len() {
+        refuse(if s.has("import-only") { "Update the engine or choose fewer photos for this import" } else { "This engine build can only import everything that was scanned" })?
+    }
+    if s.has("import-plan") {
+        l.next += 1
+        l.plan_serial = l.next
+        let dry: Vec<str> = ["import", "--dry-run"]
+        for k in 1..args.len() { dry.push(args[k].clone()) }
+        l.orders[READING].push(.Run(LiveRun { serial: l.plan_serial, args: dry, input: plan.input.clone() }))
+    } else {
+        plan.state = "ready"
+        plan.fresh = plan.files
+    }
+    plan.args = move args
+    l.plan = .Some(move plan)
+}
+
+priv fn Live.start_copy(mut l: Live, mut s: State, source: str, library: str, args: Vec<str>, total: u64, input: str) -> str fails { Problem } {
+    saved(l, s, "importing")?
+    for j in l.copies { if j.place == source && (j.state == "queued" || j.state == "running" || j.state == "paused") { refuse("This source is already importing or queued")? } }
+    let queued = busy_copy(l).is_some()
+    let job = l.job("import", source)
+    job.calls = [args.clone()]
+    job.input = input.clone()
+    job.total = total
+    job.out = library.clone()
+    let id = job.id
+    l.copies.push(move job)
+    l.hold(mut s)
+    let d = Doc {}
+    d.yes("accepted", true)
+    d.num("job_id", id)
+    d.yes("queued", queued)
+    d.str("poll", "ingest_status")
+    d.done()
+}
+
+/// End a job that has not started; nothing was written.
+priv fn Live.drop_copy(mut l: Live, mut s: State, k: u64) {
+    l.copies[k].state = "cancelled"
+    l.copies[k].error = "Removed from the queue"
+    l.release(mut s)
+}
+
+priv fn Live.ingest(mut l: Live, mut s: State, method: str, args: std.json.Value) -> str fails { Problem } {
+    match method {
+        "ingest_scan" => {
+            let source = plain_path(text_of(args, "path"))?
+            for j in l.copies { if j.place == source && (j.state == "running" || j.state == "paused") { refuse("This source is importing now")? } }
+            if l.scan is .Some(old) { if old.state == "running" { l.orders[READING].push(.Stop(old.serial)) } }
+            let job = l.job("scan", source)
+            job.state = "running"
+            l.orders[READING].push(.Run(LiveRun { serial: job.serial, args: list_args(s, source, false), sizes: true }))
+            l.scan = .Some(move job)
+            l.items = []
+            l.plan = .None
+            l.plan_serial = 0
+        }
+        "ingest_plan" => {
+            let .Some(options) = args.get_view("options") else { fail Problem { text: "options required" } }
+            l.make_plan(mut s, options)?
+        }
+        "ingest_start" => {
+            let .Some(plan) = l.plan else { fail Problem { text: "A valid nonempty import plan is required" } }
+            if plan.state != "ready" { refuse(if plan.state == "planning" { "Wait for the plan" } else { "A valid nonempty import plan is required" })? }
+            if plan.fresh == 0 && !plan.repairs { refuse("Every planned photo was imported before")? }
+            let (source, library, call, total) = (plan.source.clone(), plan.library.clone(), plan.args.clone(), plan.files)
+            let input = plan.input.clone()
+            return l.start_copy(mut s, source, library, call, total, input)?
+        }
+        "ingest_pause" | "ingest_resume" => {
+            let pause = method == "ingest_pause"
+            let .Some(k) = busy_copy(l) else { fail Problem { text: "No import is running" } }
+            if (l.copies[k].state == "paused") == pause { return "{\"accepted\":true,\"poll\":\"ingest_status\"}" }
+            l.copies[k].state = if pause { "paused" } else { "running" }
+            l.orders[COPYING].push(if pause { .Pause(l.copies[k].serial) } else { .Resume(l.copies[k].serial) })
+        }
+        "ingest_cancel" => {
+            if busy_copy(l) is .Some(k) { l.orders[COPYING].push(.Stop(l.copies[k].serial)) }
+            else if l.scan is .Some(j) { if j.state == "running" { l.orders[READING].push(.Stop(j.serial)) } else { refuse("No import or scan is running")? } }
+            else { refuse("No import or scan is running")? }
+        }
+        "ingest_dequeue" => {
+            let source = plain_path(text_of(args, "path"))?
+            let found: Option<u64> = .None
+            for k in 0..l.copies.len() { if l.copies[k].state == "queued" && l.copies[k].place == source { found = .Some(k) } }
+            let .Some(k) = found else { fail Problem { text: "That source is not queued" } }
+            l.drop_copy(mut s, k)
+        }
+        "ingest_clear_queue" => for k in 0..l.copies.len() { if l.copies[k].state == "queued" { l.drop_copy(mut s, k) } }
+        "ingest_retry_failed" => {
+            let source = if has_arg(args, "source") { plain_path(text_of(args, "source"))? } else { "" }
+            let k = l.copies.len()
+            while k > 0 {
+                k -= 1
+                if !(l.copies[k].state == "failed" || l.copies[k].state == "cancelled") || (source != "" && source != l.copies[k].place) { continue }
+                let (place, library, call, total) = (l.copies[k].place.clone(), l.copies[k].out.clone(), l.copies[k].calls[0].clone(), l.copies[k].total)
+                let input = l.copies[k].input.clone()
+                return l.start_copy(mut s, place, library, call, total, input)?
+            }
+            refuse("No failed import to retry")?
+        }
+        "ingest_mark_imported" => {
+            if !s.has("mark-imported") { refuse("This engine build cannot mark photos as imported")? }
+            let .Some(scan) = l.scan else { fail Problem { text: "Scan a card or folder first" } }
+            if scan.state != "completed" { refuse("Wait for a finished scan")? }
+            if l.marking is .Some(j) { if j.state == "running" { refuse("Photos are being marked already; poll ingest_status")? } }
+            let call: Vec<str> = ["mark-imported"]
+            let taken: Set<u64> = Set.new()
+            let bytes: u64 = 0
+            if args.get_view("ids") is .Some(ids) { for k in 0..ids.len() {
+                let id = if ids.at_view(k) is .Some(v) { v.as_u64() ?? std.u64.MAX } else { std.u64.MAX }
+                if id >= l.items.len() { refuse("Unknown scan item: $id")? }
+                if !taken.insert(id) { continue }
+                bytes += l.items[id].path.len() + 1
+                call.push(l.items[id].path.clone())
+            } }
+            if bytes > MOST_ARGS { refuse("Too many photos for one call; mark them in smaller groups")? }
+            let job = l.job("mark_imported", scan.place)
+            job.state = "running"
+            job.total = taken.len()
+            l.orders[READING].push(.Run(LiveRun { serial: job.serial, args: move call }))
+            l.marking = .Some(move job)
+            l.hold(mut s)
+        }
+        "ingest_history" => {
+            if !s.has("import-history") { refuse("This engine build keeps no import history that can be read")? }
+            let job = l.job("history", "")
+            job.state = "running"
+            l.orders[READING].push(.Run(LiveRun { serial: job.serial, args: ["history", "${whole(args, "limit", 100)}"] }))
+            l.history = .Some(move job)
+        }
+        "eject" => {
+            let path = plain_path(text_of(args, "path"))?
+            if !s.has("drives") { refuse("This engine build cannot find drives")? }
+            for j in l.copies { if inside(path, j.place) && (j.state == "queued" || j.state == "running" || j.state == "paused") { refuse("An import from this drive is not finished")? } }
+            if inside(path, s.folder) && !s.folder.is_empty() { saved(l, s, "ejecting")? }
+            let job = l.job("eject", path)
+            job.state = "running"
+            l.orders[READING].push(.Run(LiveRun { serial: job.serial, program: "gio", args: ["mount", "-e", path.clone()], mounted: path }))
+            l.ejected = .Some(move job)
+        }
+        _ => refuse("Unknown ingest method")?
+    }
+    "{\"accepted\":true,\"poll\":\"ingest_status\"}"
+}
+
+priv fn Live.ingest_text(mut l: Live, args: std.json.Value) -> str {
+    let offset = std.num.min(whole(args, "offset", 0), l.items.len())
+    let rows: Vec<str> = []
+    for k in offset..std.num.min(l.items.len(), offset + std.num.min(whole(args, "limit", 100), 1000)) {
+        let d = Doc {}
+        d.num("id", k)
+        d.str("path", l.items[k].path)
+        d.str("filename", base_name(l.items[k].path))
+        d.str("kind", if is_video(l.items[k].path) { "video" } else { "photo" })
+        d.num("size", l.items[k].size)
+        d.num("modified_ms", l.items[k].modified)
+        d.raw("rating", "${l.items[k].rating}")
+        d.str("flag", flag_name(l.items[k].flag))
+        d.raw("seen", if l.items[k].seen is .Some(seen) { "$seen" } else { "null" })
+        rows.push(d.done())
+    }
+    let d = Doc {}
+    d.yes("scanning", if l.scan is .Some(j) { j.state == "running" } else { false })
+    d.raw("source", if l.scan is .Some(j) { quoted(j.place) } else { "null" })
+    d.raw("scan", job_or_null(l.scan))
+    d.num("total", l.items.len())
+    d.num("offset", offset)
+    d.raw("items", json_list(rows))
+    if l.plan is .Some(p) {
+        let q = Doc {}
+        q.str("state", p.state)
+        q.yes("ready", p.state == "ready")
+        q.maybe("error", p.error)
+        q.str("source", p.source)
+        q.str("library_root", p.library)
+        q.num("files", p.files)
+        q.num("videos", p.videos)
+        q.num("bytes", p.bytes)
+        q.raw("new", if p.checked { "${p.fresh}" } else { "null" })
+        q.yes("backups_missing", p.repairs)
+        q.raw("seen", if p.checked { "${p.seen}" } else { "null" })
+        let examples: Vec<str> = []
+        for e in p.examples {
+            let x = Doc {}
+            x.str("source", e.0)
+            x.str("destination", e.1)
+            examples.push(x.done())
+        }
+        q.raw("examples", json_list(examples))
+        d.raw("plan", q.done())
+    } else { d.raw("plan", "null") }
+    let queue: Vec<str> = []
+    let results: Vec<str> = []
+    for j in l.copies { if j.state == "queued" { queue.push(job_text(j)) } else if j.state != "running" && j.state != "paused" { results.push(job_text(j)) } }
+    d.raw("progress", if busy_copy(l) is .Some(k) { job_text(l.copies[k]) } else { "null" })
+    d.raw("queue", json_list(queue))
+    d.raw("results", json_list(results))
+    d.raw("eject", job_or_null(l.ejected))
+    d.raw("marking", job_or_null(l.marking))
+    if l.history is .Some(j) {
+        let past: Vec<str> = []
+        for line in j.out.lines() {
+            let parts = line.split("\t")
+            if parts.len() != 5 { continue }
+            let x = Doc {}
+            x.num("time_ms", std.num.parse_u64(parts[0]) ?? 0)
+            x.num("size", std.num.parse_u64(parts[1]) ?? 0)
+            x.str("blake3", parts[2])
+            x.str("source", parts[3])
+            x.str("destination", parts[4])
+            past.push(x.done())
+        }
+        let h = Doc {}
+        h.str("state", j.state)
+        h.maybe("error", j.error)
+        h.raw("files", json_list(past))
+        d.raw("history", h.done())
+    } else { d.raw("history", "null") }
+    d.done()
+}
+
+priv fn is_reading(method: str) -> bool {
+    method is "workspace_state" | "library_list" | "settings_get" | "photo_get" | "cache_stats" | "ingest_status" | "remote_hosts" | "remote_status" | "remote_roots"
+}
+
+/// Whether the window can take this request now.
+priv fn allowed(s: State, method: str, args: std.json.Value) fails { Problem } {
+    if is_reading(method) || (method == "duplicates" && text_of(args, "action") == "status") { return }
+    if s.quitting { refuse("The app is closing; no further mutation was performed")? }
+    if (s.dialog is .Trash | .Confirm) && method != "quit" { refuse("A file change is waiting for confirmation; finish it in the app first")? }
+    if !s.net.active || method.starts_with("remote_") { return }
+    let fine = match method {
+        "select" | "rate" | "flag" | "label" | "undo" | "redo" | "view" | "zoom" | "pin" | "settings_set" | "theme_import" | "import" | "cancel_import" | "quit" => true
+        "filter" => !is_true(args, "duplicates_only") && !has_arg(args, "folder")
+        "command" => !(text_of(args, "name") is "show_duplicates" | "scan_duplicates_in_view")
+        _ => false
+    }
+    if !fine { refuse("Not available while a network library is open: its originals are read-only. Call remote_disconnect or import a local folder first")? }
+}
+
+/// Start a change that is answered once its file is written.
+priv fn Live.begin_saving(mut l: Live, mut s: State, ask: LiveAsk, args: std.json.Value) fails { Problem } {
+    allowed(s, ask.method, args)?
+    let job = if ask.method == "theme_import" { LiveSaving { serial: 0, ask: 0, work: .Theme(plain_path(text_of(args, "path"))?), after: .Theme } } else { l.change_hosts(mut s, ask.method, args)? }
+    l.next += 1
+    job.serial = l.next
+    job.ask = ask.serial
+    l.orders[READING].push(.File { serial: job.serial, work: job.work.clone() })
+    l.saving_files.push(move job)
+    l.hold(mut s)
+}
+
+priv fn Live.saved_file(mut l: Live, mut s: State, r: LiveRan) -> bool {
+    let place: Option<u64> = .None
+    for k in 0..l.saving_files.len() { if l.saving_files[k].serial == r.serial { place = .Some(k) } }
+    let .Some(k) = place else { return false }
+    let job = l.saving_files[k].clone()
+    let _ = try l.saving_files.remove(k)
+    l.release(mut s)
+    if r.error != "" {
+        l.replies.push(LiveReply { serial: job.ask, ok: false, text: if job.after is .Theme { "Theme import: ${r.error}" } else { r.error.clone() } })
+        return true
+    }
+    match job.after {
+        .Theme => {
+            s.theme = s.add_themes(r.themes)
+            s.theme_from = .User
+            s.preferred_theme = ""
+            s.remember()
+            let d = Doc {}
+            d.yes("accepted", true)
+            d.str("theme", s.palette_name())
+            d.num("themes", r.themes.len())
+            d.yes("persisted_family", true)
+            job.reply = d.done()
+        }
+        .Hosts(next) => {
+            for h in l.hosts {
+                let stays = false
+                for n in next { if n.id == h.id { stays = true } }
+                if !stays { forget_host_file(mut s, l.host_file(h.id)) }
+            }
+            // Requests may have ended since; keep what is known about the others.
+            let merged: Vec<RemoteHost> = []
+            for n in next {
+                let one = n.clone()
+                for h in l.hosts { if h.id == n.id { one = h.clone() } }
+                merged.push(move one)
+            }
+            l.hosts = move merged
+        }
+    }
+    l.replies.push(LiveReply { serial: job.ask, ok: true, text: job.reply.clone() })
+    true
+}
+
+/// Take what was kept from the last time.
+priv fn Live.arrived(mut l: Live, mut s: State, kept: LiveKept) {
+    l.folder = kept.folder.clone()
+    l.hosts = read_hosts(kept.hosts)
+    l.restore = kept.view.clone()
+    if !kept.themes.is_empty() { let _ = s.add_themes(kept.themes) }
+    s.apply_theme_preference()
+}
+
+/// Where the user is, or "" when there is nothing to come back to.
+priv fn view_text(s: State) -> str {
+    if s.net.active || s.loading || s.mode == .Import || s.folder.is_empty() { return "" }
+    let d = Doc {}
+    d.str("folder", s.folder)
+    d.str("view_mode", view_name(s.mode))
+    let filter = live_filter_name(s.filter)
+    d.str("filter", if filter is "picks" | "unrated" | "rejects" { filter } else { "all" })
+    d.raw("min_rating", "${s.min_rating}")
+    d.str("last_photo", if s.current() is .Some(i) { s.photos[i].path.clone() } else { "" })
+    "${d.done()}\n"
+}
+
+/// Go back to where the user was, unless something was already chosen, and keep where they are.
+priv fn Live.follow_view(mut l: Live, mut s: State, now: u64) {
+    if l.folder.is_empty() { return }
+    if l.restore != "" && !s.loading && !s.folder.is_empty() {
+        let was = std.json.Value.parse(l.restore) catch { _ => std.json.Value.Null }
+        l.restore = ""
+        let untouched = s.mode == .Catalog && s.filter == .All && s.min_rating == 0 && s.cursor == 0 && s.scope == "" && s.selected_count() < 2 && s.dialog == .None
+        if untouched && !s.net.active && text_of(was, "folder") == s.folder {
+            s.filter = filter_from(if text_of(was, "filter") == "trash" { "all" } else { text_of(was, "filter") })
+            s.min_rating = std.num.min(whole(was, "min_rating", 0), 5u64).to_i64()
+            s.refresh_view()
+            let last = text_of(was, "last_photo")
+            for k in 0..s.shown.len() { if s.photos[s.shown[k]].path == last { s.go(k, false); break } }
+            if !s.shown.is_empty() { s.set_mode(mode_from(text_of(was, "view_mode"))) }
+            s.reveal()
+        }
+    }
+    let text = view_text(s)
+    if text == "" || text == l.view_kept { return }
+    if text != l.view_seen { l.view_seen = text.clone(); l.view_at = now }
+    if !s.quitting && now < l.view_at + VIEW_WAIT { return }
+    l.view_kept = text.clone()
+    l.next += 1
+    l.view_serial = l.next
+    l.orders[READING].push(.File { serial: l.next, work: .View(text) })
+}
+
+/// Answer a request, or note who waits for one. Arguments fit the tool's schema already.
+pub fn Live.handle(mut l: Live, mut s: State, mut shelf: Shelf, ask: LiveAsk, now: u64) {
+    if now >= ask.deadline {
+        l.replies.push(LiveReply { serial: ask.serial, ok: false, text: "Request expired before reaching the UI; no action performed" })
+        return
+    }
+    let args = std.json.Value.parse(ask.params) catch { _ => std.json.object().finish() }
+    if ask.method == "photo_get" {
+        let found = try l.known(s, whole(args, "id", 0))
+        match found {
+            .Err(e) => l.replies.push(LiveReply { serial: ask.serial, ok: false, text: e.text.clone() })
+            .Ok(i) => if s.photos[i].info.is_empty() && s.has("info") && !s.quitting {
+                if !s.photos[i].info_asked {
+                    s.photos[i].info_asked = true
+                    s.ops.push(.Info { path: s.photos[i].path.clone(), revision: s.source_revision })
+                }
+                l.waiting.push((ask.serial, s.photos[i].path.clone(), std.num.min(now + INFO_WAIT, ask.deadline)))
+            } else { l.replies.push(LiveReply { serial: ask.serial, ok: true, text: l.photo_text(s, i) }) }
+        }
+        return
+    }
+    if !is_reading(ask.method) { s.dirty = true }
+    if ask.method is "theme_import" | "remote_host_add" | "remote_host_remove" {
+        if (try l.begin_saving(mut s, ask, args)) is .Err(e) { l.replies.push(LiveReply { serial: ask.serial, ok: false, text: e.text.clone() }) }
+        return
+    }
+    match try l.call(mut s, mut shelf, ask.method, args) {
+        .Ok(text) => l.replies.push(LiveReply { serial: ask.serial, ok: true, text: text.clone() })
+        .Err(e) => l.replies.push(LiveReply { serial: ask.serial, ok: false, text: e.text.clone() })
+    }
+}
+
+priv fn Live.call(mut l: Live, mut s: State, mut shelf: Shelf, method: str, args: std.json.Value) -> str fails { Problem } {
+    allowed(s, method, args)?
+    if method.starts_with("remote_") { return l.remote(mut s, method, args)? }
+    if method != "ingest_status" && (method.starts_with("ingest_") || method == "eject") { return l.ingest(mut s, method, args)? }
+    match method {
+        "workspace_state" => return l.workspace(s)
+        "library_list" => return l.library(s, args)
+        "settings_get" => return l.settings(s)
+        "cache_stats" => return cache_text(shelf)
+        "ingest_status" => return l.ingest_text(args)
+        "rate" => return l.decide(mut s, args, .Rating(whole(args, "rating", 0).to_i64()))?
+        "flag" => {
+            let flag = text_of(args, "flag")
+            return l.decide(mut s, args, .Flag(if flag == "pick" { 1 } else if flag == "reject" { -1 } else { 0 }))?
+        }
+        "label" => {
+            let label: u64 = 0
+            for k in 0..LABELS.len() { if LABELS[k] == text_of(args, "label") { label = k } }
+            return l.decide(mut s, args, .Label(label))?
+        }
+        "trash" => return l.trash(mut s, args)?
+        "duplicates" => return l.duplicate_call(mut s, args)?
+        "settings_set" => {
+            let .Some(patch) = args.get_view("settings") else { fail Problem { text: "Settings object required" } }
+            return l.change_settings(mut s, patch)?
+        }
+        "export_picks" => return l.export(mut s, true, args)?
+        "export_xmp" => return l.export(mut s, false, args)?
+        "select" => l.select(mut s, args)?
+        "undo" | "redo" => {
+            calm(s)?
+            s.run(method)
+        }
+        "view" => {
+            s.set_mode(mode_from(text_of(args, "mode")))
+            if has_arg(args, "panel") { s.run("info-tab:${text_of(args, "panel")}") }
+        }
+        "zoom" => match text_of(args, "mode") {
+            "full" => s.run("zoom-to:100")
+            "fit" => s.run("zoom-to:0")
+            "toggle" => s.run("zoom")
+            "in" => s.run("zoom-in")
+            "out" => s.run("zoom-out")
+            _ => {
+                let percent = if args.get_view("percent") is .Some(v) { v.as_f64() ?? 100.0 } else { 100.0 }
+                s.zoom = std.num.clamp(percent.to_f32() / 100.0, 0.125, 8.0)
+            }
+        }
+        "pin" => {
+            let i: u64 = 0
+            if has_arg(args, "id") { i = l.known(s, whole(args, "id", 0))? } else {
+                let .Some(k) = s.current() else { fail Problem { text: "No photograph to pin" } }
+                i = k
+            }
+            if s.mode == .Compare { s.left = .Some(s.photos[i].path.clone()) } else { s.pin = .Some(s.photos[i].path.clone()) }
+        }
+        "filter" => l.set_filter(mut s, args)?
+        "group" => regroup(mut s, text_of(args, "mode"), whole(args, "gap_ms", s.group_gap), whole(args, "threshold", s.group_distance))?
+        "import" => l.open(mut s, text_of(args, "path"))?
+        "cancel_import" => {
+            let .Some(j) = l.opening else { fail Problem { text: "No folder is being opened by automation" } }
+            l.orders[READING].push(.Stop(j.serial))
+        }
+        "command" => {
+            if text_of(args, "name") == "reset_decision" { return l.decide(mut s, args, .Reset)? }
+            l.command(mut s, mut shelf, args)?
+        }
+        "quit" => {
+            s.request_quit()
+            let d = Doc {}
+            d.yes("accepted", true)
+            d.yes("closing", true)
+            d.num("unfinished", s.pending)
+            d.raw("persistence", l.persistence(s))
+            return d.done()
+        }
+        _ => refuse("Unknown method: $method")?
+    }
+    l.accepted(s)
+}
+
+priv fn settle(mut j: LiveJob, r: LiveRan) {
+    j.state = if r.stopped { "cancelled" } else if r.error != "" { "failed" } else { "completed" }
+    j.error = r.error.clone()
+}
+
+/// Take what a worker reports.
+pub fn Live.ran(mut l: Live, mut s: State, move r: LiveRan) {
+    if r.kept is .Some(kept) { l.arrived(mut s, kept); return }
+    if l.saved_file(mut s, r) { return }
+    if r.serial == l.view_serial && r.serial != 0 {
+        if r.error != "" { s.say("Could not save the current view: ${r.error}", .Bad) }
+        return
+    }
+    for j in mut l.exports {
+        if j.serial != r.serial || j.state != "running" { continue }
+        if !r.done { j.completed = std.num.min(r.lines, j.total); return }
+        // Files already written stay; what the engine printed is what was verified.
+        j.completed = std.num.min(j.completed + r.lines, j.total)
+        j.at += 1
+        if r.error == "" && j.at < j.calls.len() {
+            l.orders[EXPORTING].push(.Run(LiveRun { serial: j.serial, args: j.calls[j.at].clone() }))
+            return
+        }
+        settle(mut j, r)
+        s.say(if j.state == "completed" { "Exported ${j.total} photo${plural(j.total)}" } else { "Export failed: ${j.error}" }, if j.state == "completed" { .Good } else { .Bad })
+        l.release(mut s)
+        return
+    }
+    for j in mut l.copies {
+        if j.serial != r.serial || !(j.state == "running" || j.state == "paused") { continue }
+        j.completed = r.lines
+        if !r.done { return }
+        settle(mut j, r)
+        let said = r.said.lines()
+        if !said.is_empty() { j.summary = said[said.len() - 1].clone() }
+        s.say(if j.state == "completed" { "Import finished · ${j.summary}" } else if j.state == "cancelled" { "Import cancelled · ${j.completed} verified copies stay" } else { "Import failed: ${j.error}" }, if j.state == "failed" { .Bad } else { .Good })
+        l.release(mut s)
+        return
+    }
+    if l.opening is .Some(j) { if j.serial == r.serial { l.open_ran(mut s, r); return } }
+    if l.duplicates is .Some(j) { if j.serial == r.serial {
+        if !r.done || j.state != "running" { return }
+        let job = j.clone()
+        settle(mut job, r)
+        if job.gen != s.gen {
+            job.state = "cancelled"
+            job.error = "The open folder changed"
+        } else if job.state != "completed" {
+            s.checking = .None
+            s.say(if job.state == "failed" { "The check failed: ${job.error}" } else { "Duplicate check stopped" }, if job.state == "failed" { .Bad } else { .Quiet })
+        } else {
+            let rows = parse_check(.Duplicates, r.out)
+            if !job.only.is_empty() {
+                let wanted: Set<str> = Set.new()
+                for p in job.only { let _ = wanted.insert(p.clone()) }
+                let kept: Vec<(str, u64, u64)> = []
+                for row in rows { if wanted.contains(row.0) { kept.push(row.clone()) } }
+                rows = move kept
+            }
+            job.completed = job.total
+            s.checked_step(.Duplicates, s.gen, rows, "")
+        }
+        l.duplicates = .Some(move job)
+        s.dirty = true
+        return
+    } }
+    if l.scan is .Some(j) { if j.serial == r.serial {
+        let job = j.clone()
+        job.completed = r.lines
+        if r.done {
+            settle(mut job, r)
+            if job.state == "completed" { l.items = scan_items(r.out, s.has("label")) }
+            job.total = l.items.len()
+            job.completed = l.items.len()
+        }
+        l.scan = .Some(move job)
+        return
+    } }
+    if r.done && l.plan_serial == r.serial && r.serial != 0 { l.planned(r); return }
+    if r.done && l.ejected is .Some(j) { if j.serial == r.serial {
+        let job = j.clone()
+        settle(mut job, r)
+        s.say(if job.state == "completed" { "Ejected ${base_name(job.place)}" } else { "Could not eject: ${job.error}" }, if job.state == "completed" { .Good } else { .Bad })
+        l.ejected = .Some(move job)
+        return
+    } }
+    if l.marking is .Some(j) { if j.serial == r.serial {
+        if !r.done { return }
+        let job = j.clone()
+        settle(mut job, r)
+        if job.state == "completed" {
+            let marked: Set<str> = Set.new()
+            for line in r.out.lines() { let _ = marked.insert(line.clone()) }
+            job.completed = std.num.min(marked.len(), job.total)
+            for x in mut l.items { if marked.contains(x.path) { x.seen = .Some(true) } }
+            // A plan made before counts them as new.
+            l.plan = .None
+            l.plan_serial = 0
+        }
+        l.marking = .Some(move job)
+        l.release(mut s)
+        return
+    } }
+    if r.done && l.history is .Some(j) { if j.serial == r.serial {
+        let job = j.clone()
+        settle(mut job, r)
+        job.out = r.out.clone()
+        l.history = .Some(move job)
+    } }
+}
+
+/// Rows of `list` with size and modification time added.
+pub fn scan_items(text: str, labels: bool) -> Vec<LiveItem> {
+    let out: Vec<LiveItem> = []
+    let path_at: u64 = if labels { 3 } else { 2 }
+    for line in text.lines() {
+        let parts = line.split("\t")
+        if parts.len() != path_at + 3 || !parts[path_at].starts_with("/") { continue }
+        out.push(LiveItem {
+            path: parts[path_at].clone()
+            rating: std.num.clamp(std.num.parse_i64(parts[0]) ?? 0, 0, 5)
+            flag: std.num.clamp(std.num.parse_i64(parts[1]) ?? 0, -1, 1)
+            size: std.num.parse_u64(parts[path_at + 1]) ?? 0
+            modified: std.num.parse_u64(parts[path_at + 2]) ?? 0
+        })
+    }
+    out.sort_by { a, b => a.path.cmp(b.path) }
+    out
+}
+
+priv fn Live.planned(mut l: Live, r: LiveRan) {
+    let .Some(old) = l.plan else { return }
+    let plan = old.clone()
+    l.plan_serial = 0
+    if r.error != "" {
+        plan.state = "failed"
+        plan.error = r.error.clone()
+        l.plan = .Some(move plan)
+        return
+    }
+    let seen: Map<str, bool> = Map.new()
+    for line in r.out.lines() {
+        let parts = line.split("\t")
+        if parts.len() != 3 || !(parts[0] == "NEW" || parts[0] == "SEEN") { continue }
+        let before = parts[0] == "SEEN"
+        if before { plan.seen += 1 } else { plan.fresh += 1 }
+        if !before && plan.examples.len() < 5 { plan.examples.push((parts[1].clone(), parts[2].clone())) }
+        seen.insert(parts[1].clone(), before)
+    }
+    for x in mut l.items { if seen.lookup(x.path) is .Some(before) { x.seen = .Some(before) } }
+    plan.checked = true
+    plan.repairs = plan.args.contains("--backup") && r.said.contains(" backup file")
+    plan.state = "ready"
+    l.plan = .Some(move plan)
+}
+
+priv fn Live.open_ran(mut l: Live, mut s: State, r: LiveRan) {
+    let .Some(old) = l.opening else { return }
+    let job = old.clone()
+    job.completed = r.lines
+    if !r.done {
+        l.opening = .Some(move job)
+        return
+    }
+    if r.error != "" || job.gen != s.gen {
+        l.opening = .None
+        l.opened = .None
+        l.open_error = if job.gen != s.gen { "Another folder was opened meanwhile" } else if r.stopped { "Cancelled" } else { r.error.clone() }
+        if job.gen == s.gen {
+            s.loading = false
+            s.say("Could not open ${base_name(job.place)}: ${l.open_error}", if r.stopped { .Quiet } else { .Bad })
+        }
+        return
+    }
+    let listed = parse_list(r.out, s.features.contains("label"))
+    if l.opened is .Some(first) {
+        for p in mut listed { p.trashed = true }
+        for p in first { listed.push(p.clone()) }
+        listed.sort_by { a, b => a.name.cmp(b.name) }
+        l.opened = .Some(move listed)
+        job.state = "ready"
+    } else {
+        l.opened = .Some(move listed)
+        if s.features.contains("trash-list") {
+            l.next += 1
+            job.serial = l.next
+            l.orders[READING].push(.Run(LiveRun { serial: job.serial, args: list_args(s, job.place, true) }))
+        } else { job.state = "ready" }
+    }
+    l.opening = .Some(move job)
+}
+
+/// Show the folder that was read, once every decision about the old one is saved.
+priv fn Live.arrive(mut l: Live, mut s: State) {
+    let .Some(job) = l.opening else { return }
+    if job.state != "ready" || (l.saving(s) > 0 && s.unsaved.is_empty()) { return }
+    let place = job.place.clone()
+    if job.gen != s.gen || !s.unsaved.is_empty() {
+        l.open_error = if job.gen != s.gen { "Another folder was opened meanwhile" } else { "A decision could not be saved; retry saves first" }
+        if job.gen == s.gen { s.loading = false }
+        l.opening = .None
+        l.opened = .None
+        return
+    }
+    // The list may be older than the last save of a photo that is in both folders.
+    let now: Map<str, u64> = Map.new()
+    for i in 0..s.photos.len() { now.insert(s.photos[i].path.clone(), i) }
+    let photos: Vec<Photo> = []
+    if l.opened is .Some(listed) {
+        for p in listed {
+            let one = p.clone()
+            if now.lookup(one.path) is .Some(i) {
+                one.rating = s.photos[i].rating
+                one.flag = s.photos[i].flag
+                one.label = s.photos[i].label
+                one.trashed = s.photos[i].trashed
+            }
+            photos.push(move one)
+        }
+    }
+    l.opening = .None
+    l.opened = .None
+    s.load(place, move photos)
+    s.remember()
+}
+
+priv fn trim_jobs(mut jobs: Vec<LiveJob>) {
+    while jobs.len() > KEPT_JOBS {
+        let ended: Option<u64> = .None
+        for k in 0..jobs.len() { if jobs[k].state is "completed" | "failed" | "cancelled" { ended = .Some(k); break } }
+        let .Some(k) = ended else { return }
+        let _ = try jobs.remove(k)
+    }
+}
+
+/// What follows from time passing: waiting work starts, late answers go out.
+pub fn Live.advance(mut l: Live, mut s: State, now: u64) {
+    l.arrive(mut s)
+    l.follow_remote(s)
+    l.follow_view(mut s, now)
+    if l.duplicates is .Some(j) { if j.state == "running" && j.gen != s.gen {
+        let old = j.clone()
+        old.state = "cancelled"
+        old.error = "The open folder changed"
+        l.orders[READING].push(.Stop(old.serial))
+        l.duplicates = .Some(move old)
+    } }
+    // An export shows the decisions made before it, so it waits until they are saved.
+    if l.saving(s) == 0 && s.ops.is_empty() {
+        for j in mut l.exports {
+            if j.state == "running" { break }
+            if j.state != "queued" { continue }
+            if !s.unsaved.is_empty() {
+                j.state = "failed"
+                j.error = "A decision could not be saved; retry saves and export again"
+                l.release(mut s)
+                break
+            }
+            j.state = "running"
+            l.orders[EXPORTING].push(.Run(LiveRun { serial: j.serial, args: j.calls[0].clone() }))
+            break
+        }
+    }
+    if busy_copy(l) is .Some(k) {
+        // Quitting waits for a copy, so a paused one must go on.
+        if s.quitting && l.copies[k].state == "paused" {
+            l.copies[k].state = "running"
+            l.orders[COPYING].push(.Resume(l.copies[k].serial))
+        }
+    } else if !s.importing {
+        for j in mut l.copies {
+            if j.state != "queued" { continue }
+            j.state = "running"
+            l.orders[COPYING].push(.Run(LiveRun { serial: j.serial, args: j.calls[0].clone(), input: j.input.clone() }))
+            break
+        }
+    }
+    trim_jobs(mut l.exports)
+    trim_jobs(mut l.copies)
+    let still: Vec<(u64, str, u64)> = []
+    for w in std.mem.take(mut l.waiting) {
+        let found = s.index_of(w.1)
+        if found is .Some(i) {
+            if s.photos[i].info.is_empty() && now < w.2 && !s.quitting { still.push(w.clone()); continue }
+            l.replies.push(LiveReply { serial: w.0, ok: true, text: l.photo_text(s, i) })
+        } else { l.replies.push(LiveReply { serial: w.0, ok: false, text: "The photo is no longer in the open folder" }) }
+    }
+    l.waiting = move still
+}
+
+/// Serve automation until `stop`. Without a socket the desktop works as before.
+pub fn live_tasks(engine: str, folder: str, asks: std.sync.Channel<LiveAsk>, replies: std.sync.Channel<LiveReply>, ran: std.sync.Channel<LiveRan>, reading: std.sync.Channel<LiveOrder>, copying: std.sync.Channel<LiveOrder>, exporting: std.sync.Channel<LiveOrder>, stop: std.sync.Channel<bool>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    scope {
+        let _ = ran.send(LiveRan { serial: 0, kept: .Some(read_kept(folder)) })
+        let a = fork { live_worker(reading, ran, engine, folder) }
+        let b = fork { live_worker(copying, ran, engine, folder) }
+        let c = fork { live_worker(exporting, ran, engine, folder) }
+        let served = try live_serve(folder, LiveTimes {}, asks, replies, stop)
+        if served is .Err(e) { std.sys.Stdio.eprintln("shadowroom: automation is off: ${e.text}") }
+        a.join_ok()
+        b.join_ok()
+        c.join_ok()
+    }
+}
+
+/// One turn on the window's thread: a few requests, whatever the workers report, and what follows.
+pub fn live_tick(mut l: Live, mut s: State, mut shelf: Shelf, now: u64, asks: std.sync.Channel<LiveAsk>, replies: std.sync.Channel<LiveReply>, ran: std.sync.Channel<LiveRan>, reading: std.sync.Channel<LiveOrder>, copying: std.sync.Channel<LiveOrder>, exporting: std.sync.Channel<LiveOrder>) {
+    for _ in 0..8 {
+        let next = asks.try_recv()
+        let .Ok(ask) = move next else { break }
+        l.handle(mut s, mut shelf, ask, now)
+    }
+    for _ in 0..8 {
+        let next = ran.try_recv()
+        let .Ok(report) = move next else { break }
+        l.ran(mut s, move report)
+    }
+    l.advance(mut s, now)
+    for o in std.mem.take(mut l.orders[READING]) { let _ = reading.send(o.clone()) }
+    for o in std.mem.take(mut l.orders[COPYING]) { let _ = copying.send(o.clone()) }
+    for o in std.mem.take(mut l.orders[EXPORTING]) { let _ = exporting.send(o.clone()) }
+    for r in std.mem.take(mut l.replies) { let _ = replies.send(r.clone()) }
+}

@@ -1,0 +1,69 @@
+/// Failures and file kinds. The files of this folder began as copies of those in
+/// `engine-blood/`, without its commands, video, face models and file access.
+namespace shadowroom.picture
+
+/// A budget refusal says nothing about whether the source is usable.
+@derive(Eq, std.Show)
+pub struct Problem { pub text: str, pub over_budget: bool = false }
+
+pub fn io_text(path: str, kind: std.sys.IoKind) -> str {
+    let why = match kind {
+        .NotFound => "no such file or folder",
+        .Denied => "permission denied",
+        .Exists => "already exists",
+        .NotDir => "not a folder",
+        .IsDir => "is a folder",
+        .Invalid => "not a regular file, or too large",
+        .NotEmpty => "folder is not empty",
+        .TimedOut => "timed out",
+        .BrokenPipe => "the reader went away",
+        .UnexpectedEof => "the file ended early",
+        .WouldBlock => "busy",
+        .Other { code } => "system error ${code}",
+    }
+    "${path}: ${why}"
+}
+
+pub fn extension(path: str) -> str {
+    std.text.ascii_lower_str(std.path.extension(path) ?? "")
+}
+
+/// The name without its last extension.
+pub fn stem(path: str) -> str {
+    let name = std.path.file_name(path) ?? path.clone()
+    let at = name.len()
+    while at > 0 { at -= 1; if name.byte(at) == '.' { break } }
+    if at == 0 { name } else { name[0..at].clone() }
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum Kind { Jpeg, Png, Webp, Bmp, Tiff, Heif, Jxl, Raw, Video, Sidecar, Other }
+
+pub fn kind_of(path: str) -> Kind {
+    match extension(path) {
+        "jpg" | "jpeg" => .Jpeg,
+        "png" => .Png,
+        "webp" => .Webp,
+        "bmp" => .Bmp,
+        "tif" | "tiff" | "btf" | "btiff" | "tf8" => .Tiff,
+        "heic" | "heif" | "hif" => .Heif,
+        "jxl" => .Jxl,
+        "raw" | "arw" | "cr2" | "cr3" | "nef" | "nrw" | "dng" | "raf" | "orf" | "rw2" | "pef" | "srw" | "rwl"
+            | "3fr" | "fff" | "iiq" | "mos" | "sr2" | "srf" | "x3f" | "kdc" | "dcr" | "mrw" | "erf" | "bay"
+            | "mef" | "mdc" | "cap" | "obm" | "ptx" | "pxn" | "qtk" | "rdc" | "sti" => .Raw,
+        "mp4" | "mov" | "m4v" | "mts" | "m2ts" | "m2t" | "avi" | "mxf" | "mkv" | "webm" | "mpg" | "mpeg" => .Video,
+        "xmp" | "aae" => .Sidecar,
+        _ => .Other,
+    }
+}
+
+pub fn Kind.is_photo(k: Kind) -> bool {
+    match k { .Video | .Sidecar | .Other => false, _ => true }
+}
+
+pub fn Kind.name(k: Kind) -> str {
+    match k {
+        .Jpeg => "JPEG", .Png => "PNG", .Webp => "WebP", .Bmp => "BMP", .Tiff => "TIFF", .Heif => "HEIF",
+        .Jxl => "JXL", .Raw => "RAW", .Video => "Video", .Sidecar => "Sidecar", .Other => "Other",
+    }
+}

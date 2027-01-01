@@ -1,0 +1,232 @@
+/// The tools of the running desktop, and the check of their arguments. Both ends use this file:
+/// `mcp-blood` has a copy that its build compares, so the desktop accepts exactly what is offered.
+namespace shadowroom.mcp
+
+/// A failure the client can read.
+@derive(Eq, std.Show)
+pub struct Problem { pub text: str }
+
+pub fn quoted(text: str) -> str { std.json.encode<str>(text) }
+
+/// At most `most` bytes of `text`, cut between characters.
+pub fn shortened(text: str, most: u64) -> str {
+    if text.len() <= most { return text.clone() }
+    let end = text.floor_char_boundary(most)
+    "${text[0..end]}..."
+}
+
+/// The file with the address and the key of the running desktop, in its configuration folder.
+pub const LIVE_MANIFEST: str = "automation.json"
+pub const LIVE_REQUEST_LIMIT: u64 = 1_048_576
+pub const LIVE_RESPONSE_LIMIT: u64 = 8_388_608
+
+/// NAME, read-only, description, required arguments, properties.
+priv const IDS: str = r#""ids":{"type":"array","items":{"type":"integer","minimum":1},"minItems":1,"maxItems":1000}"#
+priv const PATH: str = r#"{"type":"string","minLength":1,"maxLength":4096}"#
+priv const RATING: str = r#"{"type":"integer","minimum":0,"maximum":5}"#
+
+priv const HOST: str = r#""host":{"type":"string","minLength":1,"maxLength":128}"#
+priv const ROOT: str = r#""root":{"type":"string","minLength":1,"maxLength":256}"#
+
+priv fn tool(name: str, read_only: bool, about: str, required: str, properties: str) -> str {
+    "{\"name\":\"$name\",\"description\":${quoted(about)},\"inputSchema\":{\"type\":\"object\",\"properties\":{$properties},\"required\":[$required],\"additionalProperties\":false},\"annotations\":{\"readOnlyHint\":$read_only,\"destructiveHint\":false,\"openWorldHint\":${name is "remote_connect" | "remote_index" | "remote_sync"}}}"
+}
+
+priv const COMMANDS: str = r#""next","previous","next_group","previous_group","next_unreviewed","previous_unreviewed","toggle_histogram","toggle_inspector","toggle_sidebar","toggle_auto_advance","toggle_focus","toggle_histogram_log","toggle_focus_peaking","toggle_clipping","toggle_palette","toggle_preferences","select_all","refresh","retry_saves","retry_preview","show_duplicates","scan_duplicates_in_view","open_folder_picker","open_theme_picker","toggle_compare_sync","reset_layout","resize_catalog","resize_inspector","show_appearance","show_rating_filter","close_overlay","getting_started","show_full_folder","resolve_burst","reset_decision""#
+
+priv const SETTINGS: str = r#""theme":{"type":"string","minLength":1,"maxLength":256},"theme_mode":{"type":"string","enum":["manual","system"]},"auto_advance":{"type":"boolean"},"show_inspector":{"type":"boolean"},"show_sidebar":{"type":"boolean"},"show_histogram":{"type":"boolean"},"text_size":{"anyOf":[{"type":"integer","enum":[0]},{"type":"integer","minimum":100,"maximum":150}]},"thumbnail_size":{"type":"integer","minimum":110,"maximum":420},"view_mode":{"type":"string","enum":["grid","loupe","compare","survey"]},"filter":{"type":"string","enum":["all","picks","unrated","rejects","trash"]},"min_rating":{"type":"integer","minimum":0,"maximum":5},"grouping_mode":{"type":"string","enum":["off","time","visual","burst"]},"burst_gap_ms":{"type":"integer","minimum":1,"maximum":3600000},"visual_threshold":{"type":"integer","minimum":0,"maximum":64},"last_photo_id":{"type":"integer","minimum":1},"sidebar_width":{"type":"integer","minimum":196,"maximum":400},"inspector_width":{"type":"integer","minimum":288,"maximum":480},"trash_mode":{"type":"string","enum":["system","in_app"]},"ingest_folder_template":{"type":"string","maxLength":4096},"ingest_file_template":{"type":"string","minLength":1,"maxLength":255},"ingest_backup_roots":{"type":"array","items":{"type":"string","minLength":1,"maxLength":4096},"maxItems":16},"ingest_day_start_hour":{"type":"integer","minimum":0,"maximum":23},"ingest_collision":{"type":"string","enum":["suffix","skip"]},"ingest_group_by_shoot_day":{"type":"boolean"},"ingest_restart_day_sequence":{"type":"boolean"},"ingest_video_folder":{"type":"string","maxLength":4096}"#
+
+/// Every tool of the running desktop as JSON objects. Names, arguments and limits are those of the
+/// first desktop's MCP server. What this desktop cannot do is not listed.
+pub fn live_tools() -> Vec<str> {
+    [
+        tool("workspace_state", true, "Read current view, selection, filters, grouping, pending saves, import/export status and errors of the running desktop.", "", "")
+        tool("library_list", true, "List photographs with bounded pagination. Use scope=all for the whole open folder or filtered for current visible results.", "", r#""offset":{"type":"integer","minimum":0,"default":0},"limit":{"type":"integer","minimum":1,"maximum":1000,"default":200},"scope":{"type":"string","enum":["all","filtered"],"default":"filtered"}"#)
+        tool("photo_get", true, "Read complete metadata and current decisions for one photograph.", "\"id\"", r#""id":{"type":"integer","minimum":1}"#)
+        tool("select", false, "Select a photograph by ID/index, or an explicit group of IDs. At least one of id, ids, index is required; index refers to filtered results.", "", "\"id\":{\"type\":\"integer\",\"minimum\":1},$IDS,\"index\":{\"type\":\"integer\",\"minimum\":0},\"extend\":{\"type\":\"boolean\"}")
+        tool("rate", false, "Set stars for explicit IDs or the current selection; zero clears stars.", "\"rating\"", "\"rating\":$RATING,$IDS")
+        tool("flag", false, "Set a pick/reject flag for explicit IDs or the current selection. No original is deleted.", "\"flag\"", "\"flag\":{\"type\":\"string\",\"enum\":[\"none\",\"pick\",\"reject\"]},$IDS")
+        tool("label", false, "Set a color label for explicit IDs or the current selection.", "\"label\"", "\"label\":{\"type\":\"string\",\"enum\":[\"none\",\"red\",\"yellow\",\"green\",\"blue\",\"purple\"]},$IDS")
+        tool("trash", false, "Set restorable in-app Trash for explicit IDs or the selection. trashed=false restores; original files are never moved or deleted. Inspect persistence.", "\"trashed\"", "$IDS,\"trashed\":{\"type\":\"boolean\"}")
+        tool("duplicates", false, "Scan exact duplicate bytes for explicit IDs or the open folder, cancel a scan, or read its status. Scanning is read-only and opt-in; no automatic trash.", "\"action\"", "\"action\":{\"type\":\"string\",\"enum\":[\"scan\",\"cancel\",\"status\"]},$IDS")
+        tool("undo", false, "Undo the most recent decision change.", "", "")
+        tool("redo", false, "Redo the most recently undone decision change.", "", "")
+        tool("view", false, "Switch the native workspace view.", "\"mode\"", r#""mode":{"type":"string","enum":["grid","loupe","compare","survey"]},"panel":{"type":"string","enum":["review","info"]}"#)
+        tool("zoom", false, "Set Fit, 100%, custom magnification, or step in/out. Sources remain unchanged.", "\"mode\"", r#""mode":{"type":"string","enum":["fit","full","toggle","in","out","custom"]},"percent":{"type":"number","minimum":12.5,"maximum":800}"#)
+        tool("pin", false, "Pin a photograph as comparison reference; omit ID for the current photograph.", "", r#""id":{"type":"integer","minimum":1}"#)
+        tool("filter", false, "Update library filter, minimum stars or folder scope; clear_folder removes folder scope. duplicates_only keeps only photos that the last duplicate scan found more than once; it works together with the other filters and is off when left out.", "", "\"filter\":{\"type\":\"string\",\"enum\":[\"all\",\"picks\",\"unrated\",\"rejects\",\"trash\"]},\"duplicates_only\":{\"type\":\"boolean\"},\"min_rating\":$RATING,\"folder\":$PATH,\"clear_folder\":{\"type\":\"boolean\"}")
+        tool("group", false, "Choose temporal/visual grouping mode and optional thresholds. Poll workspace_state.grouping_state.", "\"mode\"", r#""mode":{"type":"string","enum":["off","time","visual","burst"]},"gap_ms":{"type":"integer","minimum":1,"maximum":3600000},"threshold":{"type":"integer","minimum":0,"maximum":64}"#)
+        tool("settings_get", true, "Read current application preferences.", "", "")
+        tool("settings_set", false, "Apply partial validated preferences to the running app and persist them.", "\"settings\"", "\"settings\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{$SETTINGS}}")
+        tool("import", false, "Open a folder or a whole drive in the desktop, read-only; returns acceptance, not completion. Poll workspace_state.", "\"path\"", "\"path\":$PATH")
+        tool("cancel_import", false, "Stop reading the folder that is being opened; the folder that was open stays.", "", "")
+        tool("export_xmp", false, "Enqueue sidecar export for IDs or every photo of the open folder; originals remain untouched and destination files are never overwritten. Poll workspace_state.", "\"destination\"", "\"destination\":$PATH,$IDS")
+        tool("export_picks", false, "Enqueue copying picked originals and RAW/JPEG companions without overwriting destination files: every pick, or the picks among ids. Poll workspace_state.", "\"destination\"", "\"destination\":$PATH,$IDS")
+        tool("theme_import", false, "Import a Zed theme family (JSON, at most 4 MB) from a local file, keep a copy in the configuration folder and use its first theme.", "\"path\"", "\"path\":$PATH")
+        tool("remote_host_add", false, "Save a host for network libraries, without connecting. ssh_alias is a name from ~/.ssh/config, which also holds ports, keys and other ssh options. remote_command must be: shadowroom-remote serve --stdio --no-discover --root /approved/folder.", "\"id\",\"ssh_alias\",\"remote_command\"", r#""id":{"type":"string","minLength":1,"maxLength":128},"display_name":{"type":"string","minLength":1,"maxLength":256},"ssh_alias":{"type":"string","minLength":1,"maxLength":512},"remote_command":{"type":"string","minLength":1,"maxLength":16384}"#)
+        tool("remote_host_remove", false, "Remove a saved host. Photos on the host, saved metadata and local decisions stay.", "\"host\"", HOST)
+        tool("remote_hosts", true, "List saved hosts with state, roots and the last error. Never connects.", "", "")
+        tool("remote_status", true, "Read the state of one host or all hosts. Never connects.", "", HOST)
+        tool("remote_connect", false, "Contact a host over ssh and read its approved roots; offline=true reads the saved roots without ssh. Poll remote_status.", "\"host\"", "$HOST,\"offline\":{\"type\":\"boolean\"}")
+        tool("remote_disconnect", false, "Close the network library of a host, cancel its request and return to the last local folder.", "\"host\"", HOST)
+        tool("remote_cancel", false, "Cancel the running request of a host; what was open stays.", "\"host\"", HOST)
+        tool("remote_roots", true, "List the roots that remote_connect found on a host.", "\"host\"", HOST)
+        tool("remote_index", false, "Let the host index a root, then open its photos read-only in the desktop. Poll remote_status.", "\"host\",\"root\"", "$HOST,$ROOT")
+        tool("remote_sync", false, "Read changes of an indexed root over ssh and open its photos read-only; full=true reads everything again. Poll remote_status.", "\"host\",\"root\"", "$HOST,$ROOT,\"full\":{\"type\":\"boolean\"}")
+        tool("remote_open", false, "Open saved metadata of a root without ssh. The desktop shows 1000 photos at a time; offset is a multiple of 1000.", "\"host\",\"root\"", "$HOST,$ROOT,\"offset\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":250000}")
+        tool("cache_stats", true, "Read preview queue, texture memory and decode counters.", "", "")
+        tool("command", false, "Execute an allowlisted workspace action; this is not a shell or arbitrary-command interface.", "\"name\"", "\"name\":{\"type\":\"string\",\"enum\":[$COMMANDS]}")
+        tool("ingest_scan", false, "Scan a folder/card read-only on a worker; poll ingest_status for completion.", "\"path\"", "\"path\":$PATH")
+        tool("ingest_plan", false, "Choose the photos of the last scan and check the import folders. Poll ingest_status for the resulting plan.", "\"options\"", "\"options\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"library_root\":$PATH,\"folder_template\":{\"type\":\"string\",\"maxLength\":4096},\"file_template\":$PATH,\"backup_roots\":{\"type\":\"array\",\"items\":$PATH,\"maxItems\":16},\"job_code\":{\"type\":\"string\",\"maxLength\":256},\"day_start_hour\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":23},\"collision\":{\"type\":\"string\",\"enum\":[\"suffix\",\"skip\"]},\"group_by_shoot_day\":{\"type\":\"boolean\"},\"restart_day_sequence\":{\"type\":\"boolean\"},\"include_videos\":{\"type\":\"boolean\"},\"video_folder\":{\"type\":\"string\",\"maxLength\":4096},\"selection\":{\"type\":\"string\",\"enum\":[\"all\",\"picks\",\"except_rejects\",\"rated\"]},\"min_rating\":$RATING,\"selected_ids\":{\"type\":\"array\",\"items\":{\"type\":\"integer\",\"minimum\":0},\"maxItems\":100000}}}")
+        tool("ingest_start", false, "Start the prepared verified import, or queue it behind the running one; poll ingest_status for progress.", "", "")
+        tool("ingest_status", true, "Read scan, plan, progress, queue and results without disk access. Scan items are paginated.", "", r#""offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":1000}"#)
+        tool("ingest_pause", false, "Pause the running import; what was copied stays.", "", "")
+        tool("ingest_resume", false, "Resume a paused import.", "", "")
+        tool("ingest_cancel", false, "Cancel the running import (or the scan when nothing copies); verified copies stay. The next queued import starts.", "", "")
+        tool("ingest_dequeue", false, "Remove one queued import, by its source path, without touching the running import or other queued imports.", "\"path\"", "\"path\":$PATH")
+        tool("ingest_clear_queue", false, "Drop every queued import; the running import continues.", "", "")
+        tool("ingest_retry_failed", false, "Run a failed or cancelled import again with the same options; copies that were verified are skipped. Poll ingest_status.", "", "\"source\":$PATH")
+        tool("ingest_mark_imported", false, "Remember scan items as imported without copying them; the next plan counts them as seen. Plan again afterwards. Poll ingest_status.marking.", "\"ids\"", r#""ids":{"type":"array","items":{"type":"integer","minimum":0},"minItems":1,"maxItems":100000}"#)
+        tool("ingest_history", false, "Read the newest verified copies of earlier imports; poll ingest_status.history.", "", r#""limit":{"type":"integer","minimum":1,"maximum":1000}"#)
+        tool("eject", false, "Explicitly eject a discovered removable mount root. Other folders are refused without invoking system eject.", "\"path\"", "\"path\":$PATH")
+        tool("quit", false, "Request graceful application quit after pending decisions are handled.", "", "")
+    ]
+}
+
+/// The input schema of a tool, or None for a name this desktop does not know.
+pub fn live_schema(tools: Vec<std.json.Value>, name: str) -> Option<std.json.Value> {
+    for t in tools {
+        if t.get_view("name") is .Some(n) { if n.as_str() == .Some(name.clone()) { return (try t.get("inputSchema")).ok() } }
+    }
+    .None
+}
+
+pub fn live_parsed() -> Vec<std.json.Value> fails { Problem } {
+    let out: Vec<std.json.Value> = []
+    for text in live_tools() { out.push(std.json.Value.parse(text) catch { _ => fail Problem { text: "The tool definitions are damaged" } }) }
+    out
+}
+
+pub fn has_arg(args: std.json.Value, key: str) -> bool { args.get_view(key).is_some() }
+
+/// A text member, or "" without one.
+pub fn text_of(args: std.json.Value, key: str) -> str { if args.get_view(key) is .Some(v) { v.as_str() ?? "" } else { "" } }
+
+/// What a schema cannot say about arguments that go together.
+pub fn live_check(name: str, args: std.json.Value) fails { Problem } {
+    if name == "duplicates" && has_arg(args, "ids") {
+        if text_of(args, "action") != "scan" { fail Problem { text: "duplicates.ids is only valid for action=scan" } }
+    }
+    if name == "select" && !has_arg(args, "id") && !has_arg(args, "ids") && !has_arg(args, "index") { fail Problem { text: "select requires id, ids or index" } }
+    if name == "zoom" && !has_arg(args, "percent") {
+        if text_of(args, "mode") == "custom" { fail Problem { text: "Zoom percent required" } }
+    }
+}
+
+pub fn is_integer(v: std.json.Value) -> bool { v.as_i64().is_some() || v.as_u64().is_some() }
+
+priv fn matches_type(v: std.json.Value, kind: str) -> bool {
+    match kind {
+        "object" => v.is_object(),
+        "array" => v.is_array(),
+        "string" => v.is_str(),
+        "integer" => is_integer(v),
+        "number" => v.is_number(),
+        "boolean" => v.is_bool(),
+        _ => false,
+    }
+}
+
+priv fn limit(schema: std.json.Value, key: str) -> Option<f64> {
+    if schema.get_view(key) is .Some(n) { n.as_f64() } else { .None }
+}
+
+/// Fails with the first argument that does not fit its schema.
+pub fn validate(value: std.json.Value, schema: std.json.Value, at: str) fails { Problem } {
+    if schema.get_view("anyOf") is .Some(options) {
+        let found = false
+        for i in 0..options.len() {
+            if options.at_view(i) is .Some(o) { if (try validate(value, o, at)).is_ok() { found = true } }
+        }
+        if !found { fail Problem { text: "${at}: outside allowed alternatives" } }
+    }
+    if schema.get_view("type") is .Some(t) {
+        let kind = t.as_str() ?? ""
+        if !matches_type(value, kind) { fail Problem { text: "${at}: incorrect value type" } }
+    }
+    if schema.get_view("enum") is .Some(options) {
+        let found = false
+        for i in 0..options.len() { if options.at_view(i) is .Some(o) { if o == value { found = true } } }
+        if !found { fail Problem { text: "${at}: unsupported value ${shortened(value.encode(), 200)}" } }
+    }
+    if value.as_f64() is .Some(n) {
+        if limit(schema, "minimum") is .Some(low) { if n < low { fail Problem { text: "${at}: outside allowed minimum ${bound(schema, "minimum")}" } } }
+        if limit(schema, "maximum") is .Some(high) { if n > high { fail Problem { text: "${at}: outside allowed maximum ${bound(schema, "maximum")}" } } }
+    }
+    if value.as_str() is .Some(text) {
+        let n: u64 = 0
+        for _ in text.chars() { n += 1 }
+        if outside(schema, n, "minLength", "maxLength") { fail Problem { text: "${at}: text length outside limits" } }
+    }
+    if value.is_array() {
+        if outside(schema, value.len(), "minItems", "maxItems") { fail Problem { text: "${at}: item count outside limits" } }
+        if schema.get_view("items") is .Some(each) {
+            for i in 0..value.len() { if value.at_view(i) is .Some(item) { validate(item, each, "${at}[${i}]")? } }
+        }
+    }
+    if value is .Object { keys, values } {
+        if schema.get_view("required") is .Some(required) {
+            for i in 0..required.len() {
+                if required.at_view(i) is .Some(k) {
+                    let key = k.as_str() ?? ""
+                    if !value.get_view(key).is_some() { fail Problem { text: "${at}: missing ${key}" } }
+                }
+            }
+        }
+        for i in 0..keys.len() {
+            let key = keys[i].clone()
+            let child = if schema.get_view("properties") is .Some(p) { p.get(key) ?? std.json.Value.Null } else { std.json.Value.Null }
+            if child.is_null() { fail Problem { text: "${at}: unknown field ${shortened(key, 200)}" } }
+            validate(values[i], child, "${at}.${key}")?
+        }
+    }
+}
+
+priv fn bound(schema: std.json.Value, key: str) -> str { if schema.get_view(key) is .Some(n) { n.encode() } else { "" } }
+
+priv fn outside(schema: std.json.Value, n: u64, low: str, high: str) -> bool {
+    let least = if schema.get_view(low) is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+    let most = if schema.get_view(high) is .Some(v) { v.as_u64() ?? std.u64.MAX } else { std.u64.MAX }
+    n < least || n > most
+}
+
+/// Equal without telling by its duration how much was right.
+pub fn same_key(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let x = std.bytes.of_str(a)
+    let y = std.bytes.of_str(b)
+    let difference: u8 = 0
+    for i in 0..x.len() { difference = difference | (x[i] ^ y[i]) }
+    difference == 0
+}
+
+/// Port and key of a desktop. Only loopback addresses are accepted.
+pub fn read_live_manifest(text: str) -> (u16, str) fails { Problem } {
+    let bad = Problem { text: "Invalid local automation endpoint; restart Shadowroom" }
+    let m = std.json.Value.parse(text) catch { _ => fail bad }
+    let version = if m.get_view("version") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+    let address = text_of(m, "address")
+    let token = text_of(m, "token")
+    if version != 1 || token.len() != 64 || !address.starts_with("127.0.0.1:") { fail bad }
+    for b in std.bytes.of_str(token) { if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { fail bad } }
+    let port = std.num.parse_u64(address["127.0.0.1:".len()..address.len()]) catch { _ => fail bad }
+    if port == 0 || port > 65535 { fail bad }
+    (port.to_u16(), token)
+}
+
+/// Fails unless `path` is a plain file that only its owner can use.
+pub fn check_private(path: str) needs { std.sys.Fs } fails { Problem } {
+    let s = std.sys.Fs.lstat(path) catch { e => fail Problem { text: "${path}: ${e.kind.message()}" } }
+    if s.kind != .File { fail Problem { text: "${path}: must be a regular file" } }
+    if s.mode & 0o077 != 0 { fail Problem { text: "${path}: permissions must be owner-only (0600)" } }
+}

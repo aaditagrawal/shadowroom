@@ -1,0 +1,506 @@
+/// Camera-card ingest. One media group is the unit of naming, verification,
+/// catalog commit and rollback. Backups never count as the primary copy.
+namespace shadowroom.engine
+
+priv struct Destinations { library: str, backups: Vec<str>, video_root: str, video_relative: str }
+priv struct InputFile { path: str, hash: str, suffix: str, stamp: std.sys.Stat }
+priv struct OutputFile { input: InputFile, path: str, primary: bool, existing: bool }
+priv struct Plan { outputs: Vec<OutputFile>, fresh: bool = false, skipped: bool = false, marked: bool = false }
+priv struct Totals { copied: u64 = 0, known: u64 = 0, failed: u64 = 0, backups: u64 = 0, skipped: u64 = 0, marked: u64 = 0 }
+
+/// A truncated selection must never fall back to importing an entire card.
+/// Consume and validate all rows before acquiring the import lock or creating files.
+priv fn read_selection(count: str) -> Vec<str> needs { std.sys.Stdio, std.sys.Fs } fails { Problem } {
+    let n = parse_number(count, 1, 1_000_000, "Selection size")?
+    let input = std.sys.Stdio.read_all_bytes(67_108_864) catch { e => fail problem(e) }
+    let invalid = Problem { text: "The file selection is invalid or incomplete. Check the files and try again." }
+    let text = std.text.from_utf8_slice(input.view_of()) catch { _ => fail invalid }
+    if !text.ends_with("\n") || text.contains("\r") { fail invalid }
+    let paths: Vec<str> = []
+    let seen = Set.new<str>()
+    let folders = Map.new<str, str>()
+    for line in text.lines() {
+        if paths.len() >= n || !std.path.is_abs(line) || !plain_name(line) || !seen.insert(line.clone()) { fail invalid }
+        if real_file_in(line, mut folders)? != line { fail invalid }
+        paths.push(line.clone())
+    }
+    if paths.len() != n { fail invalid }
+    paths
+}
+
+priv fn import_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, shadowroom.sqlite.Native, Codecs } fails { Problem } {
+    let o = ImportOptions {}
+    let card = false
+    let first: u64 = 1
+    if args.len() > 1 && args[1] == "--dry-run" { first = 2; o.dry = true }
+    need(args, first + 1, ANY, "import [--dry-run] SOURCE LIBRARY [OPTIONS]")?
+    let sources: Vec<str> = [real_folder(args[first])?]
+    let i = first + 2
+    while i < args.len() {
+        if args[i] == "--dry-run" { o.dry = true; i += 1; continue }
+        if args[i] == "--card" { card = true; i += 1; continue }
+        if args[i] == "--deep-check" { o.deep = true; i += 1; continue }
+        if args[i] == "--shoot-day" { o.shoot_day = true; i += 1; continue }
+        if args[i] == "--restart-day" { o.restart_day = true; i += 1; continue }
+        if args[i] == "--skip-videos" { o.with_videos = false; i += 1; continue }
+        if args[i] == "--only-stdin" {
+            if i + 2 != args.len() { fail Problem { text: "Put --only-stdin COUNT last" } }
+            o.only = read_selection(args[i + 1])?
+            break
+        }
+        if args[i] == "--only" {
+            if i + 1 >= args.len() { fail Problem { text: "Select at least one file after --only" } }
+            for f in args[i + 1..args.len()] { o.only.push(real_file(f)?) }
+            break
+        }
+        let value = option_value(args, i)?
+        match args[i] {
+            "--source" => { sources.push(real_folder(value)?) },
+            "--folder" => { o.folder = value },
+            "--name" => { o.name = value },
+            "--job" => { o.job = value },
+            "--backup" => { o.backups.push(absolute_target(value)?) },
+            "--video-folder" => { o.video = value },
+            "--day-start" => { o.day_start = parse_number(value, 0, 23, "Day start")? },
+            "--collision" => {
+                if value != "skip" && value != "suffix" { fail Problem { text: "Use --collision skip or suffix" } }
+                o.skip = value == "skip"
+            },
+            other => fail Problem { text: "Unknown option ${other}" },
+        }
+        i += 2
+    }
+    let roots = destinations(sources, args[first + 1], o)?
+    let groups = import_groups(sources, o, card)?
+    let shots = chronological(groups, o.day_start)?
+    if o.dry {
+        let db = planning_store()?
+        defer db.close()
+        return run_import(db, roots, shots, o)?
+    }
+    // A second importer must read the committed counters of its predecessor.
+    // No SQLite write transaction is held while copying to a slow drive.
+    let state = state_folder()?
+    let gate = import_lock(state)?
+    defer std.sys.Fs.close_quiet(move gate)
+    let db = open_store()?
+    defer db.close()
+    write_row(db, "CREATE INDEX IF NOT EXISTS imports_size ON imports(size)", [])?
+    db.run(COPY_STAMPS) catch { e => fail db_problem(e) }
+    run_import(db, roots, shots, o)?
+}
+
+priv fn import_lock(state: str) -> std.os.Fd needs { std.sys.Fs } fails { Problem } {
+    let path = std.path.join(state, "import.lock")
+    let gate = std.sys.Fs.open(path, .ReadWriteCreateNoFollow) catch { e => fail problem(e) }
+    errdefer std.sys.Fs.close_quiet(move gate)
+    let stamp = std.sys.Fs.stat_fd(gate) catch { e => fail problem(e) }
+    if stamp.kind != .File || stamp.nlink != 1 { fail Problem { text: "Use a private regular file for the import lock" } }
+    std.sys.Fs.lock(gate, .Exclusive) catch { e => fail problem(e) }
+    if !same_entry(path, stamp) { fail Problem { text: "The import lock changed. Try again." } }
+    move gate
+}
+
+priv fn overlaps(a: str, b: str) -> bool { is_within(a, b) || is_within(b, a) }
+
+priv fn destinations(sources: [str], library: str, o: ImportOptions) -> Destinations needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    let main = absolute_target(library)?
+    let video_root = main.clone()
+    let video_relative = ""
+    let all: Vec<str> = [main.clone()]
+    if o.video != "" {
+        if std.path.is_abs(o.video) {
+            let video = absolute_target(o.video)?
+            if is_within(video, main) {
+                if video != main { video_relative = std.path.relative(main, video) }
+            } else { video_root = video.clone(); all.push(video) }
+        } else {
+            if o.video.starts_with("~") { fail Problem { text: "Choose a relative video folder or an absolute path" } }
+            video_relative = o.video.clone()
+        }
+        let _ = below_folder(main, video_relative)?
+    }
+    for backup in o.backups { all.push(backup.clone()) }
+    let raw = state_path()?
+    let state = std.sys.Fs.resolve(raw) catch { e => fail problem(e) }
+    for source in sources {
+        if !plain_name(source) || is_within(state, source) { fail Problem { text: "Choose a source folder separate from engine state" } }
+        for path in all {
+            if overlaps(path, source) { fail Problem { text: "${path}: the source and destination folders must not contain each other" } }
+        }
+    }
+    for i in 0..all.len() {
+        if overlaps(all[i], state) { fail Problem { text: "Keep import destinations separate from engine state" } }
+        for j in 0..i {
+            if overlaps(all[i], all[j]) { fail Problem { text: "The library, backup and separate video folders must not overlap" } }
+        }
+    }
+    Destinations { library: main, backups: o.backups.clone(), video_root, video_relative }
+}
+
+priv fn import_groups(sources: [str], o: ImportOptions, card: bool) -> Vec<MediaSet> needs { std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    let seen = Set.new<str>()
+    for i in 0..sources.len() {
+        let found = scan_source(sources[i], card && i == 0) { k => k != .Other }?
+        warn_all(found.warnings)
+        for f in found.files { let _ = seen.insert(f.clone()) }
+    }
+    let selected = Set.new<str>()
+    for f in o.only {
+        if !seen.contains(f) || !media_path(f) { fail Problem { text: "${f}: select media from the scanned source folders" } }
+        let _ = selected.insert(f.clone())
+    }
+    grouped_inputs(seen.items_view(), selected, o.with_videos)
+}
+
+priv fn grouped_inputs(files: [str], selected: Set<str>, with_videos: bool) -> Vec<MediaSet> {
+    let pairs = pair_map(files)
+    let by_stem = files_by_stem(files)
+    let groups: Vec<MediaSet> = []
+    for f in files {
+        let kind = kind_of(f)
+        if !media_path(f) || (kind == .Video && !with_videos) { continue }
+        if kind != .Raw && pairs.contains(f) { continue }
+        let other = pairs.lookup(f) ?? ""
+        let siblings = by_stem.lookup(media_key(f)) ?? []
+        let sidecars: Vec<str> = []
+        let chosen = selected.len() == 0 || selected.contains(f) || selected.contains(other)
+        if kind == .Video {
+            let proxy = extension(f) == "lrv"
+            let attached = false
+            for s in siblings {
+                if kind_of(s) != .Video { continue }
+                if proxy && extension(s) != "lrv" && sidecar_matches(f, s) { attached = true; break }
+                if !proxy && extension(s) == "lrv" && sidecar_matches(s, f) {
+                    sidecars.push(s.clone())
+                    if selected.contains(s) { chosen = true }
+                }
+            }
+            if attached { continue }
+        }
+        if !chosen { continue }
+        let media: Vec<str> = [f.clone()]
+        if other != "" { media.push(other.clone()) }
+        for s in siblings {
+            if kind_of(s) != .Sidecar { continue }
+            for p in media { if sidecar_matches(s, p) { sidecars.push(s.clone()); break } }
+        }
+        groups.push(MediaSet { lead: f.clone(), media, sidecars, shared: [] })
+    }
+    groups
+}
+
+/// A plan uses an existing catalog read-only, or a transient in-memory store.
+/// In particular, it must not create a library, backup, lock or state folder.
+priv fn planning_store() -> shadowroom.sqlite.Database needs { std.sys.Fs, std.sys.Env, shadowroom.sqlite.Native } fails { Problem } {
+    let path = std.path.join(state_path()?, "decisions.sqlite3")
+    if there(path) {
+        check_store_files(parent_of(path))?
+        let _ = stat_file(path)?
+        let wal = optional_stat("${path}-wal")?
+        let live = if wal is .Some(s) { s.len > 0 } else { false }
+        if live && (optional_stat("${path}-shm")?).is_none() {
+            fail Problem { text: "The store needs recovery. Open the library before planning an import." }
+        }
+        let db = if live { shadowroom.sqlite.Database.open(path, false) catch { e => fail db_problem(e) } }
+            else { shadowroom.sqlite.Database.immutable("file:${percent(path)}?immutable=1") catch { e => fail db_problem(e) } }
+        errdefer db.close()
+        db.run("PRAGMA trusted_schema=OFF") catch { e => fail db_problem(e) }
+        let _ = checked_version(db) catch { e => fail db_problem(e) }
+        return db
+    }
+    let db = shadowroom.sqlite.Database.create(":memory:") catch { e => fail db_problem(e) }
+    errdefer db.close()
+    prepare_store(db) catch { e => fail db_problem(e) }
+    db
+}
+
+priv fn history(limit: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, shadowroom.sqlite.Native } fails { Problem } {
+    let db = planning_store()?
+    defer db.close()
+    let logged = (number(db, "SELECT count(*) FROM sqlite_master WHERE name='import_log'") catch { e => fail db_problem(e) }) > 0
+    let sql = if logged {
+        "SELECT coalesce(l.completed,0),i.size,i.hash,coalesce(l.source,''),i.path FROM imports i LEFT JOIN import_log l ON l.path=i.path AND l.hash=i.hash ORDER BY 1 DESC,i.path LIMIT ${limit}"
+    } else { "SELECT 0,size,hash,'',path FROM imports ORDER BY path LIMIT ${limit}" }
+    let s = db.prepare(sql) catch { e => fail db_problem(e) }
+    defer s.finish()
+    while s.next(db) catch { e => fail db_problem(e) } {
+        let from = s.text(3); let to = s.text(4); let hash = s.text(2)
+        if plain_name(from) && plain_name(to) && plain_name(hash) { say("${s.int(0)}\t${s.int(1)}\t${hash}\t${from}\t${to}\n")? }
+    }
+    0
+}
+
+/// File content, not a filename or timestamp alone, establishes a match.
+priv fn prepared(group: MediaSet) -> Vec<InputFile> needs { std.sys.Fs } fails { Problem } {
+    let files = group.media.clone()
+    for s in group.sidecars { files.push(s.clone()) }
+    let out: Vec<InputFile> = []
+    let names = Set.new<str>()
+    for f in files {
+        let suffix = member_suffix(f)
+        if !names.insert(suffix.clone()) { fail Problem { text: "${f}: ambiguous companion names" } }
+        let stamp = stat_file(f)?
+        let hash = hash_file(f)?
+        if !unchanged(stamp, stat_file(f)?) { fail Problem { text: "${f}: changed while checking for an earlier import" } }
+        out.push(InputFile { path: f.clone(), suffix, stamp, hash })
+    }
+    out
+}
+
+@derive(Copy, Eq)
+priv enum Availability { Free, Same, Taken }
+
+priv fn availability(file: InputFile, path: str, reserved: Map<str, str>) -> Availability needs { std.sys.Fs } fails { Problem } {
+    if reserved.lookup(path) is .Some(hash) { return if hash == file.hash { .Same } else { .Taken } }
+    let s = std.sys.Fs.lstat(path) catch { e => if e.kind == .NotFound { return .Free } else { fail problem(e) } }
+    if s.kind != .File || s.len != file.stamp.len || real_file(path)? != path { return .Taken }
+    if s.dev == file.stamp.dev && s.inode == file.stamp.inode { return .Taken }
+    if hash_file(path)? == file.hash && unchanged(s, stat_file(path)?) { .Same } else { .Taken }
+}
+
+priv fn note_match(mut matches: Map<str, Vec<str>>, hash: str, path: str) {
+    let paths = matches.remove(hash) ?? []
+    paths.push(path.clone())
+    matches.insert(hash.clone(), move paths)
+}
+
+/// An explicit Deep Check searches the chosen primary roots for unrecorded
+/// copies. Size and extension narrow the candidates. A full content hash is
+/// required, and the matched path is checked again during copy planning.
+priv fn deep_check(roots: Destinations, shots: [TimedGroup], mut matches: Map<str, Vec<str>>)
+    needs { std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    let sizes = Set.new<str>()
+    let folders = Set.new<str>()
+    for shot in shots {
+        let path = shot.group.lead
+        let s = stat_file(path)?
+        let _ = sizes.insert("${s.len}/${extension(path)}")
+        let _ = folders.insert(if kind_of(path) == .Video { roots.video_root.clone() } else { roots.library.clone() })
+    }
+    for folder in folders.items_view() {
+        if !there(folder) { continue }
+        if real_folder(folder)? != folder { fail Problem { text: "${folder}: the library folder changed" } }
+        let found = scan(folder) { k => k.is_photo() || k == .Video }?
+        warn_all(found.warnings)
+        for path in found.files {
+            let s = stat_file(path) catch { e => { std.sys.Stdio.eprintln(e.text); continue } }
+            if !sizes.contains("${s.len}/${extension(path)}") { continue }
+            let hash = hash_file(path) catch { e => { std.sys.Stdio.eprintln(e.text); continue } }
+            note_match(mut matches, hash, path)
+        }
+    }
+}
+
+
+/// Locate a verified primary, including a renamed one. Matching only the main
+/// image must never suppress a missing sidecar or companion.
+priv fn previous_file(db: shadowroom.sqlite.Database, files: [InputFile], root: str, reserved: Map<str, str>, earlier: Map<str, Vec<str>>)
+    -> str needs { std.sys.Fs, shadowroom.sqlite.Native } fails { Problem } {
+    let lead = files[0]
+    let paths = read_column(db, "SELECT path FROM imports WHERE hash=?1 AND size=CAST(?2 AS INTEGER) ORDER BY path", [lead.hash.clone(), "${lead.stamp.len}"])?
+    if earlier.get_view_str(lead.hash) is .Some(more) { for p in more.view_of() { paths.push(p.clone()) } }
+    let checked = Set.new<str>()
+    for p in paths {
+        if !checked.insert(p.clone()) || !is_within(p, root) || extension(p) != extension(lead.path) || !plain_name(p) || std.path.normalize(p) != p { continue }
+        if !((try availability(lead, p, reserved)) is .Ok(.Same)) { continue }
+        let base = std.path.join(parent_of(p), owner_stem(p))
+        let fits = true
+        for i in 1..files.len() {
+            let other = "${base}${files[i].suffix}"
+            let .Ok(state) = try availability(files[i], other, reserved) else { fits = false; break }
+            if state == .Taken { fits = false; break }
+        }
+        if fits { return p.clone() }
+    }
+    ""
+}
+
+priv fn plan_group(db: shadowroom.sqlite.Database, roots: Destinations, shot: TimedGroup, seq: Sequence, o: ImportOptions,
+    reserved: Map<str, str>, earlier: Map<str, Vec<str>>, has_marks: bool) -> Plan needs { std.sys.Fs, shadowroom.sqlite.Native } fails { Problem } {
+    let lead = shot.group.lead
+    let video = kind_of(lead) == .Video
+    let prefix = if video { roots.video_relative.clone() } else { "" }
+    let primary = below_folder(if video { roots.video_root } else { roots.library }, prefix)?
+    let files = prepared(shot.group)?
+    check_capture(shot)?
+    let folder = named_folder(primary, shot, o, seq)?
+    let base = expand_named(o.name, lead, shot.meta, o.job, seq)?
+    name_component(base)?
+    if has_marks && already_marked(db, files)? {
+        let marked = Plan { outputs: [], marked: true }
+        for file in files {
+            let name = "${base}${file.suffix}"
+            name_component(name)?
+            marked.outputs.push(OutputFile { input: file.clone(), path: std.path.join(folder, name), primary: true, existing: true })
+        }
+        return marked
+    }
+    let previous = previous_file(db, files, primary, reserved, earlier)?
+    if previous != "" {
+        folder = parent_of(previous)
+        base = owner_stem(previous)
+        files[0].suffix = member_suffix(previous)
+    }
+    let relative = if primary == folder { "" } else { std.path.relative(primary, folder) }
+    let destinations: Vec<str> = [folder.clone()]
+    for backup in roots.backups {
+        let below = below_folder(backup, prefix)?
+        destinations.push(below_folder(below, relative)?)
+    }
+    for suffix in 0..10_001u64 {
+        let plan = Plan { outputs: [] }
+        let witnesses = Set.new<str>()
+        let collision = false
+        for k in 0..destinations.len() {
+            // A later backup can be repaired without duplicating a previously
+            // verified primary. Never overwrite a conflicting backup.
+            let name = if suffix == 0 || (k == 0 && previous != "") { base.clone() } else { "${base}-${suffix}" }
+            for file in files {
+                let leaf = "${name}${file.suffix}"
+                name_component(leaf)?
+                let path = std.path.join(destinations[k], leaf)
+                let available = availability(file, path, reserved)?
+                if available == .Taken { collision = true; break }
+                // A second path to the same inode is not an independent backup.
+                if available == .Same && destinations.len() > 1 && there(path) {
+                    let copy = stat_file(path)?
+                    if !witnesses.insert("${file.path}\t${copy.dev}/${copy.inode}") { collision = true; break }
+                }
+                if k == 0 && available == .Free && previous == "" { plan.fresh = true }
+                plan.outputs.push(OutputFile { input: file.clone(), path, primary: k == 0, existing: available == .Same })
+            }
+            if collision { break }
+        }
+        if !collision { return plan }
+        if o.skip { return Plan { outputs: [], skipped: true } }
+    }
+    fail Problem { text: "${lead}: too many conflicting filenames" }
+}
+
+priv fn commit_import(db: shadowroom.sqlite.Database, plan: Plan, shot: TimedGroup, o: ImportOptions, roots: Destinations)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, shadowroom.sqlite.Native } fails { Problem } {
+    let created: Vec<PathStamp> = []
+    let folders: Vec<PathStamp> = []
+    errdefer {
+        remove_created(created)
+        remove_folders(folders)
+    }
+    let verified: Vec<std.sys.Stat> = []
+    // Plans put the primary first and its lead file first within that group.
+    // Publish in reverse, so a stalled backup or companion never exposes a
+    // new primary image as ready. Keep CLI and receipt order unchanged.
+    let cursor = plan.outputs.len()
+    while cursor > 0 {
+        cursor -= 1
+        let out = plan.outputs[cursor]
+        if !unchanged(out.input.stamp, stat_file(out.input.path)?) {
+            fail Problem { text: "${out.input.path}: the source changed after planning" }
+        }
+        if !out.existing {
+            make_parents(parent_of(out.path), mut folders)?
+            let copy = copy_checked(out.input.path, out.path)?
+            created.push(PathStamp { path: out.path.clone(), stamp: copy.stamp })
+            if copy.hash != out.input.hash { fail Problem { text: "${out.path}: incorrect copy hash" } }
+            verified.push(copy.stamp)
+        } else {
+            let stamp = stat_file(out.path)?
+            if hash_file(out.path)? != out.input.hash { fail Problem { text: "${out.path}: an existing copy changed" } }
+            verified.push(stamp)
+        }
+    }
+    verified.reverse()
+    db.run("BEGIN IMMEDIATE") catch { e => fail db_problem(e) }
+    errdefer { db.rollback_on_error() }
+    let timestamp = std.sys.Clock.wall().ns / 1_000_000
+    let witnesses = Set.new<str>()
+    for i in 0..plan.outputs.len() {
+        let out = plan.outputs[i]
+        if !witnesses.insert("${out.input.path}\t${verified[i].dev}/${verified[i].inode}") {
+            fail Problem { text: "${out.path}: the backup shares its file with another destination" }
+        }
+        if !unchanged(verified[i], stat_file(out.path)?) || !unchanged(out.input.stamp, stat_file(out.input.path)?) {
+            fail Problem { text: "${out.path}: a file changed before verification completed" }
+        }
+        if !out.primary { continue }
+        remember_copy(db, out, verified[i])?
+        write_row(db, "DELETE FROM imports WHERE path=?1 AND hash<>?2", [out.path.clone(), out.input.hash.clone()])?
+        write_row(db, "INSERT OR IGNORE INTO imports(hash,size,path) VALUES(?1,CAST(?2 AS INTEGER),?3)", [out.input.hash.clone(), "${out.input.stamp.len}", out.path.clone()])?
+        write_row(db, "INSERT INTO import_log(path,source,completed,job,hash) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(path) DO UPDATE SET source=excluded.source,completed=excluded.completed,job=excluded.job,hash=excluded.hash WHERE import_log.hash<>excluded.hash",
+            [out.path.clone(), out.input.path.clone(), "${timestamp}", o.job.clone(), out.input.hash.clone()])?
+        if media_path(out.input.path) {
+            write_row(db, "INSERT OR IGNORE INTO decisions(path,rating,flag,label,trashed) SELECT ?2,rating,flag,label,trashed FROM decisions WHERE path=?1", [out.input.path.clone(), out.path.clone()])?
+        }
+    }
+    let primary = if kind_of(shot.group.lead) == .Video { roots.video_root.clone() } else { roots.library.clone() }
+    write_row(db, "INSERT OR IGNORE INTO sources(path) VALUES(?1)", [primary])?
+    if plan.fresh {
+        for key in ["stored", "day/${shot.day}"] {
+            write_row(db, "INSERT INTO sequences(scope,value) VALUES(?1,1) ON CONFLICT(scope) DO UPDATE SET value=value+1", [key.clone()])?
+        }
+    }
+    db.run("COMMIT") catch { e => fail db_problem(e) }
+}
+
+priv fn run_import(db: shadowroom.sqlite.Database, roots: Destinations, shots: [TimedGroup], o: ImportOptions)
+    -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, shadowroom.sqlite.Native } fails { Problem } {
+    let today = time_text(std.sys.Clock.wall().ns / 1_000_000)[0..10].clone()
+    let counts = Map.new<str, u64>()
+    let reserved = Map.new<str, str>()
+    let earlier = Map.new<str, Vec<str>>()
+    if o.deep { deep_check(roots, shots, mut earlier)? }
+    let totals = Totals {}
+    let has_marks = (number(db, "SELECT count(*) FROM sqlite_master WHERE name='manual_imports' AND type='table'") catch { e => fail db_problem(e) }) > 0
+    if (number(db, "SELECT count(*) FROM sqlite_master WHERE name='sequences'") catch { e => fail db_problem(e) }) > 0 {
+        for row in read_column(db, "SELECT scope||char(9)||value FROM sequences", [])? {
+            let parts = row.split("\t")
+            if parts.len() == 2 && (parts[0] == "stored" || (!o.restart_day && parts[0].starts_with("day/"))) {
+                counts.insert(parts[0].clone(), parse_number(parts[1], 0, 999_999_999_999_999_999, "Persistent sequence")?)
+            }
+        }
+    }
+    for shot in shots {
+        let seq = next_number(counts, shot.day, shot.time / 1000, today)
+        let plan = plan_group(db, roots, shot, seq, o, reserved, earlier, has_marks) catch { e => {
+            std.sys.Stdio.eprintln(e.text)
+            totals.failed += 1
+            continue
+        } }
+        if plan.skipped { totals.skipped += 1; continue }
+        if plan.marked {
+            totals.marked += plan.outputs.len()
+            for out in plan.outputs {
+                if o.dry { say("SEEN\t${out.input.path}\t${out.path}\n")? }
+                totals.known += 1
+            }
+            continue
+        }
+        if !o.dry {
+            commit_import(db, plan, shot, o, roots) catch { e => {
+                std.sys.Stdio.eprintln(e.text)
+                totals.failed += 1
+                continue
+            } }
+        }
+        if plan.fresh { advance(mut counts, shot.day, shot.time / 1000, seq) }
+        for out in plan.outputs {
+            if o.dry { reserved.insert(out.path.clone(), out.input.hash.clone()) }
+            if !out.primary {
+                if !out.existing { totals.backups += 1 }
+                continue
+            }
+            if o.dry {
+                note_match(mut earlier, out.input.hash, out.path)
+                let state = if out.existing { "SEEN" } else { "NEW" }
+                say("${state}\t${out.input.path}\t${out.path}\n")?
+            } else if !out.existing { say("${out.path}\n")? }
+            if out.existing { totals.known += 1 } else { totals.copied += 1 }
+        }
+    }
+    let summary = if o.dry { "${totals.copied} new" } else { "${totals.copied} copied and verified" }
+    if totals.backups > 0 { summary.push(", ${totals.backups} backup files") }
+    if totals.marked > 0 { summary.push(", ${totals.marked} manually marked") }
+    if totals.skipped > 0 { summary.push(", ${totals.skipped} skipped") }
+    std.sys.Stdio.eprintln("${summary}, ${totals.known} already imported, ${totals.failed} failed")
+    if totals.failed > 0 { 1 } else { 0 }
+}

@@ -4,6 +4,18 @@ Shadowroom's original code is licensed under Apache License 2.0; see `LICENSE`.
 The following independently licensed assets and dependencies retain their
 original terms. Their inclusion does not imply endorsement by their authors.
 
+## Photonic and the Blood native adapters
+
+The Blood launcher in `scripts/blood-native/launcher`, the Linux accessibility layer in `desktop-blood/assist.blood`, the
+`ax_*.blood` modules and `desktop-blood/scripts/ax-abi.sh` are adapted
+from Photonic for Shadowroom's control tree and event loop. The Dawn
+adapter in `scripts/blood-native/renderer` and the Linux input overlays
+in `scripts/blood-native` also draw on Photonic's Apache-2.0 implementation.
+Shadowroom extends it with Blood callbacks for X11 and Wayland key releases,
+pointer dispatch and mixed accessibility states. These changes use the
+[Apache License 2.0](LICENSE). Dawn and WebGPU retain their own licenses
+in the renderer directory.
+
 ## Fonts
 
 The bundled font files are unmodified upstream releases distributed under the
@@ -67,13 +79,13 @@ standard library and runtime, Copyright (c) 2026 Anomaly, under the MIT License.
 Blood's license and its own third-party notices are in `kernels/licenses/`.
 Packages copy them to `licenses/blood/`.
 
-## Vendored xattr compatibility patch
+## Historical xattr compatibility patch
 
-`vendor/xattr` contains xattr 0.2.3, Copyright (c) 2015 Steven Allen, licensed
-under MIT or Apache License 2.0. Shadowroom changes the missing-attribute errno
+Earlier Rust releases vendored xattr 0.2.3, Copyright (c) 2015 Steven Allen, licensed
+under MIT or Apache License 2.0. Those releases changed the missing-attribute errno
 alias on Linux and Android from ENOATTR to ENODATA, preserving the other platform
-implementations. Both original licenses and `SHADOWROOM-PATCH.md` accompany the
-vendored source and are copied to `licenses/xattr/` in packages.
+implementations. That source and its original license files belonged to the earlier
+packages. The Blood build does not include xattr.
 
 ## JPEG decoder
 
@@ -107,7 +119,19 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## Compiled dependencies
+## Blood build dependencies
+
+The source build uses the upstream SQLite amalgamation in a private stage.
+SQLite is [in the public domain](https://www.sqlite.org/copyright.html).
+The BloodUI window host and Blood runtime are fetched at build time.
+Dawn, WebGPU, fonts, icons and the embedded detector models retain their
+upstream notices. The script `scripts/audit-blood.py --binaries` lists
+the linked system libraries for a particular build.
+
+## Historical compiled dependencies
+
+The following inventory describes earlier Rust packages.
+
 
 Experimental portability builds additionally use moxcms for Rust ICC conversion,
 heifer (including its HEVC/container crates) for Rust HEIC decoding, and x11rb

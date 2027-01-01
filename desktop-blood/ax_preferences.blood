@@ -1,0 +1,86 @@
+namespace shadowroom.desktop
+
+// Adapted from Photonic for Shadowroom under Apache-2.0.
+
+// Read and subscribe only. Missing settings schemas leave the defaults in
+// place. Only the desktop event loop drives GLib, including these callbacks.
+priv fn ax_get_settings(ptr: u64) -> AxSettings needs { Ax } {
+    let prefs = AxSettings {}
+    let _ = Ax.settings(mut prefs, ptr, std.mem.size_of<AxSettings>())
+    prefs
+}
+
+priv fn ax_text_scale(x: f64) -> u64 {
+    if x.is_finite() { (x.clamp(0.5, 4.0) * 1000.0 + 0.5).to_u64() } else { 1000 }
+}
+
+priv fn ax_setting(settings: u64, key: u64, mut p: AxSettings) needs { Ax } {
+    if Ax.equal(key, c"text-scaling-factor") == 0 {
+        p.scale = ax_text_scale(Ax.scale(settings, key))
+    } else if Ax.equal(key, c"enable-animations") == 0 {
+        p.reduced = if Ax.flag(settings, key) == 0 { 1 } else { 0 }
+    } else if Ax.equal(key, c"high-contrast") == 0 {
+        p.contrast = if Ax.flag(settings, key) == 0 { 0 } else { 1 }
+    } else if Ax.equal(key, c"color-scheme") == 0 {
+        let scheme = Ax.setting(settings, key)
+        p.dark = if Ax.equal(scheme, c"prefer-dark") == 0 { 1 } else { 0 }
+        Ax.free(scheme)
+    } else { return }
+    p.revision += 1
+}
+
+@c_fn("photo_ax_cb_setting")
+pub fn ax_cb_setting(settings: u64, key: u64, ptr: u64) needs { Ax } {
+    if ptr == 0 { return }
+    let p = ax_get_settings(ptr)
+    ax_setting(settings, key, mut p)
+    let _ = Ax.put_settings(ptr, p, std.mem.size_of<AxSettings>())
+}
+
+priv fn ax_watch(ptr: u64, backend: u64, name: std.ffi.CStr, keys: [std.ffi.CStr], mut p: AxSettings) -> (u64, u64) needs { Ax } {
+    let source = Ax.schemas()
+    if source == 0 { return (0, 0) }
+    let schema = Ax.schema(source, name, 1)
+    if schema == 0 { return (0, 0) }
+    defer Ax.release_schema(schema)
+    let settings = Ax.options(schema, backend, 0)
+    if settings == 0 { return (0, 0) }
+    let handler = Ax.connect(settings, c"changed", Ax.cb_setting().raw(), ptr, 0, 0)
+    for key in keys {
+        if Ax.has_key(schema, key) != 0 { ax_setting(settings, key.as_ptr(), mut p) }
+    }
+    (settings, handler)
+}
+
+priv fn ax_open_settings(backend: u64) -> u64 needs { Ax } {
+    let ptr = Ax.allocate(std.mem.size_of<AxSettings>())
+    let p = AxSettings {}
+    let (ui, ui_handler) = ax_watch(ptr, backend, c"org.gnome.desktop.interface", [c"text-scaling-factor", c"enable-animations", c"color-scheme"], mut p)
+    let (access, access_handler) = ax_watch(ptr, backend, c"org.gnome.desktop.a11y.interface", [c"high-contrast"], mut p)
+    p.ui = ui
+    p.ui_handler = ui_handler
+    p.access = access
+    p.access_handler = access_handler
+    let _ = Ax.put_settings(ptr, p, std.mem.size_of<AxSettings>())
+    ptr
+}
+
+priv fn ax_preference(ptr: u64, key: u64) -> u64 needs { Ax } {
+    let p = ax_get_settings(ptr)
+    match key { 0 => p.revision, 1 => p.scale, 2 => p.contrast, 3 => p.reduced, 4 => p.dark, _ => 0 }
+}
+
+priv fn ax_unwatch(settings: u64, handler: u64) needs { Ax } {
+    if settings != 0 {
+        if handler != 0 { Ax.disconnect(settings, handler) }
+        Ax.release(settings)
+    }
+}
+
+priv fn ax_close_settings(ptr: u64) needs { Ax } {
+    if ptr == 0 { return }
+    let p = ax_get_settings(ptr)
+    ax_unwatch(p.ui, p.ui_handler)
+    ax_unwatch(p.access, p.access_handler)
+    Ax.free(ptr)
+}

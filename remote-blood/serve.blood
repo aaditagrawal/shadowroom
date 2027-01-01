@@ -1,0 +1,350 @@
+/// One session over standard input and output. A single thread does all work
+/// and looks for new frames between files, so cancellation, credit, pings and
+/// previews are answered while a scan runs.
+namespace shadowroom.remote
+
+pub const PROTOCOL: u64 = 1
+pub const MAX_FRAME: u64 = 16_777_216
+pub const MAX_HEADER: u64 = 262_144
+pub const MAX_PAYLOAD: u64 = 16_515_068
+pub const MAX_RANGE: u64 = 1_048_576
+pub const MAX_IN_FLIGHT: u64 = 32
+priv const CREDIT_WAIT_NS: u64 = 60_000_000_000
+priv const BATCH: u64 = 65_536
+
+pub struct Hash { pub key: Key, pub value: u64 }
+
+pub struct Root {
+    pub id: str
+    pub volume: str
+    pub kind: str
+    pub folder: Approved
+    pub label: str
+    pub manifest: str
+    pub revision: u64 = 0
+    pub history: str = ""
+    pub records: Vec<Record> = []
+    pub places: Map<str, u64> = Map.new<str, u64>()
+    pub deleted: Map<str, u64> = Map.new<str, u64>()
+    /// Hashes of rendered previews that the next revision publishes.
+    pub hashes: Map<str, Hash> = Map.new<str, Hash>()
+}
+
+pub enum Op {
+    Roots, Ping,
+    Index { root: str },
+    Analyze { root: str },
+    Photos { root: str, since: u64 },
+    Preview { key: Key, kind: str, most: u64 },
+    Range { root: str, path: str, at: u64, len: u64 },
+    Stat { root: str, path: str },
+}
+
+pub struct Work { pub id: u64, pub op: Op }
+
+pub struct Session {
+    pub hello: str
+    pub device: str
+    pub roots: Vec<Root>
+    pub cache: Cache
+    pub budget: u64
+    pub input: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub at: u64 = 0
+    pub queue: Vec<Work> = []
+    pub running: Vec<u64> = []
+    pub cancelled: Set<u64> = Set.new<u64>()
+    /// Frames each windowed stream may still send.
+    pub credit: Map<u64, u64> = Map.new<u64, u64>()
+    pub window: u64 = 0
+    pub negotiated: bool = false
+    pub ended: bool = false
+}
+
+fn put_frame(mut out: std.bytes.Bytes, id: u64, last: bool, message: str, payload: u64) fails { Fault } {
+    let json = "{\"id\":${id},\"done\":${last},\"payload_len\":${payload},\"message\":${message}}"
+    if json.len() > MAX_HEADER || payload > MAX_PAYLOAD || 4 + json.len() + payload > MAX_FRAME { fail refused("Frame exceeds bounds") }
+    out.push_u32_le((4 + json.len() + payload).to_u32())
+    out.push_u32_le(json.len().to_u32())
+    out.push_str(json)
+}
+
+fn write_all(bytes: [u8]) needs { Sys } fails { Fault } {
+    std.sys.Stdio.write_out_no_sigpipe(bytes) catch { e => fail Fault { code: if e.kind == .BrokenPipe { "closed" } else { "protocol" }, text: "Standard output: ${e.kind.message()}", fatal: true } }
+}
+
+pub fn send(id: u64, last: bool, message: str, payload: [u8]) needs { Sys } fails { Fault } {
+    let out = std.bytes.Bytes.new()
+    put_frame(mut out, id, last, message, payload.len())?
+    if payload.len() <= BATCH { out.push_bytes(payload); write_all(out.view_of())? }
+    else { write_all(out.view_of())?; write_all(payload)? }
+}
+
+pub fn error_json(code: str, text: str) -> str {
+    let o = std.bytes.Bytes.new()
+    o.push_byte('{')
+    put_text(mut o, "type", "error")
+    put_text(mut o, "code", code)
+    put_text(mut o, "message", if text.len() > 32_768 { text[0..text.floor_char_boundary(32_768)].clone() } else { text.clone() })
+    o.push_byte('}')
+    done(o)
+}
+
+/// Fails once the client cancelled the request or left.
+pub fn check(s: Session, id: u64) fails { Fault } {
+    if s.ended || s.cancelled.contains(id) { fail Fault { code: "cancelled", text: "Request cancelled" } }
+}
+
+/// Reads the frames that have arrived. `wait` is in milliseconds, -1 waits for
+/// input without limit.
+pub fn pump(mut s: Session, wait: i32) needs { Sys } fails { Fault } {
+    let left = wait
+    loop {
+        while take_frame(mut s)? {}
+        if s.ended { return }
+        let ready = std.os.term_poll(0, std.os.POLLIN, left)
+        if ready == -4 { if left < 0 { continue }; return }
+        if ready < 0 { fail broken("Standard input cannot be watched (system error ${-ready})") }
+        if ready == 0 { if left < 0 { continue }; return }
+        left = 0
+        if s.at > 0 {
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(s.input.view_of()[s.at..s.input.len()])
+            s.input = rest
+            s.at = 0
+        }
+        let n = std.sys.Stdio.read_in_max(mut s.input, 65_536) catch { e => fail broken("Standard input: ${e.kind.message()}") }
+        if n == 0 {
+            s.ended = true
+            if s.input.len() > 0 && !s.negotiated { fail broken("Truncated frame") }
+        }
+    }
+}
+
+/// Handles one whole frame if there is one. Requests carry no payload, so a
+/// longer frame is refused before its bytes are read.
+fn take_frame(mut s: Session) -> bool needs { Sys } fails { Fault } {
+    let have = s.input.len() - s.at
+    if have < 4 { return false }
+    let body = std.bytes.load_u32_le(s.input.view_of(), s.at).to_u64()
+    if body < 4 || body > MAX_FRAME { fail broken("Frame length outside bounds") }
+    if have < 8 { return false }
+    let size = std.bytes.load_u32_le(s.input.view_of(), s.at + 4).to_u64()
+    if size == 0 || size > MAX_HEADER || size > body - 4 { fail broken("Header length outside bounds") }
+    if size != body - 4 { fail broken("Invalid request envelope") }
+    if have < 8 + size { return false }
+    let v = parse_object(s.input.view_of()[s.at + 8..s.at + 8 + size])?
+    s.at += 8 + size
+    let id = u64_of(v, "id")?
+    let last = if v.get_view("done") is .Some(d) { d.as_bool() ?? false } else { false }
+    if u64_of(v, "payload_len")? != 0 || id == 0 || !last { fail broken("Invalid request envelope") }
+    let .Some(m) = v.get_view("message") else { fail broken("Invalid frame JSON: no message") }
+    unique_fields(m)?
+    if is_active(s, id) { fail broken("Duplicate active request id") }
+    receive(mut s, id, m)?
+    true
+}
+
+fn receive(mut s: Session, id: u64, m: std.json.Value) needs { Sys } fails { Fault } {
+    let kind = text_of(m, "type")?
+    if kind == "hello" {
+        let version = u64_of(m, "protocol_version")?
+        let _ = text_of(m, "app_version")?
+        if version != PROTOCOL { send(id, true, error_json("version_mismatch", "Agent requires protocol ${PROTOCOL}"), [])?; return }
+        if s.negotiated { fail broken("Hello already negotiated") }
+        send(id, true, s.hello, [])?
+        s.negotiated = true
+        return
+    }
+    let op = match kind {
+        "list_roots" => Op.Roots,
+        "ping" => Op.Ping,
+        "index" => Op.Index { root: text_of(m, "root")? },
+        "analyze" => Op.Analyze { root: text_of(m, "root")? },
+        "photos" => Op.Photos { root: text_of(m, "root")?, since: u64_of(m, "since_revision")? },
+        "read_range" => Op.Range { root: text_of(m, "root")?, path: text_of(m, "path")?, at: u64_of(m, "offset")?, len: u64_of(m, "len")? },
+        "stat" => Op.Stat { root: text_of(m, "root")?, path: text_of(m, "path")? },
+        "preview" => {
+            let .Some(k) = m.get_view("key") else { fail broken("Invalid frame JSON: no key") }
+            unique_fields(k)?
+            let tier = text_of(m, "kind")?
+            if tier != "Thumbnail" && tier != "Fit" && tier != "Full" { fail broken("Invalid frame JSON: unknown preview kind") }
+            Op.Preview { key: read_key(k)?, kind: tier, most: u64_of(m, "max_bytes")? }
+        },
+        "cancel" => {
+            let target = u64_of(m, "request_id")?
+            if !hello_first(s, id)? { return }
+            if is_active(s, target) { let _ = s.cancelled.insert(target) }
+            send(id, true, "{\"type\":\"cancelled\",\"request_id\":${target}}", [])?
+            return
+        },
+        "flow_control" => {
+            let window = u64_of(m, "window")?
+            if !hello_first(s, id)? { return }
+            if window == 0 || window > 4_294_967_295 { fail broken("Flow-control window must be positive") }
+            s.window = window
+            return
+        },
+        "credit" => {
+            let target = u64_of(m, "request_id")?
+            let frames = u64_of(m, "frames")?
+            if !hello_first(s, id)? { return }
+            if s.credit.lookup(target) is .Some(n) { s.credit.insert(target, n.saturating_add(frames)) }
+            return
+        },
+        _ => fail broken("Invalid frame JSON: unknown request"),
+    }
+    if !hello_first(s, id)? { return }
+    if s.running.len() + s.queue.len() >= MAX_IN_FLIGHT { send(id, true, error_json("busy", "Too many requests"), [])?; return }
+    if kind == "photos" && s.window > 0 { s.credit.insert(id, s.window) }
+    s.queue.push(Work { id, op })
+}
+
+fn hello_first(s: Session, id: u64) -> bool needs { Sys } fails { Fault } {
+    if !s.negotiated { send(id, true, error_json("hello_required", "Negotiate hello first"), [])? }
+    s.negotiated
+}
+
+fn is_active(s: Session, id: u64) -> bool {
+    if s.running.contains(id) { return true }
+    for w in s.queue { if w.id == id { return true } }
+    false
+}
+
+/// Serves until the client closes its end.
+pub fn serve(mut s: Session) needs { Sys } fails { Fault } {
+    loop {
+        pump(mut s, if s.queue.len() == 0 { -1 } else { 0 })?
+        if s.queue.len() == 0 { if s.ended { return }; continue }
+        let work = s.queue.remove(0) catch { std.NotFound { .. } => continue }
+        run(mut s, work)?
+    }
+}
+
+/// Called by scans between files: takes new frames and answers waiting
+/// requests other than scans.
+pub fn breathe(mut s: Session, id: u64) needs { Sys } fails { Fault } {
+    pump(mut s, 0)?
+    check(s, id)?
+    // A few at a time, so that a busy grid does not stop the scan.
+    for _ in 0..4 {
+        let next = s.queue.len()
+        for i in 0..s.queue.len() {
+            let scan = match s.queue[i].op { .Index { .. } | .Analyze { .. } => true, _ => false }
+            if !scan { next = i; break }
+        }
+        if next == s.queue.len() { break }
+        let work = s.queue.remove(next) catch { std.NotFound { .. } => break }
+        run(mut s, work)?
+        pump(mut s, 0)?
+        check(s, id)?
+    }
+}
+
+fn run(mut s: Session, work: Work) needs { Sys } fails { Fault } {
+    let id = work.id
+    s.running.push(id)
+    let result = try answer(mut s, work)
+    if result is .Err(e) {
+        if e.fatal { fail e }
+        let code = if s.ended || s.cancelled.contains(id) { "cancelled" } else { e.code.clone() }
+        send(id, true, error_json(code, e.text), [])?
+    }
+    s.running = [r for r in s.running if r != id]
+    let _ = s.cancelled.remove(id)
+    let _ = s.credit.remove(id)
+}
+
+pub fn root_at(s: Session, id: str) -> u64 fails { Fault } {
+    for i in 0..s.roots.len() { if s.roots[i].id == id { return i } }
+    fail refused("Unknown root id")
+}
+
+fn answer(mut s: Session, work: Work) needs { Sys } fails { Fault } {
+    let id = work.id
+    check(s, id)?
+    match work.op {
+        .Ping => send(id, true, "{\"type\":\"pong\"}", [])?,
+        .Roots => {
+            let list: Vec<str> = []
+            for r in s.roots {
+                let o = std.bytes.Bytes.new()
+                o.push_byte('{')
+                put_text(mut o, "id", r.id)
+                put_text(mut o, "volume_id", r.volume)
+                put_text(mut o, "identity_kind", r.kind)
+                put_text(mut o, "path", r.folder.path)
+                put_text(mut o, "label", r.label)
+                o.push_byte('}')
+                list.push(done(o))
+            }
+            send(id, true, "{\"type\":\"roots\",\"roots\":[${std.text.join(list, ",")}]}", [])?
+        },
+        .Stat { root, path } => {
+            let t = stat_confined(s.roots[root_at(s, root)?].folder, path)?
+            send(id, true, "{\"type\":\"stat\",\"size_bytes\":${t.len},\"modified_at\":${millis(t.modified)},\"is_dir\":${t.kind == .Dir}}", [])?
+        },
+        .Range { root, path, at, len } => {
+            if len > MAX_RANGE { fail refused("Range exceeds 1 MiB limit") }
+            if at > 9_223_372_036_854_775_807 - len { fail refused("Range overflow") }
+            let fd = open_confined(s.roots[root_at(s, root)?].folder, path)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let before = stat_of(fd)?
+            if before.kind != .File { fail refused("Range requires regular file") }
+            let bytes = read_part(fd, at, len)?
+            if stat_of(fd)? != before || bytes.len() != std.num.min(len, before.len.saturating_sub(at)) { fail refused("File changed during range read") }
+            send(id, true, "{\"type\":\"range\"}", bytes.view_of())?
+        },
+        .Photos { root, since } => photos(mut s, id, root_at(s, root)?, since)?,
+        .Index { root } => index(mut s, id, root_at(s, root)?)?,
+        .Analyze { root } => analyze(mut s, id, root_at(s, root)?)?,
+        .Preview { key, kind, most } => preview(mut s, id, key, kind, most)?,
+    }
+}
+
+/// Takes one frame of credit. What is already in `batch` is sent before waiting.
+fn spend(mut s: Session, id: u64, mut batch: std.bytes.Bytes) needs { Sys } fails { Fault } {
+    let deadline = std.sys.Clock.now() + CREDIT_WAIT_NS
+    loop {
+        let .Some(n) = s.credit.lookup(id) else { return }
+        if n > 0 { s.credit.insert(id, n - 1); return }
+        if batch.len() > 0 { write_all(batch.view_of())?; batch.clear() }
+        if std.sys.Clock.now() >= deadline { fail refused("Client stopped returning stream credit") }
+        pump(mut s, 1000)?
+        check(s, id)?
+    }
+}
+
+fn photos(mut s: Session, id: u64, at: u64, since: u64) needs { Sys } fails { Fault } {
+    let revision = s.roots[at].revision
+    if since > revision { fail refused("Revision ahead of agent; reset since_revision to zero") }
+    let messages = s.roots[at].records.len()
+    let gone: Vec<str> = []
+    for path in s.roots[at].deleted.keys_view() {
+        if (s.roots[at].deleted.lookup(path) ?? 0) > since { gone.push(path.clone()) }
+    }
+    let batch = std.bytes.Bytes.new()
+    for i in 0..messages + gone.len() {
+        let message = if i < messages {
+            if s.roots[at].records[i].revision <= since { continue }
+            "{\"type\":\"photo\",${s.roots[at].records[i].fields()}}"
+        } else {
+            let o = std.bytes.Bytes.new()
+            o.push_byte('{')
+            put_text(mut o, "type", "deleted")
+            put_text(mut o, "relative_path", gone[i - messages])
+            o.push_byte('}')
+            done(o)
+        }
+        spend(mut s, id, mut batch)?
+        put_frame(mut batch, id, false, message, 0)?
+        if batch.len() >= BATCH {
+            write_all(batch.view_of())?
+            batch.clear()
+            pump(mut s, 0)?
+            check(s, id)?
+        }
+    }
+    if batch.len() > 0 { write_all(batch.view_of())? }
+    check(s, id)?
+    send(id, true, "{\"type\":\"synced\",\"revision\":${revision},\"history\":${std.json.encode<str>(s.roots[at].history)}}", [])?
+}

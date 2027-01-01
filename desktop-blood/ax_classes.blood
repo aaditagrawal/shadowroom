@@ -1,0 +1,110 @@
+namespace shadowroom.desktop
+
+// Adapted from Photonic for Shadowroom under Apache-2.0.
+
+// GType copies the parent class into each derived class. ATK then invokes
+// these one-time initializers. The AX_SLOT offsets come from the headers.
+@c_fn("photo_ax_cb_object")
+pub fn ax_cb_object(v: u64, _data: u64) needs { Ax } {
+    ax_write(v + AX_SLOT_GET_N_CHILDREN, Ax.cb_child_count().raw())
+    ax_write(v + AX_SLOT_REF_CHILD, Ax.cb_child().raw())
+    ax_write(v + AX_SLOT_GET_INDEX_IN_PARENT, Ax.cb_index().raw())
+    ax_write(v + AX_SLOT_REF_STATE_SET, Ax.cb_states().raw())
+}
+
+@c_fn("photo_ax_cb_component")
+pub fn ax_cb_component(v: u64, _data: u64) needs { Ax } {
+    ax_write(v + AX_SLOT_GET_EXTENTS, Ax.cb_extents().raw())
+    ax_write(v + AX_SLOT_CONTAINS, Ax.cb_contains().raw())
+    ax_write(v + AX_SLOT_REF_ACCESSIBLE_AT_POINT, Ax.cb_point().raw())
+    ax_write(v + AX_SLOT_GRAB_FOCUS, Ax.cb_focus().raw())
+}
+
+@c_fn("photo_ax_cb_actions")
+pub fn ax_cb_actions(v: u64, _data: u64) needs { Ax } {
+    ax_write(v + AX_SLOT_GET_N_ACTIONS, Ax.cb_action_count().raw())
+    ax_write(v + AX_SLOT_GET_NAME, Ax.cb_action_name().raw())
+    ax_write(v + AX_SLOT_GET_LOCALIZED_NAME, Ax.cb_action_name().raw())
+    ax_write(v + AX_SLOT_DO_ACTION, Ax.cb_activate().raw())
+}
+
+@c_fn("photo_ax_cb_slider")
+pub fn ax_cb_slider(v: u64, _data: u64) needs { Ax } {
+    ax_write(v + AX_SLOT_GET_VALUE_AND_TEXT, Ax.cb_read_value().raw())
+    ax_write(v + AX_SLOT_GET_RANGE, Ax.cb_range().raw())
+    ax_write(v + AX_SLOT_GET_INCREMENT, Ax.cb_increment().raw())
+    ax_write(v + AX_SLOT_SET_VALUE, Ax.cb_set_value().raw())
+    ax_write(v + AX_SLOT_GET_CURRENT_VALUE, Ax.cb_current().raw())
+    ax_write(v + AX_SLOT_GET_MINIMUM_VALUE, Ax.cb_low().raw())
+    ax_write(v + AX_SLOT_GET_MAXIMUM_VALUE, Ax.cb_high().raw())
+    ax_write(v + AX_SLOT_GET_MINIMUM_INCREMENT, Ax.cb_step().raw())
+    ax_write(v + AX_SLOT_SET_CURRENT_VALUE, Ax.cb_set_current().raw())
+}
+
+@c_fn("photo_ax_cb_text")
+pub fn ax_cb_text(v: u64, _data: u64) needs { Ax } {
+    ax_write(v + AX_SLOT_GET_TEXT, Ax.cb_substring().raw())
+    ax_write(v + AX_SLOT_GET_CHARACTER_AT_OFFSET, Ax.cb_character().raw())
+    ax_write(v + AX_SLOT_GET_CHARACTER_COUNT, Ax.cb_length().raw())
+    ax_write(v + AX_SLOT_GET_CARET_OFFSET, Ax.cb_caret().raw())
+    ax_write(v + AX_SLOT_GET_N_SELECTIONS, Ax.cb_selected().raw())
+    ax_write(v + AX_SLOT_GET_SELECTION, Ax.cb_selection().raw())
+    ax_write(v + AX_SLOT_GET_STRING_AT_OFFSET, Ax.cb_text_at().raw())
+}
+
+@c_fn("photo_ax_cb_edit")
+pub fn ax_cb_edit(v: u64, _data: u64) needs { Ax } {
+    ax_write(v + AX_SLOT_SET_TEXT_CONTENTS, Ax.cb_replace().raw())
+    ax_write(v + AX_SLOT_INSERT_TEXT, Ax.cb_insert().raw())
+    ax_write(v + AX_SLOT_DELETE_TEXT, Ax.cb_delete().raw())
+}
+
+priv fn ax_layouts_match() -> bool {
+    std.mem.size_of<u64>() == 8 && std.mem.size_of<AxType>() == AX_SIZE_GTYPEQUERY
+        && std.mem.size_of<AxArray>() == AX_SIZE_GPTRARRAY && std.mem.size_of<AxRect>() == AX_SIZE_ATKRECTANGLE
+        && std.mem.size_of<AxInterface>() == AX_SIZE_GINTERFACEINFO && std.mem.size_of<AxValue>() == AX_SIZE_GVALUE
+        && std.mem.size_of<AxSignal>() == 3 * AX_SIZE_GVALUE
+}
+
+priv fn ax_register() needs { Ax } {
+    if Ax.lookup_type(c"ShadowroomNode") != 0 { return }
+    let info = AxType {}
+    Ax.query(Ax.object_type(), mut info)
+    let node = Ax.register(info.kind, c"ShadowroomNode", info.class_size, Ax.cb_object().raw(), info.instance_size, 0, 0)
+    Ax.implement(node, Ax.component_type(), AxInterface { init: Ax.cb_component().raw() })
+    Ax.implement(node, Ax.action_type(), AxInterface { init: Ax.cb_actions().raw() })
+    let frame = Ax.register(node, c"ShadowroomFrame", info.class_size, 0, info.instance_size, 0, 0)
+    Ax.implement(frame, Ax.window_type(), AxInterface { init: 0 })
+    let slider = Ax.register(node, c"ShadowroomSlider", info.class_size, 0, info.instance_size, 0, 0)
+    Ax.implement(slider, Ax.slider_type(), AxInterface { init: Ax.cb_slider().raw() })
+    let entry = Ax.register(node, c"ShadowroomEntry", info.class_size, 0, info.instance_size, 0, 0)
+    Ax.implement(entry, Ax.text_type(), AxInterface { init: Ax.cb_text().raw() })
+    Ax.implement(entry, Ax.editable_type(), AxInterface { init: Ax.cb_edit().raw() })
+}
+
+@c_fn("photo_ax_cb_root")
+pub fn ax_cb_root() -> u64 needs { Ax } { ax_root() }
+
+@c_fn("photo_ax_cb_toolkit")
+pub fn ax_cb_toolkit() -> u64 { c"BloodUI".as_ptr() }
+
+@c_fn("photo_ax_cb_version")
+pub fn ax_cb_version() -> u64 { c"0.1.0".as_ptr() }
+
+priv fn ax_install(mut s: AxSession) needs { Ax } {
+    let util = Ax.class_ref(Ax.util_type())
+    s.util = util
+    s.get_root = ax_word(util + AX_SLOT_GET_ROOT)
+    s.get_name = ax_word(util + AX_SLOT_GET_TOOLKIT_NAME)
+    s.get_version = ax_word(util + AX_SLOT_GET_TOOLKIT_VERSION)
+    ax_write(util + AX_SLOT_GET_ROOT, Ax.cb_root().raw())
+    ax_write(util + AX_SLOT_GET_TOOLKIT_NAME, Ax.cb_toolkit().raw())
+    ax_write(util + AX_SLOT_GET_TOOLKIT_VERSION, Ax.cb_version().raw())
+}
+
+priv fn ax_uninstall(s: AxSession) needs { Ax } {
+    ax_write(s.util + AX_SLOT_GET_ROOT, s.get_root)
+    ax_write(s.util + AX_SLOT_GET_TOOLKIT_NAME, s.get_name)
+    ax_write(s.util + AX_SLOT_GET_TOOLKIT_VERSION, s.get_version)
+    Ax.class_unref(s.util)
+}

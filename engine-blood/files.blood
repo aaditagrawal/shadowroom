@@ -1,0 +1,416 @@
+/// Verified copies, import, export, sidecars and Trash. Nothing is ever
+/// overwritten. Only explicit relocation and cleanup commands change source paths.
+namespace shadowroom.engine
+
+priv const CHUNK: u64 = 1_048_576
+
+/// The BLAKE3 hash of a file, read in small parts.
+pub fn hash_file(path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { e => fail problem(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let initial = std.sys.Fs.stat_fd(fd) catch { e => fail problem(e) }
+    if initial.kind != .File { fail Problem { text: "${path}: not a regular file" } }
+    let hash = std.hash.Blake3.new()
+    let part = std.bytes.Bytes.with_capacity(std.num.min<u64>(CHUNK, initial.len))
+    let at: u64 = 0
+    loop {
+        part.clear()
+        let n = std.sys.Fs.read_at(fd, at, CHUNK, mut part) catch { e => fail problem(e) }
+        if n == 0 { break }
+        at += n
+        if at > initial.len { fail Problem { text: "${path}: grew while reading" } }
+        hash.update(part.view_of())
+    }
+    let final_stamp = std.sys.Fs.stat_fd(fd) catch { e => fail problem(e) }
+    if at != initial.len || !unchanged(initial, final_stamp) || !same_entry(path, initial) {
+        fail Problem { text: "${path}: changed while reading" }
+    }
+    std.enc.hex_str(hash.finish())
+}
+
+priv fn pour(from: str, target: std.os.Fd, limit: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let source = std.sys.Fs.open(from, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move source)
+    if std.sys.Fs.stat_fd(source)?.kind != .File { fail std.sys.IoError { path: from.clone(), kind: .Invalid } }
+    let hash = std.hash.Blake3.new()
+    let part = std.bytes.Bytes.with_capacity(CHUNK)
+    let at: u64 = 0
+    loop {
+        part.clear()
+        let n = std.sys.Fs.read_at(source, at, CHUNK, mut part)?
+        if n == 0 { break }
+        at += n
+        // A file that keeps growing must not fill the drive.
+        if at > limit { fail std.sys.IoError { path: from.clone(), kind: .Invalid } }
+        hash.update(part.view_of())
+        std.sys.Fs.write_all(target, part.view_of())?
+    }
+    if at != limit { fail std.sys.IoError { path: from.clone(), kind: .UnexpectedEof } }
+    std.sys.Fs.sync(target, .Stable)?
+    std.enc.hex_str(hash.finish())
+}
+
+priv struct PathStamp { path: str, stamp: std.sys.Stat }
+priv struct CheckedCopy { hash: str, stamp: std.sys.Stat }
+
+priv fn remove_created(created: [PathStamp]) needs { std.sys.Fs, std.sys.Stdio } {
+    let i = created.len()
+    while i > 0 {
+        i -= 1
+        let entry = created[i]
+        let current = std.sys.Fs.lstat(entry.path) catch { e => {
+            if e.kind != .NotFound { std.sys.Stdio.eprintln(io_text(entry.path, e.kind)) }
+            continue
+        } }
+        if !unchanged(entry.stamp, current) {
+            std.sys.Stdio.eprintln("${entry.path}: a changed file was left untouched")
+            continue
+        }
+        std.sys.Fs.remove(entry.path) catch { e => std.sys.Stdio.eprintln(io_text(entry.path, e.kind)) }
+    }
+}
+
+/// Copies `from` to the new file `to`, reads the copy back and compares.
+/// The copy has a hidden name until it is proven complete, so an interrupted
+/// run never leaves half a photo under a real name. Returns the hash.
+pub fn copy_verified(from: str, to: str) -> str needs { std.sys.Fs, shadowroom.sqlite.Native } fails { Problem } {
+    copy_checked(from, to)?.hash
+}
+
+/// Keep the published inode's own stamp for rollback. A later lookup by
+/// pathname could otherwise record a replacement belonging to someone else.
+priv fn copy_checked(from: str, to: str) -> CheckedCopy needs { std.sys.Fs, shadowroom.sqlite.Native } fails { Problem } {
+    let before = stat_file(from)?
+    let taken = Problem { text: "${to}: already exists" }
+    if there(to) { fail taken }
+    let folder = std.path.parent(to) ?? "/"
+    if real_folder(folder)? != folder { fail Problem { text: "${folder}: expected a direct destination folder" } }
+    let directory = std.sys.Fs.lstat(folder) catch { e => fail problem(e) }
+    let part = std.path.join(folder, ".shadowroom-${std.enc.hex_str(std.hash.blake3(std.bytes.of_str(to)))[0..24]}.part")
+    // The lock tells the leftover of an interrupted run from a copy at work.
+    let guard = std.sys.Fs.open(part, .ReadWriteCreateNoFollow) catch { e => fail problem(e) }
+    defer std.sys.Fs.close_quiet(move guard)
+    std.sys.Fs.lock(guard, .Exclusive) catch { e => fail problem(e) }
+    // A waiter may still hold the inode its predecessor just published. Never
+    // truncate it, a hard link to another file, or a swapped staging name.
+    let own = std.sys.Fs.stat_fd(guard) catch { e => fail problem(e) }
+    if own.kind != .File || own.nlink != 1 || !same_entry(part, own) { fail taken }
+    if there(to) { if own.len == 0 { discard_own(part, own) }; fail taken }
+    if own.len > 0 && !prefix_matches(from, guard, own.len)? { fail Problem { text: "${part}: an unrelated staging file is in the way" } }
+    errdefer discard_own(part, own)
+    std.sys.Fs.truncate(guard, 0) catch { e => fail problem(e) }
+    let hash = pour(from, guard, before.len) catch { e => fail problem(e) }
+    if hash_file(part)? != hash { fail Problem { text: "${to}: the copy differs from the original" } }
+    let after = stat_file(from)?
+    if !unchanged(before, after) {
+        fail Problem { text: "${from}: the file changed while it was copied" }
+    }
+    // Some cards and network drives keep no times. The copy is complete either way.
+    let _ = try std.sys.Fs.set_times_fd(guard, .Omit, .At { value: before.modified })
+    if !same_entry(part, own) || !same_entry(folder, directory) || real_folder(folder)? != folder { fail taken }
+    shadowroom.sqlite.publish(part, to) catch { e => {
+        if e.kind == .Exists || there(to) { fail taken }
+        std.sys.Fs.link_os(std.path.OsPath.from_str(part), std.path.OsPath.from_str(to)) catch { x => fail problem(x) }
+        discard_own(part, own)
+    } }
+    if !same_entry(to, own) { fail Problem { text: "${to}: the verified file was replaced" } }
+    errdefer discard_own(to, own)
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder)) catch { e => fail problem(e) }
+    let stamp = std.sys.Fs.stat_fd(guard) catch { e => fail problem(e) }
+    if !unchanged(stamp, stat_file(to)?) || stamp.len != before.len {
+        fail Problem { text: "${to}: the verified file changed" }
+    }
+    CheckedCopy { hash, stamp }
+}
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } {
+    // A dangling link also occupies its name.
+    try { let _ = std.sys.Fs.lstat(path)?; true } catch { e => e.kind != .NotFound }
+}
+
+/// The folder for new files, created if needed.
+priv fn target_folder(path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    if !std.path.is_abs(path) { fail Problem { text: "The destination must be an absolute path" } }
+    std.sys.Fs.make_dir_all(path) catch { e => fail problem(e) }
+    real_folder(path)?
+}
+
+/// Resolve before creating any directory, including through an existing
+/// symlink. An export or XMP destination must stay outside indexed sources.
+priv fn output_folder(db: shadowroom.sqlite.Database, destination: str, paths: [str]) -> str needs { std.sys.Fs, shadowroom.sqlite.Native } fails { Problem } {
+    let folder = absolute_target(destination)?
+    let sources = read_column(db, "SELECT path FROM sources", [])?
+    for path in paths { sources.push(parent_of(path)) }
+    for source in sources {
+        if is_within(folder, source) { fail Problem { text: "${destination}: choose a folder outside your photo folders" } }
+    }
+    if target_folder(folder)? != folder { fail Problem { text: "${destination}: the destination folder changed" } }
+    folder
+}
+
+priv fn json_text(mut out: std.bytes.Bytes, key: str, value: str) {
+    std.json.push_str(mut out, key)
+    out.push_byte(':')
+    std.json.push_str(mut out, value)
+}
+
+/// A name in `folder` that is still free: `name.json`, `name-1.json` and so on.
+priv fn free_name(folder: str, base: str, ending: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let path = std.path.join(folder, "${base}${ending}")
+    let i: u64 = 1
+    while there(path) {
+        if i > 10_000 || leaf_of(path).len() > 255 { fail Problem { text: "${folder}: cannot find an available name for ${base}${ending}" } }
+        path = std.path.join(folder, "${base}-${i}${ending}")
+        i += 1
+    }
+    path
+}
+
+/// Copies originals with their sidecars to a folder outside the photos.
+/// Prints each verified copy. A file whose name is taken is reported and left out.
+pub fn export(destination: str, files: [str], pairs: bool) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, shadowroom.sqlite.Native } fails { Problem } {
+    let paths: Vec<str> = []
+    for f in files { paths.push(real_file(f)?) }
+    let folder = {
+        let db = open_store()?
+        defer db.close()
+        output_folder(db, destination, paths)?
+    }
+    let scanned = Set.new<str>()
+    let entries: Vec<str> = []
+    for p in paths {
+        let dir = parent_of(p)
+        if scanned.insert(dir.clone()) {
+            for file in entries_in(dir)? { entries.push(file.clone()) }
+        }
+    }
+    let paired = if pairs { pair_map(entries) } else { Map.new<str, str>() }
+    let sets = files_by_stem(entries)
+    let processed = Set.new<str>()
+    let copied = Set.new<str>()
+    let failures: u64 = 0
+    let report = std.bytes.Bytes.new()
+    for p in paths {
+        if !processed.insert(p.clone()) || copied.contains(p) { continue }
+        let group: Vec<str> = [p.clone()]
+        if paired.lookup(p) is .Some(other) {
+            group.push(other.clone())
+            let _ = processed.insert(other.clone())
+        }
+        for s in sets.lookup(media_key(p)) ?? [] {
+            if copied.contains(s) || group.contains(s) { continue }
+            if kind_of(s) == .Sidecar || (kind_of(p) == .Video && extension(s) == "lrv") {
+                if sidecar_matches(s, p) || (paired.lookup(p) is .Some(other) && sidecar_matches(s, other)) {
+                    group.push(s.clone())
+                }
+            }
+        }
+        let made: Vec<PathStamp> = []
+        let result = try export_group(group, folder, mut made, mut report)
+        if result is .Err(e) {
+            remove_created(made)
+            std.sys.Stdio.eprintln(e.text)
+            failures += 1
+            if report.len() > 0 { report.push_byte(',') }
+            report.push_str("\n  {")
+            json_text(mut report, "source", p)
+            report.push_str(",\"status\":\"failed\",")
+            json_text(mut report, "error", e.text)
+            report.push_byte('}')
+        } else {
+            for member in group { let _ = copied.insert(member.clone()) }
+            for m in made { say("${m.path}\n")? }
+        }
+    }
+    let records = report.to_str() catch { _ => fail Problem { text: "Could not encode the selection manifest" } }
+    let text = "[$records\n]\n"
+    // Another export may take the free name first.
+    for i in 0..20u64 {
+        let manifest = free_name(folder, "shadowroom-selection-manifest", ".json")?
+        match try write_new(manifest, std.bytes.of_str(text)) {
+            .Ok(_) => break,
+            .Err(e) => { if i == 19 { fail e } },
+        }
+    }
+    if failures > 0 { 1 } else { 0 }
+}
+
+priv fn export_group(group: [str], folder: str, mut made: Vec<PathStamp>, mut report: std.bytes.Bytes) needs { std.sys.Fs, shadowroom.sqlite.Native } fails { Problem } {
+    let path = group[0]
+    let originals: Vec<std.sys.Stat> = []
+    for g in group {
+        originals.push(stat_file(g)?)
+        let to = std.path.join(folder, leaf_of(g))
+        if there(to) { fail Problem { text: "${to}: already exists, so ${path} was not exported" } }
+    }
+    let lines = std.bytes.Bytes.new()
+    for g in group {
+        let to = std.path.join(folder, leaf_of(g))
+        let copy = copy_checked(g, to)?
+        made.push(PathStamp { path: to.clone(), stamp: copy.stamp })
+        if report.len() + lines.len() > 0 { lines.push_byte(',') }
+        lines.push_str("\n  {")
+        json_text(mut lines, "source", g)
+        lines.push_byte(',')
+        json_text(mut lines, "destination", to)
+        lines.push_str(",\"status\":\"verified\",")
+        json_text(mut lines, "blake3", copy.hash)
+        lines.push_byte('}')
+    }
+    for i in 0..group.len() {
+        if !unchanged(originals[i], stat_file(group[i])?) || !unchanged(made[i].stamp, stat_file(made[i].path)?) {
+            fail Problem { text: "${group[i]}: a file changed during export" }
+        }
+    }
+    report.push_bytes(lines.view_of())
+}
+
+/// Writes a decision sidecar for each photo to a separate folder.
+pub fn write_xmp(destination: str, files: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, shadowroom.sqlite.Native } fails { Problem } {
+    let paths: Vec<str> = []
+    for f in files { paths.push(real_file(f)?) }
+    let db = open_store()?
+    defer db.close()
+    let pairs = partners_in(paths)?
+    let folder = output_folder(db, destination, paths)?
+    for p in paths {
+        let own = stored_decision(db, p) catch { e => fail db_problem(e) }
+        let d = if own is .Some(decision) { decision }
+            else if pairs.lookup(p) is .Some(partner) { decision_of(db, partner) catch { e => fail db_problem(e) } }
+            else { Decision {} }
+        let text: [u8; 768] = [0; 768]
+        let flag: u32 = if d.flag > 0 { 1 } else if d.flag < 0 { 2 } else { 0 }
+        let n = shadowroom.catalog.xmp_render(d.rating.to_u32(), flag, d.label.to_u32(), d.trashed.to_u32(), mut text)
+        if n <= 0 { fail Problem { text: "${p}: cannot write its decision" } }
+        let to = free_name(folder, stem(p), ".xmp")?
+        write_new(to, text[0..n.to_u64()])?
+        say("${to}\n")?
+    }
+    0
+}
+
+priv fn percent(path: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(path) {
+        let safe = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '/' || b == '-' || b == '_' || b == '.' || b == '~'
+        if safe { out.push_byte(b) } else {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper((b >> 4).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((b & 15).to_u64()))
+        }
+    }
+    // All output is ASCII, including each percent-encoded byte.
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Moves files to the freedesktop.org Trash of their drive.
+pub fn trash(files: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, shadowroom.sqlite.Native } fails { Problem } {
+    let failures: u64 = 0
+    for f in files {
+        if (try trash_one(f, false)) is .Err(e) { std.sys.Stdio.eprintln(e.text); failures += 1 }
+    }
+    if failures > 0 { 1 } else { 0 }
+}
+
+priv fn device(path: str) -> u64 needs { std.sys.Fs } fails { Problem } {
+    let s = std.sys.Fs.stat(path) catch { e => fail problem(e) }
+    s.dev
+}
+
+priv fn trash_one(file: str, allow_sidecar: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, shadowroom.sqlite.Native } fails { Problem } {
+    trash_checked(file, allow_sidecar, [])?
+}
+
+/// For duplicate cleanup, verify the keeper and the exact file shown at
+/// confirmation after syncing its restore record, immediately before moving.
+priv fn trash_checked(file: str, allow_sidecar: bool, guards: [Member]) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, shadowroom.sqlite.Native } fails { Problem } {
+    let path = real_file(file)?
+    if !media_path(path) && !(allow_sidecar && kind_of(path) == .Sidecar) { fail Problem { text: "${path}: not a photo or video" } }
+    let own = std.sys.Fs.lstat(path) catch { e => fail problem(e) }
+    if own.kind != .File { fail Problem { text: "${path}: links are not moved to the Trash" } }
+    let data = if std.sys.Env.var_non_empty("XDG_DATA_HOME") is .Some(d) { d }
+        else if std.sys.Env.var_non_empty("HOME") is .Some(h) { std.path.join(h, ".local/share") }
+        else { fail Problem { text: "Set HOME to find the Trash" } }
+    if !std.path.is_abs(data) || !plain_name(data) { fail Problem { text: "Choose an absolute data folder for Trash" } }
+    std.sys.Fs.make_dir_all(data) catch { e => fail problem(e) }
+    let bin = std.path.join(data, "Trash")
+    let listed = path.clone()
+    if device(data)? != own.dev {
+        // Another drive has a Trash of its own at its top folder.
+        let top = std.path.parent(path) ?? "/"
+        while top != "/" {
+            let up = std.path.parent(top) ?? "/"
+            if device(up)? != own.dev { break }
+            top = up
+        }
+        bin = std.path.join(top, ".Trash-${shadowroom.sqlite.user_id()}")
+        if path.starts_with(top) { listed = std.path.relative(top, path) }
+    }
+    for part in [bin.clone(), std.path.join(bin, "info"), std.path.join(bin, "files")] {
+        std.sys.Fs.create_dir_mode(part, 448) catch { e => if e.kind != .Exists { fail problem(e) } }
+        let s = std.sys.Fs.lstat(part) catch { e => fail problem(e) }
+        if s.kind != .Dir || (s.mode & 18) != 0 || !shadowroom.sqlite.owned_directory(part) {
+            fail Problem { text: "${part}: the Trash folder must be owned and writable only by the current user" }
+        }
+    }
+    let now = std.sys.Clock.wall()
+    let zone = std.sys.Clock.zone_offset(now) ?? 0
+    let date = time_text(now.ns / 1_000_000 + zone * 1000)
+    let info = "[Trash Info]\nPath=${percent(listed)}\nDeletionDate=${date[0..10]}T${date[11..19]}\n"
+    let base = stem(path); let ending = if extension(path) == "" { "" } else { ".${std.path.extension(path) ?? ""}" }
+    for i in 0..10_000u64 {
+        let name = if i == 0 { "${base}${ending}" } else { "${base}.${i + 1}${ending}" }
+        let to = std.path.join(std.path.join(bin, "files"), name)
+        let note = std.path.join(std.path.join(bin, "info"), "${name}.trashinfo")
+        if there(to) || there(note) { continue }
+        // The note reserves the name, as the specification asks.
+        let reservation = write_stamped(note, std.bytes.of_str(info))?
+        errdefer discard_own(note, reservation)
+        if !unchanged(own, stat_file(path)?) || !unchanged(reservation, stat_file(note)?) {
+            fail Problem { text: "${path}: the file or its Trash record changed" }
+        }
+        for guard in guards { check_member(guard)? }
+        shadowroom.sqlite.publish(path, to) catch { e => fail problem(e) }
+        return
+    }
+    fail Problem { text: "${path}: the Trash has too many files with this name" }
+}
+
+/// `YYYY-MM-DD hh:mm:ss` for milliseconds since 1970.
+pub fn time_text(ms: i64) -> str {
+    let out: [u8; 64] = [0; 64]
+    if shadowroom.catalog.capture_text(ms, b"", 0, 1, mut out) <= 0 { return "1970-01-01 00:00:00" }
+    std.text.from_utf8_lossy(out[0..19])
+}
+
+/// File identity is checked again before any cleanup or publication.
+priv fn unchanged(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    a.dev == b.dev && a.inode == b.inode && a.kind == b.kind && a.len == b.len
+        && a.modified.ns == b.modified.ns && a.changed.ns == b.changed.ns
+}
+
+priv fn same_entry(path: str, own: std.sys.Stat) -> bool needs { std.sys.Fs } {
+    let .Ok(now) = try std.sys.Fs.lstat(path) else { return false }
+    own.dev == now.dev && own.inode == now.inode && own.kind == now.kind
+}
+
+priv fn discard_own(path: str, own: std.sys.Stat) needs { std.sys.Fs } {
+    if same_entry(path, own) { discard(path) }
+}
+
+priv fn prefix_matches(path: str, pending: std.os.Fd, size: u64) -> bool needs { std.sys.Fs } fails { Problem } {
+    let source = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { e => fail problem(e) }
+    defer std.sys.Fs.close_quiet(move source)
+    let a = std.bytes.Bytes.new()
+    let b = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < size {
+        let take = std.num.min<u64>(CHUNK, size - at)
+        a.clear(); b.clear()
+        let x = std.sys.Fs.read_at(source, at, take, mut a) catch { e => fail problem(e) }
+        let y = std.sys.Fs.read_at(pending, at, take, mut b) catch { e => fail problem(e) }
+        if x != take || y != take || a.view_of() != b.view_of() { return false }
+        at += take
+    }
+    true
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Compile kernels/*.blood into the static library the `blood` Cargo feature links.
+# Compile the optional standalone Blood kernel library.
 # Needs Clang 16 or newer. Without one, runs the same build in a Podman container.
 set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)

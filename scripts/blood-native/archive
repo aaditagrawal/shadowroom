@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Source distribution with no Cargo workspace or previous build stores.
+set -euo pipefail
+umask 077
+here=$(dirname "$(realpath "$0")")
+root=$(cd "$here/../.." && pwd)
+app=shadowroom
+out=${1:-$root/dist/$app-blood-source.tar.xz}
+[[ $out == /* && ! -e $out && ! -L $out ]] || { echo 'Choose an unused absolute output path.' >&2; exit 1; }
+mkdir -p "$(dirname "$out")"
+stage=$(mktemp -d "$(dirname "$out")/.source.XXXXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+dest="$stage/$app-blood"
+mkdir -p "$dest"/{scripts,packaging,docs}
+cd "$root"
+uv run --no-project python scripts/audit-blood.py >/dev/null
+cp LICENSE Makefile CHANGELOG.md "$dest/"
+cp docs/{FEEDBACK,BLOOD,BUILD}.md "$dest/docs/"
+cp scripts/dev.sh scripts/audit-blood.py scripts/benchmark-builds.py scripts/release-metadata.py "$dest/scripts/"
+if [[ -f THIRD_PARTY_NOTICES.md ]]; then cp THIRD_PARTY_NOTICES.md "$dest/"; fi
+rsync -rpt --exclude='__pycache__/' --exclude='*.pyc' --exclude='*.pyo' --exclude='.ruff_cache/' \
+    scripts/blood-native/ "$dest/scripts/blood-native/"
+# Keep a single user guide. Omit links to material outside the source bundle.
+sed '/^<!-- repository-only -->$/,$d' README.md >"$dest/README.md"
+for dir in desktop-blood engine-blood mcp-blood remote-blood; do
+    test -f "$dir/build.sh"
+    mkdir -p "$dest/$dir"
+    rsync -rpt --prune-empty-dirs --exclude='.blood/' --exclude='target/' --exclude='.venv/' --exclude='.git/' --exclude='__pycache__/' \
+          --include='*/' --include='*.blood' --include='*.lock' --include='*.md' --include='*.sh' --include='/tests/ui-workflows' \
+          --include='*.py' --include='*.json' --include='*.txt' --include='/tests/jpeg/*.jpg' \
+          --exclude='*' "$dir/" "$dest/$dir/"
+done
+cp "packaging/$app.svg" "$dest/packaging/"
+mkdir -p "$dest/assets"
+mkdir -p "$dest/kernels" "$dest/assets/fonts" "$dest/agent/sqlite"
+cp scripts/build-agent.sh "$dest/scripts/"
+cp agent/*.blood "$dest/agent/"
+cp agent/sqlite/*_tests.blood "$dest/agent/sqlite/"
+cp -a assets/models "$dest/assets/"
+rsync -rpt --exclude='__pycache__/' --exclude='*.pyc' --exclude='*.pyo' --exclude='.ruff_cache/' \
+    assets/icons/ "$dest/assets/icons/"
+mkdir -p "$dest/assets/controls"
+cp assets/controls/creator-micro.shortcuts.json "$dest/assets/controls/"
+cp -a assets/fonts/geistmono "$dest/assets/fonts/"
+rsync -rt --prune-empty-dirs --exclude='.blood/' --include='*/' --include='*.blood' --include='/licenses/***' --exclude='*' kernels/ "$dest/kernels/"
+uv run --no-project python "$dest/scripts/release-metadata.py" --source-only
+uv run --no-project python "$dest/scripts/audit-blood.py" >/dev/null
+# No symlinks to components outside the release, no binary or language caches.
+bad=$(find "$dest" \( -type l -o -name '*.rs' -o -name '*.c' -o -name '*.cpp' -o -name Cargo.toml -o -name Cargo.lock -o -name .git -o -name .blood -o -name __pycache__ -o -name '*.so' -o -name '*.o' \) -print -quit)
+[[ -z $bad ]] || { echo "Unexpected archive entry $bad" >&2; exit 1; }
+tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 --mode=u+rwX,go+rX,go-w --format=gnu -C "$stage" -cf - "$app-blood" | xz -4 -T1 >"$stage/source.xz"
+xz -t "$stage/source.xz"
+ln "$stage/source.xz" "$out"
+sha256sum "$out"

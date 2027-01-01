@@ -1,0 +1,91 @@
+/// A decision made on this desktop wins over the source's XMP hints. It is
+/// keyed by source identity, without the content fingerprint, so metadata
+/// refreshes, tombstones and later reappearances cannot erase the decision.
+/// All operations in this file work without process access.
+namespace shadowroom.remote
+
+struct DecisionEdit {
+    rating: Option<u64> = .None
+    flag: str = ""
+    label: str = ""
+    trashed: Option<bool> = .None
+    reset: bool = false
+}
+
+fn DecisionEdit.changed(e: DecisionEdit) -> bool {
+    e.rating is .Some(_) || e.flag != "" || e.label != "" || e.trashed is .Some(_)
+}
+
+fn flag_name(value: str) -> str fails { Fault } {
+    match std.text.ascii_lower_str(value) {
+        "none" => "None", "pick" => "Pick", "reject" => "Reject",
+        _ => fail refused("Use --flag none, pick or reject"),
+    }
+}
+
+fn label_name(value: str) -> str fails { Fault } {
+    match std.text.ascii_lower_str(value) {
+        "none" => "None", "red" => "Red", "yellow" => "Yellow", "green" => "Green", "blue" => "Blue", "purple" => "Purple",
+        _ => fail refused("Use --label none, red, yellow, green, blue or purple"),
+    }
+}
+
+fn Decision.json(d: Decision) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    put_u64(mut out, "rating", d.rating)
+    put_text(mut out, "flag", d.flag)
+    put_text(mut out, "label", d.label)
+    put_json(mut out, "trashed", "${d.trashed}")
+    out.push_byte('}')
+    done(out)
+}
+
+priv fn decision_id(device: str, k: Key) -> str {
+    let identity = std.json.encode<Vec<str>>([device.clone(), k.root.clone(), k.volume.clone(), k.path.clone()])
+    digest(std.bytes.of_str(identity))
+}
+
+fn local_decision(folder: str, device: str, k: Key) -> Option<Decision> needs { Sys } fails { Fault } {
+    let id = decision_id(device, k)
+    let .Some(data) = load_checked(std.path.join(folder, "${id}.decision"), 1024)? else { return .None }
+    let v = parse_object(data.view_of())?
+    if u64_of(v, "version")? != 1 || text_of(v, "identity")? != id { fail refused("Local decision belongs to a different photo") }
+    let .Some(d) = v.get_view("decision") else { fail refused("Missing local decision") }
+    unique_fields(d)?
+    .Some(read_decision(d)?)
+}
+
+fn edit_decision(folder: str, device: str, row: Record, change: DecisionEdit) needs { Sys } fails { Fault } {
+    let id = decision_id(device, row.key)
+    let path = std.path.join(folder, "${id}.decision")
+    let effective = row.photo.decision.clone()
+    if change.reset {
+        // Explicit reset also recovers a damaged decision for this one key.
+        let entry = try std.sys.Fs.lstat(path)
+        if entry is .Ok(st) {
+            if st.kind != .File || st.nlink != 1 { fail refused("Invalid local decision file") }
+            std.sys.Fs.remove(path) catch { e => fail io_fault(e) }
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder)) catch { e => fail io_fault(e) }
+        }
+        if entry is .Err(e) { if e.kind != .NotFound { fail io_fault(e) } }
+    } else {
+        if local_decision(folder, device, row.key)? is .Some(d) { effective = d }
+        if change.rating is .Some(stars) { effective.rating = stars }
+        if change.flag != "" { effective.flag = change.flag.clone() }
+        if change.label != "" { effective.label = change.label.clone() }
+        if change.trashed is .Some(flag) { effective.trashed = flag }
+        let text = "{\"version\":1,\"identity\":\"${id}\",\"decision\":${effective.json()}}"
+        save_checked(path, std.bytes.of_str(text))?
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    put_text(mut out, "type", "decision")
+    put_text(mut out, "device_id", device)
+    put_json(mut out, "key", row.key.json())
+    put_text(mut out, "decision_origin", if change.reset { "remote" } else { "local" })
+    put_json(mut out, "decision", effective.json())
+    put_json(mut out, "source_decision", row.photo.decision.json())
+    out.push_byte('}')
+    print_line(done(out))?
+}

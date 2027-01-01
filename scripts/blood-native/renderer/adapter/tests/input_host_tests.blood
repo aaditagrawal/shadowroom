@@ -1,0 +1,93 @@
+namespace photonic_dawn
+
+// Packets pass through the same native callback ABI as the SDK, including
+// the 24-byte HostEvent by value. No compositor or system keymap is required.
+priv extern service HostProbe {
+    @c_symbol("ph_dawn_test_address")
+    priv fn address_callback() -> std.ffi.CFn<fn(std.ffi.MutPtr<InputEvent>) -> u64>
+    @indirect priv fn address(cb: u64, mut record: InputEvent) -> u64
+    priv fn store(dst: u64, src: InputEvent, size: u64) -> u64 = "memcpy"
+    priv fn mark(dst: u64, @ptr src: [u8], size: u64) -> u64 = "memcpy"
+    @c_symbol("ph_dawn_test_sym")
+    priv fn sym() -> std.ffi.CFn<fn(u64, u32) -> u32>
+    @c_symbol("ph_dawn_test_scalar")
+    priv fn scalar() -> std.ffi.CFn<fn(u32) -> u32>
+    @c_symbol("ph_dawn_test_named")
+    priv fn named() -> std.ffi.CFn<fn(u32) -> i32>
+    @c_symbol("ph_dawn_test_modifiers")
+    priv fn modifiers() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("ph_dawn_test_update")
+    priv fn update() -> std.ffi.CFn<fn(u64, u32, u32, u32, u32, u32, u32) -> u32>
+    @c_symbol("ph_dawn_test_clock")
+    priv fn clock() -> std.ffi.CFn<fn() -> u64>
+    @c_symbol("ph_dawn_test_core")
+    priv fn core() -> std.ffi.CFn<fn(u64, u8, u16, u32, u64) -> u32>
+    @c_symbol("ph_dawn_test_push")
+    priv fn push() -> std.ffi.CFn<fn(u64, move InputEvent) -> ()>
+    @c_symbol("ph_dawn_test_point")
+    priv fn point() -> std.ffi.CFn<fn(u64, u32, u32, f64, f64) -> ()>
+}
+
+@c_fn("ph_dawn_test_address")
+pub fn test_address(record: std.ffi.MutPtr<InputEvent>) -> u64 { record.raw() }
+@c_fn("ph_dawn_test_sym")
+pub fn test_sym(_keyboard: u64, key: u32) -> u32 { if key == 38 { 65 } else { key } }
+@c_fn("ph_dawn_test_scalar")
+pub fn test_scalar(key: u32) -> u32 { key }
+@c_fn("ph_dawn_test_named")
+pub fn test_named(key: u32) -> i32 { input_named_key(key) }
+@c_fn("ph_dawn_test_modifiers")
+pub fn test_modifiers(keyboard: u64) -> u32 { keyboard.to_u32() }
+@c_fn("ph_dawn_test_update")
+pub fn test_update(_keyboard: u64, _mods: u32, _latched: u32, _locked: u32, _layout: u32, _latched_layout: u32, _group: u32) -> u32 { 0 }
+@c_fn("ph_dawn_test_clock")
+pub fn test_clock() -> u64 { 987654321 }
+@c_fn("ph_dawn_test_core")
+pub fn test_core(_shell: u64, key: u8, state: u16, _sym: u32, overridden: u64) -> u32 {
+    if key != 38 || state != 7 { return 0 }
+    provide { std.Unsafe } { provide { HostProbe } { let _ = HostProbe.mark(overridden, [1u8], 1) } }
+    0xff67
+}
+@c_fn("ph_dawn_test_push")
+pub fn test_push(shell: u64, move event: InputEvent) {
+    provide { std.Unsafe } { provide { HostProbe } { let _ = HostProbe.store(shell, event, 24) } }
+}
+@c_fn("ph_dawn_test_point")
+pub fn test_point(shell: u64, kind: u32, mods: u32, x: f64, y: f64) {
+    test_push(shell, InputEvent { kind, mods, a: (x * 16.0).to_i32(), b: (y * 16.0).to_i32(), t_ns: 0 })
+}
+
+test "Wayland key-up, X11 core overrides and pointer dispatch use the host ABI" {
+    provide { std.Unsafe } { provide { HostProbe } {
+        let api = InputMethods {
+            symbol: HostProbe.sym().raw(), scalar: HostProbe.scalar().raw(), named: HostProbe.named().raw(),
+            modifiers: HostProbe.modifiers().raw(), update: HostProbe.update().raw(),
+            clock: HostProbe.clock().raw(), push: HostProbe.push().raw()
+        }
+        let event = InputEvent { kind: 0, mods: 0, a: 0, t_ns: 0 }
+        let shell = HostProbe.address(HostProbe.address_callback().raw(), mut event)
+        let active = true
+        input_wayland_up(api, shell, 3, 1, 38, mut active, 38)
+        assert event.kind == 0 && active
+        input_wayland_up(api, shell, 3, 0, 38, mut active, 38)
+        assert !active && event.kind == 18 && event.mods == 3 && event.a == 97 && event.b == 0 && event.t_ns == 987654321
+        input_wayland_up(api, shell, 3, 0, 0xffd5, mut active, 38)
+        assert event.a == 0xf71b
+        let pending = 0u64
+        let lookup = HostProbe.core().raw()
+        input_x11_up(api, shell, 1, 0, mut pending, true, true, 38, 100, 7, 1, 0, lookup)
+        assert event.a == 0xf71b
+        input_x11_up(api, shell, 1, 0, mut pending, false, true, 38, 100, 7, 1, 0, lookup)
+        assert event.kind == 18 && event.mods == 1 && event.a == 0xf735
+        input_x11_up(api, shell, 1, 0, mut pending, false, true, 38, 100, 0, 1, 0, lookup)
+        assert event.a == 97
+        let point = HostProbe.point().raw()
+        input_x11_point(point, shell, 4, 4, 2, 1.5, 4.0)
+        assert event.kind == 18
+        input_x11_point(point, shell, 3, 4, 2, 1.5, 4.0)
+        assert event.kind == 4 && event.mods == 65538 && event.a == 24 && event.b == 64
+        let left = true
+        input_wayland_point(point, shell, 0x111, 0, mut left, 7, -1.0, 21.5)
+        assert left && event.kind == 5 && event.mods == 65543 && event.a == -16 && event.b == 344
+    } }
+}

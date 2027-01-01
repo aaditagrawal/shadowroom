@@ -1,0 +1,439 @@
+/// Duplicates, bursts and closed eyes: checks that run only when asked and only add hints.
+namespace shadowroom.desktop
+
+/// Photos in one step of the closed eyes check. Small, so stopping and quitting stay quick.
+const EYES_STEP: u64 = 8
+
+pub struct CheckOptions {
+    pub review_copies: bool = false
+    pub group: str = "burst"
+    pub gap: u64 = 2000
+    pub distance: u64 = 8
+    pub sensitivity: str = "medium"
+    pub boxes: bool = false
+}
+
+/// Coordinates are normalized to 10,000 units in the upright photo.
+pub struct FaceBox {
+    pub left: u64
+    pub top: u64
+    pub width: u64
+    pub height: u64
+    pub closed: bool
+    pub confidence: u64
+}
+
+pub fn State.check_options(s: State) -> CheckOptions {
+    CheckOptions { group: s.group_mode.clone(), gap: s.group_gap, distance: s.group_distance, sensitivity: s.sensitivity.clone(),
+        boxes: s.has("eye-boxes"), review_copies: s.has("duplicate-guard") }
+}
+
+pub fn State.group_name(s: State) -> str {
+    match s.group_mode { "time" => "Time groups", "visual" => "Similar photos", "pairs" => "RAW pairs", "off" => "Grouping off", _ => "Bursts" }
+}
+
+priv fn slot(what: Check) -> u64 { match what { .Duplicates => 0, .Bursts => 1, .Eyes => 2 } }
+
+pub fn check_filter(what: Check) -> Filter { match what { .Duplicates => .Duplicates, .Bursts => .Bursts, .Eyes => .Eyes } }
+
+/// Command name: what running it will do now.
+pub fn State.check_name(s: State, what: Check) -> str {
+    if s.checking == .Some(what) {
+        return match what {
+            .Duplicates => "Duplicates…"
+            .Bursts => "Bursts…"
+            .Eyes => "Stop, eyes ${s.eyes_at}/${s.photos.len()}"
+        }
+    }
+    let done = s.checked[slot(what)]
+    match what {
+        .Duplicates => if done { "Duplicates" } else { "Find duplicates" }
+        .Bursts => if done { s.group_name() } else if s.group_mode == "burst" { "Find bursts" } else { s.group_name() }
+        .Eyes => if done { "Closed eyes" } else { "Check closed eyes" }
+    }
+}
+
+pub fn State.check_done(s: State, what: Check) -> bool { s.checked[slot(what)] }
+
+/// Start a check, or show its result when it has finished. Running the eyes check again stops it.
+pub fn State.check(mut s: State, what: Check) {
+    s.dirty = true
+    let feature = match what { .Duplicates => "duplicates", .Bursts => "groups", .Eyes => "eyes" }
+    if !s.has(feature) {
+        s.say("This engine build does not have that check", .Bad)
+        return
+    }
+    if what == .Bursts && s.group_mode == "off" {
+        s.begin_preferences_page("groups")
+        return
+    }
+    if s.checked[slot(what)] {
+        if what == .Duplicates { s.show_duplicate_sets(); return }
+        let keep = s.current()
+        s.limited = false
+        s.filter = check_filter(what)
+        s.refilter(keep)
+        s.pick_only()
+        s.reveal()
+        return
+    }
+    if s.checking is .Some(busy) {
+        if busy == .Eyes && what == .Eyes {
+            // Advance the generation to release the worker and skip any reply already in flight.
+            s.checking = .None
+            s.gen += 1
+            s.eye_action = false
+            s.eye_targets = []
+            s.eye_scope = Set.new()
+            s.say("Closed eyes check stopped", .Quiet)
+        } else { s.say("Another check is still running", .Quiet) }
+        return
+    }
+    if s.photos.is_empty() || s.loading { return }
+    s.checking = .Some(what)
+    s.say(if what == .Eyes { "Checking eyes. Hints only, nothing is rejected" } else { "Checking the folder. Nothing is changed" }, .Quiet)
+    if what == .Eyes {
+        s.eye_partial = !s.eye_scope.is_empty()
+        for p in mut s.photos {
+            if s.eye_partial && !s.eye_scope.contains(p.path) { continue }
+            p.closed = 0
+            p.faces = 0
+            p.judged = false
+            p.outlines = []
+        }
+        s.eyes_at = 0
+        s.eyes_failed = 0
+        s.eyes_read = 0
+        s.eyes_step()
+    } else {
+        let options = s.check_options()
+        let folder = if what == .Duplicates { s.duplicate_folder() } else { s.folder.clone() }
+        if what == .Duplicates { s.duplicate_scope = s.scope.clone() }
+        s.ops.push(.Check { what, gen: s.gen, folder, files: [], options })
+    }
+}
+
+priv fn State.eyes_step(mut s: State) {
+    let files: Vec<str> = []
+    let end = s.eyes_at
+    while end < s.photos.len() && files.len() < EYES_STEP {
+        if !s.photos[end].trashed && !is_video(s.photos[end].path) && (s.eye_scope.is_empty() || s.eye_scope.contains(s.photos[end].path)) {
+            files.push(s.photos[end].path.clone())
+        }
+        end += 1
+    }
+    s.eyes_end = end
+    s.eyes_asked = files.len()
+    if files.is_empty() {
+        s.checked_step(.Eyes, s.gen, [], "")
+        return
+    }
+    let options = s.check_options()
+    s.ops.push(.Check { what: .Eyes, gen: s.gen, folder: s.folder.clone(), files: move files, options })
+}
+
+/// Take an answer: rows of (path, group or closed eyes, faces). Answers for another folder are dropped.
+pub fn State.checked_step(mut s: State, what: Check, gen: u64, rows: Vec<(str, u64, u64)>, error: str) {
+    if gen != s.gen || s.checking != .Some(what) { return }
+    s.dirty = true
+    // An error with rows means that some photos could not be read; the rest still count.
+    if !error.is_empty() && rows.is_empty() && what != .Eyes {
+        s.checking = .None
+        s.eye_action = false
+        s.eye_targets = []
+        s.say("The check failed: $error", .Bad)
+        return
+    }
+    let places: Map<str, u64> = Map.new()
+    let start = if what == .Eyes { s.eyes_at } else { 0 }
+    let stop = if what == .Eyes { std.num.min(s.photos.len(), s.eyes_end) } else { s.photos.len() }
+    for i in start..stop {
+        if what != .Eyes || (!is_video(s.photos[i].path) && (s.eye_scope.is_empty() || s.eye_scope.contains(s.photos[i].path))) {
+            places.insert(s.photos[i].path.clone(), i)
+        }
+    }
+    let known: u64 = 0
+    for row in rows {
+        let .Some(i) = places.remove(row.0) else { continue }
+        if s.photos[i].trashed || (what == .Eyes && row.1 > row.2) || (what == .Duplicates && !s.in_scope(s.photos[i])) { continue }
+        known += 1
+        match what {
+            .Duplicates => { s.photos[i].copies = row.1; s.photos[i].copy_signature = row.2 }
+            .Bursts => { s.photos[i].burst = row.1 }
+            .Eyes => {
+                s.photos[i].judged = true
+                s.photos[i].closed = row.1
+                s.photos[i].faces = row.2
+            }
+        }
+    }
+    if what == .Eyes {
+        let end = std.num.min(s.photos.len(), s.eyes_end)
+        let asked = s.eyes_asked
+        s.eyes_read += known
+        s.eyes_failed += asked - std.num.min(known, asked)
+        if end == s.photos.len() && s.eyes_read == 0 && (!error.is_empty() || s.eyes_failed > 0) {
+            s.checking = .None
+            s.eye_action = false
+            s.eye_targets = []
+            s.eye_scope = Set.new()
+            s.say(if error.is_empty() { "Could not check any of the selected photos" } else { "The check failed: $error" }, .Bad)
+            return
+        }
+        s.eyes_at = end
+        if end < s.photos.len() {
+            if !s.quitting { s.eyes_step() } else { s.checking = .None }
+            return
+        }
+    } else { s.drop_lone(what) }
+    s.checking = .None
+    if what == .Eyes { s.eye_scope = Set.new() }
+    s.checked[slot(what)] = true
+    if what == .Bursts { s.update_open_bursts() }
+    let n = s.count(check_filter(what))
+    let missed = if what == .Eyes && s.eyes_failed > 0 { " · ${s.eyes_failed} not checked" } else if what != .Eyes && !error.is_empty() { " · some photos could not be read" } else { "" }
+    s.say(match what {
+        .Duplicates => if n == 0 { "No duplicates$missed" } else { "${s.duplicate_summary()}$missed" }
+        .Bursts => if n == 0 { "No bursts$missed" } else { "$n photos belong to bursts$missed" }
+        .Eyes => if s.eyes_read == 0 { "No eligible still photos to check" } else if n == 0 { "No closed eyes found$missed" } else { "$n photo${plural(n)} may have closed eyes$missed" }
+    }, .Good)
+    if what == .Duplicates && n > 0 && s.mode == .Catalog && s.has("duplicate-guard") {
+        s.show_duplicate_sets()
+    } else if s.filter == check_filter(what) { s.refilter(s.current()); s.pick_only(); s.reveal() }
+    if s.eye_action { s.prepare_eye_decision() }
+}
+
+/// A group needs two members; after moving photos to Trash some have one left.
+pub fn State.drop_lone(mut s: State, what: Check) {
+    let sizes: Map<u64, u64> = Map.new()
+    for p in s.photos {
+        if p.trashed { continue }
+        let g = if what == .Duplicates { p.copies } else { p.burst }
+        sizes.insert(g, (sizes.lookup(g) ?? 0) + 1)
+    }
+    for p in mut s.photos {
+        if what == .Duplicates { if (sizes.lookup(p.copies) ?? 0) < 2 { p.copies = 0; p.copy_signature = 0 } }
+        else if (sizes.lookup(p.burst) ?? 0) < 2 { p.burst = 0 }
+    }
+}
+
+/// `[` and `]`: the first frame in view of the previous or next burst.
+pub fn State.next_burst(mut s: State, back: bool) {
+    if !s.checked[1] {
+        if s.checking.is_none() { s.check(.Bursts) }
+        return
+    }
+    let here = if s.current() is .Some(i) { s.photos[i].burst } else { 0 }
+    let at = s.cursor
+    let found: Option<u64> = .None
+    if back {
+        while at > 0 {
+            at -= 1
+            let g = s.photos[s.shown[at]].burst
+            if g == 0 || g == here { continue }
+            while at > 0 && s.photos[s.shown[at - 1]].burst == g { at -= 1 }
+            found = .Some(at)
+            break
+        }
+    } else {
+        for k in (at + 1)..s.shown.len() {
+            let g = s.photos[s.shown[k]].burst
+            if g > 0 && g != here {
+                found = .Some(k)
+                break
+            }
+        }
+    }
+    if found is .Some(k) { s.go(k, false) } else { s.say(if back { "No earlier burst" } else { "No later burst" }, .Quiet) }
+}
+
+/// Position in view of the photo that decisions apply to, from 1; 0 when it is filtered out.
+pub fn State.position(s: State) -> u64 {
+    let .Some(i) = s.active() else { return 0 }
+    for k in 0..s.shown.len() { if s.shown[k] == i { return k + 1 } }
+    0
+}
+
+/// Short hints for badges.
+pub fn hints(p: Photo) -> Vec<str> {
+    let out: Vec<str> = []
+    if is_video(p.path) { out.push("Video") }
+    if p.copies > 0 { out.push("Copy ${p.copies}") }
+    if p.burst > 0 { out.push("Burst ${p.burst}") }
+    if p.closed > 0 { out.push("Eyes?") }
+    out
+}
+/// Ignore malformed boxes and rows for another file. Clip only at the image edge.
+pub fn parse_boxes(text: str) -> Vec<(str, FaceBox)> {
+    let boxes: Vec<(str, FaceBox)> = []
+    for row in text.lines() {
+        let p = row.split("\t")
+        if p.len() != 7 || !p[6].starts_with("/") { continue }
+        let x = std.num.parse_u64(p[0]) ?? 10000
+        let y = std.num.parse_u64(p[1]) ?? 10000
+        let w = std.num.parse_u64(p[2]) ?? 0
+        let h = std.num.parse_u64(p[3]) ?? 0
+        let score = std.num.parse_u64(p[5]) ?? 101
+        if x >= 10000 || y >= 10000 || w == 0 || h == 0 || w > 10000 || h > 10000 || score > 100 { continue }
+        if p[4] != "0" && p[4] != "1" { continue }
+        boxes.push((p[6].clone(), FaceBox {
+            left: x, top: y, width: std.num.min(w, 10000 - x), height: std.num.min(h, 10000 - y),
+            closed: p[4] == "1", confidence: score
+        }))
+    }
+    boxes
+}
+
+pub fn State.add_boxes(mut s: State, gen: u64, boxes: Vec<(str, FaceBox)>) {
+    if gen != s.gen || s.checking != .Some(.Eyes) { return }
+    let requested: Map<str, u64> = Map.new()
+    for i in s.eyes_at..std.num.min(s.photos.len(), s.eyes_end) {
+        let .Some(p) = s.photos.get_view(i) else { continue }
+        if !p.trashed && !is_video(p.path) && (s.eye_scope.is_empty() || s.eye_scope.contains(p.path)) { requested.insert(p.path.clone(), i) }
+    }
+    for row in boxes {
+        if requested.lookup(row.0) is .Some(i) && s.photos[i].outlines.len() < 24 { s.photos[i].outlines.push(row.1.clone()) }
+    }
+}
+
+pub fn State.invalidate_groups(mut s: State) {
+    if s.checking == .Some(.Bursts) { s.gen += 1; s.checking = .None; s.eye_action = false; s.eye_targets = [] }
+    s.checked[1] = false
+    for p in mut s.photos { p.burst = 0 }
+    s.open_bursts = Set.new()
+    if s.filter is .Bursts | .Unresolved { s.filter = .All; s.refilter(s.current()); s.pick_only(); s.reveal() }
+}
+
+pub fn State.regroup(mut s: State, mode: str) {
+    if s.checking.is_some() && s.checking != .Some(.Bursts) { s.say("Finish the current check first", .Quiet); return }
+    if !(mode == "burst" || mode == "time" || mode == "visual" || mode == "off" || (mode == "pairs" && s.has("pairs"))) { return }
+    s.group_mode = mode.clone()
+    s.invalidate_groups()
+    s.remember()
+    if mode == "off" { s.say("Grouping off", .Quiet) } else { s.check(.Bursts) }
+}
+
+pub fn State.invalidate_eyes(mut s: State) {
+    if s.checking == .Some(.Eyes) { s.gen += 1; s.checking = .None }
+    s.eye_scope = Set.new()
+    s.eye_targets = []
+    s.checked[2] = false
+    s.eye_focus = .None
+    s.eye_action = false
+}
+
+pub fn State.eye_sensitivity(mut s: State, value: str) {
+    if value != "low" && value != "medium" && value != "high" { return }
+    if s.checking.is_some() && s.checking != .Some(.Eyes) { s.say("Finish the current check first", .Quiet); return }
+    s.sensitivity = value.clone()
+    s.invalidate_eyes()
+    s.remember()
+    s.check(.Eyes)
+}
+
+/// Freeze the scope at invocation. A later change of cursor or filter cannot enlarge the batch.
+pub fn State.request_eye_decision(mut s: State) {
+    if s.loading || s.mode == .Import || s.net.active || !s.has("eyes") || s.changing_files { return }
+    if s.checking.is_some() && s.checking != .Some(.Eyes) && s.checking != .Some(.Bursts) {
+        s.say("Finish the current check first", .Quiet)
+        return
+    }
+    if s.better_only && s.group_mode == "off" { s.say("Enable grouping or choose Always in Eye detection", .Quiet); return }
+    let subset = s.selected_count() > 1
+    let paths: Vec<str> = []
+    for i in s.shown {
+        if (!subset || s.photos[i].picked) && !s.photos[i].trashed && !is_video(s.photos[i].path) { paths.push(s.photos[i].path.clone()) }
+    }
+    if paths.is_empty() { s.say("No photos to check in this view", .Quiet); return }
+    s.eye_targets = move paths
+    s.eye_better = s.better_only
+    s.eye_action = true
+    s.prepare_eye_decision()
+}
+
+pub fn State.prepare_eye_decision(mut s: State) {
+    if !s.eye_action || s.quitting || s.checking.is_some() { return }
+    if !s.checked[2] || s.eye_partial {
+        // A view-only check may not include this frozen selection. The engine caches detections.
+        s.checked[2] = false
+        s.eye_scope = Set.new()
+        s.check(.Eyes)
+        return
+    }
+    if s.eye_better && !s.checked[1] { s.check(.Bursts); return }
+    let paths: Set<str> = Set.new()
+    for f in s.eye_targets { let _ = paths.insert(f.clone()) }
+    let candidates = s.blink_candidates(paths, s.eye_better)
+    s.eye_action = false
+    s.eye_targets = []
+    if candidates.is_empty() {
+        s.say(if s.eye_better { "No undecided blink has a better alternative in this batch" } else { "No undecided blinks in this selection" }, .Quiet)
+        return
+    }
+    if s.dialog != .None { s.say("Checks complete. Run Auto-Reject again to review the batch.", .Quiet); return }
+    s.confirm_files("eyes", candidates)
+}
+
+/// The user confirms a flag change only. It goes through the same ordered writer and Undo as X.
+pub fn State.reject_eyes(mut s: State) {
+    let changes: Vec<Change> = []
+    let paths: Set<str> = Set.new()
+    for f in s.plan { let _ = paths.insert(f.clone()) }
+    for p in mut s.photos {
+        if !paths.contains(p.path) || p.trashed || p.flag != 0 || p.closed == 0 || !p.judged { continue }
+        changes.push(Change { path: p.path.clone(), before: (p.rating, 0, p.label), after: (p.rating, -1, p.label) })
+        p.flag = -1
+    }
+    let n = changes.len()
+    if n > 0 {
+        s.save_all(changes)
+        s.undo.push(move changes)
+        s.redo = []
+        s.refilter(s.current())
+        s.pick_only()
+        s.reveal()
+    }
+    s.say("Rejected $n possible blink${plural(n)} · Ctrl+Z to undo", .Good)
+}
+pub fn State.check_eyes_in_view(mut s: State) {
+    if s.loading || s.net.active || s.mode == .Import || !s.has("eyes") { return }
+    if s.checking.is_some() { s.check(.Eyes); return }
+    s.eye_scope = Set.new()
+    for i in s.shown {
+        if !s.photos[i].trashed && !is_video(s.photos[i].path) { let _ = s.eye_scope.insert(s.photos[i].path.clone()) }
+    }
+    if s.eye_scope.is_empty() { s.say("No photos to check in this view", .Quiet); return }
+    s.eye_action = false
+    s.eye_targets = []
+    s.checked[2] = false
+    s.badges = true
+    s.check(.Eyes)
+}
+
+/// Within a burst, only a frame with strictly fewer blinks and at least
+/// as many judged faces qualifies. Ties cannot qualify one another.
+pub fn State.blink_candidates(s: State, paths: Set<str>, better: bool) -> Vec<str> {
+    let members: Vec<(u64, u64, u64)> = []
+    let candidates: Vec<str> = []
+    for i in 0..s.photos.len() {
+        let .Some(p) = s.photos.get_view(i) else { continue }
+        if !paths.contains(p.path) || p.trashed || !p.judged || p.flag < 0 || p.faces == 0 || p.closed > p.faces { continue }
+        if better {
+            if p.burst > 0 { members.push((p.burst, p.closed, i)) }
+        } else if p.flag == 0 && p.closed > 0 { candidates.push(p.path.clone()) }
+    }
+    if !better { return candidates }
+    members.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    let group: u64 = 0
+    let closed: u64 = 0
+    let most: u64 = 0
+    let previous: u64 = 0
+    for row in members {
+        if group != row.0 { most = 0; previous = 0; group = row.0 }
+        if closed != row.1 { previous = most; closed = row.1 }
+        let .Some(p) = s.photos.get_view(row.2) else { continue }
+        if p.flag == 0 && p.closed > 0 && previous >= p.faces { candidates.push(p.path.clone()) }
+        most = std.num.max(most, p.faces)
+    }
+    candidates
+}

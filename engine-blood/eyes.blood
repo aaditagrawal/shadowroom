@@ -1,0 +1,209 @@
+/// Closed eyes: the networks run in `kernels/eyes`, with the limits and rules
+/// of `src/eyes.rs`. Everything stays on this computer.
+namespace shadowroom.engine
+
+/// Floats per face from `analyze`.
+priv const FACE: u64 = 10
+/// Closed eyes are judged at this size, as in the Rust application.
+priv const EYES_EDGE: u64 = 2560
+
+priv struct Network { plan: Vec<u32>, weights: Vec<f32> }
+
+/// Presence, eye distance, head turn and both eye ratios of each face, as `auto_reject` reads them.
+priv struct Look { faces: Vec<f32>, problem: str }
+
+priv fn network(which: u32) -> Network needs { Codecs } fails { Problem } {
+    let file = model_file(which)
+    let n = Network { plan: [], weights: [] }
+    let need: [u64; 2] = [0, 0]
+    // The first pass only counts.
+    let first = shadowroom.eyes.model(file, which, mut n.plan, mut n.weights, mut need)
+    if first == 3 {
+        n.plan = Vec.filled(need[0], 0)
+        n.weights = Vec.filled(need[1], 0.0)
+        if shadowroom.eyes.model(file, which, mut n.plan, mut n.weights, mut need) == 1 { return n }
+    }
+    fail Problem { text: "The network for closed eyes cannot be read" }
+}
+
+priv fn look_at(path: str, detector: Network, mesh: Network, partner: str) -> Vec<f32> needs { std.sys.Fs, Codecs, shadowroom.eyes.Libm } fails { Problem } {
+    let picture = preview_with(path, EYES_EDGE, partner)?
+    let faces: Vec<f32> = Vec.filled(24 * FACE, 0.0)
+    let counts: [u64; 2] = [0, 0]
+    let scratch: Vec<f32> = []
+    let state: i32 = 3
+    for _ in 0..2u64 {
+        state = shadowroom.eyes.analyze(picture.pixels, picture.w, picture.h, detector.plan, detector.weights, mesh.plan, mesh.weights,
+            mut scratch, mut faces, mut counts)
+        if state != 3 { break }
+        scratch = Vec.filled(counts[1], 0.0)
+    }
+    if state != 1 { fail Problem { text: "${path}: its faces cannot be checked" } }
+    faces.truncate(counts[0] * FACE)
+    faces
+}
+
+/// Prints CLOSED, FACES, CONFIDENCE in percent and PATH for each photo. With
+/// `reject`, undecided photos with closed eyes also get a reject flag: all of
+/// them (`always`), or only those with a better photo in their burst (`better`).
+pub fn eyes(inputs: [str], sensitivity: str, reject: str, boxes: bool) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks, Codecs, shadowroom.eyes.Libm, shadowroom.sqlite.Native } fails { Problem } {
+    let threshold: f32 = match sensitivity { "low" => 0.9, "medium" => 0.75, "high" => 0.5, _ => fail Problem { text: "The sensitivity must be low, medium or high" } }
+    if reject != "" && reject != "better" && reject != "always" { fail Problem { text: "--reject must be better or always" } }
+    let files: Vec<str> = []
+    let is_folder = inputs.len() == 1 && ((std.sys.Fs.stat(inputs[0]) catch { e => fail problem(e) }).kind == .Dir)
+    if is_folder {
+        let found = visible_scan(inputs[0], true)?
+        warn_all(found.warnings)
+        files = primary_shots(found.files)
+    } else {
+        let seen = Set.new<str>()
+        for f in inputs {
+            let path = real_file(f)?
+            if kind_of(path) == .Video { continue }
+            if !kind_of(path).is_photo() { fail Problem { text: "${path}: not a photo" } }
+            if seen.insert(path.clone()) { files.push(path) }
+        }
+    }
+    if files.len() == 0 { return 0 }
+    let db = open_store()?
+    defer db.close()
+    let pairs = partners_in(files)?
+    let detector = Network { plan: [], weights: [] }
+    let mesh = Network { plan: [], weights: [] }
+    let faces: Vec<f32> = []; let ends: Vec<u32> = []; let checked: Vec<bool> = []
+    let shut: Vec<bool> = []
+    let failed: u64 = 0
+    // Each photo needs about 100 MB while it is checked.
+    let step = std.num.min<u64>(std.tasks.Tasks.width(), 4)
+    let at: u64 = 0
+    while at < files.len() {
+        let end = std.num.min<u64>(at + step, files.len())
+        let batch: Vec<str> = []
+        for f in files.view_of()[at..end] { batch.push(f.clone()) }
+        let done = cached_looks(db, batch, pairs, mut detector, mut mesh)?
+        for i in 0..batch.len() {
+            let look = done[i]
+            checked.push(look.problem == "")
+            let judged: u64 = 0; let closed: u64 = 0; let most: f32 = 0.0
+            for k in 0..look.faces.len() / FACE {
+                let f = look.faces.view_of()[k * FACE..k * FACE + FACE]
+                for j in [5u64, 9, 8, 6, 7] { faces.push(f[j]) }
+                if !(f[5] >= 0.5 && f[9] >= 20.0 && f[8].abs() <= 0.55) { continue }
+                judged += 1
+                let confidence = (0.25 - (f[6] + f[7]) / 2.0) / 0.15
+                if boxes { print_face(f, confidence, threshold, batch[i])? }
+                if confidence < threshold { continue }
+                closed += 1
+                most = std.num.max<f32>(most, std.num.min<f32>(confidence, 1.0))
+            }
+            ends.push((faces.len() / 5).to_u32())
+            shut.push(closed > 0)
+            if look.problem != "" { std.sys.Stdio.eprintln(look.problem); failed += 1; continue }
+            if !boxes { say("${closed}\t${judged}\t${(most * 100.0 + 0.5).to_u64()}\t${batch[i]}\n")? }
+        }
+        at = end
+    }
+    if reject != "" { reject_closed(files, reject == "better", threshold, faces, ends, checked, shut)? }
+    if failed > 0 { 1 } else { 0 }
+}
+
+priv fn reject_closed(files: Vec<str>, better: bool, threshold: f32, faces: [f32], ends: [u32], checked: [bool], shut: [bool]) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks, Codecs, shadowroom.sqlite.Native } fails { Problem } {
+    let n = files.len()
+    let chosen: Vec<u8> = Vec.filled(n, 0)
+    let groups: Vec<u32> = if better { group_roots(files, 3, 1500, 10)? } else { [] }
+    let db = open_store()?
+    defer db.close()
+    let state: Vec<u8> = []
+    for i in 0..n {
+        let d = decision_of(db, files[i]) catch { e => fail db_problem(e) }
+        state.push((if d.flag > 0 { 1u8 } else if d.flag < 0 { 2u8 } else { 0u8 }) | (if d.trashed != 0 { 4u8 } else { 0u8 }) | (if checked[i] { 8u8 } else { 0u8 }))
+        if !better && shut[i] && d.flag == 0 && d.trashed == 0 { chosen[i] = 1 }
+    }
+    if better && n > 0 {
+        let need: [u64; 1] = [0]
+        let room: Vec<u32> = Vec.filled(n * 5, 0)
+        if shadowroom.eyes.auto_reject(state, groups, ends, faces, n.to_u32(), threshold, mut room, mut chosen, mut need) != 1 {
+            fail Problem { text: "The photos to reject could not be chosen" }
+        }
+    }
+    let edits: Vec<Edit> = []
+    for i in 0..n { if chosen[i] != 0 { edits.push(Edit { path: files[i].clone(), change: Change { flag: .Some(-1), undecided_only: true } }) } }
+    if edits.len() > 0 { let _ = decide(edits)? }
+    std.sys.Stdio.eprintln("${edits.len()} rejected")
+}
+
+/// Cache the detector output, before sensitivity and rejection policy. Changing
+/// a threshold never requires a second inference. The stamp includes the RAW
+/// companion, which may be the source of the actual preview pixels.
+priv fn eye_stamp(path: str, pairs: Map<str, str>) -> str needs { std.sys.Fs } fails { Problem } {
+    let s = stat_file(path)?
+    let key = "yunet-2023mar-mesh-v2-${EYES_EDGE}/${s.dev}/${s.inode}/${s.len}/${s.modified.ns}/${s.changed.ns}"
+    if kind_of(path) == .Raw {
+        if pairs.lookup(path) is .Some(other) {
+            let c = stat_file(other)?
+            key.push("/${c.dev}/${c.inode}/${c.len}/${c.modified.ns}/${c.changed.ns}")
+        }
+    }
+    key
+}
+
+priv fn cached_faces(db: shadowroom.sqlite.Database, path: str, stamp: str) -> Option<Vec<f32>> needs { shadowroom.sqlite.Native } fails { Problem } {
+    let rows = read_column(db, "SELECT faces FROM eye_cache WHERE path=?1 AND stamp=?2 AND length(faces)<=16384", [path.clone(), stamp.clone()])?
+    if rows.len() == 0 { return .None }
+    let .Ok(values) = try std.json.decode<Vec<f32>>(rows[0]) else { return .None }
+    if values.len() % FACE != 0 || values.len() > 24 * FACE { return .None }
+    for v in values { if !(v.abs() < 1_000_000.0) { return .None } }
+    .Some(values)
+}
+
+priv fn cached_looks(db: shadowroom.sqlite.Database, files: Vec<str>, pairs: Map<str, str>, mut detector: Network, mut mesh: Network) -> Vec<Look>
+    needs { std.sys.Fs, shadowroom.sqlite.Native, std.tasks.Tasks, Codecs, shadowroom.eyes.Libm } fails { Problem } {
+    let results: Vec<Look> = []
+    let stamps: Vec<str> = []
+    let missing: Vec<str> = []
+    let positions: Vec<u64> = []
+    for i in 0..files.len() {
+        let f = files[i]
+        let stamp = eye_stamp(f, pairs) catch { e => { results.push(Look { faces: [], problem: e.text }); continue } }
+        if cached_faces(db, f, stamp)? is .Some(values) {
+            results.push(Look { faces: values.clone(), problem: "" })
+        } else {
+            results.push(Look { faces: [], problem: "" })
+            missing.push(f.clone())
+            positions.push(i)
+            stamps.push(stamp)
+        }
+    }
+    if missing.len() == 0 { return results }
+    if detector.plan.len() == 0 { detector = network(1)?; mesh = network(2)? }
+    let done = std.tasks.par_map_dynamic(missing, 1) { path =>
+        match try look_at(path, detector, mesh, pairs.lookup(path) ?? "") {
+            .Ok(values) => Look { faces: values, problem: "" },
+            .Err(e) => Look { faces: [], problem: e.text },
+        }
+    }
+    for i in 0..missing.len() {
+        let f = missing[i]
+        let look = done[i].clone()
+        if look.problem == "" && (eye_stamp(f, pairs) ?? "") != stamps[i] {
+            look = Look { faces: [], problem: "${f}: the photo changed during analysis" }
+        }
+        if look.problem == "" {
+            write_row(db, "INSERT OR REPLACE INTO eye_cache(path,stamp,faces) VALUES(?1,?2,?3)", [f.clone(), stamps[i].clone(), std.json.encode(look.faces)])?
+        }
+        results[positions[i]] = look
+    }
+    results
+}
+
+priv fn bounded(value: f32, scale: f32) -> u64 {
+    (std.num.clamp<f32>(value, 0.0, 1.0) * scale + 0.5).to_u64()
+}
+
+priv fn print_face(f: [f32], confidence: f32, threshold: f32, path: str) needs { std.sys.Stdio } fails { Problem } {
+    let left = bounded(f[0], 10000.0); let top = bounded(f[1], 10000.0)
+    let right = bounded(f[0] + f[2], 10000.0); let bottom = bounded(f[1] + f[3], 10000.0)
+    if right <= left || bottom <= top { return }
+    let closed: u64 = if confidence >= threshold { 1 } else { 0 }
+    say("${left}\t${top}\t${right - left}\t${bottom - top}\t${closed}\t${bounded(confidence, 100.0)}\t${path}\n")?
+}

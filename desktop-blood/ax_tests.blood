@@ -1,0 +1,413 @@
+namespace shadowroom.desktop
+
+// Adapted from Photonic for Shadowroom under Apache-2.0.
+
+// Exercise the actual installed ATK vtables, without a display, a settings
+// subscription or a connection to an accessibility bus.
+priv extern service AxProbe {
+    priv fn weak(obj: u64, pointer: u64) = "g_object_add_weak_pointer"
+    priv fn count(obj: u64) -> i32 = "atk_object_get_n_accessible_children"
+    priv fn child(obj: u64, i: i32) -> u64 = "atk_object_ref_accessible_child"
+    priv fn index(obj: u64) -> i32 = "atk_object_get_index_in_parent"
+    priv fn states(obj: u64) -> u64 = "atk_object_ref_state_set"
+    priv fn has(set: u64, state: i32) -> i32 = "atk_state_set_contains_state"
+    priv fn hit(obj: u64, x: i32, y: i32, space: i32) -> u64 = "atk_component_ref_accessible_at_point"
+    priv fn focus(obj: u64) -> i32 = "atk_component_grab_focus"
+    priv fn activate(obj: u64, i: i32) -> i32 = "atk_action_do_action"
+    priv fn action(obj: u64, i: i32) -> u64 = "atk_action_get_name"
+    priv fn number(obj: u64, @ptr mut value: [f64], ptr: u64) = "atk_value_get_value_and_text"
+    priv fn step(obj: u64) -> f64 = "atk_value_get_increment"
+    priv fn adjust(obj: u64, value: f64) = "atk_value_set_value"
+    priv fn legacy_read(obj: u64, mut out: AxValue) = "atk_value_get_current_value"
+    priv fn legacy_get(out: AxValue) -> f64 = "g_value_get_double"
+    priv fn legacy_write(obj: u64, value: AxValue) -> i32 = "atk_value_set_current_value"
+    priv fn caret(obj: u64) -> i32 = "atk_text_get_caret_offset"
+    priv fn selections(obj: u64) -> i32 = "atk_text_get_n_selections"
+    priv fn size(obj: u64) -> i32 = "atk_text_get_character_count"
+    priv fn character(obj: u64, i: i32) -> u32 = "atk_text_get_character_at_offset"
+    priv fn text(obj: u64, i: i32, gran: i32, @ptr mut begin: [i32], @ptr mut end: [i32]) -> u64 = "atk_text_get_string_at_offset"
+    priv fn selection(obj: u64, i: i32, @ptr mut begin: [i32], @ptr mut end: [i32]) -> u64 = "atk_text_get_selection"
+    priv fn replace(obj: u64, text: std.ffi.CStr) = "atk_editable_text_set_text_contents"
+    priv fn insert(obj: u64, text: std.ffi.CStr, len: i32, @ptr mut at: [i32]) = "atk_editable_text_insert_text"
+    priv fn delete(obj: u64, begin: i32, end: i32) = "atk_editable_text_delete_text"
+}
+
+priv fn ax_probe_state(obj: u64, name: std.ffi.CStr) -> bool needs { Ax, AxProbe } {
+    let set = AxProbe.states(obj)
+    defer Ax.release(set)
+    AxProbe.has(set, Ax.state_type(name)) != 0
+}
+
+test "ATK callbacks keep references, validate edits and discard retired controls" {
+    provide { Ax, AxProbe, LinuxAssist(false) } {
+        assert ax_layouts_match()
+        Assist.begin(b"Test", 640.0, 480.0)
+        defer Assist.close()
+        let root = ax_root()
+        let frame = AxProbe.child(root, 0)
+        defer Ax.release(frame)
+        Assist.node(41, 6, b"Border", 1.0, 2.0, 50.0, 30.0, AX_INVOKE | AX_CHECKED)
+        Assist.node(42, AX_SLIDER, b"Exposure", 20.0, 20.0, 50.0, 10.0, AX_INVOKE)
+        Assist.node(43, AX_ENTRY, b"Name", 1.0, 40.0, 50.0, 20.0, AX_INVOKE | AX_FOCUS)
+        Assist.end_frame()
+        assert AxProbe.count(root) == 1 && AxProbe.count(frame) == 3
+        let check = AxProbe.child(frame, 0)
+        defer Ax.release(check)
+        let slider = AxProbe.child(frame, 1)
+        defer Ax.release(slider)
+        let entry = AxProbe.child(frame, 2)
+        defer Ax.release(entry)
+        assert AxProbe.index(slider) == 1 && AxProbe.child(frame, -1) == 0 && AxProbe.child(frame, 3) == 0
+        assert ax_probe_state(check, c"checked") && ax_probe_state(check, c"checkable")
+        Assist.node(41, 6, b"Border", 1.0, 2.0, 50.0, 30.0, AX_INVOKE | AX_INDETERMINATE)
+        assert ax_probe_state(check, c"indeterminate") && !ax_probe_state(check, c"checked")
+        assert ax_probe_state(entry, c"editable") && ax_probe_state(entry, c"focused")
+        assert Ax.equal(AxProbe.action(check, 0), c"toggle") == 0
+        let front = AxProbe.hit(frame, 25, 21, 1)
+        assert front == slider
+        Ax.release(front)
+        assert AxProbe.focus(entry) == 1 && Assist.poll() == -43
+        assert AxProbe.activate(check, 1) == 0 && AxProbe.activate(check, 0) == 1
+        assert Assist.poll() == 41 && Assist.has_value() == 0
+
+        Assist.slider(42, -7, -50, 50, 1, 10)
+        let value: [f64; 1] = [0.0]
+        AxProbe.number(slider, mut value, 0)
+        assert value[0] == -0.7 && AxProbe.step(slider) == 0.1
+        AxProbe.adjust(slider, -1.25)
+        assert Assist.poll() == 42 && Assist.has_value() == 1 && Assist.value() == -13
+        AxProbe.adjust(slider, 5.01)
+        AxProbe.adjust(slider, std.f64.from_bits(0x7ff8000000000000))
+        assert Assist.poll() == 0
+        let legacy = AxValue {}
+        AxProbe.legacy_read(slider, mut legacy)
+        assert AxProbe.legacy_get(legacy) == -0.7
+        Ax.set_double(mut legacy, 2.5)
+        assert AxProbe.legacy_write(slider, legacy) != 0
+        Ax.unset(mut legacy)
+        assert Assist.poll() == 42 && Assist.value() == 25
+
+        Assist.text(43, std.bytes.of_str("Aβ 📷"), 2, 1)
+        assert AxProbe.caret(entry) == 1 && AxProbe.size(entry) == 4
+        assert AxProbe.character(entry, 3) == 0x1f4f7
+        let begin: [i32; 1] = [0]
+        let end: [i32; 1] = [0]
+        let word = AxProbe.text(entry, 1, 1, mut begin, mut end)
+        assert begin[0] == 0 && end[0] == 2 && Ax.equal(word, c"Aβ") == 0
+        Ax.free(word)
+        assert AxProbe.selection(entry, 0, mut begin, mut end) == 0
+        Assist.text(43, std.bytes.of_str("Aβ 📷"), 1, 3)
+        let range = AxProbe.selection(entry, 0, mut begin, mut end)
+        assert begin[0] == 1 && end[0] == 2 && Ax.equal(range, c"β") == 0
+        Ax.free(range)
+        Assist.text(43, std.bytes.of_str("Aβ 📷"), 8, 0)
+        let selected = AxProbe.selection(entry, 0, mut begin, mut end)
+        assert begin[0] == 0 && end[0] == 4 && Ax.equal(selected, c"Aβ 📷") == 0
+        Ax.free(selected)
+        let at: [i32; 1] = [2]
+        AxProbe.insert(entry, c"ë", 2, mut at)
+        assert at[0] == 3 && Assist.poll() == 43 && assist_take_text() == .Some("Aβë 📷")
+        AxProbe.delete(entry, 1, -1)
+        assert Assist.poll() == 43 && assist_take_text() == .Some("A")
+        AxProbe.replace(entry, c"")
+        assert Assist.poll() == 43 && assist_take_text() == .Some("")
+        AxProbe.replace(entry, c"bad\nline")
+        AxProbe.insert(entry, c"ë", 1, mut at)
+        assert Assist.poll() == 0 && assist_take_text() == .None
+
+        AxProbe.replace(entry, c"stale")
+        Assist.node(43, 1, b"Another role", 0.0, 0.0, 2.0, 2.0, AX_INVOKE)
+        assert Assist.poll() == 0 && ax_probe_state(entry, c"defunct")
+        assert AxProbe.focus(entry) == 0
+        Assist.node(41, 6, b"Border", 1.0, 2.0, 50.0, 30.0, AX_INVOKE | AX_DISABLED)
+        assert AxProbe.activate(check, 0) == 0 && !ax_probe_state(check, c"enabled")
+        for _ in 0..64 { assert AxProbe.activate(slider, 0) == 1 }
+        assert AxProbe.activate(slider, 0) == 0
+        Assist.begin(b"Next frame", 640.0, 480.0)
+        Assist.end_frame()
+        assert AxProbe.count(frame) == 0 && Assist.poll() == 0
+    }
+}
+
+test "accessibility settings, bounds and single-line text have safe limits" {
+    assert ax_text_scale(0.25) == 500 && ax_text_scale(1.375) == 1375 && ax_text_scale(5.0) == 4000
+    assert ax_text_scale(std.f64.from_bits(0x7ff0000000000000)) == 1000
+    assert ax_single_line("Aβ 📷") && !ax_single_line("a\u{2028}b") && !ax_single_line("a\tb")
+    let r = ax_bounds(-10.0, 0.0, 15.0, 5.0)
+    assert ax_hit(r, -10, 0) && !ax_hit(r, 5, 1) && !ax_hit(r, 2147483647, 0)
+    assert ax_bounds(0.0, 0.0, -1.0, 25.0).w == 0
+}
+
+test "ATK inserts advance a character position only for accepted edits" {
+    provide { Ax, AxProbe, LinuxAssist(false) } {
+        Assist.begin(b"Test", 300.0, 200.0)
+        defer Assist.close()
+        Assist.node(7, AX_ENTRY, b"Name", 0.0, 0.0, 80.0, 20.0, AX_INVOKE)
+        Assist.text(7, std.bytes.of_str("βx"), 2, 2)
+        Assist.end_frame()
+        let frame = AxProbe.child(ax_root(), 0)
+        defer Ax.release(frame)
+        let entry = AxProbe.child(frame, 0)
+        defer Ax.release(entry)
+        let at: [i32; 1] = [1]
+        AxProbe.insert(entry, c"\n", -1, mut at)
+        assert at[0] == 1 && Assist.poll() == 0
+        AxProbe.insert(entry, c"📷", 3, mut at)
+        assert at[0] == 1 && Assist.poll() == 0
+        Assist.node(7, AX_ENTRY, b"Name", 0.0, 0.0, 80.0, 20.0, AX_DISABLED)
+        AxProbe.insert(entry, c"z", 1, mut at)
+        assert at[0] == 1 && Assist.poll() == 0
+        Assist.node(7, AX_ENTRY, b"Name", 0.0, 0.0, 80.0, 20.0, AX_INVOKE)
+        AxProbe.insert(entry, c"📷", -1, mut at)
+        assert at[0] == 2 && Assist.poll() == 7 && assist_take_text() == .Some("β📷x")
+        Assist.text(7, Vec.filled<u8>(AX_TEXT_LIMIT, 97), 0, 0)
+        AxProbe.insert(entry, c"a", 1, mut at)
+        assert at[0] == 2 && Assist.poll() == 0
+    }
+}
+
+test "an unchanged frame retains its text and values while hidden controls retire" {
+    provide { Ax, AxProbe, LinuxAssist(false) } {
+        Assist.begin(b"Shadowroom", 800.0, 600.0)
+        defer Assist.close()
+        Assist.node(11, AX_ENTRY, b"Name", 10.0, 10.0, 30.0, 20.0, AX_INVOKE)
+        Assist.text(11, std.bytes.of_str("Fox 🦊"), 8, 8)
+        Assist.node(12, AX_SLIDER, b"Tint", 10.0, 40.0, 100.0, 20.0, AX_INVOKE)
+        Assist.slider(12, 25, 0, 100, 1, 10)
+        Assist.node(13, 1, b"Cancel", 5.0, 70.0, 60.0, 20.0, AX_INVOKE)
+        Assist.end_frame()
+        let frame = AxProbe.child(ax_root(), 0)
+        defer Ax.release(frame)
+        let entry = AxProbe.child(frame, 0)
+        defer Ax.release(entry)
+        let slider = AxProbe.child(frame, 1)
+        defer Ax.release(slider)
+        let button = AxProbe.child(frame, 2)
+        defer Ax.release(button)
+        assert AxProbe.activate(button, 0) == 1
+        for _ in 0..3 {
+            Assist.begin(b"Shadowroom", 800.0, 600.0)
+            Assist.node(11, AX_ENTRY, b"Name", 10.0, 10.0, 30.0, 20.0, AX_INVOKE)
+            // Repeated publication must not mask the disappearance of ID 13.
+            Assist.node(11, AX_ENTRY, b"Name", 10.0, 10.0, 30.0, 20.0, AX_INVOKE)
+            Assist.node(12, AX_SLIDER, b"Tint", 20.0, 40.0, 100.0, 20.0, AX_INVOKE | AX_FOCUS)
+            Assist.end_frame()
+            assert AxProbe.count(frame) == 2 && ax_probe_state(button, c"defunct")
+            assert AxProbe.index(entry) == 0 && AxProbe.caret(entry) == 5 && AxProbe.character(entry, 4) == 0x1f98a
+            let value: [f64; 1] = [0.0]
+            AxProbe.number(slider, mut value, 0)
+            assert value[0] == 2.5 && ax_probe_state(slider, c"focused")
+            assert ax_node(slider).layout.rect.x == 20 && Assist.poll() == 0
+        }
+        Assist.close()
+        assert ax_root() == 0 && ax_probe_state(slider, c"defunct")
+        assert AxProbe.activate(slider, 0) == 0
+        Assist.begin(b"Reopened", 640.0, 480.0)
+        Assist.node(12, 1, b"Reopen", 5.0, 20.0, 50.0, 20.0, AX_INVOKE)
+        Assist.end_frame()
+        assert AxProbe.count(ax_root()) == 1 && Assist.poll() == 0
+    }
+}
+
+test "queued requests retain their original control only until dropped" {
+    provide { Ax, AxProbe, LinuxAssist(false) } {
+        Assist.begin(b"Test", 640.0, 480.0)
+        defer Assist.close()
+        let frame = AxProbe.child(ax_root(), 0)
+        defer Ax.release(frame)
+        for deliver in [true, false] {
+            Assist.node(7, 1, b"Apply", 1.0, 2.0, 40.0, 20.0, AX_INVOKE)
+            Assist.end_frame()
+            let button = AxProbe.child(frame, 0)
+            let weak = Ax.allocate(8)
+            ax_write(weak, button)
+            AxProbe.weak(button, weak)
+            assert AxProbe.activate(button, 0) == 1
+            Ax.release(button)
+            Assist.begin(b"Next", 640.0, 480.0)
+            Assist.end_frame()
+            assert ax_word(weak) != 0
+            if deliver {
+                Assist.begin(b"Replacement", 640.0, 480.0)
+                Assist.node(7, 1, b"Cancel", 1.0, 2.0, 40.0, 20.0, AX_INVOKE)
+                Assist.end_frame()
+                assert Assist.poll() == 0
+            } else { Assist.close() }
+            assert ax_word(weak) == 0
+            Ax.free(weak)
+        }
+    }
+}
+
+// GSettings is read-only in the app. Test setters target a private in-memory
+// backend even when the test runner inherits the user's desktop environment.
+priv extern service AxPrefsProbe {
+    priv fn memory() -> u64 = "g_memory_settings_backend_new"
+    priv fn factor(settings: u64, key: std.ffi.CStr, x: f64) -> i32 = "g_settings_set_double"
+    priv fn flag(settings: u64, key: std.ffi.CStr, value: i32) -> i32 = "g_settings_set_boolean"
+    priv fn mode(settings: u64, key: std.ffi.CStr, value: std.ffi.CStr) -> i32 = "g_settings_set_string"
+    priv fn connected(settings: u64, id: u64) -> i32 = "g_signal_handler_is_connected"
+}
+
+priv fn ax_probe_key(name: std.ffi.CStr, key: std.ffi.CStr) -> bool needs { Ax } {
+    let schema = Ax.schema(Ax.schemas(), name, 1)
+    if schema == 0 { return false }
+    defer Ax.release_schema(schema)
+    Ax.has_key(schema, key) != 0
+}
+
+test "GSettings subscriptions apply changes in memory and disconnect on close" {
+    provide { Ax, AxPrefsProbe } {
+        let backend = AxPrefsProbe.memory()
+        assert backend != 0
+        if backend != 0 {
+            defer Ax.release(backend)
+            let ptr = ax_open_settings(backend)
+            let p = ax_get_settings(ptr)
+            assert p.revision > 0 && ax_preference(ptr, 99) == 0
+            // GNOME schemas are optional on other Linux desktops.
+            let ui = c"org.gnome.desktop.interface"
+            if p.ui != 0 {
+                let _ = Ax.retain(p.ui)
+                assert AxPrefsProbe.connected(p.ui, p.ui_handler) != 0
+                if ax_probe_key(ui, c"text-scaling-factor") {
+                    let scale: f64 = if p.scale == 1250 { 1.5 } else { 1.25 }
+                    assert AxPrefsProbe.factor(p.ui, c"text-scaling-factor", scale) != 0
+                    assert ax_preference(ptr, 1) == ax_text_scale(scale) && ax_preference(ptr, 0) > p.revision
+                }
+                if ax_probe_key(ui, c"enable-animations") {
+                    assert AxPrefsProbe.flag(p.ui, c"enable-animations", p.reduced.to_i32()) != 0
+                    assert ax_preference(ptr, 3) != p.reduced
+                }
+                if ax_probe_key(ui, c"color-scheme") {
+                    let mode = if p.dark == 0 { c"prefer-dark" } else { c"default" }
+                    assert AxPrefsProbe.mode(p.ui, c"color-scheme", mode) != 0
+                    assert ax_preference(ptr, 4) != p.dark
+                }
+            } else { assert p.scale == 1000 && p.reduced == 0 && p.dark == 0 }
+            if p.access != 0 && ax_probe_key(c"org.gnome.desktop.a11y.interface", c"high-contrast") {
+                assert AxPrefsProbe.flag(p.access, c"high-contrast", ax_bool(p.contrast == 0)) != 0
+                assert ax_preference(ptr, 2) != p.contrast
+            }
+            ax_close_settings(ptr)
+            if p.ui != 0 {
+                assert AxPrefsProbe.connected(p.ui, p.ui_handler) == 0
+                Ax.release(p.ui)
+            }
+        }
+    }
+}
+
+priv extern service AxSignalProbe {
+    @c_symbol("photo_ax_cb_probe_bounds")
+    priv fn bounds() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+    @c_symbol("photo_ax_cb_probe_value")
+    priv fn number() -> std.ffi.CFn<fn(u64, f64, u64, u64) -> ()>
+    @c_symbol("photo_ax_cb_probe_insert")
+    priv fn insert() -> std.ffi.CFn<fn(u64, i32, i32, u64) -> ()>
+    priv fn rect(mut dst: AxRect, src: u64, size: u64) -> u64 = "memcpy"
+}
+
+@c_fn("photo_ax_cb_probe_insert")
+pub fn ax_probe_insert(obj: u64, at: i32, count: i32, box: u64) needs { Ax, AxProbe } {
+    if at == 0 && count == 1 && AxProbe.size(obj) == 1 && AxProbe.caret(obj) == 1 && AxProbe.selections(obj) == 0 {
+        ax_write(box, ax_word(box) + 1)
+    }
+}
+
+test "an ATK insert signal exposes the new text, caret and selection together" {
+    provide { Ax, AxProbe, AxSignalProbe, LinuxAssist(false) } {
+        Assist.begin(b"Test", 300.0, 200.0)
+        defer Assist.close()
+        Assist.node(7, AX_ENTRY, b"Name", 0.0, 0.0, 80.0, 20.0, AX_INVOKE)
+        Assist.text(7, b"Selected", 8, 0)
+        Assist.end_frame()
+        let frame = AxProbe.child(ax_root(), 0)
+        defer Ax.release(frame)
+        let entry = AxProbe.child(frame, 0)
+        defer Ax.release(entry)
+        let inserts = Ax.allocate(8)
+        defer Ax.free(inserts)
+        let handler = Ax.connect(entry, c"text-changed::insert", AxSignalProbe.insert().raw(), inserts, 0, 0)
+        defer Ax.disconnect(entry, handler)
+        for _ in 0..2 { Assist.text(7, std.bytes.of_str("📷"), 4, 4) }
+        assert ax_word(inserts) == 1
+    }
+}
+
+@c_fn("photo_ax_cb_probe_bounds")
+pub fn ax_probe_bounds(_obj: u64, rect: u64, box: u64) needs { Ax, AxSignalProbe } {
+    let r = AxRect {}
+    let _ = AxSignalProbe.rect(mut r, rect, std.mem.size_of<AxRect>())
+    if r == (AxRect { x: 16, y: 9, w: 45, h: 28 }) { ax_write(box, ax_word(box) + 1) }
+}
+
+@c_fn("photo_ax_cb_probe_value")
+pub fn ax_probe_value(_obj: u64, value: f64, _text: u64, box: u64) needs { Ax } {
+    ax_write(box, ax_word(box) + 1)
+    let _ = Ax.put_number(box + 8, [value], 8)
+}
+
+test "ATK signals carry a boxed rectangle and a scaled double only on change" {
+    provide { Ax, AxProbe, AxSignalProbe, LinuxAssist(false) } {
+        Assist.begin(b"Test", 400.0, 300.0)
+        defer Assist.close()
+        Assist.node(22, AX_SLIDER, b"Exposure", 5.0, 10.0, 50.0, 30.0, AX_INVOKE)
+        Assist.slider(22, 0, -50, 50, 1, 10)
+        Assist.end_frame()
+        let frame = AxProbe.child(ax_root(), 0)
+        defer Ax.release(frame)
+        let obj = AxProbe.child(frame, 0)
+        defer Ax.release(obj)
+        let bounds = Ax.allocate(8)
+        defer Ax.free(bounds)
+        let value = Ax.allocate(16)
+        defer Ax.free(value)
+        let b = Ax.connect(obj, c"bounds-changed", AxSignalProbe.bounds().raw(), bounds, 0, 0)
+        defer Ax.disconnect(obj, b)
+        let v = Ax.connect(obj, c"value-changed", AxSignalProbe.number().raw(), value, 0, 0)
+        defer Ax.disconnect(obj, v)
+        for _ in 0..2 {
+            Assist.begin(b"Test", 400.0, 300.0)
+            Assist.node(22, AX_SLIDER, b"Exposure", 16.0, 9.0, 45.0, 28.0, AX_INVOKE)
+            Assist.slider(22, -12, -50, 50, 1, 10)
+            Assist.end_frame()
+            assert ax_word(bounds) == 1 && ax_word(value) == 1
+            assert std.f64.from_bits(ax_word(value + 8)) == -1.2
+        }
+        // A narrowing range can move the published value even when the
+        // requested position stays the same. Further clamps are silent.
+        for _ in 0..2 {
+            Assist.slider(22, -12, -5, 50, 1, 10)
+            assert ax_word(value) == 2 && std.f64.from_bits(ax_word(value + 8)) == -0.5
+        }
+    }
+}
+
+test "queued ATK inserts and deletes compose on the same entry before its next paint" {
+    provide { Ax, AxProbe, LinuxAssist(false) } {
+        Assist.begin(b"Test", 300.0, 200.0)
+        defer Assist.close()
+        Assist.node(7, AX_ENTRY, b"Name", 0.0, 0.0, 80.0, 20.0, AX_INVOKE)
+        Assist.text(7, b"ab", 1, 1)
+        Assist.node(8, AX_ENTRY, b"Other", 0.0, 25.0, 80.0, 20.0, AX_INVOKE)
+        Assist.end_frame()
+        let frame = AxProbe.child(ax_root(), 0)
+        defer Ax.release(frame)
+        let entry = AxProbe.child(frame, 0)
+        defer Ax.release(entry)
+        let other = AxProbe.child(frame, 1)
+        defer Ax.release(other)
+        let at: [i32; 1] = [1]
+        AxProbe.insert(entry, c"β", -1, mut at)
+        AxProbe.replace(other, c"separate")
+        AxProbe.insert(entry, c"📷", 4, mut at)
+        AxProbe.delete(entry, 1, 2)
+        assert at[0] == 3 && AxProbe.size(entry) == 2
+        assert Assist.poll() == 7 && assist_take_text() == .Some("aβb")
+        assert Assist.poll() == 8 && assist_take_text() == .Some("separate")
+        assert Assist.poll() == 7 && assist_take_text() == .Some("aβ📷b")
+        assert Assist.poll() == 7 && assist_take_text() == .Some("a📷b")
+        assert Assist.poll() == 0
+    }
+}

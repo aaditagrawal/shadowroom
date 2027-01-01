@@ -1,0 +1,485 @@
+/// Camera data, the index and preview caches.
+namespace shadowroom.engine
+
+/// At most the first `limit` bytes of a file.
+pub fn file_start(path: str, limit: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Problem } {
+    let size = stat_file(path)?.len
+    let out = std.bytes.Bytes.new()
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { e => fail problem(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let want = std.num.min<u64>(size, limit)
+    while out.len() < want {
+        let n = std.sys.Fs.read_at(fd, out.len(), want - out.len(), mut out) catch { e => fail problem(e) }
+        if n == 0 { break }
+    }
+    out
+}
+
+/// Reads the start of the file, and all of it only when that is not enough.
+priv fn meta_of(path: str) -> Meta needs { std.sys.Fs, Codecs } fails { Problem } {
+    if kind_of(path) == .Video { return video_meta(path) }
+    let size = stat_file(path)?.len
+    let start = file_start(path, 1_048_576)?
+    let whole = start.len() >= size
+    let meta = read_meta(path, start, whole)
+    let kind = kind_of(path)
+    if kind == .Jxl { fill_dimensions(kind, start, mut meta) }
+    let missing = meta.width == 0 || (kind == .Raw && meta.camera == "")
+    if !whole && missing && size <= MAX_FILE {
+        let full = read_file(path)?
+        meta = read_meta(path, full, true)
+        fill_dimensions(kind, full, mut meta)
+    } else if whole && kind == .Raw { fill_dimensions(kind, start, mut meta) }
+    meta
+}
+
+priv fn fill_dimensions(kind: Kind, data: [u8], mut meta: Meta) needs { Codecs } {
+    if (meta.width > 0 && meta.dimensions_source != "embedded") || (kind != .Raw && kind != .Jxl) { return }
+    if codec_dimensions(kind, data) is .Some((w, h)) {
+        if kind == .Raw { meta.dimensions_source = "sensor" }
+        let turn = kind == .Raw && meta.orientation >= 5
+        meta.width = if turn { h } else { w }
+        meta.height = if turn { w } else { h }
+    }
+}
+
+/// Up to two decimals, without trailing zeros.
+priv fn short(value: f64) -> str {
+    let all = (value * 100.0 + 0.5).to_u64()
+    let cents = all % 100
+    if cents == 0 { "${all / 100}" }
+    else if cents % 10 == 0 { "${all / 100}.${cents / 10}" }
+    else { "${all / 100}.${cents / 10}${cents % 10}" }
+}
+
+priv fn info_lines(path: str, size: u64, meta: Meta) -> str {
+    let out = "format\t${kind_of(path).name()}\nbytes\t${size}\n"
+    if meta.width > 0 { out.push("width\t${meta.width}\nheight\t${meta.height}\n") }
+    if meta.dimensions_source != "" { out.push("dimensions_source\t${meta.dimensions_source}\n") }
+    if meta.duration_ms > 0 { out.push("duration_ms\t${meta.duration_ms}\n") }
+    if meta.codec != "" { out.push("codec\t${meta.codec}\n") }
+    if meta.fps != "" { out.push("fps\t${meta.fps}\n") }
+    if meta.offset != "" { out.push("offset\t${meta.offset}\n") }
+    if meta.subsecond != "" { out.push("subsecond\t${meta.subsecond}\n") }
+    if meta.serial != "" { out.push("serial\t${meta.serial}\n") }
+    if kind_of(path) != .Video { out.push("orientation\t${meta.orientation}\n") }
+    if meta.make != "" { out.push("make\t${meta.make}\n") }
+    if meta.camera != "" { out.push("camera\t${meta.camera}\n") }
+    if meta.lens != "" { out.push("lens\t${meta.lens}\n") }
+    if meta.shutter != "" { out.push("shutter\t${meta.shutter}\n") }
+    if meta.aperture > 0.0 { out.push("aperture\tf/${short(meta.aperture)}\n") }
+    if meta.iso > 0 { out.push("iso\t${meta.iso}\n") }
+    if meta.focal > 0.0 { out.push("focal\t${short(meta.focal)} mm\n") }
+    if meta.taken != "" { out.push("taken\t${meta.taken}\n") }
+    out
+}
+
+pub fn info(file: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, Codecs } fails { Problem } {
+    let path = real_file(file)?
+    let stamp = stat_file(path)?
+    // Use original files only. A preview's dimensions, timestamp or compressed
+    // size tell us nothing about what the user is about to copy.
+    let siblings: Vec<str> = []
+    let folder = parent_of(path)
+    let key = std.text.lower(owner_stem(path))
+    if (try std.sys.Fs.list_lossless(folder)) is .Ok(listing) {
+        for entry in listing.entries {
+            if entry.kind != .File || skipped(entry.name) || !plain_name(entry.name) { continue }
+            if kind_of(entry.name) != .Other && std.text.lower(owner_stem(entry.name)) == key {
+                siblings.push(std.path.join(folder, entry.name))
+            }
+        }
+    }
+    siblings.sort()
+    let partner = pair_map(siblings).lookup(path) ?? ""
+    let total = stamp.len
+    let count: u64 = 0
+    let extra = ""
+    for item in siblings {
+        if item == path { continue }
+        let proxy = kind_of(path) == .Video && extension(path) != "lrv" && extension(item) == "lrv"
+        if item != partner {
+            if !proxy && kind_of(item) != .Sidecar { continue }
+            if !sidecar_matches(item, path) && (partner == "" || !sidecar_matches(item, partner)) { continue }
+        }
+        let .Ok(other) = try stat_file(item) else { continue }
+        total += other.len
+        if item == partner { extra.push("companion\t${partner}\ncompanion_bytes\t${other.len}\n") }
+        else { count += 1 }
+    }
+    say(info_lines(path, stamp.len, meta_with(path, partner)?))?
+    let modified = time_text(stamp.modified.ns / 1_000_000)
+    say("${extra}sidecars\t${count}\ntotal_bytes\t${total}\nmodified\t${modified} UTC\n")?
+    0
+}
+
+priv struct Seen {
+    path: str
+    original: std.sys.Stat
+    partner: str
+    dependency: str
+    fresh: bool
+    info: str = ""
+    problem: str = ""
+}
+
+/// Follow one externally renamed, already indexed file within this root.
+/// Recheck the old identity and the new path under the writer lock. Never
+/// overwrite local decisions or histories that already use the new name.
+priv fn can_relink(db: shadowroom.sqlite.Database, old: str, new: str, stamp: std.sys.Stat) -> bool needs { shadowroom.sqlite.Native } fails { shadowroom.sqlite.Error } {
+    let sql = "SELECT 1 FROM files f JOIN identities i ON i.path=f.path WHERE f.path=?1 AND f.size=?3 AND f.modified=?4 AND i.device=?5 AND i.inode=?6"
+    for table in ["decisions", "history", "files", "identities", "imports", "import_log", "eye_cache", "sources"] {
+        sql.push(" AND NOT EXISTS(SELECT 1 FROM ${table} WHERE path=?2)")
+    }
+    let s = db.prepare(sql)?
+    defer s.finish()
+    s.bind_text(db, 1, old)?
+    s.bind_text(db, 2, new)?
+    s.bind_int(db, 3, stamp.len.to_i64())?
+    s.bind_int(db, 4, stamp.modified.ns)?
+    s.bind_text(db, 5, "${stamp.dev}")?
+    s.bind_text(db, 6, "${stamp.inode}")?
+    s.next(db)?
+}
+
+/// Remember metadata separately from decisions. A replaced file can have the
+/// same length and mtime as its predecessor. Include inode, ctime and the
+/// preview companion in the stamp so such replacements still refresh.
+pub fn index(folder: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks, Codecs, shadowroom.sqlite.Native } fails { Problem } {
+    let root = real_folder(folder)?
+    let state = state_path()?
+    let resolved = std.sys.Fs.resolve(state) catch { e => fail problem(e) }
+    if is_within(resolved, root) { fail Problem { text: "The decisions are stored below this folder. Choose a photo folder." } }
+    let found = scan(root) { k => k != .Other }?
+    warn_all(found.warnings)
+    let media = primary_media(found.files)
+    let pairs = pair_map(media)
+    let db = open_store()?
+    defer db.close()
+    let known = Map.new<str, str>()
+    let base = if root.ends_with("/") { "" } else { root.clone() }
+    let sql = "SELECT f.path||char(9)||f.size||'/'||f.modified||'/'||coalesce(i.device,'')||'/'||coalesce(i.inode,'')||'/'||coalesce(i.changed,0)||'/'||coalesce(i.partner,'') FROM files f LEFT JOIN identities i ON i.path=f.path WHERE f.path>?1 AND f.path<?2"
+    for r in read_column(db, sql, ["${base}/", "${base}0"])? {
+        let .Ok(cut) = try std.text.find(r, "\t") else { continue }
+        known.insert(r[0..cut].clone(), r[cut + 1..r.len()].clone())
+    }
+    let changed: Vec<Seen> = []
+    let problems: Vec<str> = []
+    for f in media {
+        let old = known.remove(f)
+        let s = stat_file(f) catch { e => { problems.push(e.text); continue } }
+        let partner = pairs.lookup(f) ?? ""
+        let dependency = partner_stamp(f, partner) catch { e => { problems.push(e.text); continue } }
+        let stamp = "${s.len}/${s.modified.ns}/${s.dev}/${s.inode}/${s.changed.ns}/${dependency}"
+        if old is .Some(record) { if record == stamp { continue } }
+        changed.push(Seen { path: f.clone(), original: s, partner, dependency, fresh: old.is_none() })
+    }
+    let read = std.tasks.par_map_dynamic(changed, 4) { item =>
+        let entry = item.clone()
+        match try meta_with(item.path, item.partner) {
+            .Ok(meta) => { entry.info = info_lines(item.path, item.original.len, meta) },
+            .Err(e) => { entry.problem = e.text },
+        }
+        entry
+    }
+    let stored: u64 = 0
+    let gone: Vec<str> = []
+    let missing = Map.new<str, str>()
+    let relinked: u64 = 0
+    // A failed subtree or an unmounted drive is not evidence of a deletion.
+    if media.len() > 0 && found.warnings.len() == 0 {
+        known.for_each { path, stamp => if !there(path) {
+            gone.push(path.clone())
+            let fields = stamp.split("/")
+            if fields.len() >= 4 && fields[2] != "" && fields[3] != "" {
+                let key = "${fields[0]}/${fields[1]}/${fields[2]}/${fields[3]}"
+                let candidate = if missing.contains(key) { "" } else { path.clone() }
+                missing.insert(key, candidate)
+            }
+        } }
+    }
+    try {
+        db.run("BEGIN IMMEDIATE")?
+        errdefer { db.rollback_on_error() }
+        let source = db.prepare("INSERT OR IGNORE INTO sources(path) VALUES(?1)")?
+        defer source.finish()
+        source.bind_text(db, 1, root)?
+        let _ = source.next(db)?
+        let put = db.prepare("INSERT OR REPLACE INTO files(path,size,modified,info) VALUES(?1,?2,?3,?4)")?
+        defer put.finish()
+        let identity = db.prepare("INSERT OR REPLACE INTO identities(path,device,inode,changed,partner) VALUES(?1,?2,?3,?4,?5)")?
+        defer identity.finish()
+        for item in read {
+            if item.problem != "" { problems.push(item.problem.clone()); continue }
+            let s = stat_file(item.path) catch { e => { problems.push(e.text); continue } }
+            if !unchanged(s, item.original) || (partner_stamp(item.path, item.partner) ?? "missing") != item.dependency {
+                problems.push("${item.path}: file changed while indexing")
+                continue
+            }
+            if item.fresh && s.nlink == 1 && missing.len() > 0 {
+                let key = "${s.len}/${s.modified.ns}/${s.dev}/${s.inode}"
+                if missing.lookup(key) is .Some(old) {
+                    if old != "" && kind_of(old) == kind_of(item.path) && !there(old) && can_relink(db, old, item.path, s)? {
+                        rekey(db, old, item.path, false)?
+                        relinked += 1
+                    }
+                }
+            }
+            put.again()
+            put.bind_text(db, 1, item.path)?
+            put.bind_int(db, 2, s.len.to_i64())?
+            put.bind_int(db, 3, s.modified.ns)?
+            put.bind_text(db, 4, item.info)?
+            let _ = put.next(db)?
+            identity.again()
+            identity.bind_text(db, 1, item.path)?
+            identity.bind_text(db, 2, "${s.dev}")?
+            identity.bind_text(db, 3, "${s.inode}")?
+            identity.bind_int(db, 4, s.changed.ns)?
+            identity.bind_text(db, 5, item.dependency)?
+            let _ = identity.next(db)?
+            stored += 1
+        }
+        put.again()
+        identity.again()
+        for table in ["files", "identities", "eye_cache"] {
+            let cut = db.prepare("DELETE FROM ${table} WHERE path=?1")?
+            defer cut.finish()
+            for g in gone {
+                if there(g) { continue }
+                cut.again(); cut.bind_text(db, 1, g)?; let _ = cut.next(db)?
+            }
+        }
+        db.run("COMMIT")?
+    } catch { e => fail db_problem(e) }
+    for message in problems { std.sys.Stdio.eprintln(message) }
+    let adopted = adopt(db, sidecar_decisions(media, found.files, pairs, decisions_under(db, root)?))?
+    let failed = problems.len()
+    say("found\t${media.len()}\nindexed\t${stored}\nunchanged\t${media.len() - stored - failed}\nremoved\t${gone.len() - relinked}\nrelinked\t${relinked}\nsynced\t${adopted}\nfailed\t${failed}\n")?
+    if failed > 0 { 1 } else { 0 }
+}
+
+/// Index by folder and complete owner name once, so indexing many XMP files
+/// does not require walking the same directory listing for every photo.
+priv fn sidecar_decisions(media: [str], all: [str], pairs: Map<str, str>, known: Map<str, Decision>) -> Vec<Restored> needs { std.sys.Fs } {
+    let sidecars = Map.new<str, str>()
+    for f in all {
+        if extension(f) != "xmp" { continue }
+        let key = std.path.join(parent_of(f), std.text.lower(stem(f)))
+        if !sidecars.contains(key) { sidecars.insert(key, f.clone()) }
+    }
+    let decided: Vec<Restored> = []
+    for f in media {
+        if pairs.contains(f) && kind_of(f) != .Raw { continue }
+        let partner = pairs.lookup(f) ?? ""
+        if known.lookup(f) is .Some(d) {
+            if partner != "" && !known.contains(partner) { decided.push(Restored { path: partner, decision: d }) }
+            continue
+        }
+        if partner != "" && known.lookup(partner) is .Some(d) {
+            decided.push(Restored { path: f.clone(), decision: d })
+            continue
+        }
+        if sidecars.len() == 0 { continue }
+        let keys: Vec<str> = [std.path.join(parent_of(f), std.text.lower(leaf_of(f)))]
+        if partner != "" { keys.push(std.path.join(parent_of(f), std.text.lower(leaf_of(partner)))) }
+        keys.push(media_key(f))
+        for key in keys {
+            let .Some(x) = sidecars.lookup(key) else { continue }
+            let .Ok(xml) = try file_start(x, 4_194_304) else { continue }
+            if (try std.bytes.validate_utf8(xml.view_of())) is .Err(_) { continue }
+            let v: [i32; 5] = [-1; 5]
+            if shadowroom.catalog.xmp_parse(xml, mut v) != 1 { continue }
+            let d = Decision {
+                rating: std.num.max<i32>(v[1], 0).to_i64(),
+                flag: if v[2] == 1 { 1 } else if v[2] == 2 { -1 } else { 0 },
+                label: std.num.max<i32>(v[3], 0).to_i64(),
+                trashed: if v[4] == 1 { 1 } else { 0 },
+            }
+            if (d == Decision {}) { continue }
+            decided.push(Restored { path: f.clone(), decision: d.clone() })
+            if partner != "" { decided.push(Restored { path: partner.clone(), decision: d }) }
+            break
+        }
+    }
+    decided
+}
+
+
+priv fn field(info: str, key: str) -> str {
+    for line in std.text.split(info, "\n") {
+        if line.starts_with(key) && line.len() > key.len() && line.byte(key.len()) == '\t' { return line[key.len() + 1..line.len()].clone() }
+    }
+    ""
+}
+
+/// What `browse` shows.
+pub struct Query { pub filter: str = "all", pub stars: i64 = 0, pub label: i64 = -1, pub text: str = "", pub camera: str = "", pub cameras: bool = false }
+
+priv struct Row { taken: str, line: str }
+
+/// Indexed photos in capture order, with filters:
+/// RATING, FLAG, LABEL, TAKEN, CAMERA, WIDTHxHEIGHT, PATH.
+pub fn browse(folder: str, q: Query) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, shadowroom.sqlite.Native } fails { Problem } {
+    let root = real_folder(folder)?
+    let db = open_store()?
+    defer db.close()
+    let decided = decisions_under(db, root)?
+    let base = if root.ends_with("/") { "" } else { root.clone() }
+    let rows: Vec<Row> = []
+    let needle = std.text.lower(q.text)
+    for r in read_column(db, "SELECT path || char(10) || info FROM files WHERE path > ?1 AND path < ?2 ORDER BY path", ["${base}/", "${base}0"])? {
+        let .Ok(cut) = try std.text.find(r, "\n") else { continue }
+        let path = r[0..cut].clone()
+        let info = r[cut + 1..r.len()].clone()
+        if (try stat_file(path)) is .Err(_) { continue }
+        let d = decided.lookup(path) ?? Decision {}
+        if (d.trashed != 0) != (q.filter == "trash") { continue }
+        let camera = field(info, "camera")
+        if q.camera != "" && std.text.lower(camera) != std.text.lower(q.camera) { continue }
+        if q.cameras {
+            if camera != "" { say("${camera}\t${path}\n")? }
+            continue
+        }
+        let fits = match q.filter {
+            "picks" => d.flag == 1,
+            "rejects" => d.flag == -1,
+            "unrated" => d.flag == 0 && d.rating == 0,
+            _ => true,
+        }
+        if !fits || d.rating < q.stars || (q.label >= 0 && d.label != q.label) { continue }
+        if needle != "" && !std.text.lower(r).contains(needle) { continue }
+        let taken = field(info, "taken")
+        rows.push(Row {
+            line: "${d.rating}\t${d.flag}\t${LABELS[d.label.to_u64()]}\t${taken}\t${field(info, "camera")}\t${field(info, "width")}x${field(info, "height")}\t${path}\n",
+            taken,
+        })
+    }
+    rows.sort_by { (a: Row, b: Row) -> Ordering => a.taken.cmp(b.taken) }
+    let out = std.bytes.Bytes.new()
+    for r in rows { out.push_str(r.line) }
+    std.sys.Stdio.write_out(out) catch { e => fail problem(e) }
+    0
+}
+
+/// Makes previews for a whole folder on all processors and prints
+/// PNG and SOURCE as each batch is ready. Previews that are current are reused.
+pub fn thumbs(folder: str, cache: str, edge: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs, Codecs, std.tasks.Tasks } fails { Problem } {
+    let root = real_folder(folder)?
+    let target = absolute_target(cache)?
+    if is_within(target, root) { fail Problem { text: "Keep the thumbnail cache outside the photo folder" } }
+    let to = target_folder(target)?
+    if target != to { fail Problem { text: "The thumbnail cache folder changed" } }
+    let found = scan(root) { k => k != .Other }?
+    warn_all(found.warnings)
+    let pairs = preview_links(found.files)
+    found.files = primary_media(found.files)
+    // Large originals take much memory, so few are open at once.
+    let step = std.num.min<u64>(std.tasks.Tasks.width(), 8)
+    let failed: u64 = 0
+    let at: u64 = 0
+    while at < found.files.len() {
+        let end = std.num.min<u64>(at + step, found.files.len())
+        // A RAW and its camera companion use the same preview. Give the
+        // decoder one job per image, retaining a row for each source file.
+        let batch = found.files.view_of()[at..end]
+        let jobs: Vec<str> = []
+        let slots: Vec<u64> = []
+        for f in batch {
+            let image_path = if kind_of(f) == .Raw { pairs.lookup(f) ?? f.clone() } else { f.clone() }
+            let slot: u64 = 0
+            while slot < jobs.len() && jobs[slot] != image_path { slot += 1 }
+            if slot == jobs.len() { jobs.push(image_path.clone()) }
+            slots.push(slot)
+        }
+        let done = std.tasks.par_map_dynamic(jobs, 1) { f =>
+            let partner = if kind_of(f) == .Video { pairs.lookup(f) ?? "" } else { "" }
+            try thumb(f, to, edge, partner)
+        }
+        let out = std.bytes.Bytes.new()
+        for i in 0..batch.len() {
+            let slot = slots[i]
+            let path = batch[i]
+            let shared = jobs[slot] != path
+            if shared {
+                if (try stat_file(path)) is .Err(e) {
+                    std.sys.Stdio.eprintln(e.text)
+                    failed += 1
+                    continue
+                }
+                // An unreadable JPEG must not hide a usable RAW preview.
+                if done[slot] is .Err(_) {
+                    match try thumb(path, to, edge, "") {
+                        .Ok(png) => out.push_str("${png}\t${path}\n"),
+                        .Err(e) => { std.sys.Stdio.eprintln(e.text); failed += 1 },
+                    }
+                    continue
+                }
+            }
+            match done[slot] {
+                .Ok(png) => out.push_str("${png}\t${batch[i]}\n"),
+                .Err(e) => { std.sys.Stdio.eprintln(e.text); failed += 1 },
+            }
+        }
+        std.sys.Stdio.write_out(out) catch { e => fail problem(e) }
+        at = end
+    }
+    if failed > 0 { 1 } else { 0 }
+}
+
+priv fn thumb(path: str, cache: str, edge: u64, partner: str) -> str needs { std.sys.Fs, Codecs } fails { Problem } {
+    let s = stat_file(path)?
+    let other = partner_stamp(path, partner)?
+    let key = std.enc.hex_str(std.hash.blake3(std.bytes.of_str("thumb-v3\n${path}\n${s.dev}\n${s.inode}\n${s.len}\n${s.modified.ns}\n${s.changed.ns}\n${edge}\n${other}")))
+    let to = std.path.join(cache, "${key[0..40]}.png")
+    if there(to) {
+        let header = file_start(to, 24)?
+        if header.len() == 24 && header.view_of()[0..8] == b"\x89PNG\r\n\x1a\n" { return to }
+        fail Problem { text: "${to}: invalid cached image" }
+    }
+    let picture = preview_with(path, edge, partner)?
+    if !unchanged(s, stat_file(path)?) || other != partner_stamp(path, partner)? {
+        fail Problem { text: "${path}: media changed during preview" }
+    }
+    let png = image.png_encode(picture) catch { _ => fail Problem { text: "${path}: cannot encode its preview" } }
+    std.sys.Fs.write_atomic(to, png) catch { e => fail problem(e) }
+    to
+}
+
+/// The camera's companion is used as a fallback only for missing fields. A
+/// RAW sensor dimension, capture time or camera model always wins when known.
+priv fn meta_with(path: str, partner: str) -> Meta needs { std.sys.Fs, Codecs } fails { Problem } {
+    let meta = meta_of(path)?
+    if kind_of(path) != .Raw || partner == "" { return meta }
+    let .Ok(other) = try meta_of(partner) else { return meta }
+    fill_from_partner(mut meta, other)
+    meta
+}
+
+priv fn fill_from_partner(mut meta: Meta, other: Meta) {
+    if meta.width == 0 && other.width > 0 {
+        meta.width = other.width
+        meta.height = other.height
+        meta.dimensions_source = "companion"
+    }
+    if meta.camera == "" { meta.camera = other.camera.clone() }
+    if meta.make == "" { meta.make = other.make.clone() }
+    if meta.serial == "" { meta.serial = other.serial.clone() }
+    if meta.lens == "" { meta.lens = other.lens.clone() }
+    if meta.shutter == "" { meta.shutter = other.shutter.clone() }
+    if meta.iso == 0 { meta.iso = other.iso }
+    if meta.aperture == 0.0 { meta.aperture = other.aperture }
+    if meta.focal == 0.0 { meta.focal = other.focal }
+    if meta.taken == "" {
+        meta.taken = other.taken.clone()
+        meta.taken_ms = other.taken_ms
+        meta.subsecond = other.subsecond.clone()
+        meta.offset = other.offset.clone()
+    }
+}
+
+priv fn partner_stamp(path: str, partner: str) -> str needs { std.sys.Fs } fails { Problem } {
+    if (kind_of(path) != .Raw && kind_of(path) != .Video) || partner == "" { return "" }
+    let s = stat_file(partner)?
+    "${s.dev}/${s.inode}/${s.len}/${s.modified.ns}/${s.changed.ns}"
+}

@@ -1,0 +1,326 @@
+namespace shadowroom.desktop
+
+// Adapted from Photonic for Shadowroom under Apache-2.0.
+
+// ATK's published GLib layouts on 64-bit Linux. The build reads the target
+// headers for vtable slots and sizes. No subclass instance offsets are used.
+@repr(C)
+priv struct AxType {
+    kind: u64 = 0
+    name: u64 = 0
+    class_size: u32 = 0
+    instance_size: u32 = 0
+}
+
+@repr(C)
+priv struct AxInterface { init: u64, finish: u64 = 0, data: u64 = 0 }
+
+@repr(C)
+priv struct AxArray { data: u64 = 0, count: u32 = 0 }
+
+@repr(C)
+priv struct AxValue { kind: u64 = 0, data: [u64; 2] = [0; 2] }
+
+@repr(C)
+priv struct AxSignal { source: AxValue = AxValue {}, a: AxValue = AxValue {}, b: AxValue = AxValue {} }
+
+@derive(Copy, Eq)
+@repr(C)
+priv struct AxRect { x: i32 = 0, y: i32 = 0, w: i32 = 0, h: i32 = 0 }
+
+// Private data is owned by each GObject. Store no Blood borrows or objects
+// in native memory. The text, array and table addresses are GLib allocations.
+@derive(Copy)
+@repr(C)
+priv struct AxLayout {
+    // Updating only the first word marks an unchanged control as visible.
+    seen: u64 = 0
+    obj: u64 = 0
+    role: u64 = 0
+    flags: u64 = 0
+    rect: AxRect = AxRect {}
+}
+
+@derive(Copy)
+@repr(C)
+priv struct AxNode {
+    // Repainting only needs this prefix. Text, values and ownership remain
+    // untouched when a control moves or changes focus.
+    layout: AxLayout = AxLayout {}
+    queue: u64 = 0
+    id: u64 = 0
+    children: u64 = 0
+    defunct: i32 = 0
+    caret: i32 = 0
+    text: u64 = 0
+    bytes: u64 = 0
+    count: i32 = 0
+    anchor: i32 = 0
+    current: i64 = 0
+    low: i64 = 0
+    high: i64 = 0
+    step: i64 = 1
+    divisor: u64 = 1
+}
+
+@derive(Copy)
+@repr(C)
+priv struct AxEvent {
+    id: i64 = 0
+    origin: u64 = 0
+    value: i64 = 0
+    has_value: u64 = 0
+    text: u64 = 0
+}
+
+@derive(Copy)
+priv struct AxSession {
+    root: u64 = 0
+    frame: u64 = 0
+    nodes: u64 = 0
+    actions: u64 = 0
+    generation: u64 = 0
+    number_type: u64 = 0
+    string_type: u64 = 0
+    bounds_signal: u32 = 0
+    value_signal: u32 = 0
+    until: i64 = 0
+    util: u64 = 0
+    get_root: u64 = 0
+    get_name: u64 = 0
+    get_version: u64 = 0
+    registered: i32 = 0
+    last: AxEvent = AxEvent {}
+}
+
+@derive(Copy)
+@repr(C)
+priv struct AxSettings {
+    ui: u64 = 0
+    access: u64 = 0
+    ui_handler: u64 = 0
+    access_handler: u64 = 0
+    revision: u64 = 1
+    scale: u64 = 1000
+    contrast: u64 = 0
+    reduced: u64 = 0
+    dark: u64 = 0
+}
+
+priv extern service Ax {
+    // Native GIO notifications run on the existing GLib main context.
+    priv fn mount_monitor() -> u64 = "g_unix_mount_monitor_get"
+    priv fn local_file(name: std.ffi.CStr) -> u64 = "g_file_new_for_path"
+    priv fn monitor_directory(file: u64, flags: i32, cancel: u64, error: u64) -> u64 = "g_file_monitor_directory"
+    priv fn cancel_monitor(monitor: u64) -> i32 = "g_file_monitor_cancel"
+    @c_symbol("shadowroom_mount_event")
+    priv fn cb_mount_event() -> std.ffi.CFn<fn(u64, u64) -> ()>
+    @c_symbol("shadowroom_directory_event")
+    priv fn cb_directory_event() -> std.ffi.CFn<fn(u64, u64, u64, i32, u64) -> ()>
+
+    // Scalars and fixed-layout transfers across the GObject boundary.
+    priv fn allocate(size: u64) -> u64 = "g_malloc0"
+    priv fn free(ptr: u64) = "g_free"
+    priv fn word(@ptr mut dst: [u64], src: u64, size: u64) -> u64 = "memcpy"
+    priv fn put_word(dst: u64, @ptr src: [u64], size: u64) -> u64 = "memcpy"
+    priv fn integer(@ptr mut dst: [i32], src: u64, size: u64) -> u64 = "memcpy"
+    priv fn put_integer(dst: u64, @ptr src: [i32], size: u64) -> u64 = "memcpy"
+    priv fn put_number(dst: u64, @ptr src: [f64], size: u64) -> u64 = "memcpy"
+    priv fn bytes(@ptr mut dst: [u8], src: u64, size: u64) -> u64 = "memcpy"
+    priv fn array(mut dst: AxArray, src: u64, size: u64) -> u64 = "memcpy"
+    priv fn layout(mut dst: AxLayout, src: u64, size: u64) -> u64 = "memcpy"
+    priv fn put_layout(dst: u64, src: AxLayout, size: u64) -> u64 = "memcpy"
+    priv fn node(mut dst: AxNode, src: u64, size: u64) -> u64 = "memcpy"
+    priv fn put_node(dst: u64, src: AxNode, size: u64) -> u64 = "memcpy"
+    priv fn event(mut dst: AxEvent, src: u64, size: u64) -> u64 = "memcpy"
+    priv fn put_event(dst: u64, src: AxEvent, size: u64) -> u64 = "memcpy"
+    priv fn settings(mut dst: AxSettings, src: u64, size: u64) -> u64 = "memcpy"
+    priv fn put_settings(dst: u64, src: AxSettings, size: u64) -> u64 = "memcpy"
+
+    // Expose the ATK root and set up the GLib classes on the UI thread.
+    priv fn quark(name: std.ffi.CStr) -> u32 = "g_quark_from_static_string"
+    priv fn state(kind: u64, key: u32) -> u64 = "g_type_get_qdata"
+    priv fn put_state(kind: u64, key: u32, data: u64) = "g_type_set_qdata"
+    priv fn lookup_type(name: std.ffi.CStr) -> u64 = "g_type_from_name"
+    priv fn query(kind: u64, mut info: AxType) = "g_type_query"
+    priv fn register(parent: u64, name: std.ffi.CStr, class_size: u32, class_init: u64, size: u32, init: u64, flags: u32) -> u64 = "g_type_register_static_simple"
+    priv fn implement(kind: u64, iface: u64, info: AxInterface) = "g_type_add_interface_static"
+    priv fn class_ref(kind: u64) -> u64 = "g_type_class_ref"
+    priv fn class_unref(klass: u64) = "g_type_class_unref"
+    priv fn create(kind: u64, count: u32, names: u64, values: u64) -> u64 = "g_object_new_with_properties"
+    priv fn retain(obj: u64) -> u64 = "g_object_ref"
+    priv fn release(obj: u64) = "g_object_unref"
+    priv fn data(obj: u64, name: std.ffi.CStr) -> u64 = "g_object_get_data"
+    priv fn attach(obj: u64, name: std.ffi.CStr, data: u64, dispose: u64) = "g_object_set_data_full"
+    priv fn notify(obj: u64, field: std.ffi.CStr) = "g_object_notify"
+    priv fn program() -> u64 = "g_get_prgname"
+    priv fn name_program(name: u64) = "g_set_prgname"
+    priv fn tick() -> i64 = "g_get_monotonic_time"
+    priv fn iterate(ctx: u64, block: i32) -> i32 = "g_main_context_iteration"
+
+    priv fn new_array() -> u64 = "g_ptr_array_new"
+    priv fn append(array: u64, obj: u64) = "g_ptr_array_add"
+    priv fn find(array: u64, obj: u64, @ptr mut index: [u32]) -> i32 = "g_ptr_array_find"
+    priv fn remove(array: u64, index: u32) -> u64 = "g_ptr_array_steal_index"
+    priv fn free_array(array: u64) = "g_ptr_array_unref"
+    priv fn table(hash: u64, eq: u64) -> u64 = "g_hash_table_new"
+    priv fn insert(table: u64, key: u64, value: u64) -> i32 = "g_hash_table_insert"
+    priv fn lookup(table: u64, key: u64) -> u64 = "g_hash_table_lookup"
+    priv fn erase(table: u64, key: u64) -> i32 = "g_hash_table_remove"
+    priv fn free_table(table: u64) = "g_hash_table_unref"
+    priv fn queue() -> u64 = "g_queue_new"
+    priv fn push(queue: u64, event: u64) = "g_queue_push_tail"
+    priv fn pop(queue: u64) -> u64 = "g_queue_pop_head"
+    priv fn peek(queue: u64, index: u32) -> u64 = "g_queue_peek_nth"
+    priv fn queued(queue: u64) -> u32 = "g_queue_get_length"
+    priv fn free_queue(queue: u64) = "g_queue_free"
+
+    // ATK public types, relationships and state.
+    priv fn object_type() -> u64 = "atk_object_get_type"
+    priv fn util_type() -> u64 = "atk_util_get_type"
+    priv fn component_type() -> u64 = "atk_component_get_type"
+    priv fn action_type() -> u64 = "atk_action_get_type"
+    priv fn window_type() -> u64 = "atk_window_get_type"
+    priv fn slider_type() -> u64 = "atk_value_get_type"
+    priv fn text_type() -> u64 = "atk_text_get_type"
+    priv fn editable_type() -> u64 = "atk_editable_text_get_type"
+    priv fn rect_type() -> u64 = "atk_rectangle_get_type"
+    priv fn initialize(obj: u64, data: u64) = "atk_object_initialize"
+    priv fn role(name: std.ffi.CStr) -> i32 = "atk_role_for_name"
+    priv fn set_role(obj: u64, role: i32) = "atk_object_set_role"
+    priv fn name(obj: u64) -> u64 = "atk_object_get_name"
+    priv fn set_name(obj: u64, name: u64) = "atk_object_set_name"
+    priv fn parent(obj: u64) -> u64 = "atk_object_get_parent"
+    priv fn set_parent(obj: u64, parent: u64) = "atk_object_set_parent"
+    priv fn states() -> u64 = "atk_state_set_new"
+    priv fn state_type(name: std.ffi.CStr) -> i32 = "atk_state_type_for_name"
+    priv fn add_state(set: u64, state: i32) -> i32 = "atk_state_set_add_state"
+    priv fn changed(obj: u64, state: i32, enabled: i32) = "atk_object_notify_state_change"
+    priv fn range(low: f64, high: f64, text: u64) -> u64 = "atk_range_new"
+    priv fn start(argc: u64, argv: u64) -> i32 = "atk_bridge_adaptor_init"
+    priv fn stop() = "atk_bridge_adaptor_cleanup"
+
+    // Use the typed GValue API, including for value-changed's double.
+    priv fn signal_id(name: std.ffi.CStr, kind: u64) -> u32 = "g_signal_lookup"
+    priv fn parse(name: std.ffi.CStr, kind: u64, @ptr mut signal: [u32], @ptr mut detail: [u32], force: i32) -> i32 = "g_signal_parse_name"
+    priv fn emit(args: AxSignal, signal: u32, detail: u32, result: u64) = "g_signal_emitv"
+    priv fn init(mut value: AxValue, kind: u64) -> u64 = "g_value_init"
+    priv fn unset(mut value: AxValue) = "g_value_unset"
+    priv fn init_instance(mut value: AxValue, obj: u64) = "g_value_init_from_instance"
+    priv fn set_uint(mut value: AxValue, n: u32) = "g_value_set_uint"
+    priv fn set_int(mut value: AxValue, n: i32) = "g_value_set_int"
+    priv fn set_double(mut value: AxValue, n: f64) = "g_value_set_double"
+    priv fn set_pointer(mut value: AxValue, ptr: u64) = "g_value_set_pointer"
+    priv fn set_rect(mut value: AxValue, rect: AxRect) = "g_value_set_boxed"
+    priv fn init_out(value: u64, kind: u64) -> u64 = "g_value_init"
+    priv fn clear_out(value: u64) = "g_value_unset"
+    priv fn set_out(value: u64, n: f64) = "g_value_set_double"
+    priv fn holds(value: u64, kind: u64) -> i32 = "g_type_check_value_holds"
+    priv fn read_double(value: u64) -> f64 = "g_value_get_double"
+
+    priv fn valid(text: [u8]) -> u64 = "g_utf8_make_valid"
+    priv fn duplicate(text: u64) -> u64 = "g_strdup"
+    priv fn copy_text(text: [u8]) -> u64 = "g_strndup"
+    priv fn length(text: u64, limit: u64) -> u64 = "strnlen"
+    priv fn compare(text: u64, bytes: [u8]) -> i32 = "memcmp"
+    priv fn equal(text: u64, key: std.ffi.CStr) -> i32 = "g_strcmp0"
+    priv fn substring(text: u64, start: i64, end: i64) -> u64 = "g_utf8_substring"
+    priv fn offset(text: u64, offset: i64) -> u64 = "g_utf8_offset_to_pointer"
+    priv fn scalar(ptr: u64) -> u32 = "g_utf8_get_char"
+    priv fn space(cp: u32) -> i32 = "g_unichar_isspace"
+
+    priv fn schemas() -> u64 = "g_settings_schema_source_get_default"
+    priv fn schema(source: u64, name: std.ffi.CStr, recursive: i32) -> u64 = "g_settings_schema_source_lookup"
+    priv fn has_key(schema: u64, key: std.ffi.CStr) -> i32 = "g_settings_schema_has_key"
+    priv fn release_schema(schema: u64) = "g_settings_schema_unref"
+    priv fn options(schema: u64, backend: u64, path: u64) -> u64 = "g_settings_new_full"
+    priv fn flag(settings: u64, key: u64) -> i32 = "g_settings_get_boolean"
+    priv fn scale(settings: u64, key: u64) -> f64 = "g_settings_get_double"
+    priv fn setting(settings: u64, key: u64) -> u64 = "g_settings_get_string"
+    priv fn connect(obj: u64, signal: std.ffi.CStr, cb: u64, data: u64, destroy: u64, flags: i32) -> u64 = "g_signal_connect_data"
+    priv fn disconnect(obj: u64, handler: u64) = "g_signal_handler_disconnect"
+
+    // Exported callback addresses.
+    @c_symbol("photo_ax_cb_focus")
+    priv fn cb_focus() -> std.ffi.CFn<fn(u64) -> i32>
+    @c_symbol("photo_ax_cb_activate")
+    priv fn cb_activate() -> std.ffi.CFn<fn(u64, i32) -> i32>
+    @c_symbol("photo_ax_cb_action_count")
+    priv fn cb_action_count() -> std.ffi.CFn<fn(u64) -> i32>
+    @c_symbol("photo_ax_cb_action_name")
+    priv fn cb_action_name() -> std.ffi.CFn<fn(u64, i32) -> u64>
+    @c_symbol("photo_ax_cb_object")
+    priv fn cb_object() -> std.ffi.CFn<fn(u64, u64) -> ()>
+    @c_symbol("photo_ax_cb_component")
+    priv fn cb_component() -> std.ffi.CFn<fn(u64, u64) -> ()>
+    @c_symbol("photo_ax_cb_actions")
+    priv fn cb_actions() -> std.ffi.CFn<fn(u64, u64) -> ()>
+    @c_symbol("photo_ax_cb_slider")
+    priv fn cb_slider() -> std.ffi.CFn<fn(u64, u64) -> ()>
+    @c_symbol("photo_ax_cb_text")
+    priv fn cb_text() -> std.ffi.CFn<fn(u64, u64) -> ()>
+    @c_symbol("photo_ax_cb_edit")
+    priv fn cb_edit() -> std.ffi.CFn<fn(u64, u64) -> ()>
+    @c_symbol("photo_ax_cb_root")
+    priv fn cb_root() -> std.ffi.CFn<fn() -> u64>
+    @c_symbol("photo_ax_cb_toolkit")
+    priv fn cb_toolkit() -> std.ffi.CFn<fn() -> u64>
+    @c_symbol("photo_ax_cb_version")
+    priv fn cb_version() -> std.ffi.CFn<fn() -> u64>
+    @c_symbol("photo_ax_cb_dispose")
+    priv fn cb_dispose() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("photo_ax_cb_setting")
+    priv fn cb_setting() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+    @c_symbol("photo_ax_cb_substring")
+    priv fn cb_substring() -> std.ffi.CFn<fn(u64, i32, i32) -> u64>
+    @c_symbol("photo_ax_cb_character")
+    priv fn cb_character() -> std.ffi.CFn<fn(u64, i32) -> u32>
+    @c_symbol("photo_ax_cb_length")
+    priv fn cb_length() -> std.ffi.CFn<fn(u64) -> i32>
+    @c_symbol("photo_ax_cb_caret")
+    priv fn cb_caret() -> std.ffi.CFn<fn(u64) -> i32>
+    @c_symbol("photo_ax_cb_selected")
+    priv fn cb_selected() -> std.ffi.CFn<fn(u64) -> i32>
+    @c_symbol("photo_ax_cb_selection")
+    priv fn cb_selection() -> std.ffi.CFn<fn(u64, i32, u64, u64) -> u64>
+    @c_symbol("photo_ax_cb_text_at")
+    priv fn cb_text_at() -> std.ffi.CFn<fn(u64, i32, i32, u64, u64) -> u64>
+    @c_symbol("photo_ax_cb_replace")
+    priv fn cb_replace() -> std.ffi.CFn<fn(u64, u64) -> ()>
+    @c_symbol("photo_ax_cb_insert")
+    priv fn cb_insert() -> std.ffi.CFn<fn(u64, u64, i32, u64) -> ()>
+    @c_symbol("photo_ax_cb_delete")
+    priv fn cb_delete() -> std.ffi.CFn<fn(u64, i32, i32) -> ()>
+    @c_symbol("photo_ax_cb_index")
+    priv fn cb_index() -> std.ffi.CFn<fn(u64) -> i32>
+    @c_symbol("photo_ax_cb_child_count")
+    priv fn cb_child_count() -> std.ffi.CFn<fn(u64) -> i32>
+    @c_symbol("photo_ax_cb_child")
+    priv fn cb_child() -> std.ffi.CFn<fn(u64, i32) -> u64>
+    @c_symbol("photo_ax_cb_states")
+    priv fn cb_states() -> std.ffi.CFn<fn(u64) -> u64>
+    @c_symbol("photo_ax_cb_extents")
+    priv fn cb_extents() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64, i32) -> ()>
+    @c_symbol("photo_ax_cb_contains")
+    priv fn cb_contains() -> std.ffi.CFn<fn(u64, i32, i32, i32) -> i32>
+    @c_symbol("photo_ax_cb_point")
+    priv fn cb_point() -> std.ffi.CFn<fn(u64, i32, i32, i32) -> u64>
+    @c_symbol("photo_ax_cb_read_value")
+    priv fn cb_read_value() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+    @c_symbol("photo_ax_cb_range")
+    priv fn cb_range() -> std.ffi.CFn<fn(u64) -> u64>
+    @c_symbol("photo_ax_cb_increment")
+    priv fn cb_increment() -> std.ffi.CFn<fn(u64) -> f64>
+    @c_symbol("photo_ax_cb_set_value")
+    priv fn cb_set_value() -> std.ffi.CFn<fn(u64, f64) -> ()>
+    @c_symbol("photo_ax_cb_current")
+    priv fn cb_current() -> std.ffi.CFn<fn(u64, u64) -> ()>
+    @c_symbol("photo_ax_cb_low")
+    priv fn cb_low() -> std.ffi.CFn<fn(u64, u64) -> ()>
+    @c_symbol("photo_ax_cb_high")
+    priv fn cb_high() -> std.ffi.CFn<fn(u64, u64) -> ()>
+    @c_symbol("photo_ax_cb_step")
+    priv fn cb_step() -> std.ffi.CFn<fn(u64, u64) -> ()>
+    @c_symbol("photo_ax_cb_set_current")
+    priv fn cb_set_current() -> std.ffi.CFn<fn(u64, u64) -> i32>
+}

@@ -1,5 +1,7 @@
 # Timing a shoot in Shadowroom
 
+> **Historical results for the Rust edition.** Measurements, paths and reproduction steps here refer to that version. See the [current build instructions](BUILD.md), [Blood components](BLOOD.md) and [Fedora distribution](FEDORA.md) for the current release.
+
 For each action, record the input that starts it, the first visible response,
 and the condition that makes the result useful. A border can move while the
 previous photograph is still on screen. A filename can update while the
@@ -19,7 +21,7 @@ record both duration from first input and lag from the last input.
 | Feedback | The intended control, outline or photo first changes | Sample a region that excludes the pointer, caret, notices and unrelated animations |
 | Ready | The requested detail or action is usable | Match the photo crop, visible rows, text, enabled button or appropriate texture resolution against the settled state |
 | Saved | The worker has acknowledged the requested change | Wait for persistence, verified outputs and the final manifest as applicable. Reopen and read back |
-| UI work | Dispatch completes, or a draw ends | Use the key interceptor and thread CPU clock in the [frame trace](../src/desktop/frame_trace.rs) |
+| UI work | Dispatch completes, or a draw ends | Use the key interceptor and thread CPU clock in the frame trace (formerly `src/desktop/frame_trace.rs`) |
 | Background work | The particular worker finishes | Record queue delay, source reads, bytes, cache hits, CPU and elapsed time independently |
 
 The visible time includes input delivery, UI work, any missing data on the
@@ -50,7 +52,7 @@ measurements could rule out a proposed explanation.
 
 ## Interaction map
 
-The rows group related commands from [the desktop](../src/desktop.rs) with
+The rows group related commands from the desktop (formerly `src/desktop.rs`) with
 direct actions such as dragging, text entry and scrolling. They define what
 to measure. The [results](PERFORMANCE.md) identify the cases actually timed.
 

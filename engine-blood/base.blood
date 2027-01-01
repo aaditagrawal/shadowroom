@@ -1,0 +1,208 @@
+/// Failures, paths and file reading shared by every command.
+namespace shadowroom.engine
+
+/// A failure the user can read.
+@derive(Eq, std.Show)
+pub struct Problem { pub text: str }
+
+pub fn io_text(path: str, kind: std.sys.IoKind) -> str {
+    let why = match kind {
+        .NotFound => "no such file or folder",
+        .Denied => "permission denied",
+        .Exists => "already exists",
+        .NotDir => "not a folder",
+        .IsDir => "is a folder",
+        .Invalid => "not a regular file, or too large",
+        .NotEmpty => "folder is not empty",
+        .TimedOut => "timed out",
+        .BrokenPipe => "the reader went away",
+        .UnexpectedEof => "the file ended early",
+        .WouldBlock => "busy",
+        .Other { code } => "system error ${code}",
+    }
+    "${path}: ${why}"
+}
+
+pub fn problem(e: std.sys.IoError) -> Problem { Problem { text: io_text(e.path, e.kind) } }
+
+/// The largest original the engine opens.
+pub const MAX_FILE: u64 = 2_000_000_000
+
+pub fn read_file(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.read_regular_bounded_nofollow(path, MAX_FILE) catch { e => fail problem(e) }
+}
+
+pub fn stat_file(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { Problem } {
+    let s = std.sys.Fs.stat(path) catch { e => fail problem(e) }
+    if s.kind != .File { fail Problem { text: "${path}: not a regular file" } }
+    s
+}
+
+/// Paths go into tab-separated lines, so they cannot hold control characters.
+/// U+FFFD marks a name that is not UTF-8.
+pub fn plain_name(name: str) -> bool {
+    for i in 0..name.len() { if name.byte(i) < 32 || name.byte(i) == 127 { return false } }
+    !name.contains("\u{FFFD}")
+}
+
+/// The absolute folder of a path that has to exist. Links are followed.
+pub fn real_folder(path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    if path == "" { fail Problem { text: "The folder path is empty" } }
+    let full = std.sys.Fs.resolve(path) catch { e => fail problem(e) }
+    if !plain_name(full) { fail Problem { text: "The folder path holds a control character or is not UTF-8" } }
+    let s = std.sys.Fs.stat(full) catch { e => fail problem(e) }
+    if s.kind != .Dir { fail Problem { text: "${path}: not a folder" } }
+    full
+}
+
+/// The key of a photo: its real folder and its own name, as `list` prints it.
+pub fn real_file(path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let folders = Map.new<str, str>()
+    real_file_in(path, mut folders)?
+}
+
+/// `real_file` for many files; `folders` keeps what it learned about their folders.
+pub fn real_file_in(path: str, mut folders: Map<str, str>) -> str needs { std.sys.Fs } fails { Problem } {
+    let name = std.path.file_name(path) catch { _ => fail Problem { text: "${path}: not a file path" } }
+    if name == "." || name == ".." || path.ends_with("/") { fail Problem { text: "${path}: not a file path" } }
+    let parent = std.path.parent(path) ?? "."
+    if folders.lookup(parent) is .None { folders.insert(parent.clone(), real_folder(if parent == "" { "." } else { parent })?) }
+    let folder = folders.lookup(parent) ?? ""
+    let full = std.path.join(folder, name)
+    if !plain_name(full) { fail Problem { text: "The path holds a control character or is not UTF-8" } }
+    let _ = stat_file(full)?
+    full
+}
+
+/// Whether `path` is `folder` or lies below it.
+pub fn is_within(path: str, folder: str) -> bool {
+    shadowroom.files.path_within(std.bytes.of_str(path), std.bytes.of_str(folder)) == 1
+}
+
+pub fn extension(path: str) -> str {
+    std.text.ascii_lower_str(std.path.extension(path) ?? "")
+}
+
+/// The name without its last extension.
+pub fn stem(path: str) -> str {
+    let name = std.path.file_name(path) ?? path.clone()
+    let at = name.len()
+    while at > 0 { at -= 1; if name.byte(at) == '.' { break } }
+    if at == 0 { name } else { name[0..at].clone() }
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum Kind { Jpeg, Png, Webp, Bmp, Tiff, Heif, Jxl, Raw, Video, Sidecar, Other }
+
+pub fn kind_of(path: str) -> Kind {
+    match extension(path) {
+        "jpg" | "jpeg" => .Jpeg,
+        "png" => .Png,
+        "webp" => .Webp,
+        "bmp" => .Bmp,
+        "tif" | "tiff" | "btf" | "btiff" | "tf8" => .Tiff,
+        "heic" | "heif" | "hif" => .Heif,
+        "jxl" => .Jxl,
+        "raw" | "arw" | "cr2" | "cr3" | "nef" | "nrw" | "dng" | "raf" | "orf" | "rw2" | "pef" | "srw" | "rwl"
+            | "3fr" | "fff" | "iiq" | "mos" | "sr2" | "srf" | "x3f" | "kdc" | "dcr" | "mrw" | "erf" | "bay"
+            | "mef" | "mdc" | "cap" | "obm" | "ptx" | "pxn" | "qtk" | "rdc" | "sti" => .Raw,
+        "mp4" | "mov" | "m4v" | "mts" | "m2ts" | "m2t" | "avi" | "mxf" | "lrv" | "mkv" | "webm" | "mpg" | "mpeg"
+            | "mod" | "tod" | "wmv" | "3gp" | "3g2" | "braw" | "crm" | "r3d" | "insv" => .Video,
+        "xmp" | "aae" | "wav" | "mp3" | "log" | "thm" => .Sidecar,
+        _ => .Other,
+    }
+}
+
+pub fn Kind.is_photo(k: Kind) -> bool {
+    match k { .Video | .Sidecar | .Other => false, _ => true }
+}
+
+pub fn Kind.name(k: Kind) -> str {
+    match k {
+        .Jpeg => "JPEG", .Png => "PNG", .Webp => "WebP", .Bmp => "BMP", .Tiff => "TIFF", .Heif => "HEIF",
+        .Jxl => "JXL", .Raw => "RAW", .Video => "Video", .Sidecar => "Sidecar", .Other => "Other",
+    }
+}
+
+pub struct Found { pub files: Vec<str>, pub warnings: Vec<str> }
+
+/// Every file below `root` that `keep` accepts, in path order folder by folder.
+/// Links, hidden names and system folders are skipped, as the indexer does.
+pub fn scan(root: str, keep: Kind -> bool) -> Found needs { std.sys.Fs } fails { Problem } {
+    scan_source(root, false, keep)?
+}
+
+/// Use the same top-level folders for discovery, preview, planning and copy.
+/// A card may have several camera trees, or only a bare AVCHD tree.
+priv fn card_roots(root: str) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
+    let roots: Vec<str> = []
+    let listing = std.sys.Fs.list_lossless(root) catch { e => fail problem(e) }
+    for entry in listing.entries {
+        if entry.kind != .Dir { continue }
+        match std.text.ascii_lower_str(entry.name) {
+            "dcim" | "private" | "mp_root" | "avchd" => { roots.push(std.path.join(root, entry.name)) },
+            _ => {},
+        }
+    }
+    roots.sort()
+    roots
+}
+
+priv fn scan_source(root: str, card: bool, keep: Kind -> bool) -> Found needs { std.sys.Fs } fails { Problem } {
+    let found = Found { files: [], warnings: [] }
+    let folders: Vec<str> = if card { card_roots(root)? } else { [root.clone()] }
+    if folders.is_empty() {
+        fail Problem { text: "No camera folders on ${root}. Choose Import from Folder to browse other files." }
+    }
+    folders.reverse()
+    loop {
+        let .Ok(folder) = try folders.pop() else { break }
+        let listing = std.sys.Fs.list_lossless(folder) catch { e => {
+            if folder == root { fail problem(e) }
+            found.warnings.push(io_text(folder, e.kind))
+            continue
+        } }
+        for _ in listing.invalid { found.warnings.push("${folder}: skipped an item whose name is not UTF-8") }
+        let entries = move listing.entries
+        entries.sort_by { (a: std.sys.DirEntry, b: std.sys.DirEntry) -> Ordering => a.name.cmp(b.name) }
+        let below: Vec<str> = []
+        for entry in entries {
+            if skipped(entry.name) { continue }
+            let path = std.path.join(folder, entry.name)
+            match entry.kind {
+                .Dir => {
+                    if plain_name(entry.name) { below.push(path) }
+                    else { found.warnings.push("${folder}: skipped a folder whose name cannot be listed") }
+                },
+                .File => {
+                    let kind = kind_of(entry.name)
+                    if keep(kind) {
+                        if plain_name(entry.name) { found.files.push(path) }
+                        else { found.warnings.push("${folder}: skipped a file whose name cannot be listed") }
+                    } else if extension(entry.name) == "avif" {
+                        found.warnings.push("${path}: AVIF is not supported")
+                    }
+                },
+                _ => {},
+            }
+        }
+        below.reverse()
+        for next in below { folders.push(next.clone()) }
+    }
+    found
+}
+
+priv fn skipped(name: str) -> bool {
+    if name.starts_with(".") { return true }
+    match std.text.ascii_lower_str(name) {
+        "$$recycle.bin" | "system volume information" | "lost+found" | "windows" | "program files"
+            | "node_modules" | "target" => true,
+        _ => false,
+    }
+}
+
+pub fn parse_number(text: str, low: u64, high: u64, what: str) -> u64 fails { Problem } {
+    let n = std.num.parse_u64(text) catch { _ => fail Problem { text: "${what} must be a number from ${low} to ${high}" } }
+    if n < low || n > high { fail Problem { text: "${what} must be a number from ${low} to ${high}" } }
+    n
+}

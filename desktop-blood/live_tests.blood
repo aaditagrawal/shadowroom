@@ -1,0 +1,587 @@
+/// What automation does to the state of the window, with the engine's part played by hand.
+namespace shadowroom.desktop
+
+priv const FEATURES: str = "label export xmp import undo redo duplicates groups mark info drives app-trash restore trash-list backup import-only import-plan sequence mark-imported"
+
+priv struct Desk { s: State, l: Live, shelf: Shelf }
+
+priv fn desk() -> Desk {
+    let s = State { features: FEATURES.split(" ") }
+    let photos: Vec<Photo> = []
+    for n in ["a", "b", "c", "d"] { photos.push(Photo { path: "/p/$n.jpg", name: "$n.jpg" }) }
+    photos.push(Photo { path: "/p/sub/e.jpg", name: "e.jpg" })
+    s.load("/p", move photos)
+    s.ops = []
+    Desk { s: move s, l: Live {}, shelf: Shelf {} }
+}
+
+/// Send a request and take the answer, checked as the socket checks it.
+priv fn Desk.ask(mut d: Desk, method: str, params: str) -> std.json.Value {
+    let args = std.json.Value.parse(params) catch { _ => return std.json.Value.Null }
+    let schemas = live_parsed() catch { _ => [] }
+    let .Some(schema) = live_schema(schemas, method) else { return std.json.Value.Null }
+    if (try validate(args, schema, "arguments")) is .Err(_) { return std.json.Value.Null }
+    d.l.handle(mut d.s, mut d.shelf, LiveAsk { serial: 7, method: method.clone(), params: params.clone(), deadline: 100 }, 1)
+    d.l.advance(mut d.s, 1)
+    d.answer()
+}
+
+priv fn Desk.answer(mut d: Desk) -> std.json.Value {
+    if d.l.replies.is_empty() { return std.json.Value.Null }
+    let r = d.l.replies[0].clone()
+    d.l.replies = []
+    if !r.ok { return std.json.Value.parse(failure(r.text)) catch { _ => std.json.Value.Null } }
+    std.json.Value.parse(r.text) catch { _ => std.json.Value.Null }
+}
+
+/// A member by its dotted path, as JSON.
+priv fn member(v: std.json.Value, path: str) -> str {
+    let now = v.clone()
+    for key in path.split(".") {
+        let next = now.get(key) ?? std.json.Value.Null
+        now = move next
+    }
+    now.encode()
+}
+
+priv fn refused(v: std.json.Value, why: str) -> bool { text_of(v, "error").contains(why) }
+
+/// The writer finished everything it was given.
+priv fn Desk.written(mut d: Desk) {
+    let n = d.s.ops.len()
+    d.s.ops = []
+    for _ in 0..n { finish(mut d.s) }
+    d.l.advance(mut d.s, 1)
+}
+
+/// Runs handed to one worker since the last look.
+priv fn Desk.runs(mut d: Desk, lane: u64) -> Vec<LiveRun> {
+    let out: Vec<LiveRun> = []
+    for o in std.mem.take(mut d.l.orders[lane]) { if o is .Run(job) { out.push(job.clone()) } }
+    out
+}
+
+test "a decision on explicit photos is one saved, undoable step and keeps the view" {
+    let d = desk()
+    let page = d.ask("library_list", "{\"limit\":2}")
+    assert member(page, "total") == "5" && member(page, "next_offset") == "2"
+    let first = page.get("photos")?.at(0)?
+    let second = page.get("photos")?.at(1)?
+    assert member(first, "id") == "1" && member(second, "filename") == "\"b.jpg\""
+    let r = d.ask("rate", "{\"rating\":4,\"ids\":[2,1,2]}")
+    assert member(r, "changed_ids") == "[2,1]" && member(r, "persistence.state") == "\"pending\""
+    assert d.s.photos[0].rating == 4 && d.s.photos[1].rating == 4 && d.s.photos[2].rating == 0
+    assert d.s.pending == 1 && d.s.undo.len() == 1 && d.s.cursor == 0
+    let sent = false
+    if d.s.ops[0] is .Mark { rating, files, .. } { sent = rating == "4" && files.len() == 2 }
+    assert sent
+    d.written()
+    assert member(d.ask("workspace_state", "{}"), "persistence.state") == "\"durable\""
+    // The same value again changes nothing and leaves no undo step.
+    let _ = d.ask("rate", "{\"rating\":4,\"ids\":[1]}")
+    assert d.s.undo.len() == 1 && d.s.pending == 0
+    let _ = d.ask("undo", "{}")
+    assert d.s.photos[0].rating == 0 && d.s.pending == 1
+    let _ = d.ask("redo", "{}")
+    assert d.s.photos[1].rating == 4
+}
+
+test "an unknown photo refuses the whole request" {
+    let d = desk()
+    let _ = d.ask("library_list", "{}")
+    for (method, params) in [("rate", "{\"rating\":5,\"ids\":[1,99]}"), ("flag", "{\"flag\":\"pick\",\"ids\":[1,6]}"), ("trash", "{\"trashed\":true,\"ids\":[99]}")] {
+        assert refused(d.ask(method, params), "Unknown photo ID")
+    }
+    assert d.s.photos[0].rating == 0 && d.s.photos[0].flag == 0 && d.s.pending == 0 && d.s.ops.is_empty()
+}
+
+test "IDs stay with their photos when another folder is opened and the first comes back" {
+    let d = desk()
+    let _ = d.ask("library_list", "{}")
+    assert member(d.ask("import", "{\"path\":\"/q/\"}"), "workspace.import.path") == "\"/q\""
+    assert refused(d.ask("rate", "{\"rating\":1,\"ids\":[1]}"), "being opened")
+    let runs = d.runs(READING)
+    assert runs.len() == 1 && runs[0].args == ["list", "--labels", "/q"]
+    d.l.ran(mut d.s, LiveRan { serial: runs[0].serial, out: "2\t1\tred\t/q/z.jpg\n" })
+    let more = d.runs(READING)
+    assert more.len() == 1 && more[0].args.contains("--trash") && d.s.folder == "/p"
+    d.l.ran(mut d.s, LiveRan { serial: more[0].serial, out: "0\t0\tnone\t/q/y.jpg\n" })
+    d.l.advance(mut d.s, 1)
+    assert d.s.folder == "/q" && d.s.photos.len() == 2 && d.s.shown.len() == 1 && !d.s.loading
+    assert member(d.ask("workspace_state", "{}"), "trash_count") == "1"
+    assert refused(d.ask("rate", "{\"rating\":1,\"ids\":[1]}"), "Unknown photo ID: 1")
+    d.s.load("/p", [Photo { path: "/p/b.jpg", name: "b.jpg" }])
+    assert member(d.ask("library_list", "{}").get("photos")?.at(0)?, "id") == "2"
+}
+
+test "a folder appears only after earlier decisions are saved, and not over one that failed" {
+    let d = desk()
+    let _ = d.ask("rate", "{\"rating\":3}")
+    assert d.s.pending == 1
+    let _ = d.ask("import", "{\"path\":\"/p/sub\"}")
+    let run = d.runs(READING)[0].clone()
+    d.l.ran(mut d.s, LiveRan { serial: run.serial, out: "0\t0\tnone\t/p/sub/e.jpg\n" })
+    let trash = d.runs(READING)[0].clone()
+    d.l.ran(mut d.s, LiveRan { serial: trash.serial })
+    d.l.advance(mut d.s, 1)
+    assert d.s.folder == "/p"
+    d.s.unsaved.push("/p/a.jpg")
+    d.written()
+    assert d.s.folder == "/p" && !d.s.loading && d.l.open_error.contains("could not be saved")
+    // Cancelling keeps the open folder too.
+    d.s.unsaved = []
+    let _ = d.ask("import", "{\"path\":\"/q\"}")
+    let q = d.runs(READING)[0].serial
+    let _ = d.ask("cancel_import", "{}")
+    let stopped = false
+    for o in d.l.orders[READING] { if o is .Stop(n) { stopped = n == q } }
+    assert stopped
+    d.l.ran(mut d.s, LiveRan { serial: q, stopped: true, error: "Cancelled" })
+    assert d.s.folder == "/p" && !d.s.loading && d.l.opening.is_none()
+}
+
+test "an export waits for saves, holds up quitting and says what became of it" {
+    let d = desk()
+    assert refused(d.ask("export_picks", "{\"destination\":\"/out\"}"), "No picked")
+    assert refused(d.ask("export_xmp", "{\"destination\":\"out\"}"), "absolute")
+    assert refused(d.ask("export_xmp", "{\"destination\":\"/out/../p\"}"), "..")
+    let _ = d.ask("library_list", "{}")
+    let _ = d.ask("flag", "{\"flag\":\"pick\",\"ids\":[1,3]}")
+    assert member(d.ask("export_picks", "{\"destination\":\"/out\"}"), "photos") == "2"
+    assert d.runs(EXPORTING).is_empty() && d.s.pending == 2
+    d.written()
+    let runs = d.runs(EXPORTING)
+    assert runs.len() == 1 && runs[0].args == ["export", "--pairs", "/out", "/p/a.jpg", "/p/c.jpg"]
+    assert member(d.ask("quit", "{}"), "unfinished") == "1"
+    assert !d.s.can_exit()
+    assert refused(d.ask("rate", "{\"rating\":1,\"ids\":[1]}"), "closing") && refused(d.ask("export_picks", "{\"destination\":\"/o\"}"), "closing")
+    d.l.ran(mut d.s, LiveRan { serial: runs[0].serial, lines: 2 })
+    assert d.s.can_exit()
+    let jobs = d.ask("workspace_state", "{}").get("export_jobs")?
+    assert member(jobs.at(0)?, "state") == "\"completed\"" && member(jobs.at(0)?, "completed") == "2"
+}
+
+test "an export after a failed save copies nothing" {
+    let d = desk()
+    let _ = d.ask("flag", "{\"flag\":\"pick\"}")
+    let _ = d.ask("export_picks", "{\"destination\":\"/out\"}")
+    d.s.unsaved.push("/p/a.jpg")
+    d.written()
+    assert d.runs(EXPORTING).is_empty() && d.l.exports[0].state == "failed" && d.s.pending == 0
+    assert refused(d.ask("export_picks", "{\"destination\":\"/out\"}"), "Retry failed decisions")
+    let state = d.ask("workspace_state", "{}")
+    assert member(state, "persistence.state") == "\"failed\"" && member(state, "persistence.unsaved_ids") == "[1]"
+    let _ = d.ask("command", "{\"name\":\"retry_saves\"}")
+    assert d.s.unsaved.is_empty() && d.s.pending > 0
+}
+
+test "Trash means the app's own Trash and never moves a file" {
+    let d = desk()
+    let _ = d.ask("library_list", "{}")
+    let r = d.ask("trash", "{\"trashed\":true,\"ids\":[2]}")
+    assert member(r, "originals_untouched") == "true" && d.s.pending == 1
+    let job: Option<LibraryJob> = .None
+    for op in d.s.ops { if op is .Library(j) { job = .Some(j.clone()) } }
+    let .Some(j) = job else { assert false; return }
+    assert j.args == ["trash", "--app", "/p/b.jpg"] && j.durable
+    // Another decision has to wait for it.
+    assert refused(d.ask("rate", "{\"rating\":1,\"ids\":[1]}"), "try again")
+    d.s.library_result(j, "", "")
+    d.written()
+    assert d.s.photos[1].trashed && d.s.shown.len() == 4
+    assert refused(d.ask("rate", "{\"rating\":1,\"ids\":[1,2]}"), "restore it first") && d.s.photos[0].rating == 0
+    let _ = d.ask("filter", "{\"filter\":\"trash\"}")
+    assert member(d.ask("library_list", "{}"), "total") == "1"
+    let _ = d.ask("trash", "{\"trashed\":false,\"ids\":[2]}")
+    for op in d.s.ops { if op is .Library(back) { assert back.args == ["restore", "/p/b.jpg"] } }
+    let old = desk()
+    old.s.features = ["label", "trash"]
+    assert refused(old.ask("trash", "{\"trashed\":true}"), "no in-app Trash") && old.s.ops.is_empty()
+}
+
+test "a duplicate check can be limited, stopped and shown, and never changes a decision" {
+    let d = desk()
+    let _ = d.ask("library_list", "{}")
+    assert refused(d.ask("filter", "{\"duplicates_only\":true}"), "Scan for duplicates")
+    let _ = d.ask("duplicates", "{\"action\":\"scan\",\"ids\":[1,2]}")
+    assert refused(d.ask("duplicates", "{\"action\":\"scan\"}"), "still running")
+    let run = d.runs(READING)[0].clone()
+    d.l.ran(mut d.s, LiveRan { serial: run.serial, out: "1\t/p/a.jpg\n1\t/p/b.jpg\n1\t/p/c.jpg\n2\t/p/d.jpg\n2\t/p/sub/e.jpg\n" })
+    let scan = d.ask("duplicates", "{\"action\":\"status\"}")
+    assert member(scan, "scan.phase") == "\"completed\"" && member(scan, "scan.groups") == "[[1,2]]" && member(scan, "scan.extra_copies") == "1"
+    let _ = d.ask("filter", "{\"duplicates_only\":true}")
+    assert d.s.shown.len() == 2
+    // With another filter and stars, only copies that fit both are left.
+    d.s.photos[1].flag = 1
+    d.s.photos[2].flag = 1
+    let both = d.ask("filter", "{\"duplicates_only\":true,\"filter\":\"picks\"}")
+    assert d.s.shown == [1] && member(both, "workspace.filter") == "\"picks\"" && member(both, "workspace.duplicates_only") == "true"
+    let _ = d.ask("filter", "{\"filter\":\"picks\"}")
+    assert d.s.shown == [1, 2]
+    assert refused(d.ask("filter", "{\"duplicates_only\":true,\"filter\":\"trash\"}"), "in Trash")
+    let _ = d.ask("filter", "{\"filter\":\"all\"}")
+    let _ = d.ask("duplicates", "{\"action\":\"scan\"}")
+    let again = d.runs(READING)[0].serial
+    let _ = d.ask("duplicates", "{\"action\":\"cancel\"}")
+    d.l.ran(mut d.s, LiveRan { serial: again, stopped: true, error: "Cancelled" })
+    assert member(d.ask("duplicates", "{\"action\":\"status\"}"), "scan.phase") == "\"cancelled\"" && d.s.checking.is_none()
+    assert d.s.undo.is_empty() && d.s.pending == 0
+}
+
+test "filters, selection and views follow the request" {
+    let d = desk()
+    let _ = d.ask("library_list", "{}")
+    let _ = d.ask("select", "{\"ids\":[2,4]}")
+    assert d.s.current() == .Some(1) && d.s.selected_count() == 2
+    assert member(d.ask("rate", "{\"rating\":2}"), "changed_ids") == "[2,4]"
+    let _ = d.ask("filter", "{\"min_rating\":2}")
+    assert d.s.shown.len() == 2 && refused(d.ask("select", "{\"id\":1}"), "excluded by the current filter")
+    let _ = d.ask("filter", "{\"filter\":\"all\",\"min_rating\":0,\"folder\":\"/p/sub\"}")
+    assert d.s.shown.len() == 1 && d.s.scope == "/p/sub"
+    assert refused(d.ask("filter", "{\"folder\":\"/p-other\"}"), "not part of")
+    let _ = d.ask("filter", "{\"clear_folder\":true}")
+    assert d.s.shown.len() == 5
+    let _ = d.ask("view", "{\"mode\":\"loupe\",\"panel\":\"info\"}")
+    let _ = d.ask("zoom", "{\"mode\":\"custom\",\"percent\":12.5}")
+    let state = d.ask("workspace_state", "{}")
+    assert member(state, "view") == "\"loupe\"" && member(state, "inspector_tab") == "\"info\"" && member(state, "zoom") == "\"full\""
+    assert refused(d.ask("command", "{\"name\":\"toggle_compare_sync\"}"), "compare view first")
+    let _ = d.ask("view", "{\"mode\":\"compare\"}")
+    assert member(d.ask("command", "{\"name\":\"toggle_compare_sync\"}"), "workspace.compare_sync") == "false"
+    let _ = d.ask("view", "{\"mode\":\"loupe\"}")
+    let _ = d.ask("command", "{\"name\":\"next_unreviewed\"}")
+    assert d.s.photos[d.s.active() ?? 0].rating == 0
+}
+
+test "settings are checked before any of them is applied" {
+    let d = desk()
+    let theme = d.s.theme
+    assert refused(d.ask("settings_set", "{\"settings\":{\"theme\":\"Shadowroom Light\",\"last_photo_id\":77}}"), "Unknown photo ID")
+    assert d.s.theme == theme && d.s.pending == 0
+    let r = d.ask("settings_set", "{\"settings\":{\"theme\":\"Shadowroom Light\",\"text_size\":125,\"auto_advance\":true,\"view_mode\":\"survey\"}}")
+    assert member(r, "settings.theme") == "\"Shadowroom Light\"" && member(r, "settings.theme_mode") == "\"manual\"" && member(r, "settings.text_size") == "125"
+    assert d.s.auto_advance && d.s.mode == .Survey && d.s.pending == 1
+}
+
+test "photo_get waits for metadata, but not for ever" {
+    let d = desk()
+    let _ = d.ask("library_list", "{}")
+    assert d.ask("photo_get", "{\"id\":1}").is_null() && d.l.waiting.len() == 1
+    d.s.photos[0].info = [("width", "6000"), ("camera", "X-T5"), ("lens", "035")]
+    d.l.advance(mut d.s, 2)
+    let r = d.answer()
+    assert member(r, "photo.metadata") == "{\"width\":6000,\"camera\":\"X-T5\",\"lens\":\"035\"}" && member(r, "unsaved") == "false"
+    assert d.ask("photo_get", "{\"id\":2}").is_null()
+    d.l.advance(mut d.s, 200)
+    assert member(d.answer(), "photo.metadata") == "null"
+}
+
+test "a late request and an open deletion dialog change nothing" {
+    let d = desk()
+    d.l.handle(mut d.s, mut d.shelf, LiveAsk { serial: 1, method: "rate", params: "{\"rating\":5}", deadline: 10 }, 10)
+    assert refused(d.answer(), "expired") && d.s.photos[0].rating == 0
+    d.s.open_dialog(.Trash)
+    for (method, params) in [("rate", "{\"rating\":5}"), ("command", "{\"name\":\"close_overlay\"}"), ("ingest_scan", "{\"path\":\"/c\"}")] {
+        assert refused(d.ask(method, params), "waiting for confirmation")
+    }
+    assert member(d.ask("workspace_state", "{}"), "deletion_open") == "true" && d.s.dialog == .Trash
+}
+
+test "an import is scanned, planned, queued, paused and retried" {
+    let d = desk()
+    assert refused(d.ask("ingest_plan", "{\"options\":{}}"), "Scan a card")
+    let _ = d.ask("ingest_scan", "{\"path\":\"/card\"}")
+    let scan = d.runs(READING)[0].clone()
+    assert scan.sizes
+    d.l.ran(mut d.s, LiveRan { serial: scan.serial, lines: 3, out: "0\t0\tnone\t/card/1.jpg\t10\t5\n5\t-1\tnone\t/card/2.jpg\t20\t5\n0\t1\tnone\t/card/3.mp4\t30\t5\n" })
+    let status = d.ask("ingest_status", "{\"offset\":1,\"limit\":1}")
+    assert member(status, "total") == "3" && member(status.get("items")?.at(0)?, "size") == "20"
+    assert refused(d.ask("ingest_plan", "{\"options\":{}}"), "library_root")
+    assert refused(d.ask("ingest_plan", "{\"options\":{\"library_root\":\"/card/lib\"}}"), "separate folders")
+    assert refused(d.ask("ingest_plan", "{\"options\":{\"library_root\":\"/lib\",\"selected_ids\":[3]}}"), "Unknown scan item")
+    assert refused(d.ask("ingest_plan", "{\"options\":{\"library_root\":\"/lib\",\"backup_roots\":[\"/b\",\"/b/\"]}}"), "named twice")
+    assert refused(d.ask("ingest_plan", "{\"options\":{\"library_root\":\"/lib\",\"backup_roots\":[\"/b\",\"/card/b\"]}}"), "folder of its own")
+    let _ = d.ask("ingest_plan", "{\"options\":{\"library_root\":\"/lib\",\"folder_template\":\"\",\"file_template\":\"{original}\",\"selection\":\"except_rejects\",\"include_videos\":false,\"backup_roots\":[\"/backup\",\"/second/\"],\"day_start_hour\":4,\"collision\":\"skip\",\"group_by_shoot_day\":true}}")
+    let plan = d.runs(READING)[0].clone()
+    assert plan.args == ["import", "--dry-run", "/card", "/lib", "--name", "{original}", "--backup", "/backup", "--backup", "/second", "--day-start", "4", "--shoot-day", "--collision", "skip", "--only", "/card/1.jpg"]
+    assert refused(d.ask("ingest_start", "{}"), "Wait for the plan")
+    d.l.ran(mut d.s, LiveRan { serial: plan.serial, out: "NEW\t/card/1.jpg\t/lib/1.jpg\n" })
+    assert member(d.ask("ingest_start", "{}"), "queued") == "false" && d.s.pending == 1
+    assert refused(d.ask("ingest_start", "{}"), "already importing")
+    let copy = d.runs(COPYING)[0].clone()
+    assert copy.args[1] == "/card" && !copy.args.contains("--dry-run")
+    let _ = d.ask("ingest_pause", "{}")
+    d.l.ran(mut d.s, LiveRan { serial: copy.serial, done: false, lines: 1 })
+    assert member(d.ask("ingest_status", "{}"), "progress.state") == "\"paused\""
+    // Quitting waits for the copy, so it goes on.
+    let _ = d.ask("quit", "{}")
+    let resumed = false
+    for o in d.l.orders[COPYING] { if o is .Resume(n) { resumed = n == copy.serial } }
+    assert resumed && !d.s.can_exit()
+    d.s.quitting = false
+    d.l.ran(mut d.s, LiveRan { serial: copy.serial, error: "card was removed" })
+    assert d.s.pending == 0
+    let _ = d.runs(COPYING)
+    let _ = d.ask("ingest_retry_failed", "{\"source\":\"/card\"}")
+    assert d.runs(COPYING)[0].args == copy.args
+}
+
+test "a long list of files is cut into calls the system accepts" {
+    let files: Vec<str> = []
+    for i in 0..30000 { files.push("/photos/a rather long folder name for one shoot/IMG_$i.jpg") }
+    let calls = calls_for(["export", "/out"], files)
+    let n: u64 = 0
+    for c in calls {
+        let bytes: u64 = 0
+        for a in c { bytes += a.len() + 1 }
+        assert bytes < 1_050_000 && c[0] == "export" && c[1] == "/out"
+        n += c.len() - 2
+    }
+    assert calls.len() == 2 && n == 30000
+}
+
+test "keeping one frame rejects only undecided frames beside it, as one step" {
+    let d = desk()
+    let _ = d.ask("library_list", "{}")
+    assert refused(d.ask("command", "{\"name\":\"resolve_burst\"}"), "compare or survey")
+    let _ = d.ask("flag", "{\"flag\":\"pick\",\"ids\":[3]}")
+    let _ = d.ask("select", "{\"ids\":[1,2,3]}")
+    let _ = d.ask("view", "{\"mode\":\"survey\"}")
+    let _ = d.ask("command", "{\"name\":\"resolve_burst\"}")
+    assert d.s.photos[0].flag == 1 && d.s.photos[1].flag == -1 && d.s.photos[2].flag == 1 && d.s.photos[3].flag == 0
+    let _ = d.ask("undo", "{}")
+    assert d.s.photos[0].flag == 0 && d.s.photos[1].flag == 0
+}
+
+test "import defaults, panels and Trash follow the settings, all or none" {
+    let d = desk()
+    d.s.width = 1600.0
+    assert refused(d.ask("settings_set", "{\"settings\":{\"trash_mode\":\"in_app\",\"ingest_folder_template\":\"../up\"}}"), "inside the library")
+    assert refused(d.ask("settings_set", "{\"settings\":{\"auto_advance\":true,\"ingest_file_template\":\"a/b\"}}"), "not valid")
+    assert refused(d.ask("settings_set", "{\"settings\":{\"auto_advance\":true,\"theme\":\"Nowhere\"}}"), "Unknown theme: Nowhere")
+    assert !d.s.auto_advance && d.s.pending == 0
+    let r = d.ask("settings_set", "{\"settings\":{\"trash_mode\":\"in_app\",\"ingest_folder_template\":\"{YYYY}\",\"ingest_backup_roots\":[\"/one\",\"/two\"],\"ingest_collision\":\"skip\",\"sidebar_width\":300,\"inspector_width\":350}}")
+    assert member(r, "settings.ingest_backup_roots") == "[\"/one\",\"/two\"]" && member(r, "settings.trash_mode") == "\"in_app\"" && member(r, "settings.sidebar_width") == "300"
+    let other = State {}
+    let _ = other.apply_settings(d.s.settings_text())
+    assert other.app_trash && other.backup == "/one" && other.other_backups == ["/two"] && other.skip_collisions && other.dated && other.targets_folder == "{YYYY}" && other.info_w == 350.0
+    let none = d.ask("settings_set", "{\"settings\":{\"ingest_backup_roots\":[]}}")
+    assert member(none, "settings.ingest_backup_roots") == "[]"
+    let _ = d.ask("command", "{\"name\":\"toggle_sidebar\"}")
+    let _ = d.ask("command", "{\"name\":\"resize_catalog\"}")
+    assert d.s.focus == "size-side" && d.s.sidebar
+    let _ = d.ask("command", "{\"name\":\"reset_layout\"}")
+    assert d.s.side_w == SIDE_W && d.s.info_w == INFO_W
+    d.s.width = 700.0
+    assert refused(d.ask("command", "{\"name\":\"resize_inspector\"}"), "too narrow")
+}
+
+test "an imported theme is used once its copy is kept, and quitting waits for that" {
+    let d = desk()
+    assert refused(d.ask("theme_import", "{\"path\":\"theme.json\"}"), "absolute")
+    assert d.ask("theme_import", "{\"path\":\"/t/pair.json\"}").is_null()
+    let serial = d.file_serial()
+    assert serial > 0 && d.s.pending == 1 && d.s.theme < 4
+    let themes = zed_themes("[{\"name\":\"Night\",\"style\":{\"text\":\"#abcdef\"}},{\"name\":\"Day\",\"appearance\":\"light\",\"style\":{}}]")?
+    d.l.ran(mut d.s, LiveRan { serial, themes: themes.clone() })
+    let r = d.answer()
+    assert member(r, "theme") == "\"Night\"" && member(r, "persisted_family") == "true" && d.s.theme == 4
+    assert d.s.palette().text == bloodui.rgba(0xABCDEFFF)
+    let _ = d.ask("settings_set", "{\"settings\":{\"theme\":\"Day\"}}")
+    assert d.s.theme == 5 && d.s.palette_light()
+    // The name is what is saved; it finds its theme again whatever the order.
+    let other = State {}
+    let _ = other.apply_settings(d.s.settings_text())
+    let _ = other.add_themes([themes[1].clone(), themes[0].clone()])
+    other.apply_theme_preference()
+    assert other.palette_name() == "Day"
+    let _ = d.ask("theme_import", "{\"path\":\"/t/bad.json\"}")
+    d.l.ran(mut d.s, LiveRan { serial: d.file_serial(), error: "Theme requires a name" })
+    assert refused(d.answer(), "Theme import: Theme requires a name") && d.s.theme == 5
+}
+
+/// The newest order to write a file.
+priv fn Desk.file_serial(mut d: Desk) -> u64 {
+    let found: u64 = 0
+    for o in std.mem.take(mut d.l.orders[READING]) { if o is .File { serial, .. } { found = serial } }
+    found
+}
+
+priv const AGENT: str = "shadowroom-remote serve --stdio --no-discover --root '/srv/my photos'"
+
+test "a host is saved without connecting, and only for the read-only photo server" {
+    let d = desk()
+    let add = "{\"id\":\"studio\",\"display_name\":\"Studio\",\"ssh_alias\":\"studio.invalid\",\"remote_command\":\"$AGENT\"}"
+    assert refused(d.ask("remote_host_add", add), "still being read")
+    d.l.ran(mut d.s, LiveRan { serial: 0, kept: .Some(LiveKept { folder: "/config" }) })
+    for (from, to, why) in [
+        ("studio.invalid", "-oProxyCommand=x", "SSH alias"), ("studio.invalid", "a b", "SSH alias"), ("\"studio\"", "\"../x\"", "host id"), ("\"studio\"", "\".x\"", "host id")
+        ("\"Studio\"", "\"  \"", "Display name"), ("shadowroom-remote", "sh", "remote_command must be"), (" --no-discover", "", "remote_command must be"), (" --root '/srv/my photos'", "", "remote_command must be")
+        ("photos'", "photos'; id", "remote_command must be"), ("'/srv/my photos'", "$(id)", "remote_command must be"), ("'/srv/my photos'", "photos", "remote_command must be"), ("photos'", "photos", "remote_command must be")
+    ] {
+        let r = d.ask("remote_host_add", add.replace(from, to))
+        if !refused(r, why) { fail Problem { text: "$to gave ${r.encode()}" } }
+    }
+    assert d.l.orders[READING].is_empty() && d.s.pending == 0
+    assert d.ask("remote_host_add", add).is_null()
+    assert refused(d.ask("remote_host_add", add), "being saved")
+    let config = ""
+    for o in d.l.orders[READING] { if o is .File { work, .. } { if work is .Hosts { config: c, id, .. } { config = "$id $c" } } }
+    assert config == "studio {\"ssh_alias\":\"studio.invalid\",\"remote_command\":${quoted(AGENT)}}\n"
+    d.l.ran(mut d.s, LiveRan { serial: d.file_serial() })
+    assert member(d.answer(), "state") == "\"offline\"" && d.s.pending == 0
+    assert refused(d.ask("remote_host_add", add), "already exists")
+    for op in d.s.ops { assert !(op is .Network(_)) }
+    let kept = read_hosts(hosts_text(d.l.hosts))
+    assert kept.len() == 1 && kept[0].command == AGENT && kept[0].name == "Studio"
+    assert read_hosts("[{\"id\":\"x\",\"ssh_alias\":\"-x\",\"remote_command\":\"sh\"},7]").is_empty() && read_hosts("damaged").is_empty()
+    assert refused(d.ask("remote_status", "{\"host\":\"other\"}"), "Unknown remote host")
+    let _ = d.ask("remote_host_remove", "{\"host\":\"studio\"}")
+    d.s.net.hosts = ["/config/hosts/studio.json", "/mine.json"]
+    d.l.ran(mut d.s, LiveRan { serial: d.file_serial() })
+    assert member(d.answer(), "accepted") == "true" && d.l.hosts.is_empty() && d.s.net.hosts == ["/mine.json"]
+}
+
+/// The request that the network worker would get.
+priv fn Desk.network_job(mut d: Desk) -> Option<NetJob> {
+    let found: Option<NetJob> = .None
+    for op in std.mem.take(mut d.s.ops) { if op is .Network(job) { found = .Some(job.clone()) } }
+    found
+}
+
+priv fn linked() -> Desk {
+    let d = desk()
+    let host = RemoteHost { id: "studio", name: "Studio", alias: "studio.invalid", command: AGENT }
+    d.l.ran(mut d.s, LiveRan { serial: 0, kept: .Some(LiveKept { folder: "/config", hosts: hosts_text([host]) }) })
+    d
+}
+
+test "a network library is opened by request only, read-only, with local decisions" {
+    let d = linked()
+    assert refused(d.ask("remote_index", "{\"host\":\"studio\",\"root\":\"r1\"}"), "call remote_connect first")
+    let _ = d.ask("remote_hosts", "{}")
+    assert d.network_job().is_none()
+    let _ = d.ask("remote_connect", "{\"host\":\"studio\"}")
+    let .Some(roots) = d.network_job() else { fail Problem { text: "no request" } }
+    assert roots.verb == "roots" && roots.host == "/config/hosts/studio.json" && !roots.offline && !roots.interactive
+    assert member(d.ask("remote_status", "{\"host\":\"studio\"}"), "host.state") == "\"connecting\"" && refused(d.ask("remote_connect", "{\"host\":\"studio\"}"), "Another network request")
+    d.s.network_result(roots, NetReply { device: "dev", choices: [("r1", "Photos"), ("r2", "Old")] })
+    d.l.advance(mut d.s, 1)
+    let found = d.ask("remote_roots", "{\"host\":\"studio\"}")
+    assert member(found, "state") == "\"connected\"" && member(found, "roots") == "[{\"id\":\"r1\",\"label\":\"Photos\"},{\"id\":\"r2\",\"label\":\"Old\"}]" && d.s.dialog == .None
+    d.s.ops = []
+    assert refused(d.ask("remote_sync", "{\"host\":\"studio\",\"root\":\"r3\"}"), "Unknown root id")
+    let _ = d.ask("remote_sync", "{\"host\":\"studio\",\"root\":\"r1\",\"full\":true}")
+    let .Some(sync) = d.network_job() else { fail Problem { text: "no request" } }
+    assert sync.verb == "sync" && sync.device == "dev" && sync.args("/cache").contains("--full") && !sync.args("/cache").contains("--offline")
+    let prefix = sync.prefix()
+    let photos: Vec<Photo> = [Photo { path: "$prefix/a.jpg", name: "a.jpg" }, Photo { path: "$prefix/b.jpg", name: "b.jpg" }]
+    d.s.network_result(sync, NetReply { photos, count: 2500 })
+    d.l.advance(mut d.s, 1)
+    let open = d.ask("remote_status", "{\"host\":\"studio\"}")
+    assert member(open, "host.library_open") == "true" && member(open, "host.next_offset") == "1000" && member(d.ask("workspace_state", "{}"), "network.photos") == "2500"
+    d.s.ops = []
+    // Nothing that would take a remote name for a local file.
+    for (method, params) in [
+        ("trash", "{\"trashed\":true}"), ("export_xmp", "{\"destination\":\"/out\"}"), ("export_picks", "{\"destination\":\"/out\"}"), ("duplicates", "{\"action\":\"scan\"}")
+        ("ingest_scan", "{\"path\":\"/card\"}"), ("ingest_start", "{}"), ("eject", "{\"path\":\"/card\"}"), ("command", "{\"name\":\"scan_duplicates_in_view\"}"), ("filter", "{\"folder\":\"/p\"}")
+    ] {
+        if !refused(d.ask(method, params), "network library is open") { fail Problem { text: "$method was not refused" } }
+    }
+    assert refused(d.ask("group", "{\"mode\":\"time\"}"), "network library") && refused(d.ask("command", "{\"name\":\"refresh\"}"), "remote_sync")
+    assert d.s.ops.is_empty() && d.l.orders[READING].is_empty() && d.l.orders[COPYING].is_empty() && d.l.orders[EXPORTING].is_empty()
+    let list = d.ask("library_list", "{}")
+    let id = member(list.get("photos")?.at(1)?, "id")
+    let _ = d.ask("rate", "{\"rating\":4,\"ids\":[$id]}")
+    let .Some(decide) = d.network_job() else { fail Problem { text: "no decision" } }
+    assert decide.verb == "decide" && decide.path == "b.jpg" && decide.flags.contains("4")
+    assert refused(d.ask("remote_disconnect", "{\"host\":\"studio\"}"), "decision saves")
+    d.s.saved_decisions([decide.original.clone()], 7, "")
+    finish(mut d.s)
+    let _ = d.ask("remote_open", "{\"host\":\"studio\",\"root\":\"r1\",\"offset\":1000}")
+    let .Some(page) = d.network_job() else { fail Problem { text: "no page" } }
+    assert page.verb == "list" && page.offset == 1000 && page.offline
+    let _ = d.ask("remote_cancel", "{\"host\":\"studio\"}")
+    assert !d.s.net.busy && member(d.ask("remote_status", "{\"host\":\"studio\"}"), "host.error") == "\"Cancelled\"" && d.s.net.active
+    assert refused(d.ask("remote_host_remove", "{\"host\":\"studio\"}"), "remote_disconnect first")
+    let _ = d.ask("remote_disconnect", "{\"host\":\"studio\"}")
+    assert member(d.ask("remote_hosts", "{}").get("hosts")?.at(0)?, "state") == "\"offline\""
+}
+
+test "a host that cannot be reached is an error and leaves the open folder" {
+    let d = linked()
+    let _ = d.ask("remote_connect", "{\"host\":\"studio\"}")
+    let .Some(job) = d.network_job() else { fail Problem { text: "no request" } }
+    d.s.network_result(job, NetReply { error: "SSH ended" })
+    d.l.advance(mut d.s, 1)
+    let r = d.ask("remote_status", "{}").get("hosts")?.at(0)?
+    assert member(r, "state") == "\"error\"" && member(r, "error") == "\"SSH ended\"" && d.s.folder == "/p" && !d.s.net.active
+}
+
+test "the view comes back once, in its folder, unless something was chosen first" {
+    let was = "{\"folder\":\"/p\",\"view_mode\":\"loupe\",\"filter\":\"unrated\",\"min_rating\":0,\"last_photo\":\"/p/c.jpg\"}"
+    let d = desk()
+    d.l.ran(mut d.s, LiveRan { serial: 0, kept: .Some(LiveKept { folder: "/config", view: was.clone() }) })
+    d.l.advance(mut d.s, 1)
+    assert d.s.mode == .Review && d.s.filter == .Unreviewed && d.s.photos[d.s.current() ?? 0].name == "c.jpg"
+    assert d.l.orders[READING].is_empty()
+    let _ = d.ask("select", "{\"index\":1}")
+    d.l.advance(mut d.s, 5_000_000_000)
+    let kept = ""
+    for o in d.l.orders[READING] { if o is .File { work, .. } { if work is .View(text) { kept = text.clone() } } }
+    assert kept.contains("/p/b.jpg") && kept.contains("\"loupe\"")
+    let busy = desk()
+    busy.s.go(1, false)
+    busy.l.ran(mut busy.s, LiveRan { serial: 0, kept: .Some(LiveKept { folder: "/config", view: was.clone() }) })
+    busy.l.advance(mut busy.s, 1)
+    assert busy.s.mode == .Catalog && busy.s.cursor == 1
+    let other = desk()
+    other.s.folder = "/q"
+    other.l.ran(mut other.s, LiveRan { serial: 0, kept: .Some(LiveKept { folder: "/config", view: was.clone() }) })
+    other.l.advance(mut other.s, 1)
+    assert other.s.mode == .Catalog && other.s.filter == .All && other.l.restore == ""
+}
+
+test "marked photos count as seen, and a full backup can still be made for them" {
+    let d = desk()
+    assert refused(d.ask("ingest_mark_imported", "{\"ids\":[0]}"), "Scan a card")
+    let _ = d.ask("ingest_scan", "{\"path\":\"/card\"}")
+    assert refused(d.ask("ingest_mark_imported", "{\"ids\":[0]}"), "finished scan")
+    d.l.ran(mut d.s, LiveRan { serial: d.runs(READING)[0].serial, out: "0\t0\tnone\t/card/1.jpg\t10\t5\n0\t0\tnone\t/card/2.jpg\t20\t5\n" })
+    let plan = "{\"options\":{\"library_root\":\"/lib\",\"backup_roots\":[\"/backup\"]}}"
+    let _ = d.ask("ingest_plan", plan)
+    d.l.ran(mut d.s, LiveRan { serial: d.runs(READING)[0].serial, out: "NEW\t/card/1.jpg\t/lib/1.jpg\nNEW\t/card/2.jpg\t/lib/2.jpg\n" })
+    assert refused(d.ask("ingest_mark_imported", "{\"ids\":[0,9]}"), "Unknown scan item: 9")
+    let _ = d.ask("ingest_mark_imported", "{\"ids\":[1,0,1]}")
+    let mark = d.runs(READING)[0].clone()
+    assert mark.args == ["mark-imported", "/card/2.jpg", "/card/1.jpg"] && d.s.pending == 1
+    d.l.ran(mut d.s, LiveRan { serial: mark.serial, out: "/card/1.jpg\n/card/2.jpg\n" })
+    let after = d.ask("ingest_status", "{}")
+    assert member(after, "marking.state") == "\"completed\"" && member(after, "marking.completed") == "2" && member(after, "plan") == "null" && d.s.pending == 0
+    assert member(after.get("items")?.at(0)?, "seen") == "true" && refused(d.ask("ingest_start", "{}"), "valid nonempty")
+    let _ = d.ask("ingest_plan", plan)
+    d.l.ran(mut d.s, LiveRan { serial: d.runs(READING)[0].serial, out: "SEEN\t/card/1.jpg\t/lib/1.jpg\n", said: "0 new, 1 seen" })
+    assert refused(d.ask("ingest_start", "{}"), "imported before")
+    let _ = d.ask("ingest_plan", plan)
+    d.l.ran(mut d.s, LiveRan { serial: d.runs(READING)[0].serial, out: "SEEN\t/card/1.jpg\t/lib/1.jpg\n", said: "0 new, 1 seen, 1 backup files" })
+    assert member(d.ask("ingest_status", "{}"), "plan.backups_missing") == "true" && member(d.ask("ingest_start", "{}"), "accepted") == "true"
+}
+
+test "live import snapshots a checked subset across planning, copying and retry" {
+    let d = desk()
+    d.s.features.push("import-stdin")
+    let _ = d.ask("ingest_scan", "{\"path\":\"/card\"}")
+    let scan = d.runs(READING)[0].clone()
+    d.l.ran(mut d.s, LiveRan { serial: scan.serial, lines: 2, out: "0\t0\tnone\t/card/1.jpg\t10\t5\n0\t0\tnone\t/card/2.jpg\t20\t5\n" })
+    let _ = d.ask("ingest_plan", "{\"options\":{\"library_root\":\"/lib\",\"selected_ids\":[1]}}")
+    let plan = d.runs(READING)[0].clone()
+    assert plan.args.contains("--only-stdin") && plan.input == "/card/2.jpg\n"
+    d.l.ran(mut d.s, LiveRan { serial: plan.serial, out: "NEW\t/card/2.jpg\t/lib/2.jpg\n" })
+    let _ = d.ask("ingest_start", "{}")
+    let copy = d.runs(COPYING)[0].clone()
+    assert copy.input == plan.input && !copy.args.contains("--dry-run")
+    d.l.ran(mut d.s, LiveRan { serial: copy.serial, error: "unplugged" })
+    let _ = d.ask("ingest_retry_failed", "{\"source\":\"/card\"}")
+    let retry = d.runs(COPYING)[0].clone()
+    assert retry.input == plan.input && retry.args == copy.args
+}

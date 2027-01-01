@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Linux input for the pinned Blood 0.0.23 host. Compile via an explicit Clang
+# overlay, keeping all shared and locked source files byte-for-byte original.
+set -euo pipefail
+here=$(dirname "$(realpath "$0")")
+src=${XDG_CACHE_HOME:-$HOME/.cache}/blood/v1/pkgs/2d8c5fc9a8c72a319e504cd822a4dd6c45770d2f3694f727d7c91d4114fbfb63/linux
+out=${1:?provide a private new directory}
+[[ $src == /* && $out == /* && ! -e $out && ! -L $out ]]
+mkdir "$out"
+cp "$src"/{shell,wayland,x11}_linux.c "$out/"
+cd "$out"
+sha256sum -c - <<'EOF'
+70213427c838b55cab6925570eeae7245cd2e5dcadcd8fda3a7251aadfcc62d5  shell_linux.c
+b6be6688d62a4241f09634fbd1368e1593cee7827e18bf523c189a920715f773  wayland_linux.c
+3c7aca44542bd9720f6e663af9941db6aadc72c1e79a53aaea406d0614e8edb2  x11_linux.c
+EOF
+chmod u+w ./*.c
+patch -p1 --batch --fuzz=0 <"$here/linux-input.patch"
+# Verify the exact event hooks applied to the SDK. All input policy lives in Blood.
+sha256sum -c - <<'EOF'
+b96d73c8f20dbbdefd55c09ee31e52283888e6764f1016873d8d4dcfc987191d  shell_linux.c
+1ff8eb9fd2e623f8bf0cc83cd94492109392cc45aaffbab9d330d86b0cf51a3a  wayland_linux.c
+dbcef3388523ee48c0daff072c31c2241fe121273888b06f8b60ff454af5cfe1  x11_linux.c
+EOF
+# Overlay paths can contain spaces, quotes or backslashes. Control characters
+# would need further escaping and are not supported in compiler prefixes.
+escape() {
+    local s=$1
+    [[ $s != *[[:cntrl:]]* ]] || return 1
+    s=${s//\\/\\\\}
+    printf '%s' "${s//\"/\\\"}"
+}
+prefix=$(escape "$src")
+folder=$(escape "$out")
+cat >overlay.json <<EOF
+{"version":0,"use-external-names":false,"roots":[
+  {"type":"file","name":"$prefix/shell_linux.c","external-contents":"$folder/shell_linux.c"},
+  {"type":"file","name":"$prefix/wayland_linux.c","external-contents":"$folder/wayland_linux.c"},
+  {"type":"file","name":"$prefix/x11_linux.c","external-contents":"$folder/x11_linux.c"}
+]}
+EOF

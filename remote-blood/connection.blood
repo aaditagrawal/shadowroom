@@ -1,0 +1,190 @@
+/// The desktop supplies a local, explicit host configuration. Peer-provided
+/// strings are only ever used as JSON values, never SSH arguments or filenames.
+namespace shadowroom.remote
+
+struct HostSpec { host: str, command: str, device: str, scope: str }
+struct Peer { device: str, renderer: str, roots: std.json.Value, analyze: bool = false, sensor_full: bool = false }
+
+fn plain_text(text: str, maximum: u64) -> bool {
+    if text == "" || text.len() > maximum { return false }
+    for b in std.bytes.of_str(text) { if b < 32 || b == 127 { return false } }
+    true
+}
+
+fn absolute_name(path: str) -> bool {
+    path.starts_with("/") && plain_text(path, 4096) && !path.split("/").contains("..")
+}
+
+fn relative_name(path: str) -> bool {
+    if !plain_text(path, 4096) || path.starts_with("/") || path.contains("\\") { return false }
+    for part in path.split("/") { if part == "" || part == "." || part == ".." { return false } }
+    true
+}
+
+/// The remote login shell receives precisely one configured command. Permit
+/// ordinary single/double-quoted paths and escaped spaces, without accepting
+/// expansions, pipelines, redirects or commands other than a rooted helper.
+priv fn agent_words(command: str) -> Vec<str> fails { Fault } {
+    if !plain_text(command, 16_384) { fail refused("Invalid remote command") }
+    let words: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let quote: u8 = 0
+    let escaped = false
+    let started = false
+    for b in std.bytes.of_str(command) {
+        if escaped { word.push_byte(b); escaped = false; continue }
+        if quote == 0 && b == ' ' {
+            if started { words.push(done(word)); word.clear(); started = false }
+            continue
+        }
+        started = true
+        if quote != 0 && b == quote { quote = 0; continue }
+        if quote == 0 && (b == '\'' || b == '"') { quote = b; continue }
+        if quote == 0 && b == '\\' { escaped = true; continue }
+        if quote == 0 {
+            if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
+                b == '-' || b == '_' || b == '/' || b == '.' || b == ':' || b >= 128) {
+                fail refused("Quote paths in remote_command and use only a rooted shadowroom-remote serve command")
+            }
+        } else if quote == '"' && (b == '$' || b == '`' || b == '\\') {
+            fail refused("No shell expansion in remote_command")
+        }
+        word.push_byte(b)
+    }
+    if escaped || quote != 0 { fail refused("Unfinished quote in remote_command") }
+    if started { words.push(done(word)) }
+    words
+}
+
+priv fn rooted_command(command: str) fails { Fault } {
+    let words = agent_words(command)?
+    let why = refused("Expected shadowroom-remote serve --stdio --no-discover --root /approved/folder")
+    if words.len() < 6 || words[1] != "serve" { fail why }
+    if words[0] != "shadowroom-remote" && !(absolute_name(words[0]) && words[0].ends_with("/shadowroom-remote")) { fail why }
+    let quiet = false; let stdio = false; let root = false
+    let i: u64 = 2
+    while i < words.len() {
+        let key = words[i].clone()
+        i += 1
+        if key == "--no-discover" { quiet = true; continue }
+        if key == "--stdio" { stdio = true; continue }
+        if i == words.len() { fail why }
+        let value = words[i].clone()
+        i += 1
+        match key {
+            "--root" | "--state-dir" => { if !absolute_name(value) { fail why }; if key == "--root" { root = true } },
+            "--cache-budget-mb" | "--decode-budget-mb" => { let _ = std.num.parse_u64(value) catch { _ => fail why } },
+            _ => fail why,
+        }
+    }
+    if !quiet || !stdio || !root { fail why }
+}
+
+fn host_spec(path: str) -> HostSpec needs { std.sys.Fs } fails { Fault } {
+    if !absolute_name(path) { fail refused("--config must be an absolute local path") }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 65_536) catch { e => fail io_fault(e) }
+    let v = parse_object(bytes.view_of())?
+    if v is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            match keys.get(i) {
+                "ssh_alias" | "remote_command" | "device_id" => {},
+                _ => fail refused("Unknown field in host configuration"),
+            }
+        }
+    }
+    let host = text_of(v, "ssh_alias")?
+    check_host(host)?
+    let command = text_of(v, "remote_command")?
+    rooted_command(command)?
+    let device = optional_text(v, "device_id")?
+    if device != "" && !plain_text(device, 256) { fail refused("Invalid device_id") }
+    let scope = digest(std.bytes.of_str("${host}\n${command}"))
+    HostSpec { host, command, device, scope }
+}
+
+fn check_roots(roots: std.json.Value) fails { Fault } {
+    if !(roots is .List { .. }) || roots.len() > 4096 { fail broken("Invalid remote roots") }
+    let seen = Set.new<str>()
+    for i in 0..roots.len() {
+        let .Some(r) = roots.at_view(i) else { fail broken("Invalid remote root") }
+        unique_fields(r)?
+        let id = text_of(r, "id")?
+        if !plain_text(id, 256) || !seen.insert(id) || !plain_text(text_of(r, "volume_id")?, 4096) ||
+           !plain_text(text_of(r, "identity_kind")?, 64) || !absolute_name(text_of(r, "path")?) ||
+           text_of(r, "label")?.len() > 4096 { fail broken("Invalid or duplicate remote root") }
+    }
+}
+
+fn Peer.volume(peer: Peer, root: str) -> str fails { Fault } {
+    for i in 0..peer.roots.len() {
+        if peer.roots.at_view(i) is .Some(r) { if text_of(r, "id")? == root { return text_of(r, "volume_id")? } }
+    }
+    fail refused("No such root on this device")
+}
+
+fn Peer.json(peer: Peer, availability: str) -> str {
+    let o = std.bytes.Bytes.new()
+    o.push_byte('{')
+    put_text(mut o, "availability", availability)
+    put_text(mut o, "device_id", peer.device)
+    put_text(mut o, "renderer", peer.renderer)
+    put_json(mut o, "roots", peer.roots.encode())
+    o.push_byte('}')
+    done(o)
+}
+
+fn hello_info(m: std.json.Value) -> (str, str, bool, bool) fails { Fault } {
+    if u64_of(m, "protocol_version")? != PROTOCOL { fail refused("Incompatible remote protocol") }
+    let device = text_of(m, "device_id")?
+    if !plain_text(device, 256) { fail broken("Invalid remote device id") }
+    let .Some(caps) = m.get_view("capabilities") else { fail broken("Missing agent capabilities") }
+    if !(caps is .List { .. }) || caps.len() > 256 { fail broken("Invalid agent capabilities") }
+    let renderer = ""
+    let analyze = false; let readonly = false; let jpeg = false; let sensor_full = false
+    let prefix = "preview_renderer:"
+    for i in 0..caps.len() {
+        let .Some(v) = caps.at_view(i) else { fail broken("Invalid capability") }
+        let .Some(name) = v.as_str() else { fail broken("Invalid capability") }
+        if name == "analyze" { analyze = true }
+        if name == "read_only" { readonly = true }
+        if name == "jpeg_preview" { jpeg = true }
+        if name == "preview_provenance_v2" { sensor_full = true }
+        if name.starts_with(prefix) {
+            if renderer != "" { fail broken("Duplicate preview renderer") }
+            renderer = name[prefix.len()..name.len()].clone()
+            if !plain_text(renderer, 1024) { fail broken("Invalid preview renderer") }
+        }
+    }
+    if !readonly || !jpeg { fail refused("Expected a read-only agent with JPEG previews") }
+    (device, renderer, analyze, sensor_full)
+}
+
+fn remember_peer(path: str, peer: Peer) needs { Sys } fails { Fault } {
+    let saved = peer.json("cached_offline")
+    let value = "{\"sensor_full\":${peer.sensor_full},${saved[1..saved.len()]}"
+    save_checked(path, std.bytes.of_str(value))?
+}
+
+fn saved_peer(path: str, spec: HostSpec) -> Option<Peer> needs { Sys } fails { Fault } {
+    let .Some(file) = load_checked(path, 2 * MAX_HEADER)? else { return .None }
+    let m = parse_object(file.view_of())?
+    let device = text_of(m, "device_id")?
+    let renderer = text_of(m, "renderer")?
+    if !plain_text(device, 256) || renderer.len() > 1024 { fail refused("Invalid cached device information") }
+    if spec.device != "" && device != spec.device { fail refused("Cached device does not match configured device_id") }
+    let roots = m.get("roots") catch { _ => fail refused("Missing cached roots") }
+    check_roots(roots)?
+    let sensor_full = if m.get_view("sensor_full") is .Some(_) { bool_of(m, "sensor_full")? } else { false }
+    .Some(Peer { device, renderer, roots, sensor_full })
+}
+
+fn identify(mut c: Link, spec: HostSpec, previous: Option<Peer>) -> Peer needs { std.sys.Clock } fails { Fault } {
+    let hello = ask(mut c, "\"type\":\"hello\",\"protocol_version\":${PROTOCOL},\"app_version\":\"shadowroom-client\"", "hello")?
+    let (device, renderer, analyze, sensor_full) = hello_info(hello.message)?
+    if spec.device != "" && device != spec.device { fail refused("Remote device does not match configured device_id") }
+    if previous is .Some(old) { if old.device != device { fail refused("Remote device identity changed. Verify it before using a separate cache.") } }
+    let result = ask(mut c, "\"type\":\"list_roots\"", "roots")?
+    let roots = result.message.get("roots") catch { _ => fail broken("Missing remote roots") }
+    check_roots(roots)?
+    Peer { device, renderer, roots, analyze, sensor_full }
+}

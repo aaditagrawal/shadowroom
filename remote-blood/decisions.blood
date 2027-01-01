@@ -1,0 +1,36 @@
+/// Read-only XMP hints in the agent's photo metadata. No XML entities are
+/// expanded and no path is ever taken from an XMP packet.
+namespace shadowroom.remote
+
+fn sidecar_name(name: str, names: Set<str>, shared: Set<str>) -> str {
+    if names.len() == 0 { return "" }
+    let stem = shadowroom.picture.stem(name)
+    // A packet named for one file is unambiguous even when two independent
+    // photos (as opposed to a RAW + companion) have the same stem.
+    for base in [name.clone(), stem.clone()] {
+        if base == stem && shared.contains(stem) { continue }
+        if names.contains("${base}.xmp") { return "${base}.xmp" }
+        if names.contains("${base}.XMP") { return "${base}.XMP" }
+    }
+    ""
+}
+
+fn read_sidecar(root: Approved, path: str, prior: Decision) -> Decision needs { Sys } fails { Fault } {
+    let fd = open_confined(root, path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let before = stat_of(fd)?
+    if before.kind != .File || before.len > 4_194_304 { fail refused("XMP must be a regular file of at most 4 MiB") }
+    let packet = read_part(fd, 0, before.len)?
+    if packet.len() != before.len || stat_of(fd)? != before { fail refused("XMP changed while reading") }
+    std.bytes.validate_utf8(packet.view_of()) catch { _ => fail refused("XMP must be UTF-8") }
+    let v: [i32; 5] = [-1; 5]
+    if shadowroom.catalog.xmp_parse(packet.view_of(), mut v) != 1 { fail refused("Invalid XMP") }
+    let d = prior.clone()
+    if v[1] >= 0 && v[1] <= 5 { d.rating = v[1].to_u64() }
+    if v[2] >= 0 { d.flag = match v[2] { 1 => "Pick", 2 => "Reject", _ => "None" } }
+    if v[3] >= 0 {
+        d.label = match v[3] { 1 => "Red", 2 => "Yellow", 3 => "Green", 4 => "Blue", 5 => "Purple", _ => "None" }
+    }
+    if v[4] >= 0 { d.trashed = v[4] == 1 }
+    d
+}

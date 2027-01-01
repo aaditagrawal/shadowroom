@@ -1,5 +1,7 @@
 # Where Linux release time goes
 
+> **Historical results for the Rust edition.** Measurements, paths and reproduction steps here refer to that version. See the [current build instructions](BUILD.md), [Blood components](BLOOD.md) and [Fedora distribution](FEDORA.md) for the current release.
+
 Shadowroom 0.2.15 spent **18m34s** in CI, including **11m06s** in COPR.
 GitHub reused both Linux build environments and their compiled dependencies.
 COPR built the source RPM from scratch on Fedora 43, 44 and 45. Fedora 44
@@ -140,7 +142,7 @@ SRPM log misses most of the work.
   reused. COPR still reads its own relative source map and needs no cache.
   Parallel gzip speeds source preparation when available. DNF can fetch up to
   12 packages concurrently in the CI images and installation test.
-- The [Linux Cargo configuration](../packaging/linux/release.toml) keeps
+- The Linux Cargo configuration (formerly `packaging/linux/release.toml`) keeps
   ThinLTO and uses eight code generation units. Versions 0.2.3 and 0.2.4
   built Shadowroom at level 3 with dependencies at level 2. Starting in
   0.2.5 both use level 2. Fedora passes global flags that take precedence
@@ -253,8 +255,8 @@ host load and source changes limit comparisons across releases.
 | 0.2.15 | 257s | 132s | 237s | 116s | 328s |
 
 In 0.2.7 the Fedora package gained a TurboJPEG runtime requirement.
-A changed RPM recipe invalidated the compiled cache. The [Fedora cache
-key](../scripts/ci-plan.py) introduced in 0.2.8 separates runtime requirements
+A changed RPM recipe invalidated the compiled cache. The Fedora cache
+key (formerly `scripts/ci-plan.py`) introduced in 0.2.8 separates runtime requirements
 and the clean installation test from compilation inputs. It still covers
 the build requirements, build commands, vendoring and patch files. The new
 key started cold. Both 0.2.7 and 0.2.8 compiled 563 crates. Adding the

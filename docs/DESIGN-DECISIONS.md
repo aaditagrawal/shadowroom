@@ -1,5 +1,7 @@
 # Human design decisions
 
+> The decisions below predate the Blood edition. Current verification uses the [catalog engine](../engine-blood/README.md), [desktop](../desktop-blood/README.md) and [workflow tests](../desktop-blood/tests/test_workflows.py).
+
 These decisions come from people using Shadowroom to cull and import real
 shoots. Before reversing one, describe the conflict to a maintainer and get
 human input. Record the date, reason and replacement behavior here. Keep
@@ -18,7 +20,7 @@ layout, contrast, and quit behavior, see [Human interface review](HUMAN_INTERFAC
   card must give the same result even with no photos from before midnight.
   Keep the camera date in filenames and preserve all times and metadata.
   Daily numbering uses the cutoff in either mode. The
-  [import tests](../tests/ingest.rs) check both dates and the verified copies.
+  [import tests](../engine-blood/tests/test_engine.py) check both dates and the verified copies.
 - **Keep Import settings reachable during a shoot.** Ctrl+, or Cmd+, opens
   the Import section from the grid, a field or a preview. Check that the
   [keyboard test](../scripts/native-import-preferences.py) preserves partial
@@ -201,7 +203,7 @@ settings. Run the [local checks](../CONTRIBUTING.md#local-checks) first.
 - [Import preferences](../scripts/native-import-preferences.py) covers mixed
   media, filters, draft isolation, restart, verified copies, **Apply & Close**
   at 390 pixels wide and Ctrl+Q from a focused field.
-- [Import integration tests](../tests/ingest.rs) cover nested roots,
+- [import tests](../engine-blood/tests/test_engine.py) cover nested roots,
   overlapping destinations, source protection, naming and sidecars.
-- [Import worker tests](../src/ingest/tests.rs) cover disconnection, retry
+- [desktop import and recovery tests](../desktop-blood/tests/test_workflows.py) cover disconnection, retry
   and preserving already verified copies.

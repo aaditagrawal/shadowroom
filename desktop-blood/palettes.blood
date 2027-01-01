@@ -1,0 +1,201 @@
+/// Built-in BloodUI palettes. Channels are encoded as 0xRRGGBBAA.
+namespace shadowroom.desktop
+
+@derive(Copy)
+pub struct Theme {
+    pub background: bloodui.Rgba
+    pub panel: bloodui.Rgba
+    pub title: bloodui.Rgba
+    pub toolbar: bloodui.Rgba
+    pub status: bloodui.Rgba
+    pub elevated: bloodui.Rgba
+    pub element: bloodui.Rgba
+    pub text: bloodui.Rgba
+    pub muted: bloodui.Rgba
+    pub accent: bloodui.Rgba
+    pub icon: bloodui.Rgba
+    pub icon_muted: bloodui.Rgba
+    pub border: bloodui.Rgba
+    pub hairline: bloodui.Rgba
+    pub hover: bloodui.Rgba
+    pub selected: bloodui.Rgba
+    pub error: bloodui.Rgba
+    pub canvas: bloodui.Rgba
+    pub well: bloodui.Rgba
+    pub plate: bloodui.Rgba
+    pub grid: bloodui.Rgba
+    pub control: bloodui.Rgba
+    pub pick: bloodui.Rgba
+    pub reject: bloodui.Rgba
+    pub rating: bloodui.Rgba
+    pub red: bloodui.Rgba
+    pub yellow: bloodui.Rgba
+    pub green: bloodui.Rgba
+    pub blue: bloodui.Rgba
+    pub purple: bloodui.Rgba
+    pub label_text: bloodui.Rgba
+    pub rail: bloodui.Rgba
+    pub reviewed: bloodui.Rgba
+    pub focus: bloodui.Rgba
+    pub scrim: bloodui.Rgba
+}
+
+pub fn theme_dark() -> Theme {
+    Theme {
+        background: bloodui.rgba(0x0F0F0FFF)
+        panel: bloodui.rgba(0x181818FF)
+        title: bloodui.rgba(0x181818FF)
+        toolbar: bloodui.rgba(0x181818FF)
+        status: bloodui.rgba(0x181818FF)
+        elevated: bloodui.rgba(0x202020FF)
+        element: bloodui.rgba(0x202020FF)
+        text: bloodui.rgba(0xE6E6E6FF)
+        muted: bloodui.rgba(0x9A9A9AFF)
+        accent: bloodui.rgba(0x5B9BD5FF)
+        icon: bloodui.rgba(0xB8B8B8FF)
+        icon_muted: bloodui.rgba(0x8A8A8AFF)
+        border: bloodui.rgba(0x292929FF)
+        hairline: bloodui.rgba(0x333333FF)
+        hover: bloodui.rgba(0xFFFFFF01)
+        selected: bloodui.rgba(0xFFFFFF03)
+        error: bloodui.rgba(0xD46A6AFF)
+        canvas: bloodui.rgba(0x0F0F0FFF)
+        well: bloodui.rgba(0x161616FF)
+        plate: bloodui.rgba(0x0F0F0FFF)
+        grid: bloodui.rgba(0x1C1C1CFF)
+        control: bloodui.rgba(0x707070FF)
+        pick: bloodui.rgba(0x7FBF7FFF)
+        reject: bloodui.rgba(0xD46A6AFF)
+        rating: bloodui.rgba(0xE0B341FF)
+        red: bloodui.rgba(0xE0918AFF)
+        yellow: bloodui.rgba(0xD9BD72FF)
+        green: bloodui.rgba(0x86BFA8FF)
+        blue: bloodui.rgba(0xB8C3FFFF)
+        purple: bloodui.rgba(0xC79FC5FF)
+        label_text: bloodui.rgba(0x0F0F0FFF)
+        rail: bloodui.rgba(0x3A3A3AFF)
+        reviewed: bloodui.rgba(0x8A8A8AFF)
+        focus: bloodui.rgba(0x5B9BD5FF)
+        scrim: bloodui.rgba(0x000000AE)
+    }
+}
+
+pub fn theme_light() -> Theme {
+    Theme {
+        background: bloodui.rgba(0xF1F2F4FF)
+        panel: bloodui.rgba(0xF8F9FBFF)
+        title: bloodui.rgba(0xF8F9FBFF)
+        toolbar: bloodui.rgba(0xF8F9FBFF)
+        status: bloodui.rgba(0xF8F9FBFF)
+        elevated: bloodui.rgba(0xFFFFFFFF)
+        element: bloodui.rgba(0xE5E9EFFF)
+        text: bloodui.rgba(0x292E37FF)
+        muted: bloodui.rgba(0x566070FF)
+        accent: bloodui.rgba(0x245C91FF)
+        icon: bloodui.rgba(0x434E5FFF)
+        icon_muted: bloodui.rgba(0x626C7CFF)
+        border: bloodui.rgba(0xCBD1DAFF)
+        hairline: bloodui.rgba(0xDCE0E7FF)
+        hover: bloodui.rgba(0x17284213)
+        selected: bloodui.rgba(0x3979B424)
+        error: bloodui.rgba(0xA53E42FF)
+        canvas: bloodui.rgba(0xDCDCDCFF)
+        well: bloodui.rgba(0xE4E4E4FF)
+        plate: bloodui.rgba(0xFFFFFFFF)
+        grid: bloodui.rgba(0x0000002B)
+        control: bloodui.rgba(0x717A88FF)
+        pick: bloodui.rgba(0x2F6844FF)
+        reject: bloodui.rgba(0xA53E42FF)
+        rating: bloodui.rgba(0x5E4508FF)
+        red: bloodui.rgba(0xB3362EFF)
+        yellow: bloodui.rgba(0x7E6200FF)
+        green: bloodui.rgba(0x2A7560FF)
+        blue: bloodui.rgba(0x5D55F3FF)
+        purple: bloodui.rgba(0x832692FF)
+        label_text: bloodui.rgba(0xFFFFFFFF)
+        rail: bloodui.rgba(0xC4C9D1FF)
+        reviewed: bloodui.rgba(0x626C7CFF)
+        focus: bloodui.rgba(0x3979B4FF)
+        scrim: bloodui.rgba(0x1F2A3A8C)
+    }
+}
+
+pub fn theme_high_contrast_dark() -> Theme {
+    Theme {
+        background: bloodui.rgba(0x000000FF)
+        panel: bloodui.rgba(0x0D0D0DFF)
+        title: bloodui.rgba(0x0D0D0DFF)
+        toolbar: bloodui.rgba(0x0D0D0DFF)
+        status: bloodui.rgba(0x0D0D0DFF)
+        elevated: bloodui.rgba(0x161616FF)
+        element: bloodui.rgba(0x1A1A1AFF)
+        text: bloodui.rgba(0xFFFFFFFF)
+        muted: bloodui.rgba(0xDADADAFF)
+        accent: bloodui.rgba(0x8CC4FFFF)
+        icon: bloodui.rgba(0xF2F2F2FF)
+        icon_muted: bloodui.rgba(0xC4C4C4FF)
+        border: bloodui.rgba(0x8A8A8AFF)
+        hairline: bloodui.rgba(0x9A9A9AFF)
+        hover: bloodui.rgba(0xFFFFFF03)
+        selected: bloodui.rgba(0xFFFFFF09)
+        error: bloodui.rgba(0xFF8A8AFF)
+        canvas: bloodui.rgba(0x000000FF)
+        well: bloodui.rgba(0x121212FF)
+        plate: bloodui.rgba(0x000000FF)
+        grid: bloodui.rgba(0x333333FF)
+        control: bloodui.rgba(0xB0B0B0FF)
+        pick: bloodui.rgba(0x8FE08FFF)
+        reject: bloodui.rgba(0xFF8A8AFF)
+        rating: bloodui.rgba(0xFFD166FF)
+        red: bloodui.rgba(0xFFA59EFF)
+        yellow: bloodui.rgba(0xF0D58AFF)
+        green: bloodui.rgba(0x9FE0C4FF)
+        blue: bloodui.rgba(0x8A8EF6FF)
+        purple: bloodui.rgba(0xD1A7D1FF)
+        label_text: bloodui.rgba(0x000000FF)
+        rail: bloodui.rgba(0x4A4A4AFF)
+        reviewed: bloodui.rgba(0xC4C4C4FF)
+        focus: bloodui.rgba(0x8CC4FFFF)
+        scrim: bloodui.rgba(0x000000B4)
+    }
+}
+
+pub fn theme_high_contrast_light() -> Theme {
+    Theme {
+        background: bloodui.rgba(0xFFFFFFFF)
+        panel: bloodui.rgba(0xF5F5F5FF)
+        title: bloodui.rgba(0xF5F5F5FF)
+        toolbar: bloodui.rgba(0xF5F5F5FF)
+        status: bloodui.rgba(0xF5F5F5FF)
+        elevated: bloodui.rgba(0xFFFFFFFF)
+        element: bloodui.rgba(0xE6E9EEFF)
+        text: bloodui.rgba(0x000000FF)
+        muted: bloodui.rgba(0x2A303AFF)
+        accent: bloodui.rgba(0x0A4A85FF)
+        icon: bloodui.rgba(0x1D2530FF)
+        icon_muted: bloodui.rgba(0x3A4452FF)
+        border: bloodui.rgba(0x5C6470FF)
+        hairline: bloodui.rgba(0x6E7682FF)
+        hover: bloodui.rgba(0x00000027)
+        selected: bloodui.rgba(0x0A4A8544)
+        error: bloodui.rgba(0x8F1D22FF)
+        canvas: bloodui.rgba(0xD6D6D6FF)
+        well: bloodui.rgba(0xE0E0E0FF)
+        plate: bloodui.rgba(0xFFFFFFFF)
+        grid: bloodui.rgba(0x0000004E)
+        control: bloodui.rgba(0x3D4450FF)
+        pick: bloodui.rgba(0x1F5C36FF)
+        reject: bloodui.rgba(0x8F1D22FF)
+        rating: bloodui.rgba(0x3D2C00FF)
+        red: bloodui.rgba(0x9C2A22FF)
+        yellow: bloodui.rgba(0x5F4A00FF)
+        green: bloodui.rgba(0x1D5C4AFF)
+        blue: bloodui.rgba(0x4D39E3FF)
+        purple: bloodui.rgba(0x6A126EFF)
+        label_text: bloodui.rgba(0xFFFFFFFF)
+        rail: bloodui.rgba(0xA0A6B0FF)
+        reviewed: bloodui.rgba(0x3A4452FF)
+        focus: bloodui.rgba(0x0A4A85FF)
+        scrim: bloodui.rgba(0x000000D3)
+    }
+}

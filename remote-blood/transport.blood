@@ -1,0 +1,221 @@
+/// Framing shared by the desktop client and the manual probe. Only callers
+/// with a process capability may start SSH. Each request has one deadline,
+/// including writing it and receiving all of its streamed records.
+namespace shadowroom.remote
+
+bundle Caller = { Sys, std.sys.Process }
+priv const LIMIT_NS: u64 = 300_000_000_000
+
+struct Link {
+    child: std.sys.IoChild
+    held: std.bytes.Bytes = std.bytes.Bytes.new()
+    at: u64 = 0
+    next: u64 = 0
+    timeout_ns: u64 = LIMIT_NS
+    progress: bool = false
+    sent: u64 = 0
+    received: u64 = 0
+    payload: u64 = 0
+}
+
+struct Answer { message: std.json.Value, payload: Vec<u8>, last: bool }
+
+fn print_line(text: str) needs { std.sys.Stdio } fails { Fault } {
+    std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str("${text}\n")) catch { e => fail io_fault(e) }
+}
+
+fn safe_diagnostic(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bytes = std.bytes.of_str(text)
+    for i in 0..std.num.min<u64>(bytes.len(), 1024) {
+        let b = bytes[i]
+        out.push_byte(if b < 32 || b == 127 || b == 194 { 32 } else { b })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn check_host(host: str) fails { Fault } {
+    let plain = host != "" && host.len() <= 512 && !host.starts_with("-")
+    for b in std.bytes.of_str(host) {
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
+            b == '-' || b == '_' || b == '.' || b == ':' || b == '@' || b == '[' || b == ']') { plain = false }
+    }
+    if !plain { fail refused("Invalid SSH host") }
+}
+
+fn open_ssh(host: str, command: str, desktop: bool) -> Link needs { std.sys.Process } fails { Fault } {
+    check_host(host)?
+    let cmd = std.sys.command("ssh")
+    for a in ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-T"] { std.sys.arg(mut cmd, a) }
+    if desktop {
+        for a in ["StrictHostKeyChecking=yes", "ClearAllForwardings=yes", "ForwardAgent=no", "PermitLocalCommand=no"] {
+            std.sys.arg(mut cmd, "-o")
+            std.sys.arg(mut cmd, a)
+        }
+    }
+    for a in ["--", host.clone(), command.clone()] { std.sys.arg(mut cmd, a) }
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Inherit
+    let child = std.sys.spawn_io(cmd, options) catch { e => fail refused("ssh did not start: ${e.kind.message()}") }
+    Link { child }
+}
+
+priv fn finish_peer(mut child: std.sys.IoChild) fails { Fault } {
+    // A complete response followed by extra output or a failing exit is
+    // still a failed command. Check EOF before waiting so a chatty peer
+    // cannot fill an unbounded capture buffer while the child exits.
+    let tail = std.bytes.Bytes.new()
+    let more = child.read_stdout_within(mut tail, 2_000_000_000) catch { e => fail refused("Remote command did not close cleanly: ${e.kind.message()}") }
+    if more != 0 { fail broken("Unexpected data after final response") }
+    let status = child.wait_within(2_000_000_000) catch { e => fail refused("Remote command exit: ${e.kind.message()}") }
+    if status != .Some(.Code { code: 0 }) { fail refused("Remote command exited unsuccessfully") }
+}
+
+fn close_ssh(move c: Link, graceful: bool) needs { std.sys.Process } fails { Fault } {
+    let Link { child, .. } = move c
+    child.close_stdin()
+    if !graceful { std.sys.IoChild.abort(move child); return }
+    let state = try finish_peer(mut child)
+    std.sys.IoChild.abort(move child)
+    if state is .Err(e) { fail e }
+}
+
+priv fn fill_to(mut c: Link, n: u64, deadline: u64) needs { std.sys.Clock } fails { Fault } {
+    while c.held.len() - c.at < n {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail refused("Remote request timed out") }
+        let got = c.child.read_stdout_within(mut c.held, deadline - now) catch { e => {
+            if e.kind == .TimedOut { fail refused("Remote request timed out") }
+            fail refused("Connection: ${e.kind.message()}")
+        } }
+        if got == 0 { fail refused("The remote command ended the connection. Its own message, if any, is above.") }
+        c.received += got
+    }
+}
+
+fn request(mut c: Link, fields: str) -> u64 needs { std.sys.Clock } fails { Fault } {
+    c.next += 1
+    let deadline = std.sys.Clock.now() + c.timeout_ns
+    let out = std.bytes.Bytes.new()
+    put_frame(mut out, c.next, true, "{${fields}}", 0)?
+    let sent: u64 = 0
+    while sent < out.len() {
+        if std.sys.Clock.now() >= deadline { fail refused("Remote request timed out") }
+        let n = c.child.write_some(out.view_of()[sent..out.len()]) catch { e => {
+            if e.kind != .WouldBlock { fail refused("Connection: ${e.kind.message()}. The remote command may be missing.") }
+            std.sys.Clock.sleep(std.time.millis(2))
+            continue
+        } }
+        sent += n
+    }
+    c.sent += sent
+    deadline
+}
+
+fn unique_fields(v: std.json.Value) fails { Fault } {
+    if v is .Object { keys, .. } {
+        let seen = Set.new<str>()
+        for i in 0..keys.len() { if !seen.insert(keys.get(i).clone()) { fail broken("Duplicate JSON field") } }
+    } else { fail broken("Expected a JSON object") }
+}
+
+fn parse_object(bytes: [u8]) -> std.json.Value fails { Fault } {
+    std.bytes.validate_utf8(bytes) catch { _ => fail broken("Invalid JSON text") }
+    let v = std.json.Value.parse_bytes(bytes) catch { _ => fail broken("Invalid JSON text") }
+    unique_fields(v)?
+    v
+}
+
+/// Parse one frame at a time. The desktop never accumulates a whole stream
+/// of JSON trees, even for an initial full sync.
+fn read_answer(mut c: Link, deadline: u64) -> Answer needs { std.sys.Clock } fails { Fault } {
+    if std.sys.Clock.now() >= deadline { fail refused("Remote request timed out") }
+    if c.at == c.held.len() { c.at = 0; c.held.clear() }
+    else if c.at >= 65_536 {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(c.held.view_of()[c.at..c.held.len()])
+        c.held = rest
+        c.at = 0
+    }
+    fill_to(mut c, 8, deadline)?
+    let body = std.bytes.load_u32_le(c.held.view_of(), c.at).to_u64()
+    let size = std.bytes.load_u32_le(c.held.view_of(), c.at + 4).to_u64()
+    if body < 4 || body > MAX_FRAME || size == 0 || size > MAX_HEADER || size > body - 4 || body - 4 - size > MAX_PAYLOAD {
+        fail broken("The remote command does not speak this protocol. A login banner on standard output has the same effect.")
+    }
+    fill_to(mut c, 4 + body, deadline)?
+    let v = parse_object(c.held.view_of()[c.at + 8..c.at + 8 + size])?
+    let last = bool_of(v, "done")?
+    let n = body - 4 - size
+    if u64_of(v, "id")? != c.next || u64_of(v, "payload_len")? != n || (!last && n != 0) { fail broken("Unexpected answer") }
+    let message = v.get("message") catch { _ => fail broken("Missing response message") }
+    unique_fields(message)?
+    let kind = text_of(message, "type")?
+    if n > 0 && kind != "preview" { fail broken("Unexpected binary data") }
+    let payload = c.held.view_of()[c.at + 8 + size..c.at + 4 + body].to_vec()
+    c.at += 4 + body
+    if last && c.at != c.held.len() { fail broken("Unexpected data after final response") }
+    c.payload += n
+    if last && kind == "error" {
+        let code = safe_diagnostic(text_of(message, "code")?)
+        let reason = safe_diagnostic(text_of(message, "message")?)
+        fail Fault { code: "remote_error", text: "Remote ${code}: ${reason}" }
+    }
+    Answer { message, payload, last }
+}
+
+fn ask(mut c: Link, fields: str, want: str) -> Answer needs { std.sys.Clock } fails { Fault } {
+    let deadline = request(mut c, fields)?
+    let a = read_answer(mut c, deadline)?
+    if !a.last || text_of(a.message, "type")? != want { fail broken("Expected a terminal ${want} response") }
+    a
+}
+
+/// Emit just the bounded counters and phase, never raw diagnostics or
+/// additional fields supplied by the agent. Keep stdout for complete rows.
+priv fn progress_line(op: str, p: std.json.Value, terminal: bool) needs { std.sys.Stdio } fails { Fault } {
+    unique_fields(p)?
+    let phase = text_of(p, "phase")?
+    if !plain_text(phase, 128) { fail broken("Invalid progress phase") }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    put_text(mut out, "type", "progress")
+    put_text(mut out, "operation", op)
+    put_text(mut out, "phase", phase)
+    put_json(mut out, "terminal", "${terminal}")
+    for field in ["scanned", "indexed", "unchanged", "errors", "elapsed_ms"] {
+        put_u64(mut out, field, u64_of(p, field)?)
+    }
+    if p.get_view("reused") is .Some(_) { put_u64(mut out, "reused", u64_of(p, "reused")?) }
+    out.push_byte('}')
+    std.sys.Stdio.eprintln(done(out))
+}
+
+fn scan_request(mut c: Link, op: str, root: str) -> std.json.Value needs { std.sys.Clock, std.sys.Stdio } fails { Fault } {
+    let deadline = request(mut c, "\"type\":\"${op}\",\"root\":${std.json.encode<str>(root)}")?
+    let warnings: u64 = 0
+    let updates: u64 = 0
+    loop {
+        let a = read_answer(mut c, deadline)?
+        let kind = text_of(a.message, "type")?
+        if a.last {
+            if kind != "indexed" || bool_of(a.message, "cancelled")? { fail refused("Remote scan did not complete") }
+            let _ = u64_of(a.message, "revision")?
+            let .Some(p) = a.message.get_view("progress") else { fail broken("No scan summary") }
+            if c.progress { progress_line(op, p, true)? }
+            let errors = u64_of(p, "errors")?
+            if errors > 0 { std.sys.Stdio.eprintln("Remote scan reported ${errors} errors") }
+            return a.message
+        }
+        if kind == "progress" {
+            updates += 1
+            if updates > 65_536 { fail broken("Too many progress updates") }
+            if c.progress { progress_line(op, a.message, false)? }
+            continue
+        }
+        if kind != "error" || text_of(a.message, "code")? != "index_warning" { fail broken("Invalid scan progress") }
+        if warnings < 100 { std.sys.Stdio.eprintln("Remote scan: ${safe_diagnostic(text_of(a.message, "message")?)}") }
+        warnings += 1
+        if warnings > 65_536 { fail broken("Too many scan warnings") }
+    }
+}

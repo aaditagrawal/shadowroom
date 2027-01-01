@@ -1,0 +1,216 @@
+/// `shadowroom-mcp`: MCP over standard input and output, one JSON object per
+/// line. With a folder it works through the engine and opens no socket. Without
+/// one it passes calls to the running desktop, over loopback only.
+namespace shadowroom.mcp
+
+priv const VERSION: str = "0.2.26"
+priv const PROTOCOLS: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+priv const INPUT_LIMIT: u64 = 1_048_576
+priv const RESPONSE_LIMIT: u64 = 16_777_216
+
+priv const HELP: str = "shadowroom-mcp [--folder PHOTOS [--export-folder DIR]]\n\nServes MCP on standard input and output. Without --folder it controls the running\ndesktop app of the same user. With it, it works on that folder without the app.\n  --folder PHOTOS       the only folder this session can read (or SHADOWROOM_MCP_FOLDER)\n  --export-folder DIR   allow copies and XMP sidecars to be written below DIR\n  --mcp                 accepted for compatibility\n  --tools               print the tool definitions and stop\n  --version, --help\n\nSHADOWROOM_ENGINE names the engine; otherwise shadowroom-engine next to this\nprogram or in PATH is used.\n"
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try { start(std.os.args())? } catch { e => { std.sys.Stdio.eprintln("shadowroom-mcp: ${e.text}"); 1 } }
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } fails { Problem } {
+    std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(text)) catch { e => fail Problem { text: "The client went away (${e.kind.message()})" } }
+}
+
+priv fn start(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    let folder = std.sys.Env.var("SHADOWROOM_MCP_FOLDER") ?? ""
+    let exports = ""
+    let show_tools = false
+    let i: u64 = 0
+    while i < args.len() {
+        match args[i] {
+            "--mcp" => {},
+            "--tools" => { show_tools = true },
+            "--help" | "-h" => { say(HELP)?; return 0 },
+            "--version" => { say("shadowroom-mcp ${VERSION}\n")?; return 0 },
+            "--folder" | "--export-folder" => {
+                if i + 1 >= args.len() || args[i + 1] == "" { fail Problem { text: "${args[i]} needs a folder" } }
+                if args[i] == "--folder" { folder = args[i + 1].clone() } else { exports = args[i + 1].clone() }
+                i += 1
+            },
+            _ => fail Problem { text: "Unknown option ${args[i]}. See --help." },
+        }
+        i += 1
+    }
+    if folder == "" {
+        if exports != "" { fail Problem { text: "--export-folder needs --folder. The desktop asks for a destination with each export." } }
+        let desk = Session { folder, exports, engine: "", live: live_folder() }
+        desk.tools = live_parsed()?
+        if show_tools {
+            say("${tool_list(desk)}\n")?
+            return 0
+        }
+        serve(mut desk)?
+        return 0
+    }
+    let engine = find_engine()?
+    if exports != "" {
+        exports = std.sys.Fs.resolve(exports) catch { e => fail Problem { text: "${exports}: ${e.kind.message()}" } }
+        let what = std.sys.Fs.stat(exports) catch { e => fail Problem { text: "${exports}: ${e.kind.message()}" } }
+        if what.kind != .Dir || exports == "/" { fail Problem { text: "${exports}: choose an existing folder for exports" } }
+    }
+    let s = Session { folder, exports, engine }
+    s.tools = definitions(s)?
+    if show_tools {
+        say("${tool_list(s)}\n")?
+        return 0
+    }
+    serve(mut s)?
+    0
+}
+
+/// The engine the user set, the one installed with this program, or the one in PATH.
+priv fn find_engine() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Problem } {
+    if std.sys.Env.var_non_empty("SHADOWROOM_ENGINE") is .Some(set) {
+        if !std.path.is_abs(set) { fail Problem { text: "SHADOWROOM_ENGINE must be an absolute path" } }
+        return set
+    }
+    let here = std.sys.Process.self_path() catch { _ => "" }
+    if here != "" {
+        let near = std.path.join(std.path.parent(here) catch { _ => "/" }, "shadowroom-engine")
+        if std.sys.Fs.exists(near) catch { _ => false } { return near }
+    }
+    std.sys.which("shadowroom-engine", .BinaryOnly) ?? ""
+}
+
+/// Export tools need the user's permission. They and the duplicate scan also
+/// need an engine that has them; without an engine only the basic tools are listed.
+priv fn definitions(s: Session) -> Vec<std.json.Value> needs { std.sys.Process } fails { Problem } {
+    let text = TOOLS
+    let probe = try run_engine(s.engine, ["features"], REPLY_LIMIT, 20)
+    if probe is .Ok(r) {
+        let has = r.out.split("\n")
+        if has.contains("duplicates") { text = "${text},${DUPLICATES}" }
+        if has.contains("groups") { text = "${text},${GROUP}" }
+        if s.exports != "" && has.contains("export") { text = "${text},${EXPORT_PICKS}" }
+        if s.exports != "" && has.contains("xmp") { text = "${text},${EXPORT_XMP}" }
+    }
+    let all = std.json.Value.parse("[${text}]") catch { _ => fail Problem { text: "The tool definitions are damaged" } }
+    let out: Vec<std.json.Value> = []
+    for i in 0..all.len() { if all.at_view(i) is .Some(t) { out.push(t.to_owned()) } }
+    out
+}
+
+priv fn tool_list(s: Session) -> str { "{\"tools\":[${std.text.join([t.encode() for t in s.tools], ",")}]}" }
+
+priv fn serve(mut s: Session) needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    let held = std.bytes.Bytes.new()
+    let checked: u64 = 0
+    let ended = false
+    while true {
+        // Take the next line out of what was read.
+        let end = checked
+        while end < held.len() && held.byte(end) != '\n' { end += 1 }
+        let whole = end < held.len()
+        if end > INPUT_LIMIT || (!whole && held.len() > INPUT_LIMIT) {
+            say("${rpc_error("null", -32700, "JSON message exceeds ${INPUT_LIMIT} bytes")}\n")?
+            return
+        }
+        if whole || (ended && end > 0) {
+            let line = std.bytes.Bytes.new()
+            line.push_bytes(held.view_of()[0..end])
+            let rest = std.bytes.Bytes.new()
+            if whole { rest.push_bytes(held.view_of()[end + 1..held.len()]) }
+            held = rest
+            checked = 0
+            let answer = respond(mut s, line)
+            if answer != "" { say("${answer}\n")? }
+            continue
+        }
+        if ended { return }
+        checked = end
+        let n = std.sys.Stdio.read_in_max(mut held, 65536) catch { e => fail Problem { text: "Standard input: ${e.kind.message()}" } }
+        if n == 0 { ended = true }
+    }
+}
+
+priv fn rpc_error(id: str, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"error\":{\"code\":${code},\"message\":${quoted(message)}}}"
+}
+
+priv fn rpc_result(id: str, result: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":${result}}" }
+
+/// The answer to one line, or "" when none is due.
+pub fn respond(mut s: Session, line: [u8]) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let blank = true
+    for b in line { if b != ' ' && b != '\t' && b != '\r' && b != '\n' { blank = false } }
+    if blank { return "" }
+    let _ = std.text.from_utf8_slice(line) catch { _ => return rpc_error("null", -32700, "Invalid JSON") }
+    let request = std.json.Value.parse_bytes(line) catch { _ => return rpc_error("null", -32700, "Invalid JSON") }
+    if !request.is_object() { return rpc_error("null", -32600, "Expected a JSON-RPC request object") }
+    let version = if request.get_view("jsonrpc") is .Some(v) { v.as_str() ?? "" } else { "" }
+    if version != "2.0" { return rpc_error("null", -32600, "jsonrpc must be 2.0") }
+    let named = if request.get_view("method") is .Some(m) { m.as_str() } else { Option<str>.None }
+    let .Some(method) = named else {
+        if request.get_view("result").is_some() || request.get_view("error").is_some() { return "" }
+        return rpc_error("null", -32600, "Request method is missing")
+    }
+    let .Some(key) = request.get_view("id") else { return "" }
+    if !key.is_str() && !is_integer(key) { return rpc_error("null", -32600, "Request ID must be a string or integer") }
+    let id = key.encode()
+    let params = request.get("params") catch { _ => std.json.object().finish() }
+    if !params.is_object() { return rpc_error(id, -32602, "params must be an object") }
+    match method {
+        "initialize" => initialize(mut s, id, params),
+        "ping" => rpc_result(id, "{}"),
+        _ => {
+            if !s.initialized { return rpc_error(id, -32002, "Initialize the MCP session first") }
+            match method {
+                "tools/list" => {
+                    let cursor = if params.get_view("cursor") is .Some(c) { c.as_str() ?? "?" } else { "" }
+                    if cursor != "" { return rpc_error(id, -32602, "Unknown tool-list cursor; all tools fit in one page") }
+                    rpc_result(id, tool_list(s))
+                },
+                "tools/call" => tool_call(mut s, id, params),
+                _ => rpc_error(id, -32601, "Unknown method: ${clip(method, 200)}"),
+            }
+        },
+    }
+}
+
+priv fn initialize(mut s: Session, id: str, params: std.json.Value) -> str {
+    if s.initialized { return rpc_error(id, -32600, "Session is already initialized") }
+    let asked = if params.get_view("protocolVersion") is .Some(v) { v.as_str() } else { Option<str>.None }
+    let .Some(version) = asked else { return rpc_error(id, -32602, "initialize requires protocolVersion") }
+    let able = if params.get_view("capabilities") is .Some(v) { v.is_object() } else { false }
+    let client = if params.get_view("clientInfo") is .Some(v) { v.is_object() } else { false }
+    if !able || !client { return rpc_error(id, -32602, "initialize requires capabilities and clientInfo objects") }
+    let chosen_version = PROTOCOLS[0].clone()
+    for p in PROTOCOLS { if p == version { chosen_version = version.clone() } }
+    s.initialized = true
+    let about = if s.live != "" {
+        "Controls the running Shadowroom desktop of this user: calls act on its open folder, selection and views, and its window shows the result. Start with workspace_state, then library_list. Decisions are saved in the background; persistence.state says when they are durable. Work that takes time is accepted first and reported by workspace_state or ingest_status. Photo IDs are valid while the desktop runs. No tool deletes, moves or changes an original."
+    } else { "Reads one photo folder and stores ratings, flags and labels for it through the Shadowroom engine. It works without the desktop app and does not control its window: selection and filter belong to this session, and an open desktop shows changes after it reads the folder again. Photo IDs are valid for this session only. Tools never move, delete or change originals." }
+    rpc_result(id, "{\"protocolVersion\":${quoted(chosen_version)},\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"shadowroom\",\"version\":\"${VERSION}\"},\"instructions\":${quoted(about)}}")
+}
+
+priv fn tool_call(mut s: Session, id: str, params: std.json.Value) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let named = if params.get_view("name") is .Some(n) { n.as_str() } else { Option<str>.None }
+    let .Some(name) = named else { return rpc_error(id, -32602, "tools/call requires a tool name") }
+    let schema = std.json.Value.Null
+    for t in s.tools {
+        if t.get_view("name") is .Some(n) { if n.as_str() == .Some(name.clone()) { schema = t.get("inputSchema") ?? std.json.Value.Null } }
+    }
+    if schema.is_null() { return rpc_error(id, -32602, "Unknown tool: ${clip(name, 200)}") }
+    let args = params.get("arguments") catch { _ => std.json.object().finish() }
+    if !args.is_object() { return rpc_error(id, -32602, "Tool arguments must be an object") }
+    let result = try {
+        validate(args, schema, "arguments")?
+        if s.live != "" {
+            live_check(name, args)?
+            live_call(s.live, name, args)?
+        } else { call(mut s, name, args)? }
+    } catch { e => return rpc_result(id, "{\"content\":[{\"type\":\"text\",\"text\":${quoted(e.text)}}],\"isError\":true}") }
+    // Every tool here answers with an object, given as text and as data.
+    let whole = rpc_result(id, "{\"content\":[{\"type\":\"text\",\"text\":${quoted(result)}}],\"structuredContent\":${result},\"isError\":false}")
+    if whole.len() + 1 > RESPONSE_LIMIT {
+        return rpc_error(id, -32603, "Tool response exceeds ${RESPONSE_LIMIT} bytes; use smaller library pages")
+    }
+    whole
+}

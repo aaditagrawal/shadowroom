@@ -364,7 +364,7 @@ def exercise(args, root, report):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", default=str(pathlib.Path(__file__).resolve().parents[1] / "target/debug/shadowroom"))
+    parser.add_argument("--binary", default=str(pathlib.Path(__file__).resolve().parents[1] / "scripts/blood-native/run"))
     parser.add_argument("--output", help="New output directory; defaults to private /tmp session")
     parser.add_argument("--heif-fixture", help="Existing real HEIC/HEIF file copied into private fixtures")
     parser.add_argument("--heif-dimensions", help="Expected real fixture dimensions, e.g. 1280x854")

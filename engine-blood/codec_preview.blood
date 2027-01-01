@@ -1,0 +1,113 @@
+/// Read a camera JPEG before resorting to the full sensor payload. All
+/// offsets are hints. A bad directory falls back to the bounded JPEG scan.
+namespace shadowroom.engine
+
+/// NEFs store the full JPEG in a SubIFD of the first TIFF directory. A
+/// MakerNote's small preview is a different image with a different base.
+priv fn nikon_preview(d: [u8]) -> (u64, u64) {
+    if d.len() < 8 || (d[..4] != b"II*\0" && d[..4] != b"MM\0*") { return (0, 0) }
+    let b = Block { little: d[0] == 'I', entries: 0 }
+    let first = n32(d, 4, b)
+    let count = n16(d, first, b)
+    if first < 8 || count > 512 || first + 2 + count * 12 > d.len() { return (0, 0) }
+    let found = (0u64, 0u64)
+    for i in 0..count {
+        let at = first + 2 + i * 12
+        if n16(d, at, b) != 330 { continue }
+        let kind = n16(d, at + 2, b)
+        let (base, size) = place(d, at, b)
+        if (kind != 4 && kind != 13) || size == 0 || size > 32 * 4 { return (0, 0) }
+        for k in 0..size / 4 {
+            let sub = n32(d, base + k * 4, b)
+            // A sensor directory can follow the JPEG, well outside the
+            // metadata prefix. Its absence does not invalidate the first one.
+            if sub + 2 > d.len() { continue }
+            let entries = n16(d, sub, b)
+            if sub < 8 || entries > 512 || sub + 2 + entries * 12 > d.len() { return (0, 0) }
+            let jpeg = false
+            let from: u64 = 0
+            let length: u64 = 0
+            for j in 0..entries {
+                let p = sub + 2 + j * 12
+                if n32(d, p + 4, b) != 1 { continue }
+                match n16(d, p, b) {
+                    259 => { jpeg = value(d, p, b).0 == 6 },
+                    513 => { from = value(d, p, b).0 },
+                    514 => { length = value(d, p, b).0 },
+                    _ => {},
+                }
+            }
+            if jpeg && from != 0 && length != 0 {
+                // Multiple advertised JPEGs need the regular size comparison.
+                if found.0 != 0 { return (0, 0) }
+                found = (from, length)
+            }
+        }
+    }
+    found
+}
+
+priv fn camera_range(ext: str, head: [u8], size: u64) -> Option<(u64, u64)> {
+    let (at, length) = if ext == "raf" && head.len() >= 92 && head[..16] == b"FUJIFILMCCD-RAW " {
+        (std.bytes.load_u32_be(head, 84).to_u64(), std.bytes.load_u32_be(head, 88).to_u64())
+    } else if ext == "nef" || ext == "nrw" { nikon_preview(head) }
+    else { return .None }
+    if at < 8 || length < 4 || length > shadowroom.decode.MAX_JPEG ||
+       at + length > size || at + length > shadowroom.decode.RAW_PREFIX { return .None }
+    .Some((at, at + length))
+}
+
+/// Extend the same buffer on the same descriptor for the fallback paths.
+priv fn read_until(fd: std.os.Fd, path: str, end: u64, mut bytes: std.bytes.Bytes) needs { std.sys.Fs } fails { Problem } {
+    while bytes.len() < end {
+        let want = std.num.min<u64>(end - bytes.len(), 8_388_608)
+        let read = std.sys.Fs.read_at(fd, bytes.len(), want, mut bytes) catch { e => fail problem(e) }
+        if read == 0 { fail Problem { text: "${path}: file ended while reading its preview" } }
+    }
+}
+
+priv fn camera_image(d: [u8], edge: u64, expected: u64) -> Option<(image.Image, u32, Vec<u8>)> {
+    let candidates = d[expected..]
+    for e in shadowroom.decode.embedded(candidates, caps()) {
+        if expected != 0 && e.at != 0 { continue }
+        let part = candidates[e.at..e.end]
+        let got = try shadowroom.decode.jpeg(part, caps(), e.w, e.h, edge)
+        if move got is .Ok(picture) {
+            let meta = Meta { orientation: 0 }
+            read_exif(exif_block(.Raw, d), mut meta)
+            if meta.orientation == 0 { read_exif(exif_block(.Jpeg, part), mut meta) }
+            return .Some((move picture, meta.orientation, profile(part)))
+        }
+    }
+    .None
+}
+
+priv fn read_raw(fd: std.os.Fd, path: str, size: u64, edge: u64) -> (image.Image, u32, Vec<u8>)
+    needs { std.sys.Fs, Codecs } fails { Problem } {
+    let first = std.num.min<u64>(size, 131_072)
+    let bytes = std.bytes.Bytes.with_capacity(first)
+    read_until(fd, path, first, mut bytes)?
+    if size > first && camera_range(extension(path), bytes.view_of(), size) is .Some((at, end)) {
+        read_until(fd, path, end, mut bytes)?
+        let direct = camera_image(bytes.view_of()[..end], edge, at)
+        if move direct is .Some(result) { return move result }
+    }
+    read_until(fd, path, std.num.min<u64>(size, shadowroom.decode.RAW_PREFIX), mut bytes)?
+    let scanned = camera_image(bytes.view_of(), edge, 0)
+    if move scanned is .Some(result) { return move result }
+    // LibRaw applies orientation and outputs sRGB. Do not apply either twice.
+    if size > MAX_FILE { fail Problem { text: "${path}: too large for RAW sensor development" } }
+    read_until(fd, path, size, mut bytes)?
+    (system_decode(path, .Raw, bytes.view_of())?, 1, [])
+}
+
+priv fn raw_image(path: str, edge: u64) -> (image.Image, u32, Vec<u8>) needs { std.sys.Fs, Codecs } fails { Problem } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { e => fail problem(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let before = std.sys.Fs.stat_fd(fd) catch { e => fail problem(e) }
+    if before.kind != .File { fail Problem { text: "${path}: not a regular file" } }
+    let result = read_raw(fd, path, before.len, edge)?
+    let after = std.sys.Fs.stat_fd(fd) catch { e => fail problem(e) }
+    if !unchanged(before, after) || !same_entry(path, before) { fail Problem { text: "${path}: media changed during preview" } }
+    move result
+}

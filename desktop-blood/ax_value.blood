@@ -1,0 +1,102 @@
+namespace shadowroom.desktop
+
+// Adapted from Photonic for Shadowroom under Apache-2.0.
+
+priv fn ax_units(n: AxNode, value: i64) -> f64 { value.to_f64() / n.divisor.to_f64() }
+
+priv fn ax_slider_code(n: AxNode, value: f64) -> Option<i64> {
+    if !value.is_finite() || value < ax_units(n, n.low) || value > ax_units(n, n.high) { return .None }
+    let raw = value * n.divisor.to_f64()
+    if raw < -9.0e18 || raw > 9.0e18 { return .None }
+    let rounded = (raw + (if raw < 0.0 { -0.5 } else { 0.5 })).to_i64()
+    .Some(std.num.clamp(rounded, n.low, n.high))
+}
+
+priv fn ax_queue_value(obj: u64, value: f64) -> i32 needs { Ax } {
+    let n = ax_node(obj)
+    let .Some(code) = ax_slider_code(n, value) else { return 0 }
+    ax_enqueue(obj, n, false, AxEvent { value: code, has_value: 1 })
+}
+
+@c_fn("photo_ax_cb_read_value")
+pub fn ax_cb_read_value(obj: u64, value: u64, text: u64) needs { Ax } {
+    let n = ax_node(obj)
+    if value != 0 { let _ = Ax.put_number(value, [ax_units(n, n.current)], 8) }
+    ax_write(text, 0)
+}
+
+@c_fn("photo_ax_cb_range")
+pub fn ax_cb_range(obj: u64) -> u64 needs { Ax } {
+    let n = ax_node(obj)
+    Ax.range(ax_units(n, n.low), ax_units(n, n.high), 0)
+}
+
+@c_fn("photo_ax_cb_increment")
+pub fn ax_cb_increment(obj: u64) -> f64 needs { Ax } {
+    let n = ax_node(obj)
+    ax_units(n, n.step)
+}
+
+@c_fn("photo_ax_cb_set_value")
+pub fn ax_cb_set_value(obj: u64, value: f64) needs { Ax } { let _ = ax_queue_value(obj, value) }
+
+// Some AT-SPI bridges still use ATK's original GValue methods.
+priv fn ax_number(out: u64, value: f64) needs { Ax } {
+    if out == 0 { return }
+    if ax_word(out) != 0 { Ax.clear_out(out) }
+    let _ = Ax.init_out(out, Ax.lookup_type(c"gdouble"))
+    Ax.set_out(out, value)
+}
+
+@c_fn("photo_ax_cb_current")
+pub fn ax_cb_current(obj: u64, out: u64) needs { Ax } {
+    let n = ax_node(obj)
+    ax_number(out, ax_units(n, n.current))
+}
+
+@c_fn("photo_ax_cb_low")
+pub fn ax_cb_low(obj: u64, out: u64) needs { Ax } {
+    let n = ax_node(obj)
+    ax_number(out, ax_units(n, n.low))
+}
+
+@c_fn("photo_ax_cb_high")
+pub fn ax_cb_high(obj: u64, out: u64) needs { Ax } {
+    let n = ax_node(obj)
+    ax_number(out, ax_units(n, n.high))
+}
+
+@c_fn("photo_ax_cb_step")
+pub fn ax_cb_step(obj: u64, out: u64) needs { Ax } {
+    let n = ax_node(obj)
+    ax_number(out, ax_units(n, n.step))
+}
+
+@c_fn("photo_ax_cb_set_current")
+pub fn ax_cb_set_current(obj: u64, value: u64) -> i32 needs { Ax } {
+    if value == 0 || Ax.holds(value, Ax.lookup_type(c"gdouble")) == 0 { return 0 }
+    ax_queue_value(obj, Ax.read_double(value))
+}
+
+priv fn ax_slider(s: AxSession, id: u64, current: i64, low: i64, high: i64, increment: i64, divisor: u64) needs { Ax } {
+    if low > high || divisor == 0 { return }
+    let address = ax_find(s, id)
+    let n = ax_at(address)
+    let obj = n.layout.obj
+    if n.layout.role != AX_SLIDER { return }
+    let clamped = std.num.clamp(current, low, high)
+    let step = std.num.max(increment, 1)
+    if clamped == n.current && divisor == n.divisor && low == n.low && high == n.high && step == n.step { return }
+    let previous = ax_units(n, n.current)
+    n.low = low
+    n.high = high
+    n.current = clamped
+    n.step = step
+    n.divisor = divisor
+    ax_store_at(address, n)
+    let published = ax_units(n, n.current)
+    if published != previous {
+        Ax.notify(obj, c"accessible-value")
+        ax_value_changed(s, obj, published)
+    }
+}

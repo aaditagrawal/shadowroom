@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# Register one menu entry and keep the -blood command as a compatibility alias.
+set -euo pipefail
+umask 077
+here=$(dirname "$(realpath "$0")")
+root=$(cd "$here/../.." && pwd)
+app=shadowroom
+programs=$root/target/blood-native/bin
+legacy=$here/run
+bin=$HOME/.local/bin
+launcher=$programs/$app-launch
+entries=${XDG_DATA_HOME:-$HOME/.local/share}/applications
+entry=$entries/$app-blood.desktop
+names=("$app" "$app-blood" "$app-cli" "$app-engine" "$app-mcp" "$app-remote")
+desktop_entry() {
+    cat <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=${app^}
+GenericName=Photo review and selection
+Exec="$launcher" -- %f
+Icon=$root/packaging/$app.svg
+Categories=Graphics;Photography;
+Terminal=false
+StartupNotify=false
+X-Blood-Source=$here
+DESKTOP
+
+}
+ours() {
+    local target
+    [[ -L $1 ]] || return 1
+    IFS= read -r -d '' target < <(readlink -z -- "$1") || return 1
+    [[ $target == "$launcher" || ( -n $legacy && $target == "$legacy" ) ]]
+}
+managed() {
+    [[ -f $entry && ! -L $entry ]] || return 1
+    grep -Fqx "X-Blood-Source=$here" "$entry"
+}
+case ${1:-install} in
+    remove)
+        for name in "${names[@]}"; do
+            if ours "$bin/$name"; then unlink -- "$bin/$name"; fi
+        done
+        if managed; then unlink -- "$entry"; fi
+        exit 0 ;;
+    install) ;;
+    *) echo "Usage: $0 [install|remove]" >&2; exit 2 ;;
+esac
+for item in "$app" "$app-launch" "$app-engine" "$app-mcp" "$app-remote"; do
+    [[ -x $programs/$item ]] || { echo "Missing executable $programs/$item." >&2; exit 1; }
+done
+[[ $root != *[\"\$\`%\\]* && $root != *[[:cntrl:]]* ]] || { echo "Unsupported path for desktop entry" >&2; exit 1; }
+for name in "${names[@]}"; do
+    if [[ -e $bin/$name || -L $bin/$name ]] && ! ours "$bin/$name"; then
+        echo "$bin/$name already belongs to a different installation." >&2
+        exit 1
+    fi
+done
+if [[ -e $entry || -L $entry ]] && ! managed; then
+    echo "$entry already belongs to a different installation." >&2
+    exit 1
+fi
+mkdir -p "$bin" "$entries"
+tmp=$(mktemp -d "$entries/.blood.XXXXXXXX")
+created=()
+upgraded=()
+cleanup() {
+    local status=$?
+    if ((status)); then
+        for path in "${created[@]}"; do
+            if ours "$path"; then unlink -- "$path"; fi
+        done
+        for path in "${upgraded[@]}"; do
+            if [[ ! -e $path && ! -L $path ]]; then ln -sT -- "$legacy" "$path"; fi
+        done
+    fi
+    rm -rf -- "$tmp"
+}
+trap cleanup EXIT
+desktop_entry >"$tmp/$app-blood.desktop"
+desktop-file-validate "$tmp/$app-blood.desktop"
+for name in "${names[@]}"; do
+    if [[ -L $bin/$name ]]; then
+        IFS= read -r -d '' target < <(readlink -z -- "$bin/$name")
+        if [[ $target == "$launcher" ]]; then continue; fi
+        if [[ -n $legacy && $target == "$legacy" ]]; then
+            upgraded+=("$bin/$name")
+            unlink -- "$bin/$name"
+        fi
+    fi
+    ln -sT -- "$launcher" "$bin/$name"
+    created+=("$bin/$name")
+done
+if managed; then
+    mv -T -- "$tmp/$app-blood.desktop" "$entry"
+else
+    # An unrelated desktop file may have appeared since the preflight.
+    ln -T -- "$tmp/$app-blood.desktop" "$entry"
+fi
+printf 'Registered %s and %s\n' "$bin/$app" "$entry"

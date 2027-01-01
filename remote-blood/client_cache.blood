@@ -1,0 +1,196 @@
+/// Desktop preview cache. Only names derived from a digest enter this
+/// directory. Metadata and culling decisions live outside its eviction budget.
+namespace shadowroom.remote
+
+priv const MAX_JPEGS: u64 = 65_536
+priv const RECENT_NS: i64 = 3_600_000_000_000
+priv struct DiskPair { name: str, size: u64 = 0, when: i64 = 0 }
+struct Jpegs {
+    folder: str
+    budget: u64
+    used: u64 = 0
+    files: Map<str, DiskPair> = Map.new<str, DiskPair>()
+    held: Set<str> = Set.new<str>()
+    held_bytes: u64 = 0
+}
+struct Published { path: str, info: str, kind: str, size: u64 }
+
+fn client_folder(path: str) -> str needs { Sys } fails { Fault } {
+    if !absolute_name(path) || path == "/" { fail refused("Client cache must be an absolute private directory") }
+    let clean = std.path.normalize(path)
+    let parent = std.path.parent(clean) catch { _ => fail refused("Missing cache parent") }
+    let leaf = std.path.file_name(clean) catch { _ => fail refused("Missing cache directory") }
+    let real = std.sys.Fs.resolve(parent) catch { e => fail io_fault(e) }
+    let folder = std.path.join(real, leaf)
+    std.sys.Fs.create_dir_mode(folder, 448) catch { e => if e.kind != .Exists { fail io_fault(e) } }
+    let st = std.sys.Fs.lstat(folder) catch { e => fail io_fault(e) }
+    if st.kind != .Dir || st.mode & 63 != 0 { fail refused("Use a private client cache directory (mode 0700), without a symlink") }
+    folder
+}
+
+fn cache_guard(folder: str) -> std.os.Fd needs { Sys } fails { Fault } {
+    let path = std.path.join(folder, "client.lock")
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNoFollow) catch { e => fail io_fault(e) }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let st = stat_of(fd)?
+    if st.kind != .File || st.nlink != 1 { fail refused("Invalid client cache lock") }
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch { _ => fail refused("Client cache already in use") }
+    move fd
+}
+
+priv fn pair_name(file: str) -> str {
+    if !(file.len() == 68 && file.ends_with(".jpg")) && !(file.len() == 69 && file.ends_with(".json")) { return "" }
+    for b in std.bytes.of_str(file)[0..64] {
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return "" }
+    }
+    file[0..64].clone()
+}
+
+priv fn remove_if_present(path: str) needs { Sys } fails { Fault } {
+    std.sys.Fs.remove(path) catch { e => if e.kind != .NotFound { fail io_fault(e) } }
+}
+
+priv fn Jpegs.remove_pair(mut j: Jpegs, name: str) needs { Sys } fails { Fault } {
+    let .Some(item) = j.files.remove(name) else { return }
+    remove_if_present(std.path.join(j.folder, "${name}.json"))?
+    remove_if_present(std.path.join(j.folder, "${name}.jpg"))?
+    j.used -= item.size
+}
+
+priv fn Jpegs.fit(mut j: Jpegs, size: u64, slots: u64) needs { Sys } fails { Fault } {
+    if size > j.budget { fail refused("Preview exceeds client cache budget") }
+    if j.held_bytes > j.budget - size || j.held.len() + slots > MAX_JPEGS {
+        fail refused("Selected previews exceed client cache budget")
+    }
+    if j.used <= j.budget - size && j.files.len() + slots <= MAX_JPEGS { return }
+    let by_age: Vec<DiskPair> = []
+    for name in j.files.keys_view() {
+        if j.held.contains(name) { continue }
+        if j.files.lookup(name) is .Some(entry) { by_age.push(entry) }
+    }
+    by_age.sort_by { (a: DiskPair, b: DiskPair) -> Ordering => a.when.cmp(b.when) }
+    for item in by_age {
+        if j.used <= (j.budget - size) / 10 * 9 && j.files.len() + slots <= MAX_JPEGS { break }
+        j.remove_pair(item.name)?
+    }
+}
+
+fn open_jpegs(folder: str, budget: u64) -> Jpegs needs { Sys } fails { Fault } {
+    let j = Jpegs { folder: client_folder(std.path.join(folder, "jpeg-v4"))?, budget }
+    let entries = std.sys.Fs.list(j.folder) catch { e => fail io_fault(e) }
+    if entries.len() > 4 * MAX_JPEGS { fail refused("Too many client cache entries") }
+    for e in entries {
+        let name = pair_name(e.name)
+        if name == "" { continue }
+        let path = std.path.join(j.folder, e.name)
+        let st = std.sys.Fs.lstat(path) catch { err => fail io_fault(err) }
+        if st.kind != .File || st.nlink != 1 || st.mode & 63 != 0 { fail refused("Unsafe file in client preview cache") }
+        let item = j.files.lookup(name) ?? DiskPair { name: name.clone() }
+        item.size = item.size.saturating_add(st.len)
+        item.when = std.num.max(item.when, st.modified.ns)
+        j.files.insert(name, move item)
+        j.used = j.used.saturating_add(st.len)
+    }
+    j.fit(0, 0)?
+    j
+}
+
+priv fn sensor_only(peer: Peer, key: Key, kind: str) -> bool {
+    peer.sensor_full && kind == "Full" && shadowroom.picture.kind_of(key.path) == .Raw
+}
+
+priv fn preview_id(peer: Peer, key: Key, kind: str) -> str {
+    let contract = if sensor_only(peer, key, kind) { ",\"sensor-v2\"" } else { "" }
+    let text = "[4,${PROTOCOL},${std.json.encode<str>(peer.device)},${std.json.encode<str>(peer.renderer)},${key.json()},\"${kind}\"${contract}]"
+    digest(std.bytes.of_str(text))
+}
+
+/// A batch must not evict one of its own returned paths while fetching a
+/// later image. These holds last only for the current desktop invocation.
+fn Jpegs.hold_preview(mut j: Jpegs, peer: Peer, key: Key, kind: str) fails { Fault } {
+    let name = preview_id(peer, key, kind)
+    let .Some(entry) = j.files.lookup(name) else { fail refused("Preview was evicted") }
+    if j.held.insert(name) { j.held_bytes += entry.size }
+}
+
+/// The checksum covers both the JPEG hash and the claims about that JPEG.
+/// Validate the claims independently, even for a cache hit.
+fn preview_info(m: std.json.Value, data: [u8], kind: str, require_sensor: bool) -> str fails { Fault } {
+    unique_fields(m)?
+    if text_of(m, "type")? != "preview" || text_of(m, "mime")? != "image/jpeg" ||
+       data.len() < 5 || data.len() > MAX_PAYLOAD || data[0] != 255 || data[1] != 216 ||
+       data[2] != 255 || data[data.len() - 2] != 255 || data[data.len() - 1] != 217 { fail broken("Invalid or incomplete JPEG preview") }
+    let w = u64_of(m, "width")?; let h = u64_of(m, "height")?
+    let header = image.inspect(data, image.Caps { max_pixels: shadowroom.picture.PIXEL_LIMIT }) catch { _ => fail broken("Invalid or oversized JPEG header") }
+    if w == 0 || h == 0 || header.w.to_u64() != w || header.h.to_u64() != h ||
+       (kind == "Thumbnail" && std.num.max(w, h) > 384) || (kind == "Fit" && std.num.max(w, h) > 2560) {
+        fail broken("Remote preview dimensions do not match JPEG or tier")
+    }
+    let raw = if m.get_view("rendered_raw") is .Some(_) { bool_of(m, "rendered_raw")? } else { false }
+    let embedded = if m.get_view("embedded_raw") is .Some(_) { bool_of(m, "embedded_raw")? } else { false }
+    if raw && embedded { fail broken("Conflicting RAW preview provenance") }
+    if require_sensor && !raw { fail broken("Agent promised a sensor-rendered Full RAW preview") }
+    let note = optional_text(m, "rendering_note")?
+    if note.len() > 16_384 { fail broken("Preview rendering note exceeds limit") }
+    if kind == "Full" && note == "" { note = "Full preview provenance unverified" }
+    Preview { jpeg: [], width: w, height: h, rendered: raw, embedded, note }.json()
+}
+
+priv fn Jpegs.read_one(j: Jpegs, name: str, kind: str, require_sensor: bool) -> Published needs { Sys } fails { Fault } {
+    let path = std.path.join(j.folder, "${name}.jpg")
+    let .Some(metadata) = load_checked(std.path.join(j.folder, "${name}.json"), MAX_HEADER)? else { fail refused("Missing preview metadata") }
+    let m = parse_object(metadata.view_of())?
+    if text_of(m, "key")? != name { fail refused("Wrong cached preview key") }
+    let .Some(jpeg) = cache_read(path, MAX_PAYLOAD)? else { fail refused("Missing preview bytes") }
+    if text_of(m, "hash")? != digest(jpeg.view_of()) { fail refused("Damaged preview") }
+    let .Some(p) = m.get_view("preview") else { fail refused("Missing preview description") }
+    let info = preview_info(p, jpeg.view_of(), kind, require_sensor)?
+    Published { path, info, kind: kind.clone(), size: jpeg.len() }
+}
+
+fn Jpegs.find(mut j: Jpegs, peer: Peer, key: Key, want: str) -> Option<Published> needs { Sys } {
+    if j.budget == 0 { return .None }
+    for kind in ["Thumbnail", "Fit", "Full"] {
+        if kind != want && (want == "Full" || kind == "Thumbnail") { continue }
+        let name = preview_id(peer, key, kind)
+        let .Some(item) = j.files.lookup(name) else { continue }
+        let p = j.read_one(name, kind, sensor_only(peer, key, kind)) catch { Fault { .. } => continue }
+        let now = std.sys.Clock.wall().ns
+        if now.saturating_sub(item.when) >= RECENT_NS {
+            if (try std.sys.Fs.set_times_nofollow(p.path, .Omit, .Now)) is .Ok(_) {
+                item.when = now
+                j.files.insert(name, move item)
+            }
+        }
+        return .Some(p)
+    }
+    .None
+}
+
+fn Jpegs.publish(mut j: Jpegs, peer: Peer, key: Key, kind: str, info: str, jpeg: [u8]) -> Published needs { Sys } fails { Fault } {
+    let name = preview_id(peer, key, kind)
+    let path = std.path.join(j.folder, "${name}.jpg")
+    let header = "{\"key\":\"${name}\",\"hash\":\"${digest(jpeg)}\",\"preview\":${info}}"
+    let size = jpeg.len() + header.len() + 65
+    if size > j.budget { fail refused("Preview exceeds client cache budget") }
+    j.remove_pair(name)?
+    j.fit(size, 1)?
+    write_private(path, jpeg, false)?
+    save_checked(std.path.join(j.folder, "${name}.json"), std.bytes.of_str(header)) catch { e => {
+        remove_if_present(path)?
+        fail e
+    } }
+    j.files.insert(name.clone(), DiskPair { name, size, when: std.sys.Clock.wall().ns })
+    j.used += size
+    Published { path, info: info.clone(), kind: kind.clone(), size: jpeg.len() }
+}
+
+fn render_request(mut c: Link, key: Key, kind: str) -> Answer needs { std.sys.Clock } fails { Fault } {
+    ask(mut c, "\"type\":\"preview\",\"key\":${key.json()},\"kind\":\"${kind}\",\"max_bytes\":${MAX_PAYLOAD}", "preview")?
+}
+
+fn fetch_preview(mut c: Link, mut j: Jpegs, peer: Peer, key: Key, kind: str) -> Published needs { Sys } fails { Fault } {
+    let a = render_request(mut c, key, kind)?
+    let info = preview_info(a.message, a.payload, kind, sensor_only(peer, key, kind))?
+    j.publish(peer, key, kind, info, a.payload)?
+}

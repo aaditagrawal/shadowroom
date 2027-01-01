@@ -1,0 +1,826 @@
+/// Shadowroom desktop: opens the window, routes input and moves work to and from the workers.
+///
+/// Environment: SHADOWROOM_ENGINE (engine program), SHADOWROOM_CONFIG_DIR and SHADOWROOM_CACHE_DIR
+/// (private folders for tests). Launch with [FOLDER], --import [FOLDER] or --card [MOUNT].
+namespace shadowroom.desktop
+
+extern service Setenv { fn setenv(name: std.ffi.CStr, value: std.ffi.CStr, replace: i32) -> i32 = "setenv"; }
+
+/// Pointer state between events.
+priv struct Pointer {
+    down: str = ""
+    x: f32 = 0.0
+    y: f32 = 0.0
+    last_x: f32 = 0.0
+    last_y: f32 = 0.0
+    dragged: bool = false
+    grid_grab: f32 = 0.5
+    original_thumb: f32 = 0.0
+    clicked: str = ""
+    clicked_ns: u64 = 0
+}
+
+priv struct App {
+    s: State
+    c: Ctx
+    live: Live = Live {}
+    pointer: Pointer = Pointer {}
+    boxes: Map<str, bloodui.Bounds<bloodui.Pixels>> = Map.new()
+    nodes: Map<i64, str> = Map.new()
+    loading: u64 = 0
+    serial: u64 = 0
+    net_serial: u64 = 0
+    mount_watch: str = ""
+    checking_cards: bool = false
+    reloading_themes: bool = false
+    choose_card: bool = false
+    scratch: str
+    /// What the histogram texture currently shows.
+    plotted: str = ""
+    scale: u64 = 100
+    /// SHADOWROOM_TEXT_SCALE in percent, 0 without one.
+    force_text: u64 = 0
+    /// SHADOWROOM_HIGH_CONTRAST: 1 on, 0 off, -1 without one.
+    force_contrast: i64 = -1
+}
+
+/// Percent for a factor such as `1.25`; 0 if it is not one.
+pub fn percent_of(factor: str) -> u64 {
+    let parts = factor.split(".")
+    if parts.len() > 2 { return 0 }
+    let whole = std.num.parse_u64(parts[0]) ?? 0
+    if whole == 0 || whole > 9 { return 0 }
+    if parts.len() == 1 { return whole * 100 }
+    let digits = "${parts[1]}00"
+    whole * 100 + (std.num.parse_u64(digits[0..2]) ?? 0)
+}
+
+/// Stable, positive id for assistive technology.
+pub fn node_id(id: str) -> u64 {
+    let h = std.hash.Xxh64.new(0)
+    let bytes = std.bytes.of_str(id)
+    h.update(bytes)
+    let n = h.finish() & 0x7FFF_FFFF_FFFF_FFFF
+    if n == 0 { 1 } else { n }
+}
+
+priv fn role_code(role: Role) -> u64 {
+    match role { .Button => 1, .Label => 2, .TextInput => 3, .Image => 4, .ListItem => 5, .Checkbox => 6, .Slider => 7, .MenuItem => 8, .Status => 9, .Dialog => 10, .Heading => 11, .Tab => 12 }
+}
+
+pub fn node_flags(c: Control, focus: str, dialog_field: bool) -> u64 {
+    let flags: u64 = 0
+    if c.id == focus || (dialog_field && c.id == "field") { flags += 1 }
+    if c.on && c.role == .Checkbox { flags += 2 }
+    if c.disabled { flags += 4 }
+    if c.on && c.role != .Checkbox { flags += 8 }
+    if !c.disabled && !(c.role is .Label | .Status | .Dialog | .Heading) { flags += 16 }
+    if c.mixed && c.role == .Checkbox { flags += 32 }
+    flags
+}
+
+priv fn publish(mut a: App) needs { Assist } {
+    a.nodes.clear()
+    let title = std.bytes.of_str("Shadowroom")
+    let k = a.scale.to_f32() / 100.0
+    Assist.begin(title.view_of(), a.s.width * k, a.s.height * k)
+    let field = !a.s.focus_visible
+    for c in a.c.controls {
+        // Scrolled out or covered: no box was drawn, so nothing is there to reach.
+        let .Some(box) = a.boxes.lookup(c.id) else { continue }
+        let id = node_id(c.id)
+        let label = std.bytes.of_str(c.label)
+        let o = box.origin()
+        let e = box.size()
+        a.nodes.insert(id.to_i64(), c.id.clone())
+        Assist.node(id, role_code(c.role), label.view_of(), o.x.value * k, o.y.value * k, e.width.value * k, e.height.value * k, node_flags(c, a.c.focus, field))
+        if c.role == .TextInput {
+            let typed = std.bytes.of_str(a.s.query)
+            Assist.text(id, typed.view_of(), a.s.caret_at(), a.s.selection ?? a.s.caret_at())
+        }
+        // The rail counts photos from 1, as the position text does.
+        if c.id == "size-side" || c.id == "size-info" {
+            let side = c.id == "size-side"
+            Assist.slider(id, a.s.panel_width(side).to_i64(), panel_min(side).to_i64(), a.s.panel_max(side).to_i64(), 12, 1)
+        } else if c.id == "timeline" {
+            Assist.slider(id, a.s.player.at_ms.to_i64(), 0, a.s.player.duration_ms.to_i64(), 1000, 1)
+        } else if c.id == "grid-scroll" {
+            Assist.slider(id, a.s.scroll.to_i64(), 0, a.s.max_scroll().to_i64(), a.s.grid().pitch.to_i64(), 1)
+        } else if c.id == "thumbnail-size" {
+            Assist.slider(id, a.s.thumb.to_i64(), MIN_THUMB.to_i64(), MAX_THUMB.to_i64(), 10, 1)
+        } else if c.role == .Slider && !a.s.shown.is_empty() {
+            Assist.slider(id, std.num.max(a.s.position(), 1).to_i64(), 1, a.s.shown.len().to_i64(), 1, 1)
+        }
+    }
+    Assist.end_frame()
+}
+
+/// Keep the same image pixel under a pointer, unless doing so would pan past the image edge.
+pub fn anchored_pan(old: f32, image: f32, view: f32, offset: f32, before: f32, after: f32) -> f32 {
+    if image <= 0.0 || before <= 0.0 || after <= 0.0 { return 0.0 }
+    let at = clamp_pan(old, image * before, view)
+    let point = std.num.clamp((offset - at) / before, -image / 2.0, image / 2.0)
+    clamp_pan(offset - point * after, image * after, view)
+}
+
+priv fn wheel_zoom(mut a: App, id: str, x: f32, y: f32, closer: bool) {
+    let .Some(box) = a.boxes.lookup(id) else { return }
+    let .Some(i) = a.s.active() else { return }
+    let path = a.s.photos[i].path.clone()
+    let ready = a.c.shelf.ready(path, .Full)
+    if ready.is_none() { ready = a.c.shelf.ready(path, .Large) }
+    let .Some(t) = ready else {
+        a.s.run(if closer { "zoom-in" } else { "zoom-out" })
+        return
+    }
+    let (w, h) = natural_size(a.s.photos[i], a.c.shelf.texs[t].w, a.c.shelf.texs[t].h)
+    if w <= 0.0 || h <= 0.0 { return }
+    let size = box.size()
+    let origin = box.origin()
+    let vw = size.width.value
+    let vh = size.height.value
+    let before = if a.s.zoom > 0.0 { a.s.zoom } else { std.num.min(vw / w, vh / h) }
+    let after = std.num.clamp(if closer { before * 1.25 } else { before / 1.25 }, 0.125, 8.0)
+    a.s.pan_x = anchored_pan(a.s.pan_x, w, vw, x - origin.x.value - vw / 2.0, before, after)
+    a.s.pan_y = anchored_pan(a.s.pan_y, h, vh, y - origin.y.value - vh / 2.0, before, after)
+    a.s.zoom = after
+    a.s.dirty = true
+}
+
+/// Show 100% with the clicked point of the photo in the middle, or go back to Fit.
+priv fn zoom_at(mut a: App, id: str, x: f32, y: f32) {
+    if a.s.zoom > 0.0 {
+        a.s.run("zoom")
+        return
+    }
+    let .Some(box) = a.boxes.lookup(id) else { return }
+    let .Some(i) = a.s.active() else { return }
+    a.s.run("zoom")
+    let .Some(t) = a.c.shelf.ready(a.s.photos[i].path, .Large) else { return }
+    let (w, h) = natural_size(a.s.photos[i], a.c.shelf.texs[t].w, a.c.shelf.texs[t].h)
+    let e = box.size()
+    let o = box.origin()
+    let fit_scale = std.num.min(e.width.value / w, e.height.value / h)
+    a.s.pan_x = clamp_pan((o.x.value + e.width.value / 2.0 - x) / fit_scale, w, e.width.value)
+    a.s.pan_y = clamp_pan((o.y.value + e.height.value / 2.0 - y) / fit_scale, h, e.height.value)
+}
+
+priv fn click(mut a: App, id: str, m: bloodui.Modifiers, x: f32, y: f32) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let twice = a.pointer.clicked == id && now - a.pointer.clicked_ns < 400_000_000
+    a.pointer.clicked = id.clone()
+    a.pointer.clicked_ns = now
+    a.s.dirty = true
+    match id {
+        "field" => if a.boxes.lookup(id) is .Some(box) {
+            a.s.point_in_field(x - box.origin().x.value, m.shift, twice)
+        }
+        "" | "dialog" | "grid" | "film" | "place" | "title" | "position" | "histogram-ends" | "h-library" | "h-smart" => {}
+        "status" => a.s.run("dismiss")
+        "size-side" | "size-info" => if twice { a.s.run(id) }
+        "scrim" => a.s.run("close")
+        "canvas" => if a.s.clip_visible() { a.s.run("video:play") } else { zoom_at(mut a, id, x, y) }
+        "source-unavailable" => if a.s.clip_visible() { a.s.run("video:play") }
+        "navigator" => if a.boxes.lookup(id) is .Some(box) && a.s.active() is .Some(i) {
+            let path = a.s.photos[i].path.clone()
+            if a.c.shelf.ready(path, .Full) is .Some(k) {
+                let (w, h) = natural_size(a.s.photos[i], a.c.shelf.texs[k].w, a.c.shelf.texs[k].h)
+                let share_x = (x - box.origin().x.value) / std.num.max(1.0, box.size().width.value)
+                let share_y = (y - box.origin().y.value) / std.num.max(1.0, box.size().height.value)
+                a.s.pan_x = (0.5 - std.num.clamp(share_x, 0.0, 1.0)) * w * a.s.zoom
+                a.s.pan_y = (0.5 - std.num.clamp(share_y, 0.0, 1.0)) * h * a.s.zoom
+            }
+        }
+        "timeline" => if a.boxes.lookup(id) is .Some(box) && a.s.player.duration_ms > 0 {
+            let share = (x - box.origin().x.value) / std.num.max(1.0, box.size().width.value)
+            a.s.seek_clip((std.num.clamp(share, 0.0, 1.0) * a.s.player.duration_ms.to_f32()).to_u64())
+        }
+        "ledger" => if a.boxes.lookup(id) is .Some(box) {
+            a.s.select_side(false)
+            let share = (x - box.origin().x.value) / std.num.max(1.0, box.size().width.value)
+            a.s.go((std.num.clamp(share, 0.0, 0.9999) * a.s.shown.len().to_f32()).to_u64(), false)
+        }
+        "side:left" | "side:right" => {
+            let same = a.s.on_left == (id == "side:left")
+            a.s.run(id)
+            if same { zoom_at(mut a, id, x, y) }
+        }
+        _ => {
+            if (id.starts_with("photo:") || id.starts_with("frame:")) && a.s.dialog == .None {
+                let k = id[6..id.len()].clone()
+                if a.s.mode == .Import && (m.control || m.platform) { a.s.run("import-toggle:$k") }
+                else if a.s.mode == .Import && twice { a.s.run(id); a.s.run("import-preview") }
+                else if m.control || m.platform { a.s.run("toggle:$k") }
+                else if m.shift { a.s.run("extend:$k") }
+                else if twice && a.s.mode is .Catalog | .Survey { a.s.run("review:$k") }
+                else { a.s.run(id) }
+            } else if id.starts_with("import-toggle:") && m.shift {
+                let k = id[14..id.len()].clone()
+                a.s.run("extend:$k")
+                a.s.run("import-check")
+            } else {
+                for c in a.c.controls { if c.id == id && (c.disabled || c.role is .Label | .Heading | .Dialog | .Status) { return } }
+                a.s.run(id)
+            }
+        }
+    }
+}
+
+priv fn scroll(mut a: App, id: str, dy: f32, m: bloodui.Modifiers, x: f32, y: f32) {
+    if a.s.dialog != .None {
+        let n = a.s.detail_count()
+        if n == 0 { return }
+        a.s.choice = if dy > 0.0 { std.num.min(a.s.choice + 1, n - 1) } else if a.s.choice > 0 { a.s.choice - 1 } else { 0 }
+        a.s.dirty = true
+    } else if a.s.side_visible() && y >= BAR_H && y < a.s.height - STATUS_H && x < a.s.side_width() {
+        a.s.scroll_panel(true, dy * 2.5)
+    } else if a.s.info_visible() && y >= BAR_H && y < a.s.height - STATUS_H && x >= a.s.width - a.s.panel_width(false) {
+        a.s.scroll_panel(false, dy * 2.5)
+    } else if a.s.properties_visible() && y >= BAR_H + 48.0 && y < a.s.height - STATUS_H - 48.0 && x >= a.s.preview_width() {
+        a.s.scroll_panel(false, dy * 2.5)
+    } else if a.s.times_visible() && y >= BAR_H + 48.0 && y < a.s.height - STATUS_H - 48.0 && x < a.s.times_width() {
+        a.s.scroll_panel(true, dy * 2.5)
+    } else if (a.s.mode == .Catalog || (a.s.mode == .Import && !a.s.import_preview)) {
+        if m.control || m.platform { a.s.run(if dy < 0.0 { "bigger" } else { "smaller" }) } else { a.s.scroll_by(dy * 2.5) }
+    } else if id == "film" || id.starts_with("photo:") {
+        if m.shift { a.s.step(if dy > 0.0 { 1 } else { -1 }, false) }
+        else if !a.s.shown.is_empty() {
+            let from = a.s.film_at ?? a.s.cursor
+            a.s.film_at = .Some(if dy > 0.0 { std.num.min(from + 1, a.s.shown.len() - 1) } else if from > 0 { from - 1 } else { 0 })
+            a.s.dirty = true
+        }
+    } else if id == "canvas" || id.starts_with("side:") {
+        if id.starts_with("side:") { a.s.select_side(id == "side:left") }
+        if a.s.clip_visible() { a.s.run(if dy > 0.0 { "video:forward" } else { "video:back" }) }
+        else if a.s.zoom > 0.0 && !m.control && !m.platform {
+            if m.shift { a.s.pan_x -= dy * 2.5 } else { a.s.pan_y -= dy * 2.5 }
+            a.s.dirty = true
+        } else { wheel_zoom(mut a, id, x, y, dy < 0.0) }
+    } else if a.s.mode != .Import { a.s.step(if dy > 0.0 { 1 } else { -1 }, false) }
+}
+
+priv fn mouse(mut a: App, mut native: bloodui.NativeWindow, mut app: bloodui.App, event: bloodui.MouseEvent) needs { std.sys.Clock } {
+    let hit = native.window.dispatch_mouse(event, mut app)
+    let id = if hit.element is .Some(e) { e.value.clone() } else { "" }
+    let at = event.position()
+    let x = at.x.value
+    let y = at.y.value
+    if a.c.hover != id {
+        a.c.hover = id.clone()
+        a.s.dirty = true
+    }
+    match event {
+        .Down(down) => {
+            if down.button != .Left {
+                a.pointer.down = ""
+                a.pointer.clicked = ""
+                a.pointer.dragged = false
+                if down.button == .Right { a.s.context_actions(id) }
+                return
+            }
+            a.pointer.down = move id
+            a.pointer.x = x
+            a.pointer.y = y
+            a.pointer.dragged = false
+            if a.pointer.down == "thumbnail-size" && a.boxes.lookup("thumbnail-size") is .Some(track) {
+                a.pointer.original_thumb = a.s.thumb
+                a.s.drag_thumbnail(x - track.origin().x.value, track.size().width.value)
+            }
+            if a.pointer.down == "grid-scroll" && a.boxes.lookup("grid-scroll") is .Some(track) {
+                let local = y - track.origin().y.value
+                a.pointer.grid_grab = a.s.grid_scroll().grab(local)
+                a.s.drag_grid(local, a.pointer.grid_grab)
+            }
+            if a.s.focus_visible {
+                a.s.focus_visible = false
+                a.s.dirty = true
+            }
+        }
+        .Move(move_event) => {
+            if move_event.pressed_button.is_some() && !a.pointer.down.is_empty() {
+                if (x - a.pointer.x).abs() + (y - a.pointer.y).abs() > 4.0 { a.pointer.dragged = true }
+                if a.pointer.dragged && a.pointer.down.starts_with("side:") { a.s.select_side(a.pointer.down == "side:left") }
+                if a.pointer.dragged && a.s.zoom > 0.0 && (a.pointer.down == "canvas" || a.pointer.down.starts_with("side:")) {
+                    a.s.pan_x += x - a.pointer.last_x
+                    a.s.pan_y += y - a.pointer.last_y
+                    a.s.dirty = true
+                }
+                if a.pointer.dragged && (a.pointer.down == "size-side" || a.pointer.down == "size-info") {
+                    let side = a.pointer.down == "size-side"
+                    let dx = x - a.pointer.last_x
+                    a.s.resize_panel(side, a.s.panel_width(side) + if side { dx } else { -dx })
+                }
+                if a.pointer.down == "ledger" { click(mut a, "ledger", bloodui.Modifiers {}, x, y) }
+                if a.pointer.down == "thumbnail-size" && a.boxes.lookup("thumbnail-size") is .Some(track) {
+                    a.s.drag_thumbnail(x - track.origin().x.value, track.size().width.value)
+                }
+                if a.pointer.down == "grid-scroll" && a.boxes.lookup("grid-scroll") is .Some(track) {
+                    a.s.drag_grid(y - track.origin().y.value, a.pointer.grid_grab)
+                }
+                if a.pointer.down == "navigator" { click(mut a, "navigator", bloodui.Modifiers {}, x, y) }
+            }
+        }
+        .Up(up) => {
+            if up.button != .Left { return }
+            if a.pointer.down == "thumbnail-size" && a.boxes.lookup("thumbnail-size") is .Some(track) {
+                a.s.drag_thumbnail(x - track.origin().x.value, track.size().width.value)
+                if a.s.thumb != a.pointer.original_thumb { a.s.remember() }
+            } else if a.pointer.down == "grid-scroll" && a.boxes.lookup("grid-scroll") is .Some(track) {
+                a.s.drag_grid(y - track.origin().y.value, a.pointer.grid_grab)
+            } else if a.pointer.dragged && (a.pointer.down == "size-side" || a.pointer.down == "size-info") { a.s.remember() }
+            else if a.pointer.down == "timeline" && a.pointer.dragged { click(mut a, "timeline", up.modifiers, x, y) }
+            else if a.pointer.down == id && !a.pointer.dragged { click(mut a, id, up.modifiers, x, y) }
+            a.pointer.down = ""
+        }
+        .Scroll(wheel) => scroll(mut a, id, wheel.delta.y.value, wheel.modifiers, x, y)
+    }
+    a.pointer.last_x = x
+    a.pointer.last_y = y
+}
+
+pub fn finish(mut s: State) {
+    if s.pending > 0 { s.pending -= 1 }
+    s.dirty = true
+    if s.quitting && s.pending == 0 && !s.unsaved.is_empty() && !s.quit_anyway { s.open_dialog(.Unsaved) }
+}
+
+priv fn arrived(mut a: App, mut native: bloodui.NativeWindow, move done: Done) needs { ui.WindowHost } {
+    match move done {
+        .Preview { slot, width, height, bmp, bins, error } => {
+            a.loading -= 1
+            // The slot may have been recycled while this was loading.
+            let .Some(i) = a.c.shelf.index.lookup(slot) else { return }
+            let ok = false
+            if error.is_empty() {
+                ok = (try native.register_image_bytes(a.c.shelf.texs[i].sprite.clone(), bmp)) is .Ok(_)
+            }
+            a.c.shelf.texs[i].load = if ok { .Ready } else { .Failed }
+            a.c.shelf.texs[i].w = width.to_f32()
+            a.c.shelf.texs[i].h = height.to_f32()
+            a.c.shelf.texs[i].bins = move bins
+            a.s.dirty = true
+        }
+        .Cards { mounts, rows } => {
+            a.checking_cards = false
+            a.mount_watch = move mounts
+            if rows is .Some(text) { a.s.detect_cards(text) }
+        }
+        .Refreshed { roots, card, photos, primary, error } => {
+            a.s.receive_refresh(roots, card, move photos, primary, error)
+        }
+        .Opened { folder, photos, error, card } => {
+            a.s.loading = false
+            if !a.s.unsaved.is_empty() || a.s.decision_writes > 0 {
+                a.s.import_previewing = false
+                a.s.after_open = ""
+                a.s.say("Retry unsaved decisions before opening a different folder", .Bad)
+                return
+            }
+            if error.is_empty() {
+                a.s.load_source(move folder, move photos, card)
+                let note = std.mem.take(mut a.s.after_open)
+                if !note.is_empty() {
+                    let tone: Tone = if note.starts_with("Could not") { .Bad } else { .Good }
+                    a.s.say(move note, tone)
+                }
+                if a.s.import_previewing { a.s.show_imported() }
+                if a.s.automatic_eyes && a.s.has("eyes") && a.s.mode != .Import && !a.s.quitting { a.s.check(.Eyes) }
+                a.s.remember()
+            } else { a.s.say("Could not open ${base_name(folder)}: $error", .Bad) }
+        }
+        .Browsed { folder, names, error } => if a.s.place == folder {
+            a.s.entries = move names
+            a.s.entries_error = move error
+            a.s.dirty = true
+        }
+        .ReloadedThemes(themes) => {
+            a.reloading_themes = false
+            // Keep the last usable colors during a partial write. Replace by
+            // name so a refreshed family cannot switch the active theme.
+            if !themes.is_empty() { let _ = a.s.add_themes(themes) }
+        }
+        .Themes { themes, error } => {
+            a.s.loaded_themes(themes, error)
+            finish(mut a.s)
+        }
+        .Stored(ok) => {
+            if !ok { a.s.say("Could not save preferences. Check the settings folder.", .Bad) }
+            finish(mut a.s)
+        }
+        .Marked { files, parts, error } => {
+            a.s.saved_decisions(files, parts, error)
+            finish(mut a.s)
+        }
+        .Checked { what, gen, rows, boxes, error } => {
+            if what == .Eyes { a.s.add_boxes(gen, boxes) }
+            a.s.checked_step(what, gen, rows, error)
+        }
+        .Network { job, reply } => a.s.network_result(job, move reply)
+        .Library { job, text, error } => {
+            a.s.library_result(job, text, error)
+            if job.durable { finish(mut a.s) }
+        }
+        .Exported { files, error } => {
+            if error.is_empty() { a.s.say("Copied $files photo${plural(files)}", .Good) } else { a.s.say("Export failed: $error", .Bad) }
+            finish(mut a.s)
+        }
+        .Info { path, revision, rows } => if revision == a.s.source_revision && a.s.index_of(path) is .Some(i) {
+            a.s.photos[i].info = move rows
+            a.s.photos[i].info_ready = true
+            a.s.photos[i].camera = info(a.s.photos[i], "camera")
+            a.s.photos[i].taken = info(a.s.photos[i], "taken")
+            a.s.dirty = true
+        }
+        .Launched(error) => if !error.is_empty() { a.s.say(error.clone(), .Bad) }
+        .Features(names) => {
+            a.s.features = move names
+            if a.choose_card && !a.s.quitting { a.choose_card = false; a.s.run("choose:drives") }
+            if a.s.automatic_eyes && a.s.has("eyes") && !a.s.loading && a.s.checking.is_none() && a.s.mode != .Import && !a.s.quitting { a.s.check(.Eyes) }
+            a.s.dirty = true
+        }
+    }
+}
+
+/// Keep the histogram texture on the active photo.
+priv fn plot(mut a: App, mut native: bloodui.NativeWindow) needs { ui.WindowHost } {
+    a.c.histogram = false
+    if !a.s.histogram || !a.s.info_visible() { return }
+    let .Some(i) = a.s.active() else { return }
+    let path = a.s.photos[i].path.clone()
+    let large = a.c.shelf.ready(path, .Large)
+    let .Some(t) = (if large.is_some() { large } else { a.c.shelf.ready(path, .Thumb) }) else { return }
+    let light = a.s.palette_light()
+    let key = "${a.c.shelf.texs[t].key}|${a.s.log_scale}|$light"
+    if a.plotted != key {
+        let drawn = try image.bmp_encode(histogram_image(a.c.shelf.texs[t].bins, a.s.log_scale, light))
+        let .Ok(bmp) = move drawn else { return }
+        if !((try native.register_image_bytes("histogram", bmp)) is .Ok(_)) { return }
+        a.c.bins = a.c.shelf.texs[t].bins.clone()
+        a.plotted = move key
+    }
+    a.c.histogram = true
+}
+
+priv fn draw(mut a: App, mut native: bloodui.NativeWindow) needs { ui.WindowHost, Assist } {
+    if a.scale != a.s.text_size {
+        let old = a.scale.to_f32()
+        a.scale = a.s.text_size
+        let v = native.window.viewport_size()
+        let k = old / a.scale.to_f32()
+        let _ = try native.window.set_scale_factor(100.0 / a.scale.to_f32())
+        let _ = try native.window.resize(bloodui.size(bloodui.px(v.width.value * k), bloodui.px(v.height.value * k)))
+    }
+    let v = native.window.viewport_size()
+    a.s.width = v.width.value
+    a.s.height = v.height.value
+    if a.s.dialog == .Preferences && (a.s.height < 644.0 || a.s.width < 512.0) { a.s.open_choices("preferences") }
+    a.s.scroll = std.num.clamp(a.s.scroll, 0.0, a.s.max_scroll())
+    a.c.shelf.use_source(a.s.source_revision)
+    a.c.shelf.frame += 1
+    plot(mut a, mut native)
+    let made: Option<bloodui.PaintFrame> = try native.window.render(view(a.s, mut a.c))
+    let .Some(frame) = move made else {
+        a.s.dirty = false
+        return
+    }
+    a.s.side_limit = a.c.side_limit
+    a.s.info_limit = a.c.info_limit
+    a.s.side_scroll = std.num.min(a.s.side_scroll, a.s.side_limit)
+    a.s.info_scroll = std.num.min(a.s.info_scroll, a.s.info_limit)
+    a.boxes.clear()
+    for h in frame.hitboxes { if h.element_id is .Some(e) { a.boxes.insert(e.value.clone(), h.bounds) } }
+    let _ = native.present(bloodui.compile_frame(frame.batches, native.window.scale_factor()))
+    let _ = native.window.refresh()
+    publish(mut a)
+    a.s.dirty = false
+    a.c.shelf.neighbours(a.s)
+}
+
+priv fn dispatch(mut a: App, mut native: bloodui.NativeWindow, reads: std.sync.Channel<Job>, writes: std.sync.Channel<Job>, checks: std.sync.Channel<Job>, network: std.sync.Channel<NetJob>, revisions: std.sync.Channel<u64>) needs { ui.WindowHost } {
+    if a.net_serial != a.s.net.serial {
+        a.net_serial = a.s.net.serial
+        let _ = revisions.send(a.net_serial)
+    }
+    a.s.request_times()
+    a.s.request_quick_copies()
+    for op in std.mem.take(mut a.s.ops) {
+        match op {
+            .Copy(text) => { let _ = native.write_clipboard(text) }
+            .RetryPreview(path) => {
+                let retry = false
+                for t in mut a.c.shelf.texs {
+                    if t.path == path && t.load == .Failed { t.load = .Wanted; retry = true }
+                }
+                a.s.say(if retry { "Retrying preview…" } else { "No failed preview for this photo" }, .Quiet)
+            }
+            .Paste => if native.read_clipboard() is .Some(text) {
+                if !text.is_empty() { a.s.insert_text(text.lines()[0]) }
+                a.s.dirty = true
+            }
+            .Browse(_) | .Info { .. } | .Launch(_) | .Reveal(_) => { let _ = reads.send(.Op(op.clone())) }
+            .Check { .. } => { let _ = checks.send(.Op(op.clone())) }
+            .Network(job) => { let _ = network.send(job.clone()) }
+            .Library(job) => if job.kind == "copy-report" { let _ = checks.send(.Op(op.clone())) } else if job.durable { let _ = writes.send(.Op(op.clone())) } else { let _ = reads.send(.Op(op.clone())) }
+            _ => { let _ = writes.send(.Op(op.clone())) }
+        }
+    }
+    if a.s.has("info") && a.s.active() is .Some(i) {
+        if !a.s.photos[i].info_asked {
+            a.s.photos[i].info_asked = true
+            let _ = reads.send(.Op(.Info { path: a.s.photos[i].path.clone(), revision: a.s.source_revision }))
+        }
+    }
+}
+
+/// Frame composition determines which previews are useful. Schedule those
+/// only after processing input and drawing the latest view.
+priv fn dispatch_previews(mut a: App, reads: std.sync.Channel<Job>, network: std.sync.Channel<NetJob>) {
+    while !a.s.quitting && a.loading < READERS && a.c.shelf.next() is .Some(i) {
+        a.c.shelf.texs[i].load = .Loading
+        a.loading += 1
+        a.serial += 1
+        let request = PreviewJob {
+            slot: a.c.shelf.texs[i].key.clone()
+            path: a.c.shelf.texs[i].path.clone()
+            edge: a.c.shelf.texs[i].size.edge()
+            overlay: a.c.shelf.texs[i].overlay
+            out: std.path.join(a.scratch, "${a.serial}.png")
+        }
+        if request.path.starts_with("remote://") { let _ = network.send(a.s.network_preview(move request)) }
+        else { let _ = reads.send(.Preview(move request)) }
+    }
+}
+
+const READERS: u64 = 3
+
+/// Apply the desktop's text size, contrast and dark preference, or the environment's overrides.
+priv fn heed(mut a: App) needs { Assist } {
+    let permille = Assist.preference(1)
+    a.s.follow(System {
+        text: if a.force_text > 0 { a.force_text } else if permille > 0 { (permille + 5) / 10 } else { 100 }
+        contrast: if a.force_contrast >= 0 { a.force_contrast == 1 } else { Assist.preference(2) == 1 }
+        reduced_motion: Assist.preference(3) == 1
+        dark: Assist.preference(4) == 1
+    })
+}
+
+priv fn interact(mut a: App, mut native: bloodui.NativeWindow, config_dir: str, reads: std.sync.Channel<Job>, writes: std.sync.Channel<Job>, checks: std.sync.Channel<Job>, stop: std.sync.Channel<u64>, done: std.sync.Channel<Done>, clips: std.sync.Channel<ClipRequest>, frames: std.sync.Channel<ClipFrame>, network: std.sync.Channel<NetJob>, revisions: std.sync.Channel<u64>, asks: std.sync.Channel<LiveAsk>, replies: std.sync.Channel<LiveReply>, ran: std.sync.Channel<LiveRan>, reading: std.sync.Channel<LiveOrder>, copying: std.sync.Channel<LiveOrder>, exporting: std.sync.Channel<LiveOrder>) needs { ui.WindowHost, Assist, Ax, std.sys.Clock } {
+    let app = bloodui.App.new()
+    let seen: u64 = 0
+    let check_generation: u64 = 0
+    let events = FolderEvents { drives: watch_mounts() }
+    defer release_watches(events)
+    let focused = true
+    heed(mut a)
+    loop {
+        let wait: u64 = if a.s.dirty { 0 } else if a.s.player.playing || a.s.player.sample || a.loading > 0 || a.s.pending > 0 || a.s.loading { 8 } else { 33 }
+        for event in native.poll_events(Assist.wait_ms(wait)) {
+            match event {
+                // The host turns Ctrl+Q into Close before any view could see the key.
+                .Close => a.s.request_quit()
+                .KeyDown(k) => {
+                    let key = k.keystroke
+                    let m = key.modifiers
+                    if is_quit(key) { a.s.request_quit() }
+                    else if k.is_held && a.s.ignore_repeat(key) { continue }
+                    else if (key.key == "z" || key.key == "f21" || (key.key == "space" && !a.s.focus_visible && a.s.mode != .Import)) &&
+                        !m.control && !m.platform && !m.alt && !a.s.quitting && a.s.dialog == .None && !a.s.clip_visible() &&
+                        (a.c.hover == "canvas" || a.c.hover.starts_with("side:")) {
+                        let target = a.c.hover.clone()
+                        if target.starts_with("side:") { a.s.select_side(target == "side:left") }
+                        zoom_at(mut a, target, a.pointer.last_x, a.pointer.last_y)
+                    } else { a.s.key(key, a.c.controls) }
+                }
+                .Mouse(m) => mouse(mut a, mut native, mut app, m)
+                .Resize(_) => { a.s.dirty = true }
+                .Focus(on) => { focused = on; a.s.dirty = true }
+                .KeyUp(_) => {}
+            }
+        }
+        let revision = Assist.preference(0)
+        if revision != seen {
+            seen = revision
+            heed(mut a)
+        }
+        let asked = Assist.poll()
+        if asked != 0 {
+            if a.nodes.lookup(if asked < 0 { -asked } else { asked }) is .Some(id) {
+                a.s.focus = id.clone()
+                a.s.focus_visible = true
+                a.s.dirty = true
+                if asked > 0 && assist_take_text() is .Some(text) {
+                    if id == "field" { a.s.fill(text) }
+                } else if asked > 0 && Assist.has_value() != 0 {
+                    let n = Assist.value()
+                    if id == "size-side" || id == "size-info" {
+                        a.s.resize_panel(id == "size-side", n.to_f32())
+                        a.s.remember()
+                    }
+                    if id == "timeline" { a.s.seek_clip(std.num.max(n, 0).to_u64()) }
+                    if id == "grid-scroll" { a.s.scroll_by(n.to_f32() - a.s.scroll) }
+                    if id == "thumbnail-size" { a.s.thumbnail_size(n.to_f32()); a.s.remember() }
+                    if id == "ledger" && !a.s.shown.is_empty() {
+                        a.s.select_side(false)
+                        a.s.go(std.num.clamp(n - 1, 0, a.s.shown.len().to_i64() - 1).to_u64(), false)
+                    }
+                } else if asked > 0 { a.s.run(if id == "canvas" { if a.s.clip_visible() { "video:play" } else { "zoom" } } else { id }) }
+            }
+        }
+        // Uploads are the slow part on this thread; a few per turn keeps input ahead of them.
+        for _ in 0..4 {
+            match move done.try_recv() {
+                .Ok(result) => arrived(mut a, mut native, move result)
+                .Err(_) => break
+            }
+        }
+        update_watches(mut events, mut a, reads, config_dir, std.sys.Clock.now())
+        update_video(mut a.s, mut native, clips, frames)
+        live_tick(mut a.live, mut a.s, mut a.c.shelf, std.sys.Clock.now(), asks, replies, ran, reading, copying, exporting)
+        if a.s.gen != check_generation {
+            check_generation = a.s.gen
+            let _ = stop.send(check_generation)
+        }
+        dispatch(mut a, mut native, reads, writes, checks, network, revisions)
+        if a.s.can_exit() { break }
+        a.s.tick_caret(std.sys.Clock.now(), focused)
+        if a.s.dirty { draw(mut a, mut native) }
+        dispatch_previews(mut a, reads, network)
+    }
+    app.close()
+}
+
+/// Point Fontconfig at the bundled interface font, keeping system fonts for other scripts.
+priv fn use_font(cache: str, fonts: str) needs { std.sys.Fs, Setenv } {
+    let conf = std.path.join(cache, "fonts.conf")
+    let text = """
+        <?xml version="1.0"?>
+        <!DOCTYPE fontconfig SYSTEM "fonts.dtd">
+        <fontconfig>
+          <include ignore_missing="yes">/etc/fonts/fonts.conf</include>
+          <dir>$fonts</dir>
+          <match target="pattern"><edit name="family" mode="prepend" binding="strong"><string>Geist Mono</string></edit></match>
+        </fontconfig>
+        """
+    let wrote = try std.sys.write_text(conf, text)
+    if !(wrote is .Ok(_)) { return }
+    provide { std.mem.Arena } {
+        let name = try std.ffi.CStr.from_str("FONTCONFIG_FILE")
+        let value = try std.ffi.CStr.from_str(conf)
+        if name is .Ok(n) && value is .Ok(v) { let _ = Setenv.setenv(n, v, 1) }
+    }
+}
+
+priv fn home_dir(name: str, xdg: str, fallback: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty(name) is .Some(dir) { return dir }
+    if std.sys.Env.var_non_empty(xdg) is .Some(dir) { return std.path.join(dir, "shadowroom-blood") }
+    let home = std.sys.Env.var_non_empty("HOME") ?? "/tmp"
+    std.path.join(std.path.join(home, fallback), "shadowroom-blood")
+}
+
+/// Run the window with its workers, and return once every queued save has finished.
+priv fn session(mut a: App, mut native: bloodui.NativeWindow, engine_path: str, config: str, folder: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks, ui.WindowHost, Assist, Ax } {
+    let reads: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    let writes: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    let done: std.sync.Channel<Done> = std.sync.Channel.unbounded()
+    let checks: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    let clips: std.sync.Channel<ClipRequest> = std.sync.Channel.unbounded()
+    let frames: std.sync.Channel<ClipFrame> = std.sync.Channel.new(2)
+    let stop: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+    let network: std.sync.Channel<NetJob> = std.sync.Channel.unbounded()
+    let revisions: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+    let client = a.s.net.program.clone()
+    let network_cache = a.s.net.cache.clone()
+    // Automation, see live.blood.
+    let asks: std.sync.Channel<LiveAsk> = std.sync.Channel.unbounded()
+    let replies: std.sync.Channel<LiveReply> = std.sync.Channel.unbounded()
+    let ran: std.sync.Channel<LiveRan> = std.sync.Channel.unbounded()
+    let reading: std.sync.Channel<LiveOrder> = std.sync.Channel.unbounded()
+    let copying: std.sync.Channel<LiveOrder> = std.sync.Channel.unbounded()
+    let exporting: std.sync.Channel<LiveOrder> = std.sync.Channel.unbounded()
+    let live_stop: std.sync.Channel<bool> = std.sync.Channel.unbounded()
+    let _ = reads.send(.Features)
+    if !folder.is_empty() {
+        let open: Op = if a.s.card_source { .OpenCard(folder.clone()) } else { .Open(folder.clone()) }
+        let _ = writes.send(.Op(move open))
+    }
+    scope {
+        // READERS preview workers and one writer, which keeps saves in order.
+        let r1 = fork { worker(reads, done, engine_path, config) }
+        let r2 = fork { worker(reads, done, engine_path, config) }
+        let r3 = fork { worker(reads, done, engine_path, config) }
+        let w = fork { worker(writes, done, engine_path, config) }
+        let k = fork { checker(checks, done, stop, engine_path) }
+        let movie = fork { video_worker(clips, frames) }
+        let net = fork { network_worker(network, done, revisions, client, network_cache, engine_path) }
+        let live = fork { live_tasks(engine_path, parent_of(config), asks, replies, ran, reading, copying, exporting, live_stop) }
+        interact(mut a, mut native, parent_of(config), reads, writes, checks, stop, done, clips, frames, network, revisions, asks, replies, ran, reading, copying, exporting)
+        let _ = live_stop.send(true)
+        let _ = reading.send(.Close)
+        let _ = copying.send(.Close)
+        let _ = exporting.send(.Close)
+        clips.close()
+        frames.close()
+        network.close()
+        stop.close()
+        checks.close()
+        reads.close()
+        writes.close()
+        r1.join_ok()
+        r2.join_ok()
+        r3.join_ok()
+        w.join_ok()
+        k.join_ok()
+        movie.join_ok()
+        net.join_ok()
+        live.join_ok()
+    }
+    std.sync.Channel.release(move reads)
+    std.sync.Channel.release(move writes)
+    std.sync.Channel.release(move done)
+    std.sync.Channel.release(move checks)
+    std.sync.Channel.release(move stop)
+    std.sync.Channel.release(move network)
+    std.sync.Channel.release(move revisions)
+    std.sync.Channel.release(move clips)
+    std.sync.Channel.release(move frames)
+    std.sync.Channel.release(move asks)
+    std.sync.Channel.release(move replies)
+    std.sync.Channel.release(move ran)
+    std.sync.Channel.release(move reading)
+    std.sync.Channel.release(move copying)
+    std.sync.Channel.release(move exporting)
+    std.sync.Channel.release(move live_stop)
+}
+
+priv fn start() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks, ui.WindowHost, Assist, Ax, Setenv } {
+    let config_dir = home_dir("SHADOWROOM_CONFIG_DIR", "XDG_CONFIG_HOME", ".config")
+    let cache = home_dir("SHADOWROOM_CACHE_DIR", "XDG_CACHE_HOME", ".cache")
+    let scratch = std.path.join(cache, "previews-${std.sys.Process.pid()}")
+    let ready = try {
+        std.sys.Fs.make_dir_all(config_dir)?
+        std.sys.Fs.make_dir_all(scratch)?
+    }
+    if !(ready is .Ok(_)) {
+        std.sys.Stdio.eprintln("shadowroom: cannot create $config_dir or $scratch")
+        return 1
+    }
+    let engine_path = std.sys.Env.var_non_empty("SHADOWROOM_ENGINE") ?? "shadowroom-engine"
+    let self_path = std.sys.Process.self_path() catch { _ => "" }
+    let fonts = std.path.join(parent_of(self_path), "shadowroom-fonts")
+    use_font(cache, fonts)
+
+    let s = State {}
+    s.net.program = std.sys.Env.var_non_empty("SHADOWROOM_REMOTE") ?? "shadowroom-remote"
+    s.net.cache = std.path.join(std.sys.Fs.resolve(cache) ?? cache.clone(), "network-v1")
+    let config = std.path.join(config_dir, "settings")
+    let last = s.apply_settings(std.sys.Fs.read_text(config) ?? "")
+    let args = std.os.args()
+    let card = !args.is_empty() && args[0] == "--card"
+    let flag = card || (!args.is_empty() && args[0] == "--import")
+    let importing = flag || std.sys.Env.var_non_empty("SHADOWROOM_IMPORT") == .Some("1")
+    let folder = if flag { if args.len() > 1 { args[1].clone() } else { "" } }
+        else if !args.is_empty() { args[0].clone() } else if importing { "" } else { last }
+    if importing {
+        s.set_mode(.Import)
+        if folder.is_empty() && !card { s.run("import-source") }
+        s.card_source = card && !folder.is_empty()
+    }
+    if !folder.is_empty() {
+        if !folder.starts_with("/") { folder = std.path.join(std.sys.Env.var_non_empty("PWD") ?? "/", folder) }
+        s.folder = folder.clone()
+        s.loading = true
+    }
+
+    let options = bloodui.WindowOptions {
+        bounds: .Windowed { bounds: bloodui.Bounds.new(bloodui.point(bloodui.px(0.0), bloodui.px(0.0)), bloodui.size(bloodui.px(1440.0), bloodui.px(900.0))) }
+        title: "Shadowroom"
+    }
+    let opened: Option<bloodui.NativeWindow> = try bloodui.NativeWindow.open(bloodui.WindowId { value: 1 }, options)
+    let .Some(native) = move opened else {
+        std.sys.Stdio.eprintln("shadowroom: could not open a window")
+        return 2
+    }
+    let system = bloodui.TextSystem.new()
+    let _ = system.load_font_file("monospace", .Normal, .Normal, std.path.join(fonts, "GeistMono.ttf")) catch { _ => 0 }
+    native.window.set_text_system(move system)
+    for (name, source) in icon_sources() {
+        let _ = native.register_svg_bytes("icon:$name", source, 64, 64) catch { _ => {
+            std.sys.Stdio.eprintln("shadowroom: icon $name could not be drawn")
+            continue
+        } }
+    }
+
+    let a = App { s: move s, c: Ctx { th: theme_dark(), shelf: Shelf {}, controls: [] }, scratch: scratch.clone() }
+    a.choose_card = card && folder.is_empty()
+    a.force_text = percent_of(std.sys.Env.var_non_empty("SHADOWROOM_TEXT_SCALE") ?? "")
+    a.force_contrast = match std.sys.Env.var_non_empty("SHADOWROOM_HIGH_CONTRAST") ?? "" { "1" | "true" | "on" => 1, "0" | "false" | "off" => 0, _ => -1 }
+    session(mut a, mut native, engine_path, config, folder)
+    Assist.close()
+    let _ = native.close()
+    std.sys.Fs.remove_tree(scratch) catch { _ => {} }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks, ui.WindowHost, Ax, LinuxAssist(true), Setenv } { start() }
+}

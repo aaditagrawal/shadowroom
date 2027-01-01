@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# Produce a small shared C ABI from the pinned Dawn distribution. The caller
+# passes a fresh private directory, which doubles as the compiler prefix.
+set -euo pipefail
+umask 077
+here=$(dirname "$(realpath "$0")")
+dest=${1:?supply a private output directory}
+cache=${2:?supply a download cache}
+temp=$(mktemp -d "$cache/setup.XXXXXXXX")
+trap 'rm -rf -- "$temp"' EXIT
+arch=$(uname -m)
+[[ $arch == x86_64 && $(uname -s) == Linux ]] || { echo 'The bundled Dawn distribution requires x86-64 Linux.' >&2; exit 1; }
+toolchain=${TOOLCHAIN:-$HOME/.local/share/chillifries-toolchain}
+tag=v20261225.195847
+name=Dawn-2dbf4a96a139011949c7c57d096c4302482131f5-ubuntu-latest-Release
+sha=97e5aa81472450534f95624d8fe9ad416fdd0b3524849cb9371b258170095742
+archive=${DAWN_ARCHIVE:-$cache/$name.tar.gz}
+if [[ ! -f $archive ]]; then
+    curl --proto '=https' --proto-redir '=https' -fLsS --retry 3 -o "$temp/dawn.tgz" "https://github.com/google/dawn/releases/download/$tag/$name.tar.gz"
+    echo "$sha  $temp/dawn.tgz" | sha256sum -c -
+    mv "$temp/dawn.tgz" "$cache/$name.tar.gz"
+    archive="$cache/$name.tar.gz"
+fi
+echo "$sha  $archive" | sha256sum -c -
+tar -xzf "$archive" -C "$temp" --no-same-owner -- "$name/include" "$name/lib64/libwebgpu_dawn.a"
+src="$temp/$name"
+mkdir -p "$dest"/{bin,lib,include/{webgpu,dawn,glibconfig}}
+inc="$dest/include"
+link=()
+if [[ -d $toolchain/cc-ui/include ]]; then
+    for part in "$toolchain"/cc-ui/include/*; do
+        case ${part##*/} in webgpu|dawn|glib-2.0|atk-1.0|at-spi2-atk) continue;; esac
+        cp -a --reflink=auto "$part" "$inc/"
+    done
+    ln -s "$toolchain/root/usr/lib/clang" "$dest/lib/clang"
+    link+=(-L"$toolchain/root/usr/lib64")
+else
+    for part in freetype2 harfbuzz; do cp -a "/usr/include/$part" "$inc/"; done
+    command -v -- "${CLANG:-clang}" >/dev/null
+fi
+atk=${PHOTO_ATK_PREFIX:-/usr}
+if [[ ! -f $atk/include/atk-1.0/atk/atk.h || ! -f $atk/include/glib-2.0/glib.h ]]; then
+    if ! command -v dnf5 >/dev/null; then
+        echo 'Install the ATK and GLib development headers or set PHOTO_ATK_PREFIX.' >&2
+        exit 1
+    fi
+    # Only extract verified development headers. Never modify host packages.
+    mkdir "$temp/headers"
+    ( cd "$temp/headers"
+      dnf5 --repo=fedora --repo=updates download --destdir . atk-devel.x86_64 glib2-devel.x86_64
+      for rpm in ./*.rpm; do
+          rpmkeys --checksig "$rpm"
+          rpm2cpio "$rpm" | cpio -id --quiet --no-absolute-filenames './usr/include/*' './usr/lib64/glib-2.0/include/*'
+      done
+    )
+    atk=$temp/headers/usr
+fi
+cp -a "$atk/include"/{atk-1.0,glib-2.0} "$inc/"
+config=$(find "$atk/lib64/glib-2.0" "$atk/lib/x86_64-linux-gnu/glib-2.0" -name glibconfig.h -print -quit 2>/dev/null || :)
+[[ -f $config ]] || { echo 'Missing glibconfig.h' >&2; exit 1; }
+cp "$config" "$inc/glibconfig/"
+cp "$src/include/dawn"/{webgpu,dawn_version}.h "$inc/dawn/"
+cp "$src/include/webgpu/webgpu.h" "$here/wgpu.h" "$inc/webgpu/"
+install -m 755 "$here/cc" "$dest/bin/cc"
+# Build the compatibility layer as Blood exports. The private package copy
+# keeps all compiler work outside the source archive. The linker hides its
+# runtime and callbacks. Exclude the native tests, which substitute XCB and
+# Dawn symbols, and include exactly the source files hashed by prepare.
+mkdir "$temp/adapter"
+cp -r "$here/adapter"/{package.blood,src} "$temp/adapter/"
+(
+    cd "$temp/adapter"
+    export XDG_CACHE_HOME="$temp/cache" BLOOD_OFFLINE=1
+    if [[ -x $toolchain/root/usr/bin/clang ]]; then
+        export LD_LIBRARY_PATH="$toolchain/root/usr/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        export BLOOD_CC="$toolchain/root/usr/bin/clang"
+    else
+        export BLOOD_CC="${CLANG:-clang}"
+    fi
+    "$BLOOD" build photonic_dawn --release --emit staticlib --rt-prefix ph_dawn \
+        --emit-header "$temp/adapter.h" -o "$temp/adapter.a"
+)
+gcc -std=gnu2x -Wall -Wextra -Werror -I"$inc" -I"$temp" -fsyntax-only -x c "$here/abi.h"
+# Include the generated input declarations in the host. The WebGPU
+# entries already have declarations using Dawn's opaque pointer types.
+{
+    printf '%s\n' '#pragma once' '#include <stdint.h>' '#include <stdbool.h>'
+    awk '/^typedef struct photonic_dawn_InputMethods /,/^#endif$/; /^extern .* bloodInput[^ (]*\(/' "$temp/adapter.h"
+} >"$inc/webgpu/shadowroom_input.h"
+printf '%s\n' '{ global: wgpu*; bloodDawn*; bloodInput*; local: *; };' >"$temp/exports.map"
+lib="$src/lib64/libwebgpu_dawn.a"
+nm --defined-only "$lib" 2>/dev/null | awk '$2=="T" && $3 ~ /^wgpu[A-Z]/ {print "-u " $3}' | LC_ALL=C sort -u > "$temp/roots.rsp"
+test -s "$temp/roots.rsp"
+g++ -shared -o "$dest/lib/libwebgpu_dawn.so" -Wl,-soname,libwebgpu_dawn.so \
+    -Wl,--whole-archive "$temp/adapter.a" -Wl,--no-whole-archive @"$temp/roots.rsp" \
+    "$lib" "${link[@]}" -Wl,--version-script="$temp/exports.map" -Wl,--gc-sections -Wl,-z,defs -s -l:libX11.so.6 -l:libxcb.so.1 -l:libglib-2.0.so.0 -lpthread -ldl

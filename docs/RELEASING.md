@@ -1,5 +1,15 @@
 # Release process
 
+## Blood edition
+
+Use the [Linux build steps](BUILD.md) to prepare a clean distribution. The [CI workflow](../.github/workflows/ci.yml) verifies the source archive and runs the desktop in isolation. Use `make test build verify workflows` to include the expanded end-to-end checks with generated data. Run `scripts/dev.sh archive` with an unused absolute destination to create a fresh source archive. Keep its SHA-256 digest with the release.
+
+The [Fedora packages](FEDORA.md) use a joint source RPM for the two applications and the shared graphics runtime. Rebuild and exercise all three packages before uploading. Verify the signed packages from the repository after publication. A source archive contains no account credentials.
+
+## Previous Rust releases
+
+The following record applies to older release tags only. Build the current edition with the instructions above.
+
 Shadowroom uses the version in `Cargo.toml` for native package names. The
 [Native checks workflow](../.github/workflows/ci.yml) checks main-branch pushes and
 pull requests, retains native artifacts, and publishes a standard GitHub Release after
@@ -39,7 +49,7 @@ controller input, or macOS notarization. Record the systems actually tested.
 The workflow produces:
 
 - Linux x86_64 directory archive and AppImage, compiled in the public, digest-pinned
-  [AlmaLinux 8 builder](../packaging/linux/Containerfile), with a glibc 2.28 baseline.
+  AlmaLinux 8 builder (formerly `packaging/linux/Containerfile`), with a glibc 2.28 baseline.
   Native desktop and agent checks run inside that environment. An Xvfb/software
   Vulkan smoke check opens the actual AppImage without FUSE on the Ubuntu runner.
 - macOS arm64 `.app` archive containing both the desktop and remote agent.

@@ -1,0 +1,425 @@
+/// Scans of one root and the manifest that publishes them as a revision.
+namespace shadowroom.remote
+
+/// Raise to read every photo's camera data again. Shared with `src/indexer.rs`.
+priv const METADATA: u64 = 3
+priv const TICK_NS: u64 = 150_000_000
+
+@derive(Copy)
+pub struct Progress {
+    pub scanned: u64 = 0
+    pub indexed: u64 = 0
+    pub unchanged: u64 = 0
+    pub reused: u64 = 0
+    pub errors: u64 = 0
+    pub started: u64 = 0
+    pub told: u64 = 0
+}
+
+priv fn Progress.json(p: Progress, phase: str) -> str needs { Sys } {
+    let ms = (std.sys.Clock.now() - p.started) / 1_000_000
+    "\"scanned\":${p.scanned},\"indexed\":${p.indexed},\"unchanged\":${p.unchanged},\"reused\":${p.reused},\"errors\":${p.errors},\"elapsed_ms\":${ms},\"phase\":\"${phase}\""
+}
+
+priv fn tell(id: u64, mut p: Progress, phase: str) needs { Sys } fails { Fault } {
+    p.told = std.sys.Clock.now()
+    send(id, false, "{\"type\":\"progress\",${p.json(phase)}}", [])?
+}
+
+priv fn warn(id: u64, mut p: Progress, path: str, text: str) needs { Sys } fails { Fault } {
+    p.errors += 1
+    if p.errors <= 100 { send(id, false, error_json("index_warning", "${path}: ${text}"), [])? }
+}
+
+priv fn finished(id: u64, p: Progress, phase: str, revision: u64, cancelled: bool) needs { Sys } fails { Fault } {
+    send(id, true, "{\"type\":\"indexed\",\"progress\":{${p.json(phase)}},\"revision\":${revision},\"cancelled\":${cancelled}}", [])?
+}
+
+pub fn load_manifest(mut r: Root) needs { Sys, std.sys.Random } fails { Fault } {
+    let file = try std.sys.Fs.read_regular_bounded_nofollow(r.manifest, 2_000_000_000)
+    if file is .Err(e) { if e.kind != .NotFound { fail io_fault(e) } }
+    if file is .Ok(bytes) {
+        let damaged = refused("Read remote revision manifest: ${r.manifest} is damaged")
+        let v = parse_object(bytes.view_of()) catch { _ => fail damaged }
+        r.revision = u64_of(v, "revision") catch { _ => fail damaged }
+        if r.revision == std.u64.MAX { fail damaged }
+        let .Some(records) = v.get_view("records") else { fail damaged }
+        let .Some(deleted) = v.get_view("deleted") else { fail damaged }
+        if records is .Object { keys, values } {
+            for i in 0..values.len() {
+                let row = values.get(i)
+                unique_fields(row) catch { _ => fail damaged }
+                let record = checked_record(row, r.id, r.volume) catch { _ => fail damaged }
+                if record.key.path != keys.get(i) || r.places.contains(record.key.path) ||
+                    record.revision == 0 || record.revision > r.revision || record.photo.id == std.i64.MAX { fail damaged }
+                r.places.insert(record.key.path.clone(), i)
+                r.records.push(move record)
+            }
+        } else { fail damaged }
+        if deleted is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let path = keys.get(i).clone()
+                let .Some(n) = values.get(i).as_u64() else { fail damaged }
+                if !relative_name(path) || n == 0 || n > r.revision || r.places.contains(path) || r.deleted.contains(path) { fail damaged }
+                r.deleted.insert(path, n)
+            }
+        } else { fail damaged }
+        r.history = optional_text(v, "history") catch { _ => fail damaged }
+        if r.history != "" && !plain_text(r.history, 1024) { fail damaged }
+    }
+    if r.history == "" { r.history = random_id()?; save_manifest(r)? }
+}
+
+/// The format of the Rust helper, written whole and durably.
+priv fn save_manifest(r: Root) needs { Sys } fails { Fault } {
+    let o = std.bytes.Bytes.new()
+    o.push_str("{\"revision\":${r.revision},\"records\":{")
+    for i in 0..r.records.len() {
+        if i > 0 { o.push_byte(',') }
+        std.json.push_str(mut o, r.records[i].key.path)
+        o.push_str(":{")
+        o.push_str(r.records[i].fields())
+        o.push_byte('}')
+    }
+    o.push_str("},\"deleted\":{")
+    let first = true
+    for path in r.deleted.keys_view() {
+        if !first { o.push_byte(',') }
+        first = false
+        std.json.push_str(mut o, path)
+        o.push_byte(':')
+        o.push_u64(r.deleted.lookup(path) ?? 0)
+    }
+    o.push_str("},\"history\":")
+    std.json.push_str(mut o, r.history)
+    o.push_byte('}')
+    write_private(r.manifest, o.view_of(), true)?
+}
+
+/// Publishes the records of a finished scan. Unchanged ones keep their
+/// revision. `complete` allows records that are not in `next` to be removed.
+priv fn publish(mut r: Root, move next: Vec<Record>, complete: bool, absorbed: Set<str>) needs { Sys } fails { Fault } {
+    if r.revision >= std.u64.MAX - 1 { fail refused("Revision counter exhausted") }
+    let revision = r.revision + 1
+    let changed = false
+    let here = Set.new<str>()
+    let newest: i64 = 0
+    for old in r.records { newest = std.num.max<i64>(newest, old.photo.id) }
+    let records: Vec<Record> = []
+    for one in next {
+        let now = one.clone()
+        let _ = here.insert(now.key.path.clone())
+        if r.hashes.lookup(now.key.path) is .Some(h) {
+            if h.key == now.key { now.photo.dhash = .Some(h.value) }
+        }
+        now.revision = revision
+        if r.places.lookup(now.key.path) is .Some(at) {
+            now.photo.id = r.records[at].photo.id
+            if r.records[at].key == now.key && r.records[at].photo_json() == now.photo_json() { now.revision = r.records[at].revision }
+        } else {
+            if newest >= std.i64.MAX - 1 { fail refused("Photo id counter exhausted") }
+            newest += 1
+            now.photo.id = newest
+        }
+        if now.revision == revision { changed = true }
+        records.push(move now)
+    }
+    let gone: Vec<str> = []
+    for old in r.records {
+        if here.contains(old.key.path) { continue }
+        // An unreadable folder is no evidence that its files were deleted.
+        if complete || absorbed.contains(old.key.path) { gone.push(old.key.path.clone()); changed = true }
+        else { records.push(old.clone()) }
+    }
+    if !changed { return }
+    let after = Root {
+        id: r.id.clone(), volume: r.volume.clone(), kind: r.kind.clone(), folder: r.folder.clone(), label: r.label.clone(),
+        manifest: r.manifest.clone(), revision, history: r.history.clone(), records, deleted: r.deleted.clone(),
+    }
+    for path in gone { after.deleted.insert(path.clone(), revision) }
+    for i in 0..after.records.len() {
+        after.places.insert(after.records[i].key.path.clone(), i)
+        let _ = after.deleted.remove(after.records[i].key.path)
+    }
+    // Only what is stored safely becomes visible.
+    save_manifest(after)?
+    r = after
+}
+
+priv fn skipped(name: str) -> bool {
+    if name.starts_with(".") { return true }
+    match std.text.ascii_lower_str(name) {
+        "$$recycle.bin" | "system volume information" | "lost+found" | "windows" | "program files" | "node_modules" | "target" => true,
+        _ => false,
+    }
+}
+
+priv struct Item { name: str, kind: shadowroom.picture.Kind }
+
+priv fn below(folder: str, name: str) -> str { if folder == "" { name.clone() } else { "${folder}/${name}" } }
+
+/// For each item the place of the JPEG, or else HEIF, that belongs to it. Only
+/// RAW files have one, and no picture belongs to two. Owners of old keep it, and
+/// two files that were indexed separately stay separate.
+priv fn pair(r: Root, folder: str, items: [Item]) -> Vec<Option<u64>> {
+    let first = Map.new<str, u64>()
+    for wanted in [shadowroom.picture.Kind.Jpeg, shadowroom.picture.Kind.Heif] {
+        for i in 0..items.len() {
+            let stem = std.text.lower(shadowroom.picture.stem(items[i].name))
+            if items[i].kind == wanted && !first.contains(stem) { first.insert(stem, i) }
+        }
+    }
+    let out: Vec<Option<u64>> = Vec.filled(items.len(), .None)
+    let taken = Set.new<u64>()
+    for owners in [true, false] {
+        for i in 0..items.len() {
+            if items[i].kind != .Raw { continue }
+            let .Some(mate) = first.lookup(std.text.lower(shadowroom.picture.stem(items[i].name))) else { continue }
+            let mate_path = below(folder, items[mate].name)
+            let owns = false; let known = false
+            if r.places.lookup(below(folder, items[i].name)) is .Some(at) {
+                known = true
+                owns = r.records[at].key.companion == mate_path
+            }
+            if owns != owners || (known && r.places.contains(mate_path)) { continue }
+            if taken.insert(mate) { out[i] = .Some(mate) }
+        }
+    }
+    out
+}
+
+/// Reads size and camera data through a confined descriptor.
+priv fn read_photo(root: Approved, path: str, size: u64, modified: i64) -> Photo needs { Sys } fails { Fault } {
+    let fd = open_unchanged(root, path, size, modified, "Photo")?
+    defer std.sys.Fs.close_quiet(move fd)
+    let before = stat_of(fd)?
+    let kind = shadowroom.picture.kind_of(path)
+    // Most formats keep all of it at the start. TIFF and WebP may not.
+    let steps: Vec<u64> = match kind {
+        .Tiff | .Webp => [SOURCE_LIMIT],
+        .Raw => [4_194_304, 134_217_728],
+        .Jxl => [65_536],
+        .Heif => [4_194_304],
+        _ => [262_144, 4_194_304],
+    }
+    let p = Photo { version: METADATA }
+    for step in steps {
+        let bytes = read_part(fd, 0, std.num.min<u64>(step, size))?
+        let d = bytes.view_of()
+        let m = shadowroom.picture.read_meta(path, d, true)
+        let t = shadowroom.picture.taken_at(path, d, m)
+        let turned = kind != .Heif && m.orientation >= 5
+        p = Photo {
+            width: if turned { m.height } else { m.width }, height: if turned { m.width } else { m.height },
+            captured: if t.known { .Some(t.ms) } else { .None }, offset: t.offset.clone(),
+            time_kind: if !t.known { "" } else if t.offset == "" { "camera_local" } else { "offset" },
+            version: METADATA, camera: m.camera.clone(), lens: m.lens.clone(),
+            iso: if m.iso > 0 { .Some(m.iso) } else { .None },
+            aperture: if m.aperture > 0.0 { .Some(m.aperture) } else { .None }, shutter: m.shutter.clone(),
+            focal: if m.focal > 0.0 { .Some(m.focal) } else { .None },
+            orientation: if kind == .Heif || kind == .Jxl || m.orientation == 0 { 1 } else { m.orientation.to_u64() },
+        }
+        if kind == .Raw { p.guessed = shadowroom.picture.read_meta(path, d, false).width == 0 }
+        if kind == .Jxl {
+            let (w, h) = shadowroom.picture.jxl_size(d)
+            p.width = w
+            p.height = h
+        }
+        if p.width > 0 && (kind != .Raw || p.camera != "") { break }
+        if step >= size { break }
+    }
+    if stat_of(fd)? != before { fail refused("Photo changed while reading metadata") }
+    if p.width == 0 && kind != .Raw { fail refused("Read metadata: damaged or unsupported image") }
+    p
+}
+
+/// A paired picture supplies only what the RAW file lacks.
+priv fn fill(mut p: Photo, c: Photo) {
+    if (p.guessed || p.width == 0 || p.height == 0) && c.width > 0 { p.width = c.width; p.height = c.height }
+    if p.camera == "" { p.camera = c.camera.clone() }
+    if p.lens == "" { p.lens = c.lens.clone() }
+    if p.shutter == "" { p.shutter = c.shutter.clone() }
+    if p.iso.is_none() { p.iso = c.iso }
+    if p.aperture.is_none() { p.aperture = c.aperture }
+    if p.focal.is_none() { p.focal = c.focal }
+    if p.captured.is_none() { p.captured = c.captured; p.offset = c.offset.clone(); p.time_kind = c.time_kind.clone() }
+}
+
+fn index(mut s: Session, id: u64, at: u64) needs { Sys } fails { Fault } {
+    let p = Progress { started: std.sys.Clock.now() }
+    tell(id, mut p, "started")?
+    let draft = scan_draft(s.roots[at], s.device, METADATA)
+    let result = try scan(mut s, id, at, mut p, mut draft)
+    if result is .Err(e) {
+        draft.flush()
+        if e.fatal { fail e }
+        if e.code != "cancelled" { fail Fault { code: if e.code == "request_failed" { "index_failed" } else { e.code.clone() }, text: e.text.clone() } }
+        // Nothing of a cancelled scan is published.
+        tell(id, mut p, "cancelled")?
+        finished(id, p, "cancelled", s.roots[at].revision, true)?
+        return
+    }
+    draft.clear()
+    tell(id, mut p, "finished")?
+    finished(id, p, "finished", s.roots[at].revision, false)?
+}
+
+priv fn scan(mut s: Session, id: u64, at: u64, mut p: Progress, mut draft: ScanDraft) needs { Sys } fails { Fault } {
+    let root = s.roots[at].folder.clone()
+    let next: Vec<Record> = []
+    let absorbed = Set.new<str>()
+    let entries: u64 = 0
+    let folders: Vec<str> = [""]
+    while folders.len() > 0 {
+        let folder = folders.pop() catch { std.NotFound { .. } => break }
+        breathe(mut s, id)?
+        let listing = list_confined(root, folder) catch { e => {
+            if folder == "" { fail e }
+            warn(id, mut p, folder, e.text)?
+            continue
+        } }
+        if folder == "" { entries = listing.entries.len() + listing.invalid.len() }
+        for _ in listing.invalid { warn(id, mut p, folder, "Skipped a name that is not UTF-8")? }
+        let sorted = move listing.entries
+        sorted.sort_by { (a: std.sys.DirEntry, b: std.sys.DirEntry) -> Ordering => a.name.cmp(b.name) }
+        let items: Vec<Item> = []
+        let sidecars = Set.new<str>()
+        let children: Vec<str> = []
+        for e in sorted {
+            if skipped(e.name) { continue }
+            if !relative_name(below(folder, e.name)) {
+                warn(id, mut p, folder, "Skipped an unsupported path")?
+                continue
+            }
+            if e.name.ends_with(".xmp") || e.name.ends_with(".XMP") {
+                // A lower-case link or special file also shadows the upper
+                // case spelling, but can never be opened as a sidecar.
+                let _ = sidecars.insert(e.name.clone())
+                continue
+            }
+            if e.kind == .Dir { children.push(below(folder, e.name)); continue }
+            // Links and special files are never opened.
+            if e.kind != .File { continue }
+            let kind = shadowroom.picture.kind_of(e.name)
+            if kind.is_photo() { items.push(Item { name: e.name.clone(), kind }) }
+            else if shadowroom.picture.extension(e.name) == "avif" { warn(id, mut p, below(folder, e.name), "Unsupported preview format; original left untouched")? }
+        }
+        children.reverse()
+        for c in children { folders.push(c.clone()) }
+        let mates = pair(s.roots[at], folder, items)
+        let owned = Set.new<u64>()
+        for m in mates { if m is .Some(i) { let _ = owned.insert(i) } }
+        let stems = Set.new<str>()
+        let shared = Set.new<str>()
+        if sidecars.len() > 0 {
+            for i in 0..items.len() {
+                if owned.contains(i) { continue }
+                let stem = shadowroom.picture.stem(items[i].name)
+                if !stems.insert(stem.clone()) { let _ = shared.insert(stem) }
+            }
+        }
+        for i in 0..items.len() {
+            breathe(mut s, id)?
+            p.scanned += 1
+            let path = below(folder, items[i].name)
+            if owned.contains(i) { let _ = absorbed.insert(path); continue }
+            let xmp = sidecar_name(items[i].name, sidecars, shared)
+            let one = try scan_one(s.roots[at], path, if mates[i] is .Some(m) { below(folder, items[m].name) } else { "" },
+                if xmp == "" { "" } else { below(folder, xmp) }, id, mut p, draft)
+            let checkpoint = false
+            match one {
+                .Ok(r) => {
+                    if r.revision == 0 && r.photo.version == METADATA { checkpoint = draft.add(r) }
+                    next.push(r)
+                },
+                .Err(e) => { if e.fatal { fail e }; warn(id, mut p, path, e.text)? },
+            }
+            if checkpoint || std.sys.Clock.now() - p.told > TICK_NS { tell(id, mut p, "indexing")? }
+        }
+    }
+    check(s, id)?
+    // An empty folder that held photos is more likely a drive that is not
+    // mounted than a deletion.
+    let complete = p.errors == 0 && (entries > 0 || s.roots[at].records.len() == 0)
+    publish(mut s.roots[at], move next, complete, absorbed)?
+}
+
+priv fn scan_one(r: Root, path: str, mate: str, xmp: str, id: u64, mut p: Progress, draft: ScanDraft) -> Record needs { Sys } fails { Fault } {
+    let own = stat_confined(r.folder, path)?
+    if own.kind != .File { fail refused("Not a regular file") }
+    let key = Key { root: r.id.clone(), volume: r.volume.clone(), path: path.clone(), size: own.len, modified: millis(own.modified) }
+    if mate != "" {
+        let other = stat_confined(r.folder, mate)?
+        if other.kind != .File { fail refused("Companion is not a regular file") }
+        key.companion = mate.clone()
+        key.companion_size = other.len
+        key.companion_modified = millis(other.modified)
+    }
+    let previous = r.places.lookup(path)
+    let d = if previous is .Some(at) { r.records[at].photo.decision.clone() } else { Decision {} }
+    // XMP can change while the image (and its expensive camera data) stays
+    // the same. A missing or broken packet never resets an existing decision.
+    if xmp != "" {
+        let update = try read_sidecar(r.folder, xmp, d)
+        match update { .Ok(x) => { d = x }, .Err(e) => warn(id, mut p, xmp, e.text)? }
+    }
+    if previous is .Some(at) {
+        if r.records[at].key == key && r.records[at].photo.version == METADATA {
+            let kept = r.records[at].clone()
+            if d == kept.photo.decision { p.unchanged += 1 } else { kept.photo.decision = d; p.indexed += 1 }
+            return kept
+        }
+    }
+    if draft.data.rows.lookup(path) is .Some(reused) {
+        if reused.key == key && reused.photo.version == METADATA {
+            reused.photo.decision = d
+            reused.photo.dhash = .None
+            reused.photo.id = 0
+            p.reused += 1
+            p.indexed += 1
+            return reused
+        }
+    }
+    let photo = Photo { version: 0 }
+    // A damaged photo is still listed, with an error.
+    let own_data = try read_photo(r.folder, path, key.size, key.modified)
+    match own_data { .Ok(x) => { photo = x }, .Err(e) => warn(id, mut p, path, e.text)? }
+    if mate != "" {
+        let other_data = try read_photo(r.folder, mate, key.companion_size, key.companion_modified)
+        match other_data { .Ok(x) => fill(mut photo, x), .Err(e) => { photo.version = 0; warn(id, mut p, mate, e.text)? } }
+    }
+    photo.decision = d
+    p.indexed += 1
+    Record { key, photo }
+}
+
+/// Renders thumbnails for photos without a hash, which also fills the cache.
+fn analyze(mut s: Session, id: u64, at: u64) needs { Sys } fails { Fault } {
+    let p = Progress { started: std.sys.Clock.now() }
+    let keys: Vec<Key> = []
+    for r in s.roots[at].records {
+        let ready = if s.roots[at].hashes.lookup(r.key.path) is .Some(h) { h.key == r.key } else { false }
+        if r.photo.dhash.is_none() && !ready { keys.push(r.key.clone()) }
+    }
+    p.scanned = keys.len()
+    tell(id, mut p, "analyzing")?
+    for key in keys {
+        breathe(mut s, id)?
+        if (try hash_photo(mut s, at, key)) is .Err(e) { if e.fatal { fail e }; p.errors += 1 } else { p.indexed += 1 }
+        if std.sys.Clock.now() - p.told > TICK_NS { tell(id, mut p, "analyzing")? }
+    }
+    let records = s.roots[at].records.clone()
+    publish(mut s.roots[at], move records, false, Set.new<str>())?
+    finished(id, p, "finished", s.roots[at].revision, false)?
+}
+
+priv fn hash_photo(mut s: Session, at: u64, key: Key) needs { Sys } fails { Fault } {
+    let p = make_preview(mut s, at, key, "Thumbnail")?
+    if s.roots[at].hashes.lookup(key.path) is .Some(h) { if h.key == key { return } }
+    // The thumbnail came from the cache.
+    let hash = try {
+        let picture = shadowroom.picture.render("cached.jpg", p.jpeg, 0, s.budget)?.picture
+        shadowroom.picture.difference_hash(key.path, picture)?
+    } catch { e => fail refused(e.text) }
+    s.roots[at].hashes.insert(key.path.clone(), Hash { key: key.clone(), value: hash })
+}

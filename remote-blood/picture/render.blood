@@ -1,0 +1,286 @@
+/// Finished pictures and capture times from bytes that the server has opened.
+namespace shadowroom.picture
+
+/// The client refuses larger pictures.
+pub const PIXEL_LIMIT: u64 = 160_000_000
+
+pub struct Rendered {
+    pub picture: image.Image
+    pub embedded: bool = false
+    /// Developed from sensor data.
+    pub rendered: bool = false
+    /// The upright size of the source the pixels came from.
+    pub width: u64 = 0
+    pub height: u64 = 0
+}
+
+priv fn affordable(path: str, w: u64, h: u64, file: u64, budget: u64) fails { Problem } {
+    if w == 0 || h == 0 || w > 100_000 || h > 100_000 || w * h > PIXEL_LIMIT { fail Problem { text: "${path}: invalid or oversized image (${w} × ${h})" } }
+    // The decoded pixels, a turned or resized copy, the encoder's copy and the JPEG.
+    let need = w * h * 12 + file + 33_554_432
+    if need > budget { fail Problem { text: "Preview needs approximately ${need / 1_048_576 + 1} MiB; increase --decode-budget-mb", over_budget: true } }
+}
+
+/// Sequential JPEGs allocate reduced planes. Progressive JPEGs retain the
+/// full coefficient grids even for a thumbnail. A possible SOF2 in metadata
+/// keeps the conservative full estimate. The header already passed caps().
+priv fn affordable_jpeg(path: str, d: [u8], w: u64, h: u64, file: u64, edge: u64, budget: u64) fails { Problem } {
+    if (try affordable(path, w, h, file, budget)) is .Err(full) {
+        if !full.over_budget { fail full }
+        let scale = shadowroom.decode.jpeg_scale(w, h, edge).to_u64()
+        if scale == 8 || std.bytes.find(d, 0, d.len(), b"\xff\xc2") < d.len() { fail full }
+        // Round up for padding at the edges of a 4 × 4 block group.
+        affordable(path, (w + 31) / 32 * 4 * scale, (h + 31) / 32 * 4 * scale, file, budget)?
+    }
+}
+
+/// Admission and Full geometry must describe the JPEG that actually decoded.
+/// A 24 MP sensor behind a 2 MP camera preview need not fit in memory.
+priv fn raw_image(path: str, d: [u8], edge: u64, budget: u64) -> (image.Image, Option<shadowroom.decode.Embedded>)
+    needs { Codecs } fails { Problem } {
+    for e in shadowroom.decode.embedded(d, caps()) {
+        let part = d[e.at..e.end]
+        affordable_jpeg(path, part, e.w, e.h, d.len(), edge, budget)?
+        let got = try shadowroom.decode.jpeg(part, caps(), e.w, e.h, edge)
+        if move got is .Ok(picture) { return (move picture, .Some(e)) }
+    }
+    let sensor = system_decode(path, .Raw, d, true)?
+    let pixels = sensor.w.to_u64() * sensor.h.to_u64()
+    // Include LibRaw's unpacked planes, processing workspace and output.
+    let need = pixels * 48 + d.len() * 3 + 16_777_216
+    if need > budget { fail Problem { text: "Sensor preview needs approximately ${need / 1_048_576 + 1} MiB; increase --decode-budget-mb", over_budget: true } }
+    (system_decode(path, .Raw, d, false)?, .None)
+}
+
+/// The upright picture. `edge` limits its long side; 0 keeps every pixel.
+pub fn render(path: str, d: [u8], edge: u64, budget: u64) -> Rendered needs { Codecs } fails { Problem } {
+    let kind = kind_of(path)
+    if !kind.is_photo() { fail Problem { text: "${path}: not a supported photo" } }
+    let jpeg = is_jpeg(d)
+    let turn: u32 = 1
+    let full_w: u64 = 0; let full_h: u64 = 0
+    let from_raw = false; let developed = false
+    let camera_profile: Vec<u8> = []
+    let picture = if kind == .Raw {
+        let (p, source) = raw_image(path, d, edge, budget)?
+        if source is .Some(e) {
+            let meta = Meta { orientation: 0 }
+            let part = d[e.at..e.end]
+            read_exif(exif_block(.Raw, d), mut meta)
+            if meta.orientation == 0 { read_exif(exif_block(.Jpeg, part), mut meta) }
+            from_raw = true
+            turn = meta.orientation
+            full_w = e.w; full_h = e.h
+            camera_profile = profile(part)
+        } else {
+            developed = true
+            full_w = p.w.to_u64(); full_h = p.h.to_u64()
+        }
+        move p
+    } else if !jpeg && (kind == .Heif || kind == .Jxl) {
+        if kind == .Heif {
+            let facts: Vec<u64> = Vec.filled(9, 0)
+            if shadowroom.codecs.heif_inspect(d, 1, mut facts) != 1 { fail Problem { text: "${path}: damaged or unsupported HEIF image" } }
+            affordable(path, facts[0], facts[1], d.len(), budget)?
+        } else {
+            let header = system_decode(path, .Jxl, d, true)?
+            affordable(path, header.w.to_u64(), header.h.to_u64(), d.len(), budget)?
+        }
+        let p = system_decode(path, kind, d, false)?
+        full_w = p.w.to_u64(); full_h = p.h.to_u64()
+        affordable(path, full_w, full_h, d.len(), budget)?
+        p
+    } else if !jpeg && kind == .Tiff {
+        let facts: Vec<u64> = Vec.filled(22, 0)
+        if shadowroom.codecs.tiff_inspect(d, [0, d.len(), 0], d.len(), 0, mut facts) != 1 { fail Problem { text: "${path}: this TIFF is damaged or uses an unsupported layout" } }
+        affordable(path, facts[0], facts[1], d.len(), budget)?
+        let p = tiff_image(path, d)?
+        full_w = p.w.to_u64(); full_h = p.h.to_u64()
+        p
+    } else {
+        let h = image.inspect(d, caps()) catch { e => fail decode_problem(path, e) }
+        full_w = h.w.to_u64(); full_h = h.h.to_u64()
+        turn = read_meta(path, d, !jpeg).orientation
+        if jpeg {
+            affordable_jpeg(path, d, full_w, full_h, d.len(), edge, budget)?
+            shadowroom.decode.jpeg(d, caps(), full_w, full_h, edge) catch { e => fail decode_problem(path, e) }
+        } else {
+            affordable(path, full_w, full_h, d.len(), budget)?
+            image.decode(d, caps()) catch { e => fail decode_problem(path, e) }
+        }
+    }
+    let long = std.num.max<u32>(picture.w, picture.h).to_u64()
+    if edge > 0 && long > edge {
+        let w = std.num.max<u64>((picture.w.to_u64() * edge * 2 + long) / (long * 2), 1)
+        let h = std.num.max<u64>((picture.h.to_u64() * edge * 2 + long) / (long * 2), 1)
+        picture = image.resample(picture, w.to_u32(), h.to_u32(), .Lanczos) catch { e => fail decode_problem(path, e) }
+    }
+    if from_raw { to_srgb(mut picture.pixels, camera_profile) }
+    else if jpeg || (kind != .Heif && kind != .Jxl && kind != .Raw) {
+        to_srgb(mut picture.pixels, if kind == .Tiff && !jpeg { tiff_profile(d) } else { profile(d) })
+    }
+    if turn >= 2 && turn <= 4 {
+        let w = picture.w; let h = picture.h
+        let _ = shadowroom.pixels.mirror(mut picture.pixels, w, h, 4, turn)
+    } else if turn >= 5 && turn <= 8 {
+        let out: Vec<u8> = Vec.filled(picture.pixels.len(), 0)
+        let _ = shadowroom.pixels.turn_pixels(picture.pixels, picture.w, picture.h, 4, turn, mut out)
+        picture = image.Image { w: picture.h, h: picture.w, pixels: out }
+        let w = full_w; full_w = full_h; full_h = w
+    }
+    // JPEG has no alpha; like the Rust helper, the colours are kept as they are.
+    let i: u64 = 3
+    while i < picture.pixels.len() { picture.pixels[i] = 255; i += 4 }
+    Rendered { picture, embedded: from_raw, rendered: developed, width: full_w, height: full_h }
+}
+
+test "a reduced JPEG fits a small budget only without full coefficient storage" {
+    let budget = 64u64 * 1_048_576
+    affordable_jpeg("shot.jpg", b"\xff\xd8\xff\xc0", 6000, 4000, 5_000_000, 384, budget)?
+    let .Err(full) = try affordable_jpeg("shot.jpg", b"\xff\xd8\xff\xc0", 6000, 4000, 5_000_000, 0, budget) else { assert false; return }
+    assert full.over_budget
+    assert (try affordable_jpeg("shot.jpg", b"\xff\xd8\xff\xc0", 30000, 30000, 5_000_000, 384, budget)).is_err()
+    assert (try affordable_jpeg("shot.jpg", b"\xff\xd8\xff\xc2", 6000, 4000, 5_000_000, 384, budget)).is_err()
+}
+
+test "RAW Full admits the actual JPEG and preserves its upright native size" {
+    let bytes = std.bytes.Bytes.new()
+    // Little-endian TIFF, 6000 by 4000 with a clockwise quarter-turn.
+    bytes.push_bytes(b"II*\0\x08\0\0\0\x03\0")
+    bytes.push_bytes(b"\0\x01\x04\0\x01\0\0\0\x70\x17\0\0")
+    bytes.push_bytes(b"\x01\x01\x04\0\x01\0\0\0\xa0\x0f\0\0")
+    bytes.push_bytes(b"\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0")
+    // The largest JPEG has a valid header and end marker but only one
+    // byte of scan data. Header inspection alone cannot rule it out.
+    let broken = image.jpeg_encode(image.Image { w: 640, h: 400, pixels: Vec.filled<u8>(640 * 400 * 4, 255) }, 90)?
+    let scan = std.bytes.find(broken, 0, broken.len(), b"\xff\xda")
+    let end = scan + 2 + std.bytes.load_u16_be(broken, scan + 2).to_u64()
+    bytes.push_bytes(broken[..end])
+    bytes.push_bytes(b"\x2a\xff\xd9")
+    bytes.push_bytes(image.jpeg_encode(image.Image { w: 320, h: 200, pixels: Vec.filled<u8>(320 * 200 * 4, 255) }, 90)?)
+    provide { std.Unsafe } {
+        provide { SystemCodecs } {
+            let result = render("shot.nef", bytes.view_of(), 0, 64 * 1_048_576)?
+            assert result.embedded && !result.rendered
+            assert result.width == 200 && result.height == 320
+            assert result.picture.w == 200 && result.picture.h == 320
+        }
+    }
+}
+
+/// JPEG at the quality the protocol documents.
+pub fn encode_jpeg(path: str, picture: image.Image) -> Vec<u8> fails { Problem } {
+    image.jpeg_encode(picture, 85) catch { e => fail decode_problem(path, e) }
+}
+
+/// The 64-bit horizontal difference hash of `src/media.rs`.
+pub fn difference_hash(path: str, picture: image.Image) -> u64 fails { Problem } {
+    let small = image.resample(picture, 9, 8, .Bilinear) catch { e => fail decode_problem(path, e) }
+    let hash: u64 = 0
+    for y in 0..8u64 {
+        for x in 0..8u64 {
+            if luma(small.pixels, y * 9 + x) > luma(small.pixels, y * 9 + x + 1) { hash = hash | (1u64 << (y * 8 + x)) }
+        }
+    }
+    hash
+}
+
+priv fn luma(px: [u8], at: u64) -> u64 {
+    (px[at * 4].to_u64() * 2126 + px[at * 4 + 1].to_u64() * 7152 + px[at * 4 + 2].to_u64() * 722) / 10000
+}
+
+/// The capture time in milliseconds and the camera's UTC offset, "" if unknown.
+pub struct Taken { pub known: bool = false, pub ms: i64 = 0, pub offset: str = "" }
+
+pub fn taken_at(path: str, d: [u8], meta: Meta) -> Taken {
+    let block = exif_block(kind_of(path), d)
+    if block.len() >= 8 {
+        let numbers: [i64; 9] = [0; 9]
+        let reals: [f64; 2] = [0.0; 2]
+        let spans: [u32; 16] = [0; 16]
+        let text: [u8; 64] = [0; 64]
+        if shadowroom.ingest.exif_fields(block, 3, mut numbers, mut reals, mut spans, mut text) == 1 && numbers[0] & 64 != 0 {
+            let offset = text_at(block, spans, 14)
+            return Taken { known: true, ms: numbers[5], offset: if is_offset(offset) { offset } else { "" } }
+        }
+    }
+    if meta.taken.len() != 19 { return Taken {} }
+    let n: [i64; 6] = [0; 6]
+    let from: [u64; 6] = [0, 5, 8, 11, 14, 17]
+    for i in 0..6u64 {
+        let end = from[i] + (if i == 0 { 4 } else { 2 })
+        n[i] = std.num.parse_i64(meta.taken[from[i]..end]) catch {
+            std.Malformed { .. } => return Taken {},
+            std.Overflow { .. } => return Taken {},
+        }
+    }
+    if n[1] < 1 || n[1] > 12 || n[2] < 1 || n[2] > 31 || n[3] > 23 || n[4] > 59 || n[5] > 60 { return Taken {} }
+    // Days since 1970 in the Gregorian calendar, counting years from March.
+    let y = if n[1] <= 2 { n[0] - 1 } else { n[0] }
+    let m = if n[1] <= 2 { n[1] + 9 } else { n[1] - 3 }
+    let days = y * 365 + y / 4 - y / 100 + y / 400 + (m * 153 + 2) / 5 + n[2] - 1 - 719468
+    Taken { known: true, ms: ((days * 24 + n[3]) * 60 + n[4]) * 60_000 + n[5] * 1000, offset: "" }
+}
+
+priv fn is_offset(s: str) -> bool {
+    if s.len() != 6 || (s.byte(0) != '+' && s.byte(0) != '-') || s.byte(3) != ':' { return false }
+    let hour = std.num.parse_u64(s[1..3]) ?? 99
+    let minute = std.num.parse_u64(s[4..6]) ?? 99
+    hour <= 23 && minute <= 59
+}
+
+/// At most two decimals.
+priv fn short(value: f64) -> str {
+    let all = (value * 100.0 + 0.5).to_u64()
+    let cents = all % 100
+    if cents == 0 { "${all / 100}" }
+    else if cents % 10 == 0 { "${all / 100}.${cents / 10}" }
+    else { "${all / 100}.${cents / 10}${cents % 10}" }
+}
+
+/// Bits of a JPEG XL header, lowest first.
+priv struct Bits { at: u64 }
+
+priv fn take(d: [u8], mut b: Bits, count: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..count {
+        if b.at / 8 < d.len() && (d[b.at / 8] >> (b.at % 8).to_u8()) & 1 == 1 { out = out | (1u64 << i) }
+        b.at += 1
+    }
+    out
+}
+
+priv fn jxl_side(d: [u8], mut b: Bits, small: bool) -> u64 {
+    if small { return (take(d, mut b, 5) + 1) * 8 }
+    let sizes: [u64; 4] = [9, 13, 18, 30]
+    let width = sizes[take(d, mut b, 2)]
+    take(d, mut b, width) + 1
+}
+
+/// The upright size of a JPEG XL picture from the start of its file, or 0, 0.
+pub fn jxl_size(d: [u8]) -> (u64, u64) {
+    let from: u64 = 0
+    if d.len() < 16 { return (0, 0) }
+    if d[0] == 0 {
+        // The container keeps the picture in a box, whole or in numbered parts.
+        loop {
+            if from + 16 > d.len() { return (0, 0) }
+            let size = std.bytes.load_u32_be(d, from).to_u64()
+            let name = d[from + 4..from + 8]
+            if name == b"jxlc" { from += 8; break }
+            if name == b"jxlp" { from += 12; break }
+            if size < 8 { return (0, 0) }
+            from += size
+        }
+    }
+    if from + 14 > d.len() || d[from] != 255 || d[from + 1] != 10 { return (0, 0) }
+    let b = Bits { at: (from + 2) * 8 }
+    let small = take(d, mut b, 1) == 1
+    let h = jxl_side(d, mut b, small)
+    let w = match take(d, mut b, 3) {
+        0 => jxl_side(d, mut b, small),
+        1 => h, 2 => h * 12 / 10, 3 => h * 4 / 3, 4 => h * 3 / 2, 5 => h * 16 / 9, 6 => h * 5 / 4, _ => h * 2,
+    }
+    let turn = if take(d, mut b, 1) == 0 && take(d, mut b, 1) == 1 { take(d, mut b, 3) + 1 } else { 1 }
+    if turn >= 5 { (h, w) } else { (w, h) }
+}

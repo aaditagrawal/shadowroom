@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Exercise the actual desktop with generated data and a private bus.
+set -euo pipefail
+umask 077
+here=$(dirname "$(realpath "$0")")
+root=$(cd "$here/../.." && pwd)
+bin="$root/target/blood-native/bin"
+if (( $# > 1 )); then echo 'Usage: scripts/dev.sh workflows [SCENARIO]' >&2; exit 2; fi
+export SHADOWROOM_TEST_CASE=${1:-all}
+exec "$root/desktop-blood/tests/ui-workflows" "$bin/shadowroom" "$bin/shadowroom-engine" "$bin/shadowroom-remote"

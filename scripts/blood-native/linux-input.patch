@@ -1,0 +1,106 @@
+--- a/shell_linux.c
++++ b/shell_linux.c
+@@ -33,6 +33,15 @@
+ #define UI_LINUX_SHELL_UNITY 1
+ #endif
+ #include "shell_linux.h"
++#include <stddef.h>
++#include <webgpu/shadowroom_input.h>
++
++_Static_assert(EV_DOWN == 4u && EV_UP == 5u && UI_EV_KEY_UP == 18u, "Blood input event kinds");
++_Static_assert(WL_KEYBOARD_KEY_STATE_RELEASED == 0u && WL_POINTER_BUTTON_STATE_PRESSED == 1u, "Wayland input values");
++_Static_assert(XCB_BUTTON_PRESS == 4u && XCB_KEY_PRESS == 2u && sizeof(xcb_generic_event_t) >= 8 &&
++               offsetof(xcb_key_press_event_t, response_type) == 0 &&
++               offsetof(xcb_key_press_event_t, detail) == 1 &&
++               offsetof(xcb_key_press_event_t, time) == 4, "Blood XCB key header");
+ 
+ _Static_assert(EV_TICK == UI_INBOX_EV_TICK, "EV_TICK must match UI_INBOX_EV_TICK");
+ _Static_assert(EV_RESIZE == UI_INBOX_EV_RESIZE, "EV_RESIZE must match UI_INBOX_EV_RESIZE");
+@@ -569,7 +578,7 @@
+         case XKB_KEY_End: case XKB_KEY_KP_End: return 0xF72B;
+         case XKB_KEY_Page_Up: case XKB_KEY_KP_Page_Up: return 0xF72C;
+         case XKB_KEY_Page_Down: case XKB_KEY_KP_Page_Down: return 0xF72D;
+-        default: return 0;
++        default: return bloodInputNamedKey(sym);
+     }
+ }
+ 
+@@ -693,6 +702,15 @@
+ }
+ 
+ #ifdef UI_LINUX_SHELL_UNITY
++static const photonic_dawn_InputMethods blood_input = {
++    .symbol = (uintptr_t)xkb_state_key_get_one_sym,
++    .scalar = (uintptr_t)xkb_keysym_to_utf32,
++    .named = (uintptr_t)named_key_code,
++    .modifiers = (uintptr_t)xkb_mods,
++    .update = (uintptr_t)xkb_state_update_mask,
++    .clock = (uintptr_t)mono_ns,
++    .push = (uintptr_t)ui_linux_push,
++};
+ #include "wayland_linux.c"
+ #include "x11_linux.c"
+ #endif
+--- a/x11_linux.c
++++ b/x11_linux.c
+@@ -1275,7 +1275,8 @@
+     X11ClipState *cs = x11_clip_find(s);
+     xcb_generic_event_t *ev;
+     bool exposed = false;
+-    while ((ev = xcb_poll_for_event(s->xcb)) != NULL) {
++    uint64_t pending = 0;
++    while ((ev = (xcb_generic_event_t *)bloodInputX11Next((uintptr_t)s->xcb, &pending)) != NULL) {
+         uint8_t type = ev->response_type & 0x7Fu;
+         bool synthetic = (ev->response_type & 0x80u) != 0u;
+         if (type == XCB_CLIENT_MESSAGE) {
+@@ -1316,6 +1317,10 @@
+             x11_repeat_record_release(
+                 &s->x11_has_rel, &s->x11_last_rel_detail, &s->x11_last_rel_time,
+                 s->no_key, synthetic, (uint8_t)kr->detail, (uint32_t)kr->time, (uint32_t)XCB_CURRENT_TIME);
++            bloodInputX11Up(blood_input, (uintptr_t)s, (uintptr_t)s->xkb_st, (uintptr_t)s->xcb, &pending,
++                            s->no_key, synthetic, kr->detail, kr->time, kr->state, x11_state_mods(s, kr->state),
++                            x11_effective_group(kr->state, s->x11_has_xkb, s->x11_mod_mode_switch),
++                            (uintptr_t)x11_lookup_core_keysym);
+         } else if (type == XCB_FOCUS_IN || type == XCB_FOCUS_OUT) {
+             s->x11_has_rel = false;
+             compose_reset(s);
+@@ -1349,10 +1354,9 @@
+         } else if (type == XCB_BUTTON_PRESS || type == XCB_BUTTON_RELEASE) {
+             if (!s->ignores_mouse) {
+                 const xcb_button_press_event_t *bp = (const xcb_button_press_event_t *)ev;
+-                if (bp->detail == 1) {
+-                    push_point(s, type == XCB_BUTTON_PRESS ? EV_DOWN : EV_UP, x11_pointer_mods(s, bp->state),
+-                               bp->event_x / effective_scale(s), bp->event_y / effective_scale(s));
+-                } else if (type == XCB_BUTTON_PRESS && (bp->detail == 4 || bp->detail == 5)) {
++                bloodInputX11Point((uintptr_t)push_point, (uintptr_t)s, bp->detail, type, x11_pointer_mods(s, bp->state),
++                                   bp->event_x / effective_scale(s), bp->event_y / effective_scale(s));
++                if (type == XCB_BUTTON_PRESS && (bp->detail == 4 || bp->detail == 5)) {
+                     // EV_SCROLL carries no point; emit EV_MOVE first with the same timestamp so
+                     // the wheel hits the event's logical position with no tick in between.
+                     uint32_t mods = x11_pointer_mods(s, bp->state);
+--- a/wayland_linux.c
++++ b/wayland_linux.c
+@@ -479,8 +479,8 @@
+             s->rep_key = kc;
+             s->rep_next_ns = mono_ns() + (uint64_t)s->rep_delay_ms * 1000000uLL;
+         }
+-    } else if (s->rep_active && s->rep_key == kc) {
+-        s->rep_active = false;
++    } else {
++        bloodInputWaylandUp(blood_input, (uintptr_t)s, (uintptr_t)s->xkb_st, state, kc, &s->rep_active, s->rep_key);
+     }
+ }
+ static void kbd_mods(void *d, struct wl_keyboard *k, uint32_t ser, uint32_t dep, uint32_t lat, uint32_t lock, uint32_t grp) {
+@@ -573,10 +573,8 @@
+     (void)p; (void)t;
+     LinuxShell *s = d;
+     if (state == WL_POINTER_BUTTON_STATE_PRESSED) wl_clip_set_serial(s, ser);
+-    if (button == 0x110u) {
+-        s->ptr_down = state == WL_POINTER_BUTTON_STATE_PRESSED;
+-        push_point(s, s->ptr_down ? EV_DOWN : EV_UP, xkb_mods(s->xkb_st), s->ptr_x, s->ptr_y);
+-    }
++    bloodInputWaylandPoint((uintptr_t)push_point, (uintptr_t)s, button, state, &s->ptr_down,
++                           xkb_mods(s->xkb_st), s->ptr_x, s->ptr_y);
+ }
+ // Wayland scrolls down by positive points; the Mac's deltas run the other way, a wheel notch at 24.
+ static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t v) {

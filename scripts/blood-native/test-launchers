@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# Run only against a private test home. Exercise command aliases and ownership checks.
+set -euo pipefail
+umask 077
+app=shadowroom
+here=$(dirname "$(realpath "$0")")
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/$app-launchers.XXXXXXXX")
+trap 'rm -rf -- "$tmp"' EXIT
+export HOME="$tmp/private home" XDG_DATA_HOME="$tmp/private data" XDG_CONFIG_HOME="$tmp/config"
+bin=$HOME/.local/bin
+launcher=$(cd "$here/../.." && pwd)/target/blood-native/bin/$app-launch
+entry=$XDG_DATA_HOME/applications/$app-blood.desktop
+mkdir -p "$bin"
+printf 'foreign program\n' >"$bin/$app-mcp"
+if "$here/launchers" >"$tmp/log" 2>&1; then
+    echo "A conflicting launcher should block the entire install." >&2
+    exit 1
+fi
+[[ ! -e $entry && ! -L $bin/$app && $(cat "$bin/$app-mcp") == 'foreign program' ]]
+rm "$bin/$app-mcp"
+# Upgrade a managed link in place, preserving unrelated installations.
+ln -sT -- "$here/run" "$bin/$app"
+[[ $("$bin/$app" --version) == "${app^} "*" (Blood)" ]]
+"$here/launchers" >/dev/null
+"$here/launchers" >/dev/null
+desktop-file-validate "$entry"
+for cmd in "$app" "$app-blood" "$app-cli" "$app-engine" "$app-mcp" "$app-remote"; do
+    [[ $(readlink -- "$bin/$cmd") == "$launcher" ]]
+done
+[[ $("$bin/$app" --version) == "${app^} "*" (Blood)" ]]
+"$bin/$app" --help >"$tmp/usage"
+grep -Fq "$app --mcp" "$tmp/usage"
+"$bin/$app" --cli help >"$tmp/cli"
+"$bin/$app-cli" --help >"$tmp/alias"
+"$bin/$app-engine" help >"$tmp/engine"
+cmp "$tmp/cli" "$tmp/alias"
+cmp "$tmp/cli" "$tmp/engine"
+# Exercise the environment of the executed helper without depending on
+# which OpenMP runtime, if any, is linked to the system's LibRaw.
+mkdir "$tmp/wait"
+cp "$launcher" "$tmp/wait/$app-launch"
+ln -s /usr/bin/printenv "$tmp/wait/$app-engine"
+probe=(env -u OMP_WAIT_POLICY -u GOMP_SPINCOUNT -u KMP_BLOCKTIME)
+show=("$tmp/wait/$app-launch" --cli OMP_WAIT_POLICY)
+[[ $("${probe[@]}" "${show[@]}") == PASSIVE ]]
+[[ $("${probe[@]}" OMP_WAIT_POLICY=ACTIVE "${show[@]}") == ACTIVE ]]
+for knob in GOMP_SPINCOUNT=32 KMP_BLOCKTIME=20; do
+    if "${probe[@]}" "$knob" "${show[@]}" > /dev/null; then exit 1; else [[ $? == 1 ]]; fi
+done
+"$bin/$app-remote" --help >"$tmp/remote" 2>&1
+test -s "$tmp/remote"
+grep -Fqx "Exec=\"$launcher\" -- %f" "$entry"
+config=$("$bin/$app" --mcp-config)
+[[ $(PATH="$bin:$PATH" "$app" --mcp-config) == "$config" ]]
+[[ $(cd "$bin" && "./$app" --mcp-config) == "$config" ]]
+[[ $("$here/run" --mcp-config) == *"\"command\":\"$here/run\""* ]]
+if "$bin/$app" --mcp-config extra 2>"$tmp/error"; then exit 1; else [[ $? == 2 ]]; fi
+grep -Fqx "Usage: $app --mcp-config" "$tmp/error"
+[[ $config == *"\"command\":\"$bin/$app\""* && $config == *'["--mcp"]'* ]]
+"$bin/$app" --export-controls "$tmp/controls.json"
+"$bin/$app-engine" export-controls "$tmp/expected.json"
+cmp "$tmp/controls.json" "$tmp/expected.json"
+if "$bin/$app" --export-controls "$tmp/controls.json" >"$tmp/out" 2>&1; then
+    echo "The launcher must never overwrite a controller profile" >&2
+    exit 1
+fi
+request='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"launcher","version":"1"}}}'
+reply=$(printf '%s\n' "$request" | timeout 12 "$bin/$app-mcp")
+[[ $reply == *'"serverInfo":'* && $reply == *'"result":'* ]]
+# An inherited development override must not mix installed releases. Both
+# invocation forms should advertise the same capabilities as their own engine.
+mkdir "$tmp/photo folder"
+tools=(--tools --folder "$tmp/photo folder")
+bundle=${launcher%/*}
+SHADOWROOM_ENGINE="$bundle/$app-engine" "$bundle/$app-mcp" "${tools[@]}" >"$tmp/expected-tools"
+SHADOWROOM_ENGINE="$tmp/absent" "$bin/$app-mcp" "${tools[@]}" >"$tmp/alias-tools"
+SHADOWROOM_ENGINE="$tmp/absent" "$bin/$app" --mcp "${tools[@]}" >"$tmp/command-tools"
+grep -Fq '"duplicates"' "$tmp/expected-tools"
+cmp "$tmp/expected-tools" "$tmp/alias-tools"
+cmp "$tmp/expected-tools" "$tmp/command-tools"
+unlink "$bin/$app-remote"
+ln -s /not/a/real/program "$bin/$app-remote"
+"$here/launchers" remove
+[[ $(readlink -- "$bin/$app-remote") == /not/a/real/program ]]
+[[ ! -e $entry && ! -L $bin/$app && ! -L $bin/$app-cli ]]
+echo "$app launchers, helper commands and conflict handling passed"

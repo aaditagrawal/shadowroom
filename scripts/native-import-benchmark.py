@@ -317,7 +317,7 @@ def measure(
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--binary", type=Path, default="target/release/shadowroom")
+    parser.add_argument("--binary", type=Path, default="scripts/blood-native/run")
     parser.add_argument("--compare-with", type=Path)
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument(

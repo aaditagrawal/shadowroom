@@ -528,7 +528,7 @@ def exercise(binary, root):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", default="target/release/shadowroom")
+    parser.add_argument("--binary", default="scripts/blood-native/run")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     root = (

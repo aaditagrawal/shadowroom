@@ -1,0 +1,105 @@
+namespace shadowroom.desktop
+
+// Adapted from Photonic for Shadowroom under Apache-2.0.
+
+priv fn ax_interactive(n: AxNode) -> bool {
+    n.defunct == 0 && (n.layout.flags & (AX_DISABLED | AX_INVOKE)) == AX_INVOKE
+}
+
+// Input is dispatched by interact on the next main-loop turn, never
+// recursively while emitting an ATK notification. Negative ids mean focus.
+priv fn ax_enqueue(obj: u64, n: AxNode, focus: bool, request: AxEvent) -> i32 needs { Ax } {
+    if !ax_interactive(n) { return 0 }
+    if n.queue == 0 || Ax.queued(n.queue) >= 64 { return 0 }
+    let event = request
+    event.id = if focus { -n.id.to_i64() } else { n.id.to_i64() }
+    // Keep this exact control alive until the event is consumed. A replacement
+    // with the same id must never inherit a stale activation through address reuse.
+    event.origin = Ax.retain(obj)
+    let ptr = Ax.allocate(std.mem.size_of<AxEvent>())
+    let _ = Ax.put_event(ptr, event, std.mem.size_of<AxEvent>())
+    Ax.push(n.queue, ptr)
+    1
+}
+
+@c_fn("photo_ax_cb_focus")
+pub fn ax_cb_focus(obj: u64) -> i32 needs { Ax } { ax_enqueue(obj, ax_node(obj), true, AxEvent {}) }
+
+@c_fn("photo_ax_cb_activate")
+pub fn ax_cb_activate(obj: u64, i: i32) -> i32 needs { Ax } {
+    if i != 0 { return 0 }
+    ax_enqueue(obj, ax_node(obj), false, AxEvent {})
+}
+
+@c_fn("photo_ax_cb_action_count")
+pub fn ax_cb_action_count(obj: u64) -> i32 needs { Ax } { ax_bool((ax_node(obj).layout.flags & AX_INVOKE) != 0) }
+
+@c_fn("photo_ax_cb_action_name")
+pub fn ax_cb_action_name(obj: u64, i: i32) -> u64 needs { Ax } {
+    let n = ax_node(obj)
+    if i != 0 || (n.layout.flags & AX_INVOKE) == 0 { return 0 }
+    match n.layout.role {
+        6 => c"toggle".as_ptr()
+        5 | 12 => c"select".as_ptr()
+        _ => c"activate".as_ptr()
+    }
+}
+
+priv fn ax_pop(queue: u64) -> AxEvent needs { Ax } {
+    let ptr = Ax.pop(queue)
+    let e = AxEvent {}
+    let _ = Ax.event(mut e, ptr, std.mem.size_of<AxEvent>())
+    Ax.free(ptr)
+    e
+}
+
+priv fn ax_clear(e: AxEvent) needs { Ax } {
+    if e.origin != 0 { Ax.release(e.origin) }
+    if e.text != 0 { Ax.free(e.text) }
+}
+
+priv fn ax_poll(mut s: AxSession) needs { Ax } {
+    if s.root == 0 { return }
+    ax_clear(s.last)
+    s.last = AxEvent {}
+    // Bound the amount of bus traffic consumed per turn, then shorten the
+    // wait briefly for clients making a series of synchronous queries.
+    for _ in 0..16 {
+        if Ax.iterate(0, 0) == 0 { break }
+        s.until = Ax.tick() + 150000
+    }
+    while Ax.queued(s.actions) != 0 {
+        let event = ax_pop(s.actions)
+        let n = ax_at(ax_find(s, event.id.abs().to_u64()))
+        if n.layout.obj != 0 && n.layout.obj == event.origin {
+            if ax_interactive(n) && (event.has_value == 0 || n.layout.role == AX_SLIDER) && (event.text == 0 || n.layout.role == AX_ENTRY) {
+                s.last = event
+                break
+            }
+        }
+        ax_clear(event)
+    }
+}
+
+priv fn ax_wait_ms(until: i64, normal: u64) -> u64 needs { Ax } {
+    if until != 0 && Ax.tick() < until { std.num.min(normal, 1) } else { normal }
+}
+
+priv fn ax_close(s: AxSession) needs { Ax } {
+    if s.root == 0 { return }
+    ax_signal(s.frame, c"deactivate")
+    Ax.free_table(s.nodes)
+    let count = ax_children(ax_node(s.frame).children).count
+    while count > 0 {
+        count -= 1
+        ax_remove(s.frame, count)
+    }
+    ax_remove(s.root, 0)
+    if s.registered != 0 { Ax.stop() }
+    ax_uninstall(s)
+    ax_set_root(0)
+    Ax.release(s.root)
+    while Ax.queued(s.actions) != 0 { ax_clear(ax_pop(s.actions)) }
+    Ax.free_queue(s.actions)
+    ax_clear(s.last)
+}

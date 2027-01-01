@@ -1,0 +1,12 @@
+Package {
+    name: "photonic_dawn"
+    ffi: Ffi {
+        symbols: [
+            "bloodDawn*", "bloodInput*", "ph_dawn_*", "wgpu*", "getenv", "strcmp", "write",
+            "XOpenDisplay", "g_dataset_id_get_data", "g_dataset_id_set_data_full",
+            "g_quark_from_static_string", "xcb_poll_for_event",
+            "g_atomic_rc_box_dup", "g_atomic_rc_box_acquire", "g_atomic_rc_box_release",
+            "memcpy", "@indirect"
+        ]
+    }
+}

@@ -1,0 +1,108 @@
+namespace shadowroom.desktop
+
+test "duplicate review uses the selected folder and drops stale results" {
+    let s = shoot()
+    s.features.push("duplicate-guard")
+    s.run("scope:/shoot/A")
+    s.run("check:duplicates")
+    let .Check { folder, options, gen, .. } = s.ops[s.ops.len() - 1] else { assert false; return }
+    assert check_args(.Duplicates, folder, options) == ["duplicates", "--review", "/shoot/A"]
+    let rows = parse_check(.Duplicates, "1\t57\t/shoot/A/01.jpg\n1\t57\t/shoot/A/02.jpg\n1\t57\t/shoot/AB/03.jpg\n")
+    s.checked_step(.Duplicates, gen, rows, "")
+    assert s.shown == [0, 1] && s.photos[2].copies == 0
+    assert s.duplicate_summary() == "2 photos · 1 set · 1 extra copy"
+    s.run("scope:/shoot/AB")
+    assert s.shown == [2] && !s.check_done(.Duplicates) && s.photos[0].copies == 0
+    s.run("duplicate-rescan")
+    let stale = s.gen
+    s.run("scope:/shoot/A")
+    s.checked_step(.Duplicates, stale, rows, "")
+    assert s.checking.is_none() && !s.check_done(.Duplicates) && s.count(.Duplicates) == 0
+}
+
+test "duplicate keepers honor picks stars labels stable paths and explicit choices" {
+    let s = shoot()
+    s.features.push("duplicate-guard")
+    s.run("check:duplicates")
+    s.checked_step(.Duplicates, s.gen, [("/shoot/A/01.jpg", 1, 7), ("/shoot/A/02.jpg", 1, 7), ("/shoot/AB/03.jpg", 1, 7)], "")
+    s.run("duplicate-select")
+    assert s.selected_count() == 2 && !s.photos[1].picked && s.photos[2].picked
+    s.photos[2].flag = 1
+    s.run("duplicate-select")
+    assert s.photos[1].picked && !s.photos[2].picked
+    s.photos[1].rating = 4
+    s.photos[2].label = 3
+    s.run("duplicate-select")
+    assert !s.photos[2].picked
+    s.photos[2].label = 0
+    s.run("duplicate-select")
+    assert !s.photos[1].picked
+    s.go(0, false)
+    s.run("duplicate-keep")
+    s.run("duplicate-select")
+    assert !s.photos[0].picked && s.photos[1].picked && s.photos[2].picked
+    assert s.photos[0].flag == 0 && s.photos[1].flag == 1 && s.pending == 0
+    s.photos[2].copy_signature = 93
+    s.run("duplicate-select")
+    assert s.selected_count() == 1 && s.photos[1].picked && !s.photos[2].picked
+    s.run("duplicate-keepers")
+    assert s.dialog == .Report && s.details.len() == 3
+    assert s.details[0].contains("Keep · /shoot/A/01.jpg") && s.details[2].contains("Review edits · /shoot/AB/03.jpg")
+}
+
+test "duplicate Trash retains the reviewed keeper and never falls back to unguarded deletion" {
+    for app in [false, true] {
+        let s = shoot()
+        s.features.push("duplicate-guard")
+        s.app_trash = app
+        s.run("check:duplicates")
+        s.checked_step(.Duplicates, s.gen, [("/shoot/A/01.jpg", 1, 57), ("/shoot/A/02.jpg", 1, 57)], "")
+        s.run("duplicate-trash")
+        let first = latest_job(s)
+        assert first.kind == "duplicate-plan" && !first.durable && first.args == ["duplicates", "--plan", "/shoot"]
+        assert first.input == "57\t/shoot/A/02.jpg\t/shoot/A/01.jpg\n" && s.planning && s.focus == "close"
+        s.run("confirm")
+        assert s.pending == 0 && s.dialog == .Trash
+        s.library_result(first, "media\t/shoot/A/01.jpg\n", "")
+        s.run("confirm")
+        assert !s.input_error.is_empty() && s.pending == 0
+        send_key(mut s, "enter")
+        assert s.dialog == .None && s.pending == 0
+        s.run("duplicate-trash")
+        let plan = latest_job(s)
+        let guard = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899"
+        let reply = "guard\t$guard\nkeep\t/shoot/A/02.jpg\nmedia\t/shoot/A/01.jpg\n"
+        s.library_result(plan, reply, "")
+        assert s.details[0].starts_with("Stays") && s.details[1].starts_with("Extra copy")
+        assert s.confirm_labels().0.contains(if app { "in-app Trash" } else { "system Trash" })
+        s.run("confirm")
+        let job = latest_job(s)
+        assert job.args == ["duplicates", if app { "--app-trash" } else { "--trash" }, "/shoot", guard.clone()]
+        assert job.durable && job.input == plan.input && job.files == ["/shoot/A/01.jpg"] && s.pending == 1
+        assert s.dialog == .None && s.duplicate_input.is_empty()
+    }
+}
+
+test "duplicate selection and review include all 1131 matching pairs" {
+    let s = State {}
+    let photos: Vec<Photo> = []
+    let rows: Vec<(str, u64, u64)> = []
+    for n in 1..1132u64 {
+        for folder in ["a", "b"] {
+            let path = "/shoot/$folder/$n.jpg"
+            photos.push(Photo { path: path.clone(), name: "$n.jpg" })
+            rows.push((path, n, n))
+        }
+    }
+    s.load("/shoot", move photos)
+    s.features = ["duplicates", "duplicate-guard", "trash"]
+    s.run("check:duplicates")
+    s.checked_step(.Duplicates, s.gen, rows, "")
+    s.run("duplicate-select")
+    assert s.shown.len() == 2262 && s.selected_count() == 1131
+    assert s.duplicate_summary() == "2262 photos · 1131 sets · 1131 extra copies"
+    s.run("duplicate-trash")
+    let plan = latest_job(s)
+    assert s.plan.len() == 1131 && plan.args.len() == 3 && plan.input.lines().len() == 1131
+    assert plan.input.ends_with("1131\t/shoot/a/1131.jpg\t/shoot/b/1131.jpg\n")
+}

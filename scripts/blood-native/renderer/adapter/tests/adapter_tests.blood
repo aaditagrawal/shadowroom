@@ -1,0 +1,129 @@
+namespace photonic_dawn
+
+// Substitute the Dawn calls used by pop_error_scope so a native test can
+// force a timeout, then deliver the outstanding callback after it returns.
+@repr(C) @derive(Copy)
+pub struct ScopeProbeData {
+    pending: Callback = Callback {}
+    wait_status: u32 = 1
+    calls: u32 = 0
+    status: u32 = 0
+    kind: u32 = 0
+    message: Message = Message { data: 0, length: 0 }
+    user: u64 = 0
+}
+
+priv extern service ScopeProbe {
+    @c_symbol("ph_dawn_scope_address")
+    priv fn address_callback() -> std.ffi.CFn<fn(std.ffi.MutPtr<ScopeProbeData>) -> u64>
+    @indirect priv fn address(cb: u64, mut record: ScopeProbeData) -> u64
+    priv fn write(dst: u64, src: ScopeProbeData, size: u64) -> u64 = "memcpy"
+    @c_symbol("ph_dawn_scope_observer")
+    priv fn observer() -> std.ffi.CFn<fn(u32, u32, move Message, u64, u64) -> ()>
+    @c_symbol("ph_dawn_loss_observer")
+    priv fn loss() -> std.ffi.CFn<fn(u64, u32, move Message, u64, u64) -> ()>
+    @indirect priv fn invoke(cb: u64, status: u32, kind: u32, move message: Message, user: u64, other: u64)
+    @c_symbol("wgpuDeviceGetAdapter")
+    priv fn adapter() -> std.ffi.CFn<fn(u64) -> u64>
+    @c_symbol("wgpuAdapterGetInstance")
+    priv fn instance() -> std.ffi.CFn<fn(u64) -> u64>
+    @c_symbol("wgpuAdapterRelease")
+    priv fn drop_adapter() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("wgpuInstanceRelease")
+    priv fn drop_instance() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("wgpuDevicePopErrorScope")
+    priv fn pop() -> std.ffi.CFn<fn(u64, move Callback) -> u64>
+    @c_symbol("wgpuInstanceWaitAny")
+    priv fn wait() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> u32>
+}
+
+@c_fn("ph_dawn_scope_address")
+pub fn scope_address(record: std.ffi.MutPtr<ScopeProbeData>) -> u64 { record.raw() }
+
+@c_fn("wgpuDeviceGetAdapter")
+pub fn probe_adapter(device: u64) -> u64 { device }
+@c_fn("wgpuAdapterGetInstance")
+pub fn probe_instance(adapter: u64) -> u64 { adapter }
+@c_fn("wgpuAdapterRelease")
+pub fn probe_drop_adapter(_adapter: u64) {}
+@c_fn("wgpuInstanceRelease")
+pub fn probe_drop_instance(_instance: u64) {}
+
+@c_fn("wgpuDevicePopErrorScope")
+pub fn probe_pop(device: u64, move cb: Callback) -> u64 {
+    provide { std.Unsafe } { provide { ScopeProbe } {
+        let state = std.ffi.Ptr.from_raw<ScopeProbeData>(device).read()
+        state.pending = cb
+        let _ = ScopeProbe.write(device, state, std.mem.size_of<ScopeProbeData>())
+    } }
+    42
+}
+
+@c_fn("wgpuInstanceWaitAny")
+pub fn probe_wait(instance: u64, count: u64, info: u64, _timeout: u64) -> u32 {
+    provide { std.Unsafe } { provide { ScopeProbe } {
+        let state = std.ffi.Ptr.from_raw<ScopeProbeData>(instance).read()
+        let cb = state.pending
+        if count != 1 || std.ffi.Ptr.from_raw<u64>(info).read() != 42 || cb.mode != 1 { return 3 }
+        if state.wait_status == 1 {
+            ScopeProbe.invoke(cb.callback, 1, 2, Message { data: 101, length: 4 }, cb.user1, cb.user2)
+        }
+        state.wait_status
+    } }
+}
+
+@c_fn("ph_dawn_scope_observer")
+pub fn scope_observer(status: u32, kind: u32, move message: Message, data: u64, user: u64) {
+    provide { std.Unsafe } { provide { ScopeProbe } {
+        let state = std.ffi.Ptr.from_raw<ScopeProbeData>(data).read()
+        state.calls += 1
+        state.status = status
+        state.kind = kind
+        state.message = message
+        state.user = user
+        let _ = ScopeProbe.write(data, state, std.mem.size_of<ScopeProbeData>())
+    } }
+}
+
+@c_fn("ph_dawn_loss_observer")
+pub fn loss_observer(device: u64, reason: u32, move message: Message, data: u64, other: u64) {
+    scope_observer(other.to_u32(), reason, move message, data, device)
+}
+
+test "Dawn reports real device loss and ignores release and cancellation" {
+    provide { std.Unsafe } { provide { ScopeProbe } {
+        let state = ScopeProbeData {}
+        let probe = ScopeProbe.address(ScopeProbe.address_callback().raw(), mut state)
+        let callback = ScopeProbe.loss().raw()
+        let message = Message { data: 1234, length: 10 }
+        for reason in [2u32, 3] { device_lost(37, reason, message, probe, callback) }
+        assert state.calls == 0
+        device_lost(37, 1, message, probe, callback)
+        assert state.calls == 1 && state.kind == 1 && state.user == 37 && state.status == 0
+        assert state.message.data == 1234 && state.message.length == 10
+    } }
+}
+
+test "Dawn scope failures are synchronous and late cancellation cannot call a retired host" {
+    provide { std.Unsafe } { provide { ScopeProbe } {
+        assert ScopeProbe.adapter().raw() != 0 && ScopeProbe.instance().raw() != 0
+        assert ScopeProbe.drop_adapter().raw() != 0 && ScopeProbe.drop_instance().raw() != 0
+        assert ScopeProbe.pop().raw() != 0 && ScopeProbe.wait().raw() != 0
+        for status in [1u32, 2, 3] {
+            let state = ScopeProbeData { wait_status: status }
+            let device = ScopeProbe.address(ScopeProbe.address_callback().raw(), mut state)
+            let cb = Callback { mode: 3, callback: ScopeProbe.observer().raw(), user1: device, user2: 27 }
+            assert pop_error_scope(device, cb) == 42
+            assert state.calls == 1 && state.user == 27
+            if status == 1 {
+                assert state.status == 1 && state.kind == 2
+                assert state.message.data == 101 && state.message.length == 4
+            } else {
+                assert state.status == 3 && state.kind == 5
+                let delayed = state.pending
+                ScopeProbe.invoke(delayed.callback, 2, 5, Message { data: 0, length: 0 }, delayed.user1, delayed.user2)
+                assert state.calls == 1
+            }
+        }
+    } }
+}

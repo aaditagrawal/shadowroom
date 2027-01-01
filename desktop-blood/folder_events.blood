@@ -1,0 +1,123 @@
+/// GIO delivers these signals on the same GLib context as desktop settings
+/// and AT-SPI. A callback marks the monitor only. The next window turn can
+/// coalesce events without calling the engine or rebuilding a view reentrantly.
+namespace shadowroom.desktop
+
+@derive(Copy)
+priv struct FolderWatch {
+    monitor: u64 = 0
+    handler: u64 = 0
+}
+
+priv struct FolderEvents {
+    drives: FolderWatch = FolderWatch {}
+    themes: FolderWatch = FolderWatch {}
+    sources: Vec<FolderWatch> = []
+    root: str = ""
+    additional: Vec<str> = []
+    revision: u64 = 0
+    check_mounts: bool = true
+    retry_mounts: u64 = 0
+    theme_due: u64 = 0
+    theme_attempted: bool = false
+}
+
+@c_fn("shadowroom_mount_event")
+pub fn mount_event(monitor: u64, data: u64) needs { Ax } {
+    if monitor != 0 { Ax.attach(monitor, c"shadowroom-pending", 1, 0) }
+}
+
+@c_fn("shadowroom_directory_event")
+pub fn directory_event(monitor: u64, file: u64, other: u64, kind: i32, data: u64) needs { Ax } {
+    if monitor != 0 { Ax.attach(monitor, c"shadowroom-pending", 1, 0) }
+}
+
+priv fn FolderWatch.changed(w: FolderWatch) -> bool needs { Ax } {
+    if w.monitor == 0 || Ax.data(w.monitor, c"shadowroom-pending") == 0 { return false }
+    Ax.attach(w.monitor, c"shadowroom-pending", 0, 0)
+    true
+}
+
+priv fn watch_mounts() -> FolderWatch needs { Ax } {
+    let monitor = Ax.mount_monitor()
+    if monitor == 0 { return FolderWatch {} }
+    let handler = Ax.connect(monitor, c"mounts-changed", Ax.cb_mount_event().raw(), 0, 0, 0)
+    FolderWatch { monitor, handler }
+}
+
+priv fn watch_folder(path: str) -> FolderWatch needs { Ax } {
+    if !path.starts_with("/") { return FolderWatch {} }
+    provide { std.mem.Arena } {
+        let .Ok(name) = try std.ffi.CStr.from_str(path) else { return FolderWatch {} }
+        let file = Ax.local_file(name)
+        if file == 0 { return FolderWatch {} }
+        defer Ax.release(file)
+        let monitor = Ax.monitor_directory(file, 0, 0, 0)
+        if monitor == 0 { return FolderWatch {} }
+        let handler = Ax.connect(monitor, c"changed", Ax.cb_directory_event().raw(), 0, 0, 0)
+        FolderWatch { monitor, handler }
+    }
+}
+
+priv fn FolderWatch.stop(w: FolderWatch) needs { Ax } {
+    if w.monitor == 0 { return }
+    if w.handler != 0 { Ax.disconnect(w.monitor, w.handler) }
+    let _ = Ax.cancel_monitor(w.monitor)
+    Ax.release(w.monitor)
+}
+
+priv fn release_watches(e: FolderEvents) needs { Ax } {
+    ax_unwatch(e.drives.monitor, e.drives.handler)
+    e.themes.stop()
+    for w in e.sources { w.stop() }
+}
+
+priv fn FolderEvents.sources_changed(mut e: FolderEvents, s: State) -> bool needs { Ax } {
+    let inactive = s.net.active || s.loading
+    let different = if inactive { !e.root.is_empty() } else { e.root != s.folder }
+    if different || e.additional != s.other_sources || e.revision != s.source_revision {
+        for w in e.sources { w.stop() }
+        e.sources = []
+        e.root = if inactive { "" } else { s.folder.clone() }
+        e.additional = s.other_sources.clone()
+        e.revision = s.source_revision
+        if !e.root.is_empty() {
+            e.sources.push(watch_folder(e.root))
+            for folder in e.additional { e.sources.push(watch_folder(folder)) }
+        }
+        return false
+    }
+    let changed = false
+    for w in e.sources { if w.changed() { changed = true } }
+    changed
+}
+
+priv fn update_watches(mut e: FolderEvents, mut a: App, reads: std.sync.Channel<Job>, config_dir: str, now: u64) needs { Ax } {
+    if a.s.quitting { return }
+    if e.drives.changed() { e.check_mounts = true }
+    if e.drives.handler == 0 && now >= e.retry_mounts {
+        e.check_mounts = true
+        e.retry_mounts = now + 4_000_000_000
+    }
+    if e.check_mounts && !a.checking_cards && a.s.has("card-roots") {
+        e.check_mounts = false
+        a.checking_cards = true
+        let _ = reads.send(.Mounts(std.mem.take(mut a.mount_watch)))
+    }
+    // Only offer a refresh. Unsolicited loads would discard a selection,
+    // invalidate a copy plan, or replace the file the user is inspecting.
+    if e.sources_changed(a.s) && !a.s.changing_files && !a.s.folder_changed {
+        a.s.folder_changed = true
+        a.s.dirty = true
+    }
+    if !e.theme_attempted && !a.s.themes.is_empty() {
+        e.theme_attempted = true
+        e.themes = watch_folder(std.path.join(config_dir, "themes"))
+    }
+    if e.themes.changed() { e.theme_due = now + 250_000_000 }
+    if e.theme_due != 0 && now >= e.theme_due && !a.reloading_themes {
+        e.theme_due = 0
+        a.reloading_themes = true
+        let _ = reads.send(.ReloadThemes)
+    }
+}
