@@ -43,7 +43,13 @@ renderer="$cache/dawn-$key"
     cp "$here/desktop.lock" "$stage/package.lock"
     printf '%s\n' 'Workspace { members: ["bloodui", "desktop"] }' >"$stage/workspace.blood"
     cd "$stage"
-    "$BLOOD" pkg fetch --frozen
+    # A frozen fetch cannot fill an empty package store. Let the first one
+    # download, then require the same reviewed lockfile and a frozen recheck.
+    if ! "$BLOOD" pkg fetch --frozen 2>/dev/null; then
+        "$BLOOD" pkg fetch
+        cmp "$here/desktop.lock" package.lock
+        "$BLOOD" pkg fetch --frozen
+    fi
     cmp "$here/desktop.lock" package.lock
 ) 8>"$cache/dependencies.lock"
 export BLOOD_OFFLINE=1
