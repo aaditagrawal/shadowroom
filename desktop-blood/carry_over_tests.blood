@@ -6,7 +6,7 @@ test "preferences of the earlier application keep their meaning" {
         "ingest_file_template":"{date}_{original}","ingest_backup_roots":["/one","/two","relative"],"ingest_day_start_hour":5,
         "ingest_group_by_shoot_day":true,"ingest_collision":"skip","ingest_video_folder":"Clips","ingest_time_group_minutes":30,
         "ingest_presets":{"Trip":["{YYYY}/{date}","{original}_{seq_day:3}"]},"eyes_sensitivity":"high","eyes_require_better_frame":false,"text_size":125,"future":{"x":1}}"#
-    let text = earlier_settings(old, ["/photos", "/shoots"])
+    let text = with_folders(earlier_settings(old), ["/photos", "/shoots"])
     assert earlier_library(old) == "/photos" && earlier_library("{\"ingest_library_root\":\"photos\"}") == ""
     let s = State {}
     assert s.apply_settings(text) == "/photos"
@@ -23,17 +23,19 @@ test "preferences of the earlier application keep their meaning" {
 test "missing and damaged earlier preferences leave the defaults" {
     for old in ["", "{", "[1]", "{}", "{\"ingest_library_root\":\"/gone\",\"ingest_folder_template\":7}"] {
         let s = State {}
-        assert s.apply_settings(earlier_settings(old, [])) == ""
+        assert s.apply_settings(earlier_settings(old)) == ""
         assert s.naming == "{original}" && s.backup.is_empty() && s.recent.is_empty()
     }
     let plain = State {}
-    let _ = plain.apply_settings(earlier_settings("{\"theme\":\"Shadowroom Light\",\"text_size\":\"system\"}", []))
+    let _ = plain.apply_settings(earlier_settings("{\"theme\":\"Shadowroom Light\",\"text_size\":\"system\"}"))
     assert plain.theme == 1 && !plain.text_chosen
     let follows = State {}
-    let _ = follows.apply_settings(earlier_settings("{\"theme\":\"Shadowroom Light\",\"theme_mode\":\"system\"}", []))
-    assert follows.theme_from == .Default
+    let _ = follows.apply_settings(earlier_settings("{\"theme\":\"Shadowroom Light\",\"theme_mode\":\"system\"}"))
+    assert follows.theme_from == .System
+    follows.follow(System { text: 100, contrast: false, dark: false })
+    assert follows.theme == 1
     let flat = State {}
-    let _ = flat.apply_settings(earlier_settings("{\"ingest_folder_template\":\"\"}", []))
+    let _ = flat.apply_settings(earlier_settings("{\"ingest_folder_template\":\"\"}"))
     assert !flat.dated
 }
 
@@ -46,4 +48,17 @@ test "the status line reports only what was brought over" {
     }
     let (none, why, bad) = carried(.Err("The earlier Shadowroom is still open."))
     assert none.is_empty() && why.contains("still open") && bad == .Bad
+}
+
+test "a library that came over later still opens" {
+    // The first start could not read the library, and then saved its preferences.
+    let s = State {}
+    let _ = s.apply_settings(earlier_settings("{\"auto_advance\":false}"))
+    let saved = s.settings_text()
+    let later = State {}
+    assert later.apply_settings(with_folders(saved, ["/photos", "/shoots"])) == "/photos"
+    assert later.recent == ["/photos", "/shoots"] && !later.auto_advance
+    // Folders chosen since then stay.
+    assert with_folders("folder\t/mine\n", ["/photos"]) == "folder\t/mine\n"
+    assert with_folders("folder\t\nrecent\t/mine\n", ["/photos"]) == "folder\t\nrecent\t/mine\n"
 }
