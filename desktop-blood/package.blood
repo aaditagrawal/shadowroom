@@ -1,7 +1,7 @@
 /// Shadowroom's desktop app in Blood, drawn with BloodUI. `build.sh` points `bloodui` at $BLOODUI_DIR.
 Package {
     name: "shadowroom.desktop"
-    version: "0.3.0"
+    version: "0.3.1"
     entry: "shadowroom.desktop.main"
     caps: [.Fs, .Process, .Env, .Stdio, .Clock, .Scheduler, .Net, .Random]
     deps: [

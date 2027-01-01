@@ -13,7 +13,7 @@ To publish a version:
 3. Push the tag `v<VERSION>` on that commit. The preflight job rejects a tag that differs from the desktop manifest.
 4. Download the `shadowroom-blood-source` artifact from the tag run. Verify its checksum and attach both files to a GitHub prerelease with the written notes.
 
-Do not attach compiled programs. They contain BloodUI, whose repository had no distribution license when checked. The Fedora packages use an independent adapter and are built separately. Tags do not publish automatically, and the older COPR workflow only runs by hand for Rust releases.
+Do not attach compiled programs. They contain BloodUI, whose repository had no distribution license when checked. The Fedora packages use an independent adapter and are built separately. Keep their `shadowroom_version` equal to this version, and test an upgrade from the published packages before uploading. Tags do not publish automatically, and the older COPR workflow only runs by hand for Rust releases.
 
 ## Previous Rust releases
 

@@ -23,6 +23,7 @@ pub const ANY: u64 = 1_000_000
 
 priv fn run(args: Vec<str>) -> u8 needs { std.sys.Process, shadowroom.eyes.Libm, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Codecs, shadowroom.sqlite.Native } fails { Problem } {
     let command = if args.len() > 0 { args[0].clone() } else { "help" }
+    carry_over_first(command)
     match command {
         "list" | "trash-list" => {
             need(args, 1, 5, "list [--card] [--labels] [--trash] [--grouped] FOLDER")?
@@ -196,7 +197,8 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Process, shadowroom.eyes.Libm,
             if args.len() == 3 && args[1] != "--with-history" { fail Problem { text: "Unknown catalog option ${args[1]}" } }
             catalog(args[args.len() - 1], true, args.len() == 3)?
         },
-        "features" => { say("export-controls\npatch-via\nmcp-config\nlabel\nexport\ninfo\ntrash\nthumbs\nindex\nbrowse\nimport\nundo\nredo\nxmp\nduplicates\nduplicate-guard\ngroups\ndrives\nmark\napply\neyes\nvideo\nraw\ncatalog\nimport-catalog\napp-trash\nrestore\ntrash-list\nrelated\ndelete\ncameras\npairs\ngrouped-list\neye-boxes\neye-cache\nplay\nvideo-info\nrename\nmove\nrename-batch\nrename-folder\nmove-folder\nundo-move\nundo-move-expect\nimport-plan\nimport-history\nimport-only\nimport-stdin\nfiles-stdin\nbackup\nsequence\nvideo-folder\ngroup-cache\nrelink-index\nimport-catalog-history\nmark-imported\nunmark-imported\ndeep-check\ncopy-report\ncard-roots\ntimeline\n")?; 0 },
+        "carry-over" => { need(args, 0, 0, command)?; say(carry_over(true)?)?; 0 },
+        "features" => { say("export-controls\npatch-via\nmcp-config\nlabel\nexport\ninfo\ntrash\nthumbs\nindex\nbrowse\nimport\nundo\nredo\nxmp\nduplicates\nduplicate-guard\ngroups\ndrives\nmark\napply\neyes\nvideo\nraw\ncatalog\nimport-catalog\ncarry-over\napp-trash\nrestore\ntrash-list\nrelated\ndelete\ncameras\npairs\ngrouped-list\neye-boxes\neye-cache\nplay\nvideo-info\nrename\nmove\nrename-batch\nrename-folder\nmove-folder\nundo-move\nundo-move-expect\nimport-plan\nimport-history\nimport-only\nimport-stdin\nfiles-stdin\nbackup\nsequence\nvideo-folder\ngroup-cache\nrelink-index\nimport-catalog-history\nmark-imported\nunmark-imported\ndeep-check\ncopy-report\ncard-roots\ntimeline\n")?; 0 },
         "help" | "--help" | "-h" => { say(HELP)?; 0 },
         _ => { std.sys.Stdio.eprintln("Unknown command ${command}\n${HELP}"); 2 },
     }
@@ -323,6 +325,8 @@ Files
   delete --permanent FILE...        permanently remove media, pairs and own sidecars
 Rust catalog, always read from a private copy
   catalog FILE                      check it and count its tables
+  carry-over                        bring over the earlier application's library once,
+                                    as the first command that needs it does by itself
   import-catalog [--with-history] FILE
                                     adopt stars, flags, labels and in-app Trash
                                     --with-history includes import records and counters

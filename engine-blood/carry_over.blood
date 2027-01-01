@@ -1,0 +1,85 @@
+/// The Rust application used the same command name and kept its catalog in
+/// another folder. Bring its decisions and import history over once, when an
+/// upgrade first needs the store. Its files are only read, never changed.
+namespace shadowroom.engine
+
+/// Kept beside the store: what happened to the earlier catalog.
+priv const CARRIED: str = "rust-catalog"
+
+/// The catalog of the Rust application. A chosen state folder stands alone.
+priv fn earlier_catalog() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("SHADOWROOM_STATE_DIR").is_some() { return .None }
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    let data = std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? ""
+    // The Rust application ignored a relative XDG_DATA_HOME.
+    if !std.path.is_abs(data) { data = std.path.join(home, ".local/share") }
+    if !std.path.is_abs(data) { return .None }
+    let path = std.path.join(data, "shadowroom/catalog.sqlite3")
+    let .Ok(s) = try std.sys.Fs.lstat(path) else { return .None }
+    if s.kind == .File && s.len > 0 { .Some(path) } else { .None }
+}
+
+/// Tells one attempt on an unreadable catalog from the next, so that it is not copied again for every command.
+priv fn catalog_stamp(path: str) -> str needs { std.sys.Fs } {
+    let out = ""
+    for file in [path.clone(), "${path}-wal", "${path}-journal"] {
+        if (try std.sys.Fs.lstat(file)) is .Ok(s) { out.push("${s.inode}/${s.len}/${s.modified.ns}/") } else { out.push("-/") }
+    }
+    out
+}
+
+/// The running Rust application holds this lock. Keep it while copying, so that
+/// it cannot start halfway. Old versions had no lock, and the catalog stands in.
+priv fn earlier_lease(path: str) -> std.os.Fd needs { std.sys.Fs } fails { Problem } {
+    let lock = std.path.join(std.path.parent(path) ?? "/", "workspace.lock")
+    let there = (try std.sys.Fs.lstat(lock)) is .Ok(_)
+    let gate = std.sys.Fs.open(if there { lock } else { path }, .ReadNonBlockNoFollow) catch { e => fail problem(e) }
+    errdefer std.sys.Fs.close_quiet(move gate)
+    std.sys.Fs.lock(gate, .ExclusiveNonBlocking) catch { _ => {
+        fail Problem { text: "Could not bring over your earlier ratings: the older Shadowroom is still open. Quit it, then start again." }
+    } }
+    move gate
+}
+
+/// The first line is none, done, kept or failed. After done and kept follow
+/// the folders the earlier library knew. `kept` means an earlier command did the work.
+/// `again` retries a catalog that failed before and has not changed, as after a full disk.
+pub fn carry_over(again: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, shadowroom.sqlite.Native } fails { Problem } {
+    let .Some(path) = earlier_catalog() else { return "none\n" }
+    let state = state_folder()?
+    let note = std.path.join(state, CARRIED)
+    let before = std.sys.Fs.read_text(note) catch { _ => "" }
+    if before.starts_with("done\n") { return "kept\n${before[5..before.len()]}" }
+    // Several commands start together with the desktop. One works, the others wait for it.
+    let gate = std.sys.Fs.open(std.path.join(state, "carry-over.lock"), .ReadWriteCreateNoFollow) catch { e => fail problem(e) }
+    defer std.sys.Fs.close_quiet(move gate)
+    std.sys.Fs.lock(gate, .Exclusive) catch { e => fail problem(e) }
+    before = std.sys.Fs.read_text(note) catch { _ => "" }
+    if before.starts_with("done\n") { return "kept\n${before[5..before.len()]}" }
+    let lease = earlier_lease(path)?
+    defer std.sys.Fs.close_quiet(move lease)
+    let stamp = catalog_stamp(path)
+    if !again && before.starts_with("failed\t${stamp}\t") { return "failed\n${before[stamp.len() + 8..before.len()]}" }
+    let folders: Vec<str> = []
+    let text = with_copy(path, true, true, mut folders) catch { e => {
+        let why = "Could not bring over your earlier ratings. ${e.text}"
+        let _ = try std.sys.Fs.write_atomic(note, std.bytes.of_str("failed\t${stamp}\t${why}\n"))
+        fail Problem { text: why }
+    } }
+    let known = ""
+    for f in folders { known.push("source\t${f}\n") }
+    std.sys.Fs.write_atomic(note, std.bytes.of_str("done\n${known}")) catch { e => fail problem(e) }
+    "done\n${text}${known}"
+}
+
+/// Commands that read or change decisions or import history.
+priv fn needs_store(command: str) -> bool {
+    !(command is "help" | "--help" | "-h" | "features" | "catalog" | "import-catalog" | "carry-over" | "export-controls"
+        | "patch-via" | "mcp-config" | "preview" | "play" | "info" | "drives" | "cameras" | "timeline")
+}
+
+/// An unreadable earlier catalog must not stop work on the photos themselves.
+priv fn carry_over_first(command: str) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, shadowroom.sqlite.Native } {
+    if !needs_store(command) { return }
+    if (try carry_over(false)) is .Err(e) { std.sys.Stdio.eprintln(e.text) }
+}

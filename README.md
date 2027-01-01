@@ -12,7 +12,7 @@ Shadowroom helps you select and deliver photographs from an existing folder or c
 
 Use **F1** for shortcuts and **Ctrl+K** to find a command. Open **Ctrl+,** for Preferences. **Ctrl+S** applies the draft and **Ctrl+Enter** applies and closes it. See the [desktop controls](desktop-blood/README.md) for details.
 
-The private decisions database defaults to `~/.local/share/shadowroom-blood/decisions.sqlite3`. Set `SHADOWROOM_STATE_DIR` to use a separate folder. Inspect an old catalog with `--cli catalog FILE` and explicitly import a copy with `--cli import-catalog FILE`. Existing Blood decisions win on conflict. Use `--with-history` only when you also want to bring over import history. Keep a backup of the database and its WAL. File moves, trash and permanent removal are separate operations.
+The private decisions database defaults to `~/.local/share/shadowroom-blood/decisions.sqlite3`. Set `SHADOWROOM_STATE_DIR` to use a separate folder. The first start after an upgrade from 0.2 [brings over your library and preferences](engine-blood/README.md#bring-over-a-rust-catalog) and leaves the old files as they were. To add another old catalog, inspect it with `--cli catalog FILE` and import a copy with `--cli import-catalog FILE`. Decisions already made here win on conflict. Add `--with-history` to bring over its import history too. File moves, trash and permanent removal are separate operations.
 
 ```sh
 scripts/blood-native/run --cli list /absolute/path/to/photos
@@ -67,15 +67,16 @@ uv run --no-project python scripts/benchmark-builds.py --command build --samples
 
 ## Install
 
-### Fedora preview
-
-The signed Fedora x86-64 packages share `blood-photo-runtime`. The public RPM uses a separate Blood adapter over the upstream Blood window host for the same application views. It does not redistribute the Mail-0 checkout. Use the native build above for that implementation. These commands install the package alongside older releases.
+### Fedora
 
 ```sh
 sudo dnf copr enable aaditagrawal/apps
-sudo dnf install shadowroom-blood
-/usr/bin/shadowroom-blood --version
+sudo dnf install shadowroom
 ```
+
+`sudo dnf upgrade --refresh` moves an installed 0.2 or `shadowroom-blood` to this version. Quit Shadowroom first. See [Fedora packages](https://github.com/aaditagrawal/shadowroom/blob/main/docs/FEDORA.md) for what changes and how to go back.
+
+The signed x86-64 packages share `blood-photo-runtime`. They use a separate Blood adapter over the upstream Blood window host for the same application views, and do not redistribute the Mail-0 checkout. Use the native build above for that implementation.
 
 ## Reference
 

@@ -1043,7 +1043,7 @@ def test_commands():
         "pairs", "grouped-list", "group-cache", "eye-boxes", "eye-cache", "play", "video-info", "cameras",
         "rename", "move", "rename-batch", "rename-folder", "move-folder", "undo-move", "undo-move-expect",
         "import-plan", "import-history", "import-only", "import-stdin", "files-stdin", "backup", "sequence", "video-folder", "relink-index",
-        "catalog", "import-catalog", "import-catalog-history", "mark-imported", "unmark-imported", "deep-check",
+        "catalog", "import-catalog", "carry-over", "import-catalog-history", "mark-imported", "unmark-imported", "deep-check",
     }
     features = run("features").lines
     assert required <= set(features) and len(set(features)) == len(features)
@@ -1668,6 +1668,78 @@ def test_catalog_import_history():
     assert f"0\t0\t{second}" in run("list", source, env=env).lines
     run("import-catalog", database, env=env)
     assert f"4\t-1\t{second}" in run("list", source, env=env).lines
+
+
+def test_carry_over():
+    root, env = workspace("upgrade")
+    del env["SHADOWROOM_STATE_DIR"]
+    photos, data = root / "photos", root / "data"
+    photos.mkdir()
+    first, second = photos / "a.jpg", photos / "b.jpg"
+    for path in (first, second):
+        picture(60, 40).save(path)
+    store = data / "shadowroom-blood"
+    # Nothing earlier: nothing to do, and no trace of having looked.
+    assert run("carry-over", env=env).lines == ["none"]
+    run("set", second, 2, 0, env=env)
+    assert not (store / "rust-catalog").exists()
+
+    old = data / "shadowroom"
+    old.mkdir()
+    db = sqlite3.connect(old / "catalog.sqlite3")
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("CREATE TABLE photos(path TEXT, rating INTEGER, flag TEXT, label TEXT)")
+    db.execute("CREATE TABLE sources(path TEXT PRIMARY KEY)")
+    db.execute("INSERT INTO sources VALUES (?)", (str(photos),))
+    db.executemany("INSERT INTO photos VALUES (?,?,?,?)", [(str(first), 5, "pick", "Red"), (str(second), 1, "reject", "")])
+    db.commit()
+    (old / "workspace.lock").touch()
+    before = digest(old)
+    with (old / "workspace.lock").open() as lease:
+        fcntl.flock(lease, fcntl.LOCK_EX)
+        assert "still open" in run("carry-over", env=env, ok=False).err
+        # Work goes on meanwhile.
+        p = run("list", photos, env=env)
+        assert f"0\t0\t{first}" in p.lines and "still open" in p.err
+    # Any command that needs the store brings the library over, once, even when many start together.
+    with pool.ThreadPoolExecutor(6) as jobs:
+        for p in jobs.map(lambda _: run("list", "--labels", photos, env=env), range(6)):
+            assert p.lines == [f"5\t1\tred\t{first}", f"2\t0\tnone\t{second}"], p.out
+            assert not p.err
+    assert run("carry-over", env=env).lines == ["kept", f"source\t{photos}"]
+    assert digest(old) == before
+    run("set", first, 0, 0, env=env)
+    db.execute("UPDATE photos SET rating=3")
+    db.commit()
+    assert f"0\t0\t{first}" in run("list", photos, env=env).lines
+    assert not list(store.glob("catalog-*"))
+    db.close()
+    # A chosen state folder stands alone.
+    alone = {**env, "SHADOWROOM_STATE_DIR": str(root / "alone")}
+    assert run("carry-over", env=alone).lines == ["none"]
+    assert f"0\t0\t{first}" in run("list", photos, env=alone).lines
+
+
+def test_carry_over_of_damaged_catalog():
+    root, env = workspace("damaged upgrade")
+    del env["SHADOWROOM_STATE_DIR"]
+    photos, old = root / "photos", root / "data/shadowroom"
+    photos.mkdir()
+    old.mkdir(parents=True)
+    photo = photos / "a.jpg"
+    picture(60, 40).save(photo)
+    (old / "catalog.sqlite3").write_bytes(b"SQLite format 3\0" + b"x" * 5000)
+    p = run("list", photos, env=env)
+    assert p.lines == [f"0\t0\t{photo}"] and "Could not bring over" in p.err
+    # Said once. Only the desktop's own request tries an unchanged catalog again.
+    assert not run("list", photos, env=env).err
+    run("carry-over", env=env, ok=False)
+    (old / "catalog.sqlite3").unlink()
+    with sqlite3.connect(old / "catalog.sqlite3") as db:
+        db.execute("CREATE TABLE photos(path TEXT, rating INTEGER, flag TEXT, label TEXT)")
+        db.execute("INSERT INTO photos VALUES (?,4,'none','')", (str(photo),))
+    db.close()
+    assert run("list", photos, env=env).lines == [f"4\t0\t{photo}"]
 
 
 def test_grouped_decisions_and_app_trash():
