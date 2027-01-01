@@ -59,7 +59,7 @@ priv fn launch() -> u8 needs { Posix, std.sys.Process, std.sys.Env, std.sys.Fs, 
     // Packages install this launcher next to the older application.
     let name = if (std.path.file_name(invocation) ?? "") == "shadowroom-blood" { "shadowroom-blood" } else { "shadowroom" }
     if program == .Version {
-        std.sys.Stdio.write_out("Shadowroom 0.3.0 (Blood)\n")?
+        std.sys.Stdio.write_out("Shadowroom 0.3.1 (Blood)\n")?
         return 0
     }
     if program == .Help {

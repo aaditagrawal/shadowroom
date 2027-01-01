@@ -75,6 +75,21 @@ write decisions into a separate folder.
 
 ## Bring over a Rust catalog
 
+The first command that needs the store brings over the catalog of the Rust
+application from `$XDG_DATA_HOME/shadowroom/catalog.sqlite3` or
+`~/.local/share/shadowroom/catalog.sqlite3`, with its import history. This
+happens once. `carry-over` does the same on request and prints `none`, `done`
+or `kept`, then the folders of the old library. While the
+Rust application is open, commands work without the old decisions and a later
+one tries again. A catalog that cannot be read is reported and left alone until
+it changes. The result is noted in `rust-catalog` beside the store. Nothing is
+brought over into a folder chosen with `SHADOWROOM_STATE_DIR`.
+
+The desktop also translates `settings.json` on its first start: library and
+backup folders, naming templates and presets, grouping, theme, text size and
+panels. Network hosts, and decisions on photos that live on another computer,
+are not brought over.
+
 `catalog FILE` checks an isolated, verified copy and counts its tables.
 `import-catalog FILE` adopts local ratings, flags, labels, in-app Trash and
 valid camera pairs. Existing Blood decisions win. Both commands copy a

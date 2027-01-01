@@ -773,7 +773,30 @@ priv fn start() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.
     s.net.program = std.sys.Env.var_non_empty("SHADOWROOM_REMOTE") ?? "shadowroom-remote"
     s.net.cache = std.path.join(std.sys.Fs.resolve(cache) ?? cache.clone(), "network-v1")
     let config = std.path.join(config_dir, "settings")
-    let last = s.apply_settings(std.sys.Fs.read_text(config) ?? "")
+    let saved = std.sys.Fs.read_text(config) ?? ""
+    let earlier = ""
+    // A chosen configuration folder stands alone, as a chosen state folder does in the engine.
+    if std.sys.Env.var_non_empty("SHADOWROOM_CONFIG_DIR").is_none() {
+        let old = std.path.join(std.path.join(parent_of(config_dir), "shadowroom"), "settings.json")
+        if saved.is_empty() { earlier = std.sys.Fs.read_text(old) ?? "" }
+    }
+    let (folders, notice, tone) = carried(engine(engine_path, ["carry-over"]))
+    if std.sys.Env.var_non_empty("SHADOWROOM_CONFIG_DIR").is_some() { folders = [] }
+    if !earlier.is_empty() || with_folders(saved, folders) != saved {
+        let known: Vec<str> = []
+        let wanted: Vec<str> = [earlier_library(earlier)]
+        for path in folders { wanted.push(path.clone()) }
+        for path in wanted {
+            if path.is_empty() || known.contains(path) { continue }
+            if (try std.sys.Fs.stat(path)) is .Ok(there) { if there.kind == .Dir { known.push(path.clone()) } }
+        }
+        let wrote = saved.clone()
+        if saved.is_empty() { saved = earlier_settings(earlier) }
+        saved = with_folders(saved, known)
+        if saved != wrote { let _ = try std.sys.Fs.write_atomic(config, std.bytes.of_str(saved)) }
+    }
+    let last = s.apply_settings(saved)
+    if !notice.is_empty() { s.say(notice.clone(), tone) }
     let args = std.os.args()
     let card = !args.is_empty() && args[0] == "--card"
     let flag = card || (!args.is_empty() && args[0] == "--import")
@@ -789,6 +812,8 @@ priv fn start() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.
         if !folder.starts_with("/") { folder = std.path.join(std.sys.Env.var_non_empty("PWD") ?? "/", folder) }
         s.folder = folder.clone()
         s.loading = true
+        // Opening a folder clears the status line, so say it again then.
+        s.after_open = notice
     }
 
     let options = bloodui.WindowOptions {

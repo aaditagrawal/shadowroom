@@ -13,7 +13,8 @@ priv fn stable(a: Option<std.sys.Stat>, b: Option<std.sys.Stat>) -> bool {
     b.is_none()
 }
 
-priv fn with_copy(file: str, adopt_rows: bool, with_history: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, shadowroom.sqlite.Native } fails { Problem } {
+/// Also fills `folders` with the library folders the catalog knew.
+priv fn with_copy(file: str, adopt_rows: bool, with_history: bool, mut folders: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, shadowroom.sqlite.Native } fails { Problem } {
     let path = real_file(file)?
     if file_start(path, 16)?.view_of() != b"SQLite format 3\0" {
         fail Problem { text: "${path}: expected a SQLite catalog" }
@@ -44,7 +45,7 @@ priv fn with_copy(file: str, adopt_rows: bool, with_history: bool) -> str needs 
         fail busy
     }
     let rows: Vec<Restored> = []
-    let text = read_catalog(copy, adopt_rows, mut rows) catch { e => fail Problem { text: "${path}: ${e.message} (SQLite ${e.code})" } }
+    let text = read_catalog(copy, adopt_rows, mut rows, mut folders) catch { e => fail Problem { text: "${path}: ${e.message} (SQLite ${e.code})" } }
     if !adopt_rows { return text }
     let db = open_store()?
     defer db.close()
@@ -63,7 +64,7 @@ priv fn catalog_key(path: str) -> bool {
     std.path.is_abs(path) && plain_name(path) && std.path.normalize(path) == path && media_path(path)
 }
 
-priv fn read_catalog(path: str, adopt_rows: bool, mut rows: Vec<Restored>) -> str needs { shadowroom.sqlite.Native } fails { shadowroom.sqlite.Error } {
+priv fn read_catalog(path: str, adopt_rows: bool, mut rows: Vec<Restored>, mut folders: Vec<str>) -> str needs { shadowroom.sqlite.Native } fails { shadowroom.sqlite.Error } {
     // Only this disposable copy can receive a reconstructed WAL index.
     let db = shadowroom.sqlite.Database.open(path, true)?
     defer db.close()
@@ -106,6 +107,14 @@ priv fn read_catalog(path: str, adopt_rows: bool, mut rows: Vec<Restored>) -> st
                 companions.push(Restored { path: other, decision: d })
             }
         }
+        if legacy_table(db, "sources")? {
+            let known = db.prepare("SELECT path FROM sources WHERE typeof(path)='text' AND length(path)<=8192 ORDER BY rowid LIMIT 1000")?
+            defer known.finish()
+            while known.next(db)? {
+                let folder = known.text(0)
+                if std.path.is_abs(folder) && plain_name(folder) { folders.push(folder) }
+            }
+        }
         for r in companions { if seen.insert(r.path.clone()) { rows.push(r.clone()) } }
         return ""
     }
@@ -122,6 +131,7 @@ priv fn read_catalog(path: str, adopt_rows: bool, mut rows: Vec<Restored>) -> st
 }
 
 pub fn catalog(file: str, adopt_rows: bool, with_history: bool) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, shadowroom.sqlite.Native } fails { Problem } {
-    say(with_copy(file, adopt_rows, with_history)?)?
+    let folders: Vec<str> = []
+    say(with_copy(file, adopt_rows, with_history, mut folders)?)?
     0
 }

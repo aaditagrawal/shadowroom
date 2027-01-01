@@ -89,7 +89,7 @@ pub fn ax_cb_root() -> u64 needs { Ax } { ax_root() }
 pub fn ax_cb_toolkit() -> u64 { c"BloodUI".as_ptr() }
 
 @c_fn("photo_ax_cb_version")
-pub fn ax_cb_version() -> u64 { c"0.3.0".as_ptr() }
+pub fn ax_cb_version() -> u64 { c"0.3.1".as_ptr() }
 
 priv fn ax_install(mut s: AxSession) needs { Ax } {
     let util = Ax.class_ref(Ax.util_type())

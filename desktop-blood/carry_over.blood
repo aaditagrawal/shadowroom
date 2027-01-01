@@ -1,0 +1,115 @@
+/// The first start after an upgrade from the Rust application. The engine
+/// brings the decisions over. The preferences are translated here, once.
+namespace shadowroom.desktop
+
+/// What the engine's `carry-over` said: the folders of the earlier library, and a note for the status line.
+pub fn carried(result: Result<str, str>) -> (Vec<str>, str, Tone) {
+    let folders: Vec<str> = []
+    let text = match result { .Ok(text) => text.clone(), .Err(why) => return (folders, why.clone(), .Bad) }
+    let lines = text.lines()
+    let added: u64 = 0
+    for line in lines {
+        let parts = line.split("\t")
+        if parts.len() != 2 { continue }
+        if parts[0] == "source" { folders.push(parts[1].clone()) }
+        if parts[0] == "added" { added = std.num.parse_u64(parts[1]) ?? 0 }
+    }
+    let note = if lines.is_empty() || lines[0] != "done" || added == 0 { "" }
+        else if added == 1 { "Brought over your decision on 1 photo from the earlier version" }
+        else { "Brought over your decisions on $added photos from the earlier version" }
+    (folders, note, .Good)
+}
+
+/// `{date}` was 2026-10-02 in the Rust application and is 20261002 here.
+priv fn translated(template: str) -> str { template.replace("{date}", "{YYYY}-{MM}-{DD}") }
+
+priv fn one_line(value: str) -> bool {
+    for b in std.bytes.of_str(value) { if b < 32 { return false } }
+    true
+}
+
+/// The folder the Rust application imported into.
+pub fn earlier_library(text: str) -> str {
+    let .Ok(v) = try std.json.Value.parse(text) else { return "" }
+    let path = text_of(v, "ingest_library_root")
+    if std.path.is_abs(path) { path } else { "" }
+}
+
+/// Settings that name no folder yet, with the folders of the earlier library.
+/// The preferences may have come over while the earlier application was open
+/// and its library could not. `folders` still exist, and the first one opens.
+pub fn with_folders(saved: str, folders: Vec<str>) -> str {
+    for line in saved.lines() {
+        let parts = line.split("\t")
+        if parts.len() == 2 && (parts[0] == "folder" || parts[0] == "recent") && !parts[1].is_empty() { return saved.clone() }
+    }
+    let out = saved.clone()
+    let first = true
+    for f in folders {
+        if !one_line(f) { continue }
+        if first { out.push("folder\t$f\n"); first = false }
+        out.push("recent\t$f\n")
+    }
+    out
+}
+
+/// The settings file with the preferences of the Rust application's settings.json.
+/// `State.apply_settings` checks every value again when it reads them.
+pub fn earlier_settings(text: str) -> str {
+    let .Ok(v) = try std.json.Value.parse(text) else { return "" }
+    if !v.is_object() { return "" }
+    let out: Vec<str> = []
+    // Without a mode, the chosen theme applied.
+    if text_of(v, "theme_mode") is "" | "manual" {
+        match text_of(v, "theme") {
+            "Shadowroom Dark" => { out.push("theme\t0") }
+            "Shadowroom Light" => { out.push("theme\t1") }
+            "Shadowroom High Contrast Dark" => { out.push("theme\t2") }
+            "Shadowroom High Contrast Light" => { out.push("theme\t3") }
+            _ => {}
+        }
+    } else if text_of(v, "theme_mode") == "system" { out.push("theme\tsystem") }
+    for (key, name) in [("auto_advance", "auto"), ("show_sidebar", "sidebar"), ("show_inspector", "inspector"), ("histogram_log", "histogram-log"),
+        ("ingest_group_by_shoot_day", "shoot-day"), ("ingest_restart_day_sequence", "restart-day"), ("eyes_auto_detect", "auto-eyes"), ("eyes_require_better_frame", "better")] {
+        if v.get_view(key) is .Some(x) { if x.as_bool() is .Some(on) { out.push("$name\t${if on { "1" } else { "0" }}") } }
+    }
+    for (key, name) in [("burst_gap_ms", "gap"), ("visual_threshold", "distance"), ("ingest_day_start_hour", "day"), ("ingest_time_group_minutes", "import-gap"),
+        ("text_size", "text"), ("sidebar_width", "side-width"), ("inspector_width", "info-width")] {
+        if v.get_view(key) is .Some(x) { if x.as_u64() is .Some(n) { out.push("$name\t$n") } }
+    }
+    for (key, name) in [("grouping_mode", "group"), ("eyes_sensitivity", "sensitivity"), ("ingest_video_folder", "videos")] {
+        let value = text_of(v, key)
+        if !value.is_empty() && one_line(value) { out.push("$name\t$value") }
+    }
+    if has_arg(v, "trash_mode") { out.push("app-trash\t${if text_of(v, "trash_mode") == "in_app" { "1" } else { "0" }}") }
+    if has_arg(v, "ingest_collision") { out.push("skip-collisions\t${if text_of(v, "ingest_collision") == "skip" { "1" } else { "0" }}") }
+    let stem = translated(text_of(v, "ingest_file_template"))
+    if !stem.is_empty() && one_line(stem) { out.push("naming\t$stem") }
+    if has_arg(v, "ingest_folder_template") {
+        let folder = translated(text_of(v, "ingest_folder_template"))
+        out.push("dated\t${if folder.is_empty() { "0" } else { "1" }}")
+        if !folder.is_empty() && one_line(folder) { out.push("subfolder\t$folder") }
+    }
+    if v.get_view("ingest_backup_roots") is .Some(roots) {
+        let first = true
+        for i in 0..roots.len() {
+            let path = if roots.at_view(i) is .Some(x) { x.as_str() ?? "" } else { "" }
+            if !std.path.is_abs(path) || !one_line(path) { continue }
+            out.push("${if first { "backup" } else { "other-backup" }}\t$path")
+            first = false
+        }
+    }
+    if v.get_view("ingest_presets") is .Some(presets) {
+        if presets is .Object { keys, .. } {
+            for i in 0..keys.len() {
+                let .Some(pair) = presets.get_view(keys[i]) else { continue }
+                let folder = if pair.at_view(0) is .Some(x) { translated(x.as_str() ?? "") } else { "" }
+                let name = if pair.at_view(1) is .Some(x) { translated(x.as_str() ?? "") } else { "" }
+                if one_line(keys[i]) && one_line(folder) && one_line(name) { out.push("naming-preset\t${keys[i]}\t$name\t$folder") }
+            }
+        }
+    }
+    let text = ""
+    for line in out { text.push("$line\n") }
+    text
+}

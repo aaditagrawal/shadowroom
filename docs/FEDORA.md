@@ -2,15 +2,31 @@
 
 ## Fedora repository
 
-The [aaditagrawal/apps COPR](https://copr.fedorainfracloud.org/coprs/aaditagrawal/apps/) builds `shadowroom-blood`, `photonic-blood` and `blood-photo-runtime` for Fedora x86-64. A single source RPM produces all three. The preview uses separate package names, commands and desktop entries. The runtime is installed as a dependency.
+The [aaditagrawal/apps COPR](https://copr.fedorainfracloud.org/coprs/aaditagrawal/apps/) has signed packages for Fedora x86-64.
 
 ```sh
 sudo dnf copr enable aaditagrawal/apps
-sudo dnf install shadowroom-blood
-/usr/bin/shadowroom-blood --cli help
+sudo dnf install shadowroom
 ```
 
-Use `sudo dnf upgrade --refresh shadowroom-blood` to update an existing installation. Installing the package does not migrate old databases. Read [catalog import](../engine-blood/README.md#bring-over-a-rust-catalog) before choosing a copy of an old catalog to import. Keep backups and test exports on a separate folder.
+From 0.3.1, `shadowroom` is the Blood edition. One source RPM builds it with `photonic-blood` and their shared `blood-photo-runtime`, which is installed as a dependency.
+
+### Upgrade from 0.2 or from shadowroom-blood
+
+Quit Shadowroom, then run `sudo dnf upgrade --refresh`. The new package replaces both older ones. The first start brings over ratings, flags, labels, photos in Shadowroom's Trash, import history and preferences. It copies them once and leaves the old catalog in `~/.local/share/shadowroom`. Decisions you already made in `shadowroom-blood` win. If the old version is still open, the status line asks you to quit it and start again.
+
+These need attention after an upgrade:
+
+- **Network review.** Add your hosts again. `shadowroom-remote` now serves only the folders you name, so a host command needs `--root` for each one. See [remote review](../remote-blood/README.md). Ratings of photos on other computers stay in the old catalog.
+- **Commands.** `shadowroom`, `shadowroom --mcp` and `shadowroom-remote` keep their names. `shadowroom-blood` still starts the same program.
+
+### Go back to 0.2
+
+```sh
+sudo dnf install --allowerasing shadowroom-0.2.27
+```
+
+The old version opens its own catalog as you left it. Decisions made since the upgrade stay with the new one. To stay on 0.2, add `excludepkgs=shadowroom` to the repository's file in `/etc/yum.repos.d`.
 
 ### Missing illustrations in the guide
 

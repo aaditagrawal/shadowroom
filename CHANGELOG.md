@@ -1,5 +1,14 @@
 # Shadowroom changelog
 
+## 0.3.1 · Plain shadowroom on Fedora
+
+`sudo dnf install shadowroom` now installs this edition. It replaces 0.2 and `shadowroom-blood`.
+
+- **Your library comes along.** The first start after an upgrade from 0.2 brings over ratings, flags, labels, photos in Shadowroom's Trash and import history. Cards you already copied are still recognized. The old catalog is only read, and it stays where it was.
+- **So do your preferences.** Library and backup folders, naming templates and presets, grouping, theme, text size and panels keep their settings. `{date}` in an old template becomes `{YYYY}-{MM}-{DD}`, so folder names stay the same.
+- **Close the old window first.** If 0.2 is still open, Shadowroom says so and brings the library over the next time you start it.
+- **Set up network review again.** Hosts are not brought over, and `shadowroom-remote` now needs `--root` for each folder it may serve.
+
 ## 0.3.0 · Blood desktop preview for Linux x86-64
 
 Start with **Ctrl+O** for an existing shoot or **Ctrl+Shift+I** for a card. Press **F1** to see the shortcuts again. An empty window now explains how to get from a camera card to a set of keepers. Opening a folder takes you straight to your photos.
