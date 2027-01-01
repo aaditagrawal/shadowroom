@@ -32,6 +32,7 @@ Start with **Ctrl+O** for an existing shoot or **Ctrl+Shift+I** for a card. Pres
 - **Edit a theme while you work.** Changes to imported theme files appear without restarting. An incomplete save leaves the last usable colors in place.
 - **Export exactly what you chose.** Right-click a selected photo for **Export Photo** or **Export Selection**. **Ctrl+E** includes selected rejects. **Ctrl+Shift+E** exports picks in the current view. **Export All Catalog Picks** is available from **Ctrl+K**. Export leaves your decisions intact.
 - **Handle large batches.** Import plans, copies, decision XMP exports and manual import marks can pass long lists without hitting the system’s command-line limit. Incomplete lists are rejected before work begins.
+- **Trust the automation status.** `cache_stats` counts only the previews the current view still needs, so a client waiting for previews no longer waits on a photo that has left the screen.
 - **Quit from anywhere.** **Ctrl+Q** has priority in dialogs, text fields and video playback. Pending writes, exports and imports finish before exit. Unapplied settings stay unapplied.
 
 ### What runs in Blood
