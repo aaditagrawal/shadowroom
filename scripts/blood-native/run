@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Source-tree entry point and compatibility with earlier symlink installs.
+# Fresh installs point directly to the compiled Blood launcher.
+set -euo pipefail
+entry=${BASH_SOURCE[0]}
+if [[ -L $entry || $entry != */* ]]; then entry=$(realpath -- "$entry"); fi
+launcher=${entry%/*}/../../target/blood-native/bin/shadowroom-launch
+if [[ ! -x $launcher ]]; then
+    echo 'Build Shadowroom with make build before running it.' >&2
+    exit 1
+fi
+exec -a "$0" "$launcher" "$@"

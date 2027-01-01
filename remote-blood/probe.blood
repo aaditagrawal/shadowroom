@@ -1,0 +1,118 @@
+/// A manual check of a configured SSH host, sharing transport with the
+/// desktop client. Neither is reachable from the server.
+namespace shadowroom.remote
+
+pub struct ProbeOptions {
+    pub host: str = "", pub command: str = "shadowroom-remote serve --stdio"
+    pub index: str = "", pub thumbs: u64 = 0, pub out: str = "", pub cache: str = ""
+}
+
+priv fn since(start: u64) -> str needs { std.sys.Clock } {
+    let us = (std.sys.Clock.now() - start) / 1000
+    let part = "${1000 + us % 1000}"
+    "${us / 1000}.${part[1..4]}"
+}
+
+pub fn probe(o: ProbeOptions) needs { Caller } fails { Fault } {
+    let start = std.sys.Clock.now()
+    let c = open_ssh(o.host, o.command, false)?
+    let result = try talk(mut c, o, start)
+    close_ssh(move c, result is .Ok(_))?
+    if result is .Err(e) { fail e }
+}
+
+priv fn talk(mut c: Link, o: ProbeOptions, start: u64) needs { Caller } fails { Fault } {
+    let hello = ask(mut c, "\"type\":\"hello\",\"protocol_version\":${PROTOCOL},\"app_version\":\"probe\"", "hello")?
+    let (device, renderer, analyze, sensor_full) = hello_info(hello.message)?
+    print_line("connect_ms=${since(start)} hello=${hello.message.encode()}")?
+    let roots = ask(mut c, "\"type\":\"list_roots\"", "roots")?
+    let .Some(list) = roots.message.get_view("roots") else { fail refused("Unexpected roots response") }
+    check_roots(list)?
+    print_line("roots=${list.encode()}")?
+    if o.index != "" {
+        let root = ""
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(r) { if text_of(r, "id")? == o.index || text_of(r, "path")? == o.index { root = text_of(r, "id")? } }
+        }
+        if root == "" { fail refused("--index must match a reported root id or path") }
+        let peer = Peer { device, renderer, roots: list.to_owned(), analyze, sensor_full }
+        let volume = peer.volume(root)?
+        let begun = std.sys.Clock.now()
+        let done_ = scan_request(mut c, "index", root)?
+        print_line("index_ms=${since(begun)} summary=${done_.encode()}")?
+        let deadline = request(mut c, "\"type\":\"photos\",\"root\":${std.json.encode<str>(root)},\"since_revision\":0")?
+        let keys: Vec<Key> = []
+        let bytes: u64 = 0
+        let count: u64 = 0
+        loop {
+            let a = read_answer(mut c, deadline)?
+            let m = a.message
+            let kind = text_of(m, "type")?
+            if a.last {
+                if kind != "synced" { fail broken("Missing sync summary") }
+                print_line("photos=${count} source_bytes=${bytes} revision=${u64_of(m, "revision")?}")?
+                break
+            }
+            if kind == "deleted" { continue }
+            if kind != "photo" { fail broken("Unexpected photo response") }
+            let .Some(k) = m.get_view("key") else { fail refused("Unexpected photo response") }
+            let key = read_key(k)?
+            check_key(key, root, volume)?
+            bytes = bytes.saturating_add(key.size)
+            count += 1
+            if keys.len() < o.thumbs { keys.push(move key) }
+        }
+        if o.out != "" { std.sys.Fs.make_dir_all(o.out) catch { e => fail io_fault(e) } }
+        if o.cache == "" {
+            let empty = Jpegs { folder: "", budget: 0 }
+            probe_thumbs(mut c, o, peer, keys, mut empty)?
+        } else {
+            let folder = client_folder(o.cache)?
+            let lock = cache_guard(folder)?
+            defer std.sys.Fs.close_quiet(move lock)
+            let cache = open_jpegs(folder, 2_147_483_648)?
+            probe_thumbs(mut c, o, peer, keys, mut cache)?
+        }
+    }
+    print_line("total_sent_bytes=${c.sent} total_received_bytes=${c.received} total_payload_bytes=${c.payload}")?
+}
+
+priv fn save_thumbnail(path: str, jpeg: [u8]) needs { std.sys.Fs } fails { Fault } {
+    // A probe must not overwrite an existing photo or follow an output link.
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 384) catch { e => fail io_fault(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, jpeg) catch { e => {
+        std.sys.Fs.remove(path) catch { cleanup => fail refused("Thumbnail write failed, cleanup failed: ${cleanup.kind.message()}") }
+        fail io_fault(e)
+    } }
+}
+
+priv fn probe_thumbs(mut c: Link, o: ProbeOptions, peer: Peer, keys: [Key], mut cache: Jpegs) needs { Sys } fails { Fault } {
+    for i in 0..keys.len() {
+        let sent = c.sent; let received = c.received
+        let asked = std.sys.Clock.now()
+        let data: Vec<u8> = []
+        let hit = false
+        if cache.find(peer, keys[i], "Thumbnail") is .Some(saved) {
+            let .Some(bytes) = cache_read(saved.path, MAX_PAYLOAD)? else { fail refused("Cached thumbnail disappeared") }
+            data = bytes.into_vec()
+            hit = true
+        } else {
+            let a = render_request(mut c, keys[i], "Thumbnail")?
+            let info = preview_info(a.message, a.payload, "Thumbnail", false)?
+            if cache.budget > 0 { let _ = cache.publish(peer, keys[i], "Thumbnail", info, a.payload)? }
+            data = move a.payload
+        }
+        print_line("thumbnail=${i + 1} latency_ms=${since(asked)} jpeg_bytes=${data.len()} wire_received_bytes=${c.received - received} wire_sent_bytes=${c.sent - sent} source_bytes=${keys[i].size} cache_hit=${hit}")?
+        if o.out != "" {
+            let number = "${10_000 + i}"
+            save_thumbnail(std.path.join(o.out, "thumbnail-${number[1..5]}.jpg"), data)?
+        }
+        if cache.budget > 0 {
+            let before = c.received + c.sent
+            let again = cache.find(peer, keys[i], "Thumbnail")
+            if again is .None { fail refused("Could not reopen saved thumbnail") }
+            print_line("repeat_thumbnail=${i + 1} cache_hit=true wire_bytes=${c.received + c.sent - before}")?
+        }
+    }
+}

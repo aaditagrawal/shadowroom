@@ -1,0 +1,107 @@
+/// Information for the source under the cursor. Never infer original dimensions
+/// from a thumbnail, a decoded playback frame or the display texture.
+namespace shadowroom.desktop
+
+pub fn State.properties_visible(s: State) -> bool {
+    s.mode == .Import && s.import_preview && s.current().is_some() &&
+        (s.import_properties ?? (s.width >= 656.0))
+}
+
+pub fn State.properties_width(s: State) -> f32 {
+    if !s.properties_visible() { return 0.0 }
+    // Reserve 416 logical pixels for the image. An explicit toggle also works below that size.
+    std.num.min(std.num.clamp(s.width - 416.0, 240.0, INFO_W), s.width * 0.6)
+}
+
+pub fn State.preview_width(s: State) -> f32 { s.center_width() - s.properties_width() }
+
+pub fn source_size(bytes: u64) -> str {
+    if bytes < 1000 { return "$bytes B" }
+    for (unit, suffix) in [(1_000_000_000_000u64, "TB"), (1_000_000_000u64, "GB"), (1_000_000u64, "MB"), (1_000u64, "kB")] {
+        if bytes >= unit {
+            let tenths = (bytes / (unit / 100) + 5) / 10
+            return "${tenths / 10}.${tenths % 10} $suffix"
+        }
+    }
+    "$bytes B"
+}
+
+pub fn exposure_line(p: Photo) -> str {
+    let parts: Vec<str> = []
+    for key in ["shutter", "aperture", "iso", "focal"] {
+        let value = info(p, key)
+        if !value.is_empty() { parts.push(if key == "iso" { "ISO $value" } else { value }) }
+    }
+    std.text.join(parts, " · ")
+}
+
+/// Stable accessibility key, title and complete value. Empty values mark section
+/// headings. Only the drawn strings are shortened to fit the panel.
+pub fn source_rows(p: Photo, can_read: bool) -> Vec<(str, str, str)> {
+    let video = is_video(p.path)
+    let rows: Vec<(str, str, str)> = [("name", "", p.name.clone())]
+    let exposure = exposure_line(p)
+    if !exposure.is_empty() { rows.push(("exposure", "Exposure", exposure.clone())) }
+    rows.push(("file", "File", ""))
+    let kind = info(p, "format")
+    if kind.is_empty() { kind = if video { "Video" } else { "Photo" } }
+    rows.push(("format", "Type", kind))
+    let bytes: Option<u64> = try std.num.parse_u64(info(p, "bytes"))
+    if bytes is .Some(n) { rows.push(("bytes", "Size", source_size(n))) }
+    let width = std.num.parse_u64(info(p, "width")) ?? 0
+    let height = std.num.parse_u64(info(p, "height")) ?? 0
+    if width > 0 && height > 0 {
+        let source = info(p, "dimensions_source")
+        let preview = source == "companion" || source == "embedded"
+        rows.push(("dimensions", if preview { "Preview pixels" } else { "Dimensions" }, "$width × $height"))
+    }
+    rows.push(("folder", "Folder", parent_of(p.path)))
+    let pair = info(p, "companion")
+    let sidecars = std.num.parse_u64(info(p, "sidecars")) ?? 0
+    if !pair.is_empty() {
+        rows.push(("companion", "Paired with", base_name(pair)))
+        let size: Option<u64> = try std.num.parse_u64(info(p, "companion_bytes"))
+        if size is .Some(n) { rows.push(("companion-size", "Companion size", source_size(n))) }
+    }
+    if sidecars > 0 { rows.push(("sidecars", "Sidecars", "$sidecars")) }
+    if !pair.is_empty() || sidecars > 0 {
+        let total: Option<u64> = try std.num.parse_u64(info(p, "total_bytes"))
+        if total is .Some(n) { rows.push(("total", "Total size", source_size(n))) }
+    }
+    if p.info.is_empty() {
+        rows.push(("metadata", "", if can_read && !p.info_ready { "Reading properties…" } else { "File metadata unavailable" }))
+        return rows
+    }
+    if video {
+        let duration = std.num.parse_u64(info(p, "duration_ms")) ?? 0
+        let codec = info(p, "codec")
+        let fps = info(p, "fps")
+        if duration > 0 || !codec.is_empty() || !fps.is_empty() {
+            rows.push(("video", "Video", ""))
+            if duration > 0 { rows.push(("duration", "Duration", video_time(duration))) }
+            if !codec.is_empty() { rows.push(("codec", "Codec", codec)) }
+            if !fps.is_empty() { rows.push(("fps", "Frame rate", "$fps fps")) }
+        } else if width == 0 || height == 0 { rows.push(("metadata", "", "Video metadata unavailable")) }
+    }
+    let taken = info(p, "taken")
+    let modified = info(p, "modified")
+    let offset = info(p, "offset")
+    if !taken.is_empty() || !modified.is_empty() {
+        rows.push(("capture", "Capture", ""))
+        if !taken.is_empty() {
+            rows.push(("taken", "Taken", if offset.is_empty() { taken.clone() } else { "$taken $offset" }))
+        } else { rows.push(("modified", "Modified", modified)) }
+    }
+    let make = info(p, "make")
+    let camera = info(p, "camera")
+    let lens = info(p, "lens")
+    if !make.is_empty() || !camera.is_empty() || !lens.is_empty() {
+        rows.push(("equipment", "Equipment", ""))
+        if !make.is_empty() { rows.push(("make", "Make", make)) }
+        if !camera.is_empty() { rows.push(("camera", "Camera", camera)) }
+        if !lens.is_empty() { rows.push(("lens", "Lens", lens)) }
+    } else if !video && taken.is_empty() && exposure.is_empty() {
+        rows.push(("metadata", "", "No capture metadata"))
+    }
+    rows
+}

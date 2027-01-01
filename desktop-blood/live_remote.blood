@@ -1,0 +1,320 @@
+/// Network libraries for automation. Requests go through the same `State` functions, worker and
+/// helper as the network menu, one at a time; only `remote_connect`, `remote_index` and `remote_sync`
+/// make the helper start ssh. Hosts are kept in `remote-hosts.json` and `hosts/ID.json`.
+namespace shadowroom.desktop
+
+pub struct RemoteHost {
+    pub id: str
+    pub name: str
+    pub alias: str
+    pub command: str
+    /// offline, connecting, indexing, connected or error.
+    pub state: str = "offline"
+    pub error: str = ""
+    pub device: str = ""
+    /// ID and label.
+    pub roots: Vec<(str, str)> = []
+    /// The request that `State.net` works on for this host, or 0.
+    pub serial: u64 = 0
+    pub verb: str = ""
+    pub root: str = ""
+    pub offline: bool = false
+}
+
+priv const MOST_HOSTS: u64 = 64
+
+pub fn Live.host_file(l: Live, id: str) -> str { std.path.join(l.folder, "hosts/$id.json") }
+
+priv fn Live.host_at(l: Live, args: std.json.Value) -> u64 fails { Problem } {
+    let id = text_of(args, "host")
+    for k in 0..l.hosts.len() { if l.hosts[k].id == id { return k } }
+    fail Problem { text: "Unknown remote host" }
+}
+
+/// Words of a remote command, with quotes and backslashes taken out. None when it needs a shell.
+pub fn command_words(command: str) -> Option<Vec<str>> {
+    let words: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let quote: u8 = 0
+    let started = false
+    let escaped = false
+    for b in std.bytes.of_str(command) {
+        if b < 32 || b == 127 { return .None }
+        if escaped { word.push_byte(b); escaped = false; continue }
+        if quote == 0 && b == ' ' {
+            if started { words.push(word.to_str() ?? ""); word.clear(); started = false }
+            continue
+        }
+        started = true
+        if quote != 0 && b == quote { quote = 0; continue }
+        if quote == 0 && (b == '\'' || b == '"') { quote = b; continue }
+        if quote == 0 && b == '\\' { escaped = true; continue }
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '/' || b == '.' || b == ':' || b >= 128
+        if (quote == 0 && !plain) || (quote == '"' && (b == '$' || b == '`' || b == '\\')) { return .None }
+        word.push_byte(b)
+    }
+    if quote != 0 || escaped { return .None }
+    if started { words.push(word.to_str() ?? "") }
+    .Some(words)
+}
+
+/// Only the read-only photo server, limited to named folders, may be started on a host.
+priv fn check_command(command: str) fails { Problem } {
+    let why = "remote_command must be: shadowroom-remote serve --stdio --no-discover --root /approved/folder. The program may have an absolute path; quote paths with spaces"
+    let .Some(words) = command_words(command) else { fail Problem { text: why } }
+    if words.len() < 6 || words[1] != "serve" || !(words[0] == "shadowroom-remote" || (words[0].starts_with("/") && words[0].ends_with("/shadowroom-remote"))) { refuse(why)? }
+    let (quiet, stdio, root) = (false, false, false)
+    let i: u64 = 2
+    while i < words.len() {
+        let key = words[i].clone()
+        i += 1
+        if key == "--no-discover" { quiet = true; continue }
+        if key == "--stdio" { stdio = true; continue }
+        if i == words.len() { refuse(why)? }
+        let value = words[i].clone()
+        i += 1
+        match key {
+            "--root" | "--state-dir" => {
+                if !value.starts_with("/") { refuse(why)? }
+                if key == "--root" { root = true }
+            }
+            "--cache-budget-mb" | "--decode-budget-mb" => { let _ = std.num.parse_u64(value) catch { _ => fail Problem { text: why } } }
+            _ => refuse(why)?
+        }
+    }
+    if !quiet || !stdio || !root { refuse(why)? }
+}
+
+priv fn new_host(args: std.json.Value) -> RemoteHost fails { Problem } {
+    let id = text_of(args, "id")
+    if id.is_empty() || id.len() > 128 || id.starts_with(".") || id.starts_with("-") { refuse("The host id needs 1 to 128 letters, digits, dots, dashes or underscores, and starts with a letter or digit")? }
+    for b in std.bytes.of_str(id) {
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.') { refuse("The host id may contain only letters, digits, dots, dashes and underscores")? }
+    }
+    let name = if has_arg(args, "display_name") { text_of(args, "display_name").trim().clone() } else { id.clone() }
+    if name.is_empty() { refuse("Display name must not be empty")? }
+    for b in std.bytes.of_str(name) { if b < 32 || b == 127 { refuse("Display name must not contain control characters")? } }
+    let alias = text_of(args, "ssh_alias")
+    let plain = !alias.is_empty() && alias.len() <= 512 && !alias.starts_with("-")
+    for b in std.bytes.of_str(alias) {
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == ':' || b == '@' || b == '[' || b == ']') { plain = false }
+    }
+    if !plain { refuse("Enter an SSH alias or user@host, without spaces")? }
+    let command = text_of(args, "remote_command")
+    check_command(command)?
+    RemoteHost { id, name, alias, command }
+}
+
+priv fn host_doc(h: RemoteHost) -> str {
+    let c = Doc {}
+    c.str("id", h.id)
+    c.str("display_name", h.name)
+    c.str("ssh_alias", h.alias)
+    c.str("remote_command", h.command)
+    c.done()
+}
+
+pub fn hosts_text(hosts: Vec<RemoteHost>) -> str {
+    let rows: Vec<str> = []
+    for h in hosts { rows.push(host_doc(h)) }
+    "${json_list(rows)}\n"
+}
+
+/// Hosts from the list on disk. Rows that would be refused as new hosts are left out.
+pub fn read_hosts(text: str) -> Vec<RemoteHost> {
+    let out: Vec<RemoteHost> = []
+    let rows = std.json.Value.parse(text) catch { _ => return out }
+    for k in 0..rows.len() {
+        if out.len() >= MOST_HOSTS { break }
+        let .Some(row) = rows.at_view(k) else { continue }
+        let made = try new_host(row)
+        if made is .Ok(h) {
+            let twice = false
+            for x in out { if x.id == h.id { twice = true } }
+            if !twice { out.push(h.clone()) }
+        }
+    }
+    out
+}
+
+/// Add or remove a host. The answer waits until the files are written.
+pub fn Live.change_hosts(mut l: Live, mut s: State, method: str, args: std.json.Value) -> LiveSaving fails { Problem } {
+    if l.folder.is_empty() { refuse("The configuration is still being read; try again")? }
+    for w in l.saving_files { if !(w.after is .Theme) { refuse("Another host change is being saved; try again")? } }
+    let next: Vec<RemoteHost> = []
+    if method == "remote_host_add" {
+        let host = new_host(args)?
+        for h in l.hosts { if h.id == host.id { refuse("Host id already exists")? } }
+        if l.hosts.len() >= MOST_HOSTS { refuse("No more than $MOST_HOSTS hosts can be kept")? }
+        for h in l.hosts { next.push(h.clone()) }
+        next.push(host.clone())
+        let c = Doc {}
+        c.str("ssh_alias", host.alias)
+        c.str("remote_command", host.command)
+        let work: LiveFile = .Hosts { list: hosts_text(next), id: host.id.clone(), config: "${c.done()}\n" }
+        let d = Doc {}
+        d.yes("accepted", true)
+        d.str("host", host.id)
+        d.str("state", "offline")
+        d.str("diagnostic", "Saved without connecting. Call remote_connect, then poll remote_status.")
+        return LiveSaving { serial: 0, ask: 0, work, reply: d.done(), after: .Hosts(move next) }
+    }
+    let k = l.host_at(args)?
+    let id = l.hosts[k].id.clone()
+    let path = l.host_file(id)
+    if s.net.active && s.net.host == path { refuse("The library of this host is open; call remote_disconnect first")? }
+    if l.hosts[k].serial != 0 && s.net.serial == l.hosts[k].serial { s.cancel_network() }
+    for h in l.hosts { if h.id != id { next.push(h.clone()) } }
+    LiveSaving { serial: 0, ask: 0, work: .Hosts { list: hosts_text(next), id: id.clone(), config: "" }, reply: "{\"accepted\":true,\"host\":${quoted(id)},\"operation\":\"remote_host_remove\"}", after: .Hosts(move next) }
+}
+
+/// The network menu keeps recent configuration files; one that is gone must not stay there.
+pub fn forget_host_file(mut s: State, path: str) {
+    if !s.net.hosts.contains(path) { return }
+    let kept: Vec<str> = []
+    for p in s.net.hosts { if p != path { kept.push(p.clone()) } }
+    s.net.hosts = move kept
+    s.remember()
+}
+
+priv fn Live.host_text(l: Live, s: State, k: u64) -> str {
+    let h = l.hosts[k].clone()
+    let d = Doc {}
+    d.raw("config", host_doc(h))
+    d.str("state", h.state)
+    d.maybe("error", h.error)
+    d.maybe("device_id", h.device)
+    d.raw("roots", roots_text(h))
+    d.maybe("operation", if h.serial != 0 { h.verb.clone() } else { "" })
+    d.maybe("root", h.root)
+    let open = s.net.active && s.net.host == l.host_file(h.id)
+    d.yes("library_open", open)
+    if open {
+        d.str("open_root", s.net.root)
+        d.yes("offline", s.net.offline)
+        d.num("photos", s.net.count)
+        d.num("offset", s.net.offset)
+        d.raw("next_offset", if s.net.offset + NET_PAGE < s.net.count { "${s.net.offset + NET_PAGE}" } else { "null" })
+    }
+    d.done()
+}
+
+priv fn roots_text(h: RemoteHost) -> str {
+    let rows: Vec<str> = []
+    for r in h.roots {
+        let d = Doc {}
+        d.str("id", r.0)
+        d.str("label", r.1)
+        rows.push(d.done())
+    }
+    json_list(rows)
+}
+
+priv fn switchable(s: State) fails { Problem } {
+    if s.net.busy { refuse("Another network request is running; poll remote_status or call remote_cancel")? }
+    calm(s)?
+    if s.importing || !s.unsaved.is_empty() || s.decision_writes > 0 { refuse("Wait for imports and decision saves before a network request; retry any unsaved decisions")? }
+    if s.mode == .Import { refuse("Leave Import before opening a network library")? }
+}
+
+/// Note the request that `State` has just taken, or say why it took none.
+priv fn Live.asked(mut l: Live, s: State, k: u64, before: u64, verb: str, root: str, offline: bool) fails { Problem } {
+    if s.net.serial == before || !s.net.busy { refuse("The network request was not accepted: ${s.notice}")? }
+    l.hosts[k].serial = s.net.serial
+    l.hosts[k].verb = verb.clone()
+    l.hosts[k].root = root.clone()
+    l.hosts[k].error = ""
+    l.hosts[k].offline = offline
+    if !offline { l.hosts[k].state = if verb == "roots" { "connecting" } else { "indexing" } }
+}
+
+pub fn Live.remote(mut l: Live, mut s: State, method: str, args: std.json.Value) -> str fails { Problem } {
+    if method == "remote_hosts" || (method == "remote_status" && !has_arg(args, "host")) {
+        let rows: Vec<str> = []
+        for k in 0..l.hosts.len() { rows.push(l.host_text(s, k)) }
+        return "{\"hosts\":${json_list(rows)}}"
+    }
+    let k = l.host_at(args)?
+    let id = l.hosts[k].id.clone()
+    let path = l.host_file(id)
+    let before = s.net.serial
+    match method {
+        "remote_status" => return "{\"host\":${l.host_text(s, k)}}"
+        "remote_roots" => {
+            let d = Doc {}
+            d.str("host", id)
+            d.str("state", l.hosts[k].state)
+            d.maybe("error", l.hosts[k].error)
+            d.raw("roots", roots_text(l.hosts[k]))
+            return d.done()
+        }
+        "remote_connect" => {
+            switchable(s)?
+            let offline = is_true(args, "offline")
+            s.request_roots_for(path, offline, false)
+            l.asked(s, k, before, "roots", "", offline)?
+        }
+        "remote_index" | "remote_sync" | "remote_open" => {
+            switchable(s)?
+            let root = text_of(args, "root")
+            let title = ""
+            for r in l.hosts[k].roots { if r.0 == root { title = r.1.clone() } }
+            if title == "" { refuse(if l.hosts[k].roots.is_empty() { "The roots of this host are not known yet; call remote_connect first" } else { "Unknown root id; use remote_roots" })? }
+            let verb = match method { "remote_index" => "index", "remote_sync" => "sync", _ => "list" }
+            let offset = whole(args, "offset", 0)
+            if offset % NET_PAGE != 0 { refuse("offset must be a multiple of $NET_PAGE")? }
+            let job = NetJob { verb: verb.clone(), host: path, serial: 0, root: root.clone(), title, device: l.hosts[k].device.clone(), offline: verb == "list", offset, interactive: false }
+            if is_true(args, "full") { job.flags = ["--full"] }
+            s.request_page(move job)
+            l.asked(s, k, before, verb, root, verb == "list")?
+        }
+        "remote_cancel" => if l.hosts[k].serial != 0 && l.hosts[k].serial == s.net.serial && s.net.busy { s.cancel_network() }
+        "remote_disconnect" => {
+            if l.hosts[k].serial != 0 && l.hosts[k].serial == s.net.serial && s.net.busy { s.cancel_network() }
+            if s.net.active && s.net.host == path {
+                switchable(s)?
+                s.network_action("network", "close")
+            }
+            l.hosts[k].serial = 0
+            l.hosts[k].state = "offline"
+            l.hosts[k].error = ""
+        }
+        _ => refuse("Unknown remote method")?
+    }
+    let d = Doc {}
+    d.yes("accepted", true)
+    d.str("host", id)
+    d.str("operation", method)
+    d.str("poll", "remote_status")
+    d.done()
+}
+
+/// See how the request of each host ended.
+pub fn Live.follow_remote(mut l: Live, s: State) {
+    for k in 0..l.hosts.len() {
+        if l.hosts[k].serial == 0 { continue }
+        let path = l.host_file(l.hosts[k].id)
+        if s.net.serial == l.hosts[k].serial && s.net.busy { continue }
+        let past = l.hosts[k].serial != s.net.serial
+        l.hosts[k].serial = 0
+        if past {
+            l.hosts[k].state = "offline"
+            l.hosts[k].error = "Cancelled"
+            continue
+        }
+        let good = if l.hosts[k].verb == "roots" { s.tone != .Bad && s.net.pending_host == path } else { s.net.active && s.net.host == path && s.net.root == l.hosts[k].root && s.tone != .Bad }
+        if !good {
+            let why = s.notice.clone()
+            if why.starts_with("Network · ") { why = why["Network · ".len()..why.len()].clone() }
+            l.hosts[k].error = why
+            // Reading saved metadata says nothing about the host.
+            if !l.hosts[k].offline { l.hosts[k].state = "error" }
+            continue
+        }
+        if l.hosts[k].verb == "roots" {
+            l.hosts[k].roots = s.net.choices.clone()
+            l.hosts[k].device = s.net.pending_device.clone()
+        }
+        if !l.hosts[k].offline { l.hosts[k].state = "connected" }
+    }
+}

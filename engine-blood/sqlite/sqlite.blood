@@ -1,0 +1,187 @@
+/// A direct binding to the pinned SQLite amalgamation, shared with the
+/// read-only catalog inspector. Handles are linear and never escape as pointers.
+namespace shadowroom.sqlite
+
+pub extern service Native {
+    priv fn open(path: std.ffi.CStr, @ptr mut db: [u64], flags: i32, vfs: u64) -> i32 = "sqlite3_open_v2"
+    priv fn busy(db: u64, ms: i32) -> i32 = "sqlite3_busy_timeout"
+    priv fn close(db: u64) -> i32 = "sqlite3_close_v2"
+    priv fn prepare(db: u64, sql: std.ffi.CStr, n: i32, @ptr mut handle: [u64], @ptr mut tail: [u64]) -> i32 = "sqlite3_prepare_v2"
+    priv fn step(s: u64) -> i32 = "sqlite3_step"
+    priv fn reset(s: u64) -> i32 = "sqlite3_reset"
+    priv fn finalize(s: u64) -> i32 = "sqlite3_finalize"
+    priv fn bind_int(s: u64, at: i32, value: i64) -> i32 = "sqlite3_bind_int64"
+    priv fn bind_text(s: u64, at: i32, @ptr text: [u8], n: u64, destructor: i64, encoding: u8) -> i32 = "sqlite3_bind_text64"
+    priv fn int(s: u64, column: i32) -> i64 = "sqlite3_column_int64"
+    priv fn kind(s: u64, column: i32) -> i32 = "sqlite3_column_type"
+    priv fn blob(s: u64, column: i32) -> u64 = "sqlite3_column_blob"
+    priv fn bytes(s: u64, column: i32) -> i32 = "sqlite3_column_bytes"
+    priv fn message(db: u64) -> u64 = "sqlite3_errmsg"
+    priv fn length(text: u64, limit: u64) -> u64 = "strnlen"
+    priv fn copy(@ptr mut into: [u8], source: u64, count: u64) -> u64 = "memcpy"
+    priv fn uid() -> u32 = "getuid"
+    priv fn effective_uid() -> u32 = "geteuid"
+    priv fn stat(path: std.ffi.CStr, mut result: std.sys.CStat) -> i32 = "lstat"
+    @target(os: "linux") priv fn publish(dir: i32, from: std.ffi.CStr, dest: i32, to: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "renameat2";
+    @target(os: "macos") priv fn publish_mac(from: std.ffi.CStr, to: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "renamex_np";
+}
+
+pub linear struct Database { priv raw: u64 }
+pub linear struct Statement { priv raw: u64 }
+
+@derive(Eq, std.Show)
+pub struct Error {
+    pub code: i32
+    pub message: str
+}
+
+priv const ROW: i32 = 100
+priv const DONE: i32 = 101
+priv const NULL: i32 = 5
+priv const READ_ONLY: i32 = 1
+priv const READ_WRITE: i32 = 2
+priv const CREATE: i32 = 4
+priv const URI: i32 = 0x40
+priv const FULL_MUTEX: i32 = 0x10000
+priv const NO_FOLLOW: i32 = 0x01000000
+priv const EXTENDED_CODES: i32 = 0x02000000
+
+pub fn Database.open(path: str, writable: bool) -> Database needs { Native } fails { Error } {
+    open_as(path, if writable { READ_WRITE } else { READ_ONLY })?
+}
+
+/// A checkpointed store in immutable URI mode never creates WAL side files.
+pub fn Database.immutable(uri: str) -> Database needs { Native } fails { Error } {
+    open_as(uri, READ_ONLY | URI)?
+}
+
+pub fn Database.create(path: str) -> Database needs { Native } fails { Error } {
+    open_as(path, READ_WRITE | CREATE)?
+}
+
+priv fn open_as(path: str, mode: i32) -> Database needs { Native } fails { Error } {
+    let handle: [u64; 1] = [0]
+    let status = provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path) catch { _ => fail Error { code: 14, message: "The path contains a NUL" } }
+        Native.open(name, mut handle, mode | FULL_MUTEX | NO_FOLLOW | EXTENDED_CODES, 0)
+    }
+    if status == 0 { status = Native.busy(handle[0], 5000) }
+    if status != 0 {
+        if handle[0] != 0 { let _ = Native.close(handle[0]) }
+        fail Error { code: status, message: "Cannot open the catalog" }
+    }
+    Database { raw: handle[0] }
+}
+
+pub fn Database.close(move db: Database) needs { Native } {
+    let Database { raw } = db
+    let _ = Native.close(raw)
+}
+
+priv fn Database.error(db: Database, code: i32) -> Error needs { Native } {
+    let text: [u8; 512] = [0; 512]
+    let ptr = Native.message(db.raw)
+    let n = if ptr == 0 { 0u64 } else { Native.length(ptr, 512) }
+    if n > 0 { let _ = Native.copy(mut text, ptr, n) }
+    Error { code, message: std.text.from_utf8_lossy(text[0..n]) }
+}
+
+/// Best effort during unwinding. SQLite can already have rolled back a
+/// failed transaction, and a second error must not mask the original one.
+pub fn Database.rollback_on_error(db: Database) needs { Native } {
+    let _ = try db.run("ROLLBACK")
+}
+
+pub fn Database.run(db: Database, sql: str) needs { Native } fails { Error } {
+    let s = db.prepare(sql)?
+    defer s.finish()
+    let _ = s.next(db)?
+}
+
+/// Keep the SQL buffer alive until SQLite's tail has been checked. Reject an
+/// empty statement, a second statement, truncated text, and embedded NULs.
+pub fn Database.prepare(db: Database, sql: str) -> Statement needs { Native } fails { Error } {
+    if sql.len() > 2147483647 { fail Error { code: 18, message: "The statement is too long" } }
+    let handle: [u64; 1] = [0]
+    let tail: [u64; 1] = [0]
+    provide { std.mem.Arena } {
+        let text = std.ffi.CStr.from_str(sql) catch { _ => fail Error { code: 21, message: "The statement contains a NUL" } }
+        let status = Native.prepare(db.raw, text, sql.len().to_i32(), mut handle, mut tail)
+        if status != 0 { fail db.error(status) }
+        if handle[0] == 0 || tail[0] != text.as_ptr() + sql.len() {
+            if handle[0] != 0 { let _ = Native.finalize(handle[0]) }
+            fail Error { code: 21, message: "Expected exactly one statement" }
+        }
+    }
+    Statement { raw: handle[0] }
+}
+
+pub fn Statement.next(mut s: Statement, db: Database) -> bool needs { Native } fails { Error } {
+    let code = Native.step(s.raw)
+    if code == ROW { return true }
+    if code != DONE { fail db.error(code) }
+    false
+}
+
+pub fn Statement.finish(move s: Statement) needs { Native } {
+    let Statement { raw } = s
+    let _ = Native.finalize(raw)
+}
+
+pub fn Statement.bind_int(mut s: Statement, db: Database, at: i32, value: i64) needs { Native } fails { Error } {
+    let code = Native.bind_int(s.raw, at, value)
+    if code != 0 { fail db.error(code) }
+}
+
+/// SQLITE_TRANSIENT copies the bytes before the borrow ends. Even a zero-length
+/// string needs a non-null pointer to distinguish it from SQL NULL.
+pub fn Statement.bind_text(mut s: Statement, db: Database, at: i32, text: str) needs { Native } fails { Error } {
+    let code = if text.is_empty() { Native.bind_text(s.raw, at, b"\0", 0, -1, 1) }
+        else { Native.bind_text(s.raw, at, text, text.len(), -1, 1) }
+    if code != 0 { fail db.error(code) }
+}
+
+pub fn Statement.int(s: Statement, column: i32) -> i64 needs { Native } { Native.int(s.raw, column) }
+pub fn Statement.is_null(s: Statement, column: i32) -> bool needs { Native } { Native.kind(s.raw, column) == NULL }
+pub fn Statement.again(mut s: Statement) needs { Native } { let _ = Native.reset(s.raw) }
+
+/// SQLite lends this pointer until conversion, reset or the next step. Copy
+/// exactly the byte count, including embedded NULs and non-UTF-8 path bytes.
+pub fn Statement.bytes(s: Statement, column: i32) -> Vec<u8> needs { Native } {
+    let ptr = Native.blob(s.raw, column)
+    let n = Native.bytes(s.raw, column)
+    if ptr == 0 || n <= 0 { return [] }
+    let out: Vec<u8> = Vec.filled(n.to_u64(), 0)
+    let _ = Native.copy(mut out, ptr, n.to_u64())
+    out
+}
+
+pub fn Statement.text(s: Statement, column: i32) -> str needs { Native } {
+    std.text.from_utf8_lossy(s.bytes(column))
+}
+
+pub fn user_id() -> u32 needs { Native } { Native.uid() }
+
+pub fn owned_directory(path: str) -> bool needs { Native } {
+    provide { std.mem.Arena } {
+        let .Ok(name) = try std.ffi.CStr.from_str(path) else { return false }
+        let info = std.sys.zero_stat()
+        Native.stat(name, mut info) == 0 && std.sys.stat_meta(info).kind == .Dir && std.sys.stat_uid(info) == Native.effective_uid()
+    }
+}
+
+/// Exclusive publication of files and directories. A prior existence check
+/// followed by an ordinary rename could overwrite a concurrent writer.
+pub fn publish(from: str, to: str) needs { Native } fails { std.sys.IoError } {
+    provide { std.mem.Arena } {
+        let old = std.ffi.CStr.from_str(from) catch { _ => fail std.sys.IoError { path: from.clone(), kind: .Invalid } }
+        let new = std.ffi.CStr.from_str(to) catch { _ => fail std.sys.IoError { path: to.clone(), kind: .Invalid } }
+        publish_exclusive(old, new) catch { e => fail std.sys.io_of(e.code, to) }
+    }
+}
+
+priv fn publish_exclusive(old: std.ffi.CStr, new: std.ffi.CStr) needs { Native } fails { std.os.Errno } {
+    if std.os.target() is .Linux { let _ = Native.publish(-100, old, -100, new, 1)? }
+    else if std.os.target() is .MacOs { let _ = Native.publish_mac(old, new, 4)? }
+    else { fail std.os.Errno { code: std.os.ENOSYS } }
+}

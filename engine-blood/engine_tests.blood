@@ -1,0 +1,106 @@
+namespace shadowroom.engine
+
+/// Legacy templates keep Shadowroom Blood's compact {date} spelling.
+priv fn expand(template: str, path: str, meta: Meta, job: str) -> str fails { Problem } {
+    expand_named(template, path, meta, job, Sequence {})?
+}
+
+test "names and kinds" {
+    assert stem("/a/IMG.1.NEF") == "IMG.1"
+    assert stem("/a/.hidden") == ".hidden"
+    assert kind_of("/a/x.CR3") == .Raw
+    assert !kind_of("/a/x.xmp").is_photo()
+    assert !plain_name("a\tb")
+    assert plain_name("é 📷")
+    assert is_within("/a/b/c", "/a/b")
+    assert !is_within("/a/bc", "/a/b")
+}
+
+test "templates" {
+    let meta = Meta { taken: "2026-10-02 14:30:05", camera: "A/B" }
+    assert expand("{YYYY}/{MM}{_job}", "/c/x.jpg", meta, "")? == "2026/10"
+    assert expand("{date}_{time}_{camera}_{original}", "/c/x.jpg", meta, "")? == "20261002_143005_A_B_x"
+    assert expand("{MMM}{_job}", "/c/x.jpg", meta, "Trip")? == "Oct_Trip"
+    for bad in ["{nope}", "{YYYY"] {
+        let refused = false
+        let _ = expand(bad, "/c/x.jpg", meta, "") catch { Problem { .. } => { refused = true; "" } }
+        assert refused
+    }
+}
+
+test "times" {
+    assert time_text(0) == "1970-01-01 00:00:00"
+    assert time_text(1_790_000_000_000) == "2026-09-21 14:13:20"
+}
+
+test "sequence numbers follow groups and reset on a different capture second" {
+    let counts = Map.new<str, u64>()
+    let meta = Meta { taken: "2026-10-02 14:30:05", subsecond: "07", serial: "A/12" }
+    let first = next_number(counts, "2026-10-02", 42, "2027-01-01")
+    assert expand_named("{seq_session:3}-{seq_day:2}-{seq_stored}-{letter}", "file.NEF", meta, "", first)? == "001-01-1-a"
+    assert expand_named("{subsec}_{serial}_{original_ext}_{ext}_{import:YYMMDD}", "file.NEF", meta, "", first)? == "070_A_12_NEF_nef_270101"
+    advance(mut counts, "2026-10-02", 42, first)
+    let next = next_number(counts, "2026-10-02", 42, "")
+    assert next.session == 2 && next.stored == 2 && next.daily == 2 && next.letter == 1
+    let other = next_number(counts, "2026-10-03", 43, "")
+    assert other.daily == 1 && other.session == 2 && other.letter == 0
+    assert letters(25) == "z" && letters(26) == "aa" && letters(701) == "zz" && letters(702) == "aaa"
+}
+
+test "reject malformed counters and unsafe path components" {
+    let meta = Meta { taken: "2026-10-02 14:30:05" }
+    for field in ["{seq:0}", "{seq:19}", "{seq_day:-1}", "{seq::1}", "{seq:}", "{import:}", "}", "/absolute", "bad\\name"] {
+        assert (try expand(field, "/card/photo.jpg", meta, "")) is .Err(_)
+    }
+    for bad in ["", ".", "..", "x/y", "x\\y", ".hidden", "tab\t", "line\nbreak"] {
+        assert (try name_component(bad)) is .Err(_)
+    }
+}
+
+test "choose one JPEG over HEIF, without confusing folders or sidecars" {
+    let entries = ["/a/IMG.NEF", "/a/IMG.HEIC", "/a/img.jpg", "/a/IMG.jpeg", "/b/IMG.NEF"]
+    let pairs = pair_map(entries)
+    assert pairs.len() == 2
+    assert (pairs.lookup("/a/IMG.NEF") ?? "") == "/a/img.jpg"
+    assert (pairs.lookup("/a/img.jpg") ?? "") == "/a/IMG.NEF"
+    assert member_suffix("/a/photo.v1.NEF.xmp") == ".NEF.xmp"
+    assert member_suffix("/a/photo.v1.NEF") == ".NEF"
+    assert sidecar_matches("/a/IMG.NEF.xmp", "/a/img.nef")
+    assert !sidecar_matches("/a/IMG.NEF.xmp", "/a/img.jpg")
+    assert !sidecar_matches("/a/IMG.LRV", "/a/img.jpg")
+    let main = primary_media(["/a/movie.LRV", "/a/movie.MP4", "/b/movie.LRV", "/a/movie.THM"])
+    assert main.len() == 2 && main[0] == "/a/movie.MP4" && main[1] == "/b/movie.LRV"
+}
+
+test "catalog keys identify plain absolute media paths" {
+    assert catalog_key("/folder/été #1.jpg")
+    assert !catalog_key("relative.raw")
+    assert !catalog_key("/folder/../different.png")
+    assert !catalog_key("/folder/entry\n.png")
+    assert !catalog_key("/folder/sidecar.xmp")
+    assert !catalog_key("remote://camera/snap.nef")
+}
+
+
+test "Rust receipt paths and hashes require local media and lowercase BLAKE3" {
+    assert receipt_path("/card/IMG.NEF.xmp")
+    assert !receipt_path("/card/../../other.jpg")
+    assert !receipt_path("video.mp4")
+    assert !receipt_path("/card/camera.ini")
+    assert receipt_hash("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    assert !receipt_hash("0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef")
+    assert !receipt_hash("0123456789abcdef")
+}
+
+test "either camera proxy selects just the matching clip and its companions" {
+    let media = ["/a/clip.mp4", "/a/clip.LRV", "/a/clip.mp4.lrv", "/a/clip.THM", "/a/clip.jpg", "/b/clip.mp4"]
+    for proxy in ["/a/clip.LRV", "/a/clip.mp4.lrv"] {
+        let selected = Set.new<str>()
+        let _ = selected.insert(proxy.clone())
+        let groups = grouped_inputs(media, selected, true)
+        assert groups.len() == 1 && groups[0].lead == "/a/clip.mp4"
+        assert groups[0].media.len() == 1 && groups[0].sidecars.len() == 3
+        assert grouped_inputs(media, selected, false).len() == 0
+        assert owner_stem(proxy) == "clip"
+    }
+}

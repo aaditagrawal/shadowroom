@@ -2,7 +2,7 @@
 """Measure how the native desktop responds to input, frame by frame (Linux/X11).
 
     uv run --no-project python scripts/native-responsiveness.py \
-        --binary target/release/shadowroom --photos /path/to/demo/photos \
+        --binary scripts/blood-native/run --photos /path/to/demo/photos \
         --output /tmp/shadowroom-hi-1
 
 The app runs on a private rootful Xwayland server with private HOME and XDG

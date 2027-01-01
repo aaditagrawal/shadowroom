@@ -1,0 +1,476 @@
+namespace shadowroom.desktop
+
+priv fn sample(n: u64) -> State {
+    let photos: Vec<Photo> = []
+    for i in 0..n { photos.push(Photo { path: "/p/$i.jpg", name: "$i.jpg" }) }
+    let s = State {}
+    s.load("/p", move photos)
+    s
+}
+
+priv fn press(mut s: State, spec: str) {
+    let k = bloodui.Keystroke.parse(spec) catch { _ => bloodui.Keystroke { key: "" } }
+    s.key(k, [])
+}
+
+priv fn saves(s: State) -> u64 {
+    let n: u64 = 0
+    for op in s.ops { if op is .Save { .. } { n += 1 } }
+    n
+}
+
+test "decisions are queued for saving and undo restores them" {
+    let s = sample(3)
+    press(mut s, "p")
+    press(mut s, "4")
+    assert s.photos[0].flag == 1 && s.photos[0].rating == 4
+    assert saves(s) == 2 && s.pending == 2
+    press(mut s, "ctrl-z")
+    assert s.photos[0].flag == 1 && s.photos[0].rating == 0
+    press(mut s, "ctrl-shift-z")
+    assert s.photos[0].rating == 4 && saves(s) == 4
+}
+
+test "repeating a decision saves nothing" {
+    let s = sample(1)
+    press(mut s, "p")
+    press(mut s, "p")
+    assert saves(s) == 1
+}
+
+test "quit wins in every view, dialog and text field" {
+    for mode in [Mode.Import, Mode.Catalog, Mode.Review, Mode.Compare, Mode.Survey] {
+        for dialog in [Dialog.None, Dialog.Folder, Dialog.Export, Dialog.Help, Dialog.Palette, Dialog.Search, Dialog.Trash, Dialog.Preferences, Dialog.Ratings] {
+            for spec in ["ctrl-q", "cmd-q"] {
+                let s = sample(2)
+                s.set_mode(mode)
+                s.dialog = dialog
+                s.query = "abc"
+                s.focus = "flag:1"
+                s.focus_visible = true
+                press(mut s, spec)
+                assert s.quitting
+                assert s.query == "abc" && s.photos[0].flag == 0
+            }
+        }
+    }
+}
+
+test "quit waits for saves and Escape cancels it" {
+    let s = sample(2)
+    press(mut s, "x")
+    s.request_quit()
+    s.ops = []
+    assert !s.can_exit()
+    press(mut s, "escape")
+    assert !s.quitting
+    s.request_quit()
+    s.pending = 0
+    assert s.can_exit()
+}
+
+test "a failed save blocks quitting until the user agrees" {
+    let s = sample(2)
+    s.unsaved.push("/p/0.jpg")
+    s.request_quit()
+    assert !s.can_exit() && s.dialog == .Unsaved
+    s.run("quit-anyway")
+    assert s.can_exit()
+}
+
+test "keeping the app open retries failed saves" {
+    let s = sample(2)
+    s.unsaved.push("/p/0.jpg")
+    s.request_quit()
+    s.run("close")
+    assert !s.quitting && s.unsaved.is_empty() && saves(s) == 1 && s.pending == 1
+}
+
+test "escape from the unsaved dialog also retries" {
+    let s = sample(1)
+    s.unsaved.push("/p/0.jpg")
+    s.request_quit()
+    s.dialog = .Unsaved
+    press(mut s, "escape")
+    assert !s.quitting && s.dialog == .None && s.unsaved.is_empty() && s.pending == 1
+}
+
+test "a typed path is the export folder without browsing to it first" {
+    let s = sample(1)
+    s.features.push("export")
+    s.open_dialog(.Export)
+    s.query = "/tmp/new place"
+    press(mut s, "ctrl-enter")
+    let sent = false
+    for op in s.ops { if op is .Export { folder, .. } { sent = folder == "/tmp/new place" } }
+    assert sent
+}
+
+test "typing in a field never rates photos" {
+    let s = sample(3)
+    press(mut s, "ctrl-f")
+    press(mut s, "1")
+    press(mut s, "p")
+    assert s.query == "1p" && s.photos[0].rating == 0 && s.photos[0].flag == 0
+    press(mut s, "backspace")
+    assert s.query == "1"
+    press(mut s, "enter")
+    assert s.dialog == .None && s.current() == .Some(1)
+}
+
+test "arrows, rows and extended selection" {
+    let s = sample(40)
+    let cols = s.grid().cols
+    press(mut s, "down")
+    assert s.cursor == cols
+    press(mut s, "shift-right")
+    press(mut s, "shift-right")
+    assert s.selected_count() == 3
+    press(mut s, "5")
+    assert saves(s) == 3
+    press(mut s, "escape")
+    assert s.selected_count() == 1
+    press(mut s, "end")
+    assert s.cursor == 39
+    press(mut s, "right")
+    assert s.cursor == 39 && s.notice == "Last photo"
+    press(mut s, "home")
+    assert s.cursor == 0
+}
+
+test "a multi-selection limits Review and is released by Catalog" {
+    let s = sample(9)
+    press(mut s, "shift-right")
+    press(mut s, "enter")
+    assert s.mode == .Review && s.shown.len() == 2
+    press(mut s, "g")
+    assert s.mode == .Catalog && s.shown.len() == 9
+}
+
+test "automatic advance moves on in Review only" {
+    let s = sample(3)
+    s.auto_advance = true
+    press(mut s, "p")
+    assert s.cursor == 0
+    press(mut s, "l")
+    press(mut s, "p")
+    assert s.cursor == 0 || s.cursor == 1
+    press(mut s, "x")
+    assert s.photos[s.shown[s.cursor]].flag == 0
+}
+
+test "a decision that leaves the filter keeps the place" {
+    let s = sample(4)
+    s.run("filter:unreviewed")
+    press(mut s, "right")
+    press(mut s, "p")
+    assert s.shown.len() == 3 && s.current() == .Some(2)
+}
+
+test "compare pins the left photo, skips it and rates the active side" {
+    let s = sample(4)
+    press(mut s, "c")
+    assert s.left_index() == .Some(0) && s.current() == .Some(1)
+    press(mut s, "left")
+    assert s.current() == .Some(1)
+    press(mut s, "tab")
+    press(mut s, "3")
+    assert s.photos[0].rating == 3 && s.photos[1].rating == 0
+    press(mut s, "shift-p")
+    assert s.photos[0].flag == 1 && s.photos[1].flag == -1
+}
+
+test "engine rows parse, clamp and skip damage" {
+    let rows = parse_list("5\t1\tgreen\t/a/b c.jpg\nbad\n9\t-7\tnone\t/a/a.jpg\n1\t0\tnone\trelative.jpg\n", true)
+    assert rows.len() == 2
+    assert rows[0].name == "a.jpg" && rows[0].rating == 5 && rows[0].flag == -1
+    assert rows[1].path == "/a/b c.jpg" && rows[1].label == 3
+}
+
+test "settings survive a round trip" {
+    let s = sample(1)
+    s.run("theme:3")
+    s.auto_advance = true
+    s.run("text-size:125")
+    let other = State {}
+    assert other.apply_settings(s.settings_text()) == "/p"
+    assert other.theme == 3 && other.auto_advance && other.text_size == 125
+}
+
+test "system preferences apply until the user chooses" {
+    let s = sample(1)
+    let wants = System { text: 125, contrast: true, dark: false }
+    s.follow(wants)
+    assert s.text_size == 125 && s.theme == 2
+    s.run("theme:system")
+    assert s.theme == 3
+    s.run("theme:0")
+    s.run("text-size:100")
+    s.follow(wants)
+    assert s.theme == 0 && s.text_size == 100
+    s.run("text-size:system")
+    assert s.text_size == 125
+    let other = State {}
+    let _ = other.apply_settings(s.settings_text())
+    other.follow(System {})
+    assert other.theme == 0 && other.theme_from == .User && !other.text_chosen && other.text_size == 100
+}
+
+test "assistive text replaces the field and nothing else" {
+    let s = sample(3)
+    s.fill("5")
+    assert s.query.is_empty()
+    press(mut s, "ctrl-f")
+    press(mut s, "x")
+    s.fill("1.jpg\nsecond line")
+    assert s.query == "1.jpg" && s.dialog == .Search && s.photos[0].rating == 0
+    s.fill("")
+    assert s.query.is_empty()
+}
+
+test "text scale factors parse" {
+    assert percent_of("1.25") == 125 && percent_of("1.5") == 150 && percent_of("2") == 200
+    assert percent_of("") == 0 && percent_of("x") == 0 && percent_of("1.2.3") == 0
+}
+
+test "every view registers named controls with unique ids" {
+    for mode in [Mode.Import, Mode.Catalog, Mode.Review, Mode.Compare, Mode.Survey] {
+        for dialog in [Dialog.None, Dialog.Folder, Dialog.Help, Dialog.Palette, Dialog.Trash, Dialog.Preferences, Dialog.Ratings, Dialog.Unsaved] {
+            let s = sample(12)
+            s.features = ["label", "export", "trash", "info", "duplicates", "groups", "eyes", "mark", "import"]
+            s.set_mode(mode)
+            s.dialog = dialog
+            let c = Ctx { th: theme_dark(), shelf: Shelf {}, controls: [] }
+            let _ = view(s, mut c)
+            assert !c.controls.is_empty()
+            let seen: Set<u64> = Set.new()
+            for x in c.controls {
+                assert !x.label.is_empty()
+                let id = node_id(x.id)
+                assert id > 0 && id <= 0x7FFF_FFFF_FFFF_FFFF
+                if x.id != "close" { assert seen.insert(id) }
+            }
+        }
+    }
+}
+
+test "Tab reaches controls and Enter runs the focused one" {
+    let s = sample(3)
+    let c = Ctx { th: theme_dark(), shelf: Shelf {}, controls: [] }
+    let _ = view(s, mut c)
+    let tab = bloodui.Keystroke { key: "tab" }
+    s.key(tab, c.controls)
+    assert s.focus == "sidebar" && s.focus_visible
+    s.key(bloodui.Keystroke { key: "enter" }, c.controls)
+    assert !s.sidebar
+    s.key(bloodui.Keystroke { key: "f6" }, c.controls)
+    assert s.focus != "sidebar"
+}
+
+test "textures are bounded and recycled" {
+    let shelf = Shelf {}
+    for i in 0..400 {
+        shelf.frame += 1
+        let _ = shelf.want("/p/$i", .Large, .None)
+    }
+    assert shelf.texs.len() == 12
+    assert shelf.next().is_some()
+}
+
+test "histogram counts, clipping and image" {
+    let bins = histogram_bins([0, 0, 0, 255, 255, 255, 255, 255])
+    assert bins[0] == 1 && bins[255] == 1 && bins[767] == 1
+    let (low, high) = clipped(bins)
+    assert low == 500 && high == 500
+    let drawn = histogram_image(bins, true, false)
+    assert drawn.pixels.len() == 512 * 184 * 4
+}
+
+priv fn marks(s: State) -> u64 {
+    let n: u64 = 0
+    for op in s.ops { if op is .Mark { .. } { n += 1 } }
+    n
+}
+
+test "a decision on a selection is one batch, and so is its undo" {
+    let s = sample(4)
+    s.features = ["mark", "label"]
+    s.photos[1].rating = 2
+    press(mut s, "ctrl-a")
+    press(mut s, "p")
+    assert marks(s) == 1 && saves(s) == 0 && s.pending == 1
+    for op in s.ops { if op is .Mark { rating, flag, label, files } { assert rating == "-" && flag == "1" && label == "-" && files.len() == 4 } }
+    press(mut s, "ctrl-z")
+    assert marks(s) == 2 && s.pending == 2
+    for p in s.photos { assert p.flag == 0 }
+    assert s.photos[1].rating == 2
+}
+
+test "an engine without batches still saves every photo" {
+    let s = sample(3)
+    press(mut s, "ctrl-a")
+    press(mut s, "x")
+    assert marks(s) == 0 && saves(s) == 3 && s.pending == 3
+}
+
+test "checks add hints, filter in group order and never decide" {
+    let s = sample(5)
+    s.features = ["duplicates", "groups", "eyes"]
+    s.run("check:duplicates")
+    assert s.checking == .Some(.Duplicates) && s.pending == 0 && s.filter == .All
+    let gen = s.gen
+    s.checked_step(.Duplicates, gen, [("/p/4.jpg", 1, 0), ("/p/0.jpg", 1, 0), ("/p/1.jpg", 2, 0), ("/p/3.jpg", 2, 0), ("/p/2.jpg", 3, 0), ("/x.jpg", 3, 0)], "")
+    assert s.check_done(.Duplicates) && s.count(.Duplicates) == 4 && s.photos[2].copies == 0
+    s.run("check:duplicates")
+    assert s.filter == .Duplicates && s.shown == [0, 4, 1, 3]
+    for p in s.photos { assert p.flag == 0 && p.rating == 0 && !p.path.is_empty() }
+    assert saves(s) == 0 && s.undo.is_empty()
+    s.photos[4].copies = 0
+    s.drop_lone(.Duplicates)
+    assert s.count(.Duplicates) == 2
+}
+
+test "answers for an earlier folder are dropped" {
+    let s = sample(2)
+    s.features = ["duplicates"]
+    s.run("check:duplicates")
+    let old = s.gen
+    s.load("/q", [Photo { path: "/p/0.jpg", name: "0.jpg" }, Photo { path: "/p/1.jpg", name: "1.jpg" }])
+    assert s.checking.is_none()
+    s.run("check:duplicates")
+    s.checked_step(.Duplicates, old, [("/p/0.jpg", 1, 0), ("/p/1.jpg", 1, 0)], "")
+    assert !s.check_done(.Duplicates) && s.count(.Duplicates) == 0 && s.checking == .Some(.Duplicates)
+}
+
+test "the eyes check runs in steps, counts failures and can stop" {
+    let s = sample(10)
+    s.features = ["eyes"]
+    s.run("check:eyes")
+    assert s.ops.len() == 1
+    let rows: Vec<(str, u64, u64)> = []
+    for i in 0..7 { rows.push(("/p/$i.jpg", if i == 3 { 1 } else { 0 }, 1)) }
+    let gen = s.gen
+    s.checked_step(.Eyes, gen, rows, "")
+    assert s.eyes_at == 8 && s.ops.len() == 2 && !s.check_done(.Eyes)
+    s.checked_step(.Eyes, gen, [("/p/8.jpg", 0, 0), ("/p/9.jpg", 0, 0)], "")
+    assert s.check_done(.Eyes) && s.count(.Eyes) == 1 && s.eyes_failed == 1 && s.photos[3].flag == 0
+    let t = sample(10)
+    t.features = ["eyes"]
+    t.run("check:eyes")
+    t.run("check:eyes")
+    let stale = t.gen - 1
+    t.checked_step(.Eyes, stale, rows, "")
+    assert t.checking.is_none() && !t.check_done(.Eyes) && t.count(.Eyes) == 0
+}
+
+test "brackets walk bursts and shift P resolves one in review" {
+    let s = sample(6)
+    s.features = ["groups"]
+    s.checked[1] = true
+    for i in [1u64, 2] { s.photos[i].burst = 1 }
+    for i in [4u64, 5] { s.photos[i].burst = 2 }
+    press(mut s, "]")
+    assert s.cursor == 1
+    press(mut s, "]")
+    assert s.cursor == 4
+    press(mut s, "[")
+    assert s.cursor == 1
+    s.set_mode(.Review)
+    press(mut s, "shift-p")
+    assert s.photos[1].flag == 1 && s.photos[2].flag == -1 && s.photos[0].flag == 0 && s.photos[4].flag == 0
+}
+
+test "the counter follows the active side of compare" {
+    let s = sample(5)
+    s.go(2, false)
+    s.set_mode(.Compare)
+    assert s.position() == 4
+    s.on_left = true
+    assert s.position() == 3
+}
+
+test "check rows parse and skip damage" {
+    let d = parse_check(.Duplicates, "1\t/a b.jpg\nbad\n2\trelative.jpg\n")
+    assert d.len() == 1 && d[0].0 == "/a b.jpg" && d[0].1 == 1
+    let e = parse_check(.Eyes, "1\t2\t90\t/a.jpg\n0\t0\t/b.jpg\n")
+    assert e.len() == 1 && e[0].1 == 1 && e[0].2 == 2
+}
+
+test "both zoomed panes outrank read-ahead and obsolete requests never start" {
+    let s = sample(6)
+    s.set_mode(.Review)
+    s.go(3, false)
+    let shelf = Shelf { frame: 1 }
+    let old = shelf.want("/p/stale.jpg", .Large, .None)
+    shelf.frame += 1
+    let thumb = shelf.want("/p/2.jpg", .Thumb, .None)
+    let fitted = shelf.want("/p/3.jpg", .Large, .None)
+    let right = shelf.want("/p/3.jpg", .Full, .Peaking)
+    let left = shelf.want("/p/4.jpg", .Full, .Peaking)
+    shelf.neighbours(s)
+    for i in [right, left, fitted, thumb] {
+        assert shelf.next() == .Some(i)
+        shelf.texs[i].load = .Loading
+    }
+    let first = shelf.next() ?? std.u64.MAX
+    assert shelf.texs[first].path == "/p/4.jpg" && shelf.texs[first].ahead
+    shelf.texs[first].load = .Loading
+    let other = shelf.next() ?? std.u64.MAX
+    assert shelf.texs[other].path == "/p/2.jpg"
+    shelf.texs[other].load = .Loading
+    assert shelf.next().is_none() && shelf.texs[old].load == .Wanted
+    shelf.frame += 1
+    s.go(2, false)
+    shelf.neighbours(s)
+    let previous = shelf.next() ?? std.u64.MAX
+    assert shelf.texs[previous].path == "/p/1.jpg" && shelf.texs[previous].size == .Large
+}
+
+test "read-ahead avoids videos and the pinned image, and keeps a visible fallback" {
+    let s = sample(5)
+    s.set_mode(.Compare)
+    s.photos[2].path = "/p/clip.MP4"
+    let shelf = Shelf { frame: 1 }
+    let pinned = shelf.want("/p/0.jpg", .Large, .None)
+    shelf.neighbours(s)
+    assert shelf.texs.len() == 1 && !shelf.texs[pinned].ahead
+    shelf.texs[pinned].load = .Ready
+    for i in 1..12 { let _ = shelf.want("/p/$i.jpg", .Large, .None) }
+    shelf.frame += 1
+    assert shelf.hold("/p/0.jpg", .Large) == .Some(pinned)
+    let _ = shelf.want("/p/new.jpg", .Large, .None)
+    assert shelf.ready("/p/0.jpg", .Large) == .Some(pinned)
+}
+
+test "find distinguishes same-name photos and folders in Catalog and the command palette" {
+    let s = State {}
+    s.load("/shoot", [
+        Photo { name: "001.jpg", path: "/shoot/Card A/DCIM/001.jpg" }
+        Photo { name: "001.jpg", path: "/shoot/Card B/DCIM/001.jpg" }
+    ])
+    for mode in [Dialog.Search, Dialog.Palette] {
+        s.open_dialog(mode)
+        s.fill("DCIM")
+        let folders = s.rows()
+        assert folders.len() == 2 && folders[0].1 == "Folder in Card A" && folders[1].1 == "Folder in Card B"
+        s.fill("001")
+        let files = s.rows()
+        assert files.len() == 2 && files[0].1 == "Photo in Card A/DCIM" && files[1].1 == "Photo in Card B/DCIM"
+        s.run(files[1].2)
+        assert s.current() == .Some(1)
+    }
+}
+
+test "a first session offers folder, card and shortcut help without a modal" {
+    let s = State { features: ["drives", "import"] }
+    let c = Ctx { th: theme_dark(), shelf: Shelf {}, controls: [] }
+    let _ = view(s, mut c)
+    let ids = Set.new<str>()
+    for control in c.controls { assert ids.insert(control.id.clone()) }
+    assert ids.contains("start-folder") && ids.contains("choose:drives") && ids.contains("getting-started")
+    assert ids.contains("welcome:Enter") && s.dialog == .None
+    s.run("getting-started")
+    assert s.dialog == .Help
+    press(mut s, "ctrl-q")
+    assert s.can_exit()
+}

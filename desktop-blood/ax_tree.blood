@@ -1,0 +1,257 @@
+namespace shadowroom.desktop
+
+// Adapted from Photonic for Shadowroom under Apache-2.0.
+
+// Roles 0..12 follow Shadowroom's mapping from BloodUI controls.
+priv fn ax_role(role: u64) -> i32 needs { Ax } {
+    let names = [c"panel", c"button", c"label", c"entry", c"image", c"list item", c"check box",
+                 c"slider", c"menu item", c"statusbar", c"dialog", c"heading", c"page tab", c"application", c"frame"]
+    let kind = Ax.role(names[role])
+    // Accept either public ATK name for a button.
+    if role == 1 && kind == 0 { Ax.role(c"push button") } else { kind }
+}
+
+@inline(always)
+priv fn ax_rename(obj: u64, label: [u8]) needs { Ax } {
+    let old = Ax.name(obj)
+    if old != 0 && Ax.length(old, label.len() + 1) == label.len() && (label.len() == 0 || Ax.compare(old, label) == 0) { return }
+    if label.len() == 0 { Ax.set_name(obj, c"".as_ptr()); return }
+    let text = Ax.valid(label)
+    Ax.set_name(obj, text)
+    Ax.free(text)
+}
+
+priv fn ax_create(role: u64, id: u64, label: [u8], queue: u64) -> u64 needs { Ax } {
+    let name = match role {
+        14 => c"ShadowroomFrame"
+        3 => c"ShadowroomEntry"
+        7 => c"ShadowroomSlider"
+        _ => c"ShadowroomNode"
+    }
+    let obj = Ax.create(Ax.lookup_type(name), 0, 0, 0)
+    let ptr = Ax.allocate(std.mem.size_of<AxNode>())
+    Ax.attach(obj, c"shadowroom-ax-node", ptr, Ax.cb_dispose().raw())
+    let n = AxNode { id, queue, layout: AxLayout { role, obj } }
+    if role == AX_ENTRY { n.text = Ax.duplicate(c"".as_ptr()) }
+    if role == AX_APP || role == AX_FRAME { n.children = Ax.new_array() }
+    ax_store_at(ptr, n)
+    Ax.initialize(obj, 0)
+    Ax.set_role(obj, ax_role(role))
+    ax_rename(obj, label)
+    obj
+}
+
+priv fn ax_append(parent: u64, child: u64) needs { Ax } {
+    let list = ax_node(parent).children
+    let index = ax_children(list).count
+    Ax.append(list, child)
+    Ax.set_parent(child, parent)
+    ax_child_changed(parent, index, child, true)
+}
+
+priv fn ax_remove(parent: u64, index: u32) needs { Ax } {
+    let child = Ax.remove(ax_node(parent).children, index)
+    let n = ax_node(child)
+    n.defunct = 1
+    ax_store(child, n)
+    Ax.changed(child, Ax.state_type(c"defunct"), 1)
+    ax_child_changed(parent, index, child, false)
+    Ax.set_parent(child, 0)
+    Ax.release(child)
+}
+
+priv fn ax_index(obj: u64) -> i32 needs { Ax } {
+    let parent = Ax.parent(obj)
+    if parent == 0 { return -1 }
+    let index: [u32; 1] = [0]
+    let list = ax_node(parent).children
+    if list == 0 || Ax.find(list, obj, mut index) == 0 { -1 } else { index[0].to_i32() }
+}
+
+@c_fn("photo_ax_cb_index")
+pub fn ax_cb_index(obj: u64) -> i32 needs { Ax } { ax_index(obj) }
+
+@c_fn("photo_ax_cb_child_count")
+pub fn ax_cb_child_count(obj: u64) -> i32 needs { Ax } { ax_children(ax_node(obj).children).count.to_i32() }
+
+@c_fn("photo_ax_cb_child")
+pub fn ax_cb_child(obj: u64, index: i32) -> u64 needs { Ax } {
+    if index < 0 { return 0 }
+    let child = ax_child(ax_children(ax_node(obj).children), index.to_u64())
+    if child == 0 { 0 } else { Ax.retain(child) }
+}
+
+priv fn ax_include(set: u64, name: std.ffi.CStr) needs { Ax } {
+    let _ = Ax.add_state(set, Ax.state_type(name))
+}
+
+@c_fn("photo_ax_cb_states")
+pub fn ax_cb_states(obj: u64) -> u64 needs { Ax } {
+    let n = ax_node(obj)
+    let set = Ax.states()
+    if n.defunct != 0 { ax_include(set, c"defunct"); return set }
+    ax_include(set, c"visible")
+    ax_include(set, c"showing")
+    if n.layout.flags & AX_DISABLED == 0 {
+        ax_include(set, c"enabled")
+        ax_include(set, c"sensitive")
+    }
+    if n.layout.role == AX_FRAME { ax_include(set, c"active") }
+    if n.layout.flags & (AX_INVOKE | AX_FOCUS) != 0 { ax_include(set, c"focusable") }
+    if n.layout.flags & AX_FOCUS != 0 { ax_include(set, c"focused") }
+    if n.layout.role == 6 { ax_include(set, c"checkable") }
+    if n.layout.flags & AX_INDETERMINATE != 0 { ax_include(set, c"indeterminate") }
+    if n.layout.flags & AX_CHECKED != 0 { ax_include(set, c"checked") }
+    if n.layout.role == 5 || n.layout.role == 12 { ax_include(set, c"selectable") }
+    if n.layout.flags & AX_SELECTED != 0 { ax_include(set, c"selected") }
+    if n.layout.role == AX_ENTRY {
+        ax_include(set, c"single-line")
+        if n.layout.flags & AX_DISABLED == 0 { ax_include(set, c"editable") }
+    }
+    if n.layout.role == 10 { ax_include(set, c"modal") }
+    set
+}
+
+@inline(always)
+priv fn ax_pixel(v: f32) -> i32 {
+    if v.is_finite() { v.clamp(-10000000.0, 10000000.0).to_i32() } else { 0 }
+}
+
+@inline(always)
+priv fn ax_bounds(x: f32, y: f32, w: f32, h: f32) -> AxRect {
+    AxRect { x: ax_pixel(x), y: ax_pixel(y), w: std.num.max(0, ax_pixel(w)), h: std.num.max(0, ax_pixel(h)) }
+}
+
+priv fn ax_hit(r: AxRect, x: i32, y: i32) -> bool {
+    x >= r.x && y >= r.y && x.to_i64() - r.x.to_i64() < r.w.to_i64() && y.to_i64() - r.y.to_i64() < r.h.to_i64()
+}
+
+// Window-relative coordinates are available on both Wayland and X11.
+@c_fn("photo_ax_cb_extents")
+pub fn ax_cb_extents(obj: u64, x: u64, y: u64, w: u64, h: u64, _space: i32) needs { Ax } {
+    let r = ax_node(obj).layout.rect
+    ax_integer(x, r.x)
+    ax_integer(y, r.y)
+    ax_integer(w, r.w)
+    ax_integer(h, r.h)
+}
+
+@c_fn("photo_ax_cb_contains")
+pub fn ax_cb_contains(obj: u64, x: i32, y: i32, _space: i32) -> i32 needs { Ax } {
+    ax_bool(ax_hit(ax_node(obj).layout.rect, x, y))
+}
+
+@c_fn("photo_ax_cb_point")
+pub fn ax_cb_point(obj: u64, x: i32, y: i32, _space: i32) -> u64 needs { Ax } {
+    let a = ax_children(ax_node(obj).children)
+    let i = a.count.to_u64()
+    while i > 0 {
+        i -= 1
+        let child = ax_child(a, i)
+        if ax_hit(ax_node(child).layout.rect, x, y) { return Ax.retain(child) }
+    }
+    0
+}
+
+priv fn ax_update_flags(obj: u64, changed: u64, flags: u64) needs { Ax } {
+    if changed & AX_DISABLED != 0 {
+        let enabled = ax_bool(flags & AX_DISABLED == 0)
+        Ax.changed(obj, Ax.state_type(c"enabled"), enabled)
+        Ax.changed(obj, Ax.state_type(c"sensitive"), enabled)
+    }
+    if changed & AX_INDETERMINATE != 0 { Ax.changed(obj, Ax.state_type(c"indeterminate"), ax_bool(flags & AX_INDETERMINATE != 0)) }
+    if changed & AX_CHECKED != 0 { Ax.changed(obj, Ax.state_type(c"checked"), ax_bool(flags & AX_CHECKED != 0)) }
+    if changed & AX_SELECTED != 0 { Ax.changed(obj, Ax.state_type(c"selected"), ax_bool(flags & AX_SELECTED != 0)) }
+    if changed & AX_FOCUS != 0 { Ax.changed(obj, Ax.state_type(c"focused"), ax_bool(flags & AX_FOCUS != 0)) }
+}
+
+priv fn ax_begin(mut s: AxSession, title: [u8], width: f32, height: f32, bridge: bool) needs { Ax } {
+    if !ax_layouts_match() { return }
+    s.generation += 1
+    if s.root == 0 {
+        ax_register()
+        s.number_type = Ax.lookup_type(c"gdouble")
+        s.string_type = Ax.lookup_type(c"gchararray")
+        s.nodes = Ax.table(0, 0)
+        s.actions = Ax.queue()
+        s.root = ax_create(AX_APP, 0, title, 0)
+        s.frame = ax_create(AX_FRAME, 0, title, 0)
+        // Class initialization registers the interfaces and their signals.
+        // Resolve the two frequently emitted ids once for slider drags.
+        let slider = Ax.lookup_type(c"ShadowroomSlider")
+        let cls = Ax.class_ref(slider)
+        s.bounds_signal = Ax.signal_id(c"bounds-changed", Ax.component_type())
+        s.value_signal = Ax.signal_id(c"value-changed", slider)
+        Ax.class_unref(cls)
+        if Ax.program() == 0 { Ax.name_program(Ax.name(s.root)) }
+        ax_install(mut s)
+        ax_set_root(s.root)
+        if bridge { s.registered = ax_bool(Ax.start(0, 0) == 0) }
+        ax_append(s.root, s.frame)
+        ax_signal(s.frame, c"activate")
+    }
+    ax_rename(s.frame, title)
+    let rect = ax_bounds(0.0, 0.0, width, height)
+    for obj in [s.root, s.frame] {
+        let n = ax_node(obj)
+        n.layout.rect = rect
+        ax_store(obj, n)
+    }
+}
+
+// Returns true on the first publication of an id in this frame.
+@inline(always)
+priv fn ax_publish(s: AxSession, id: u64, kind: u64, label: [u8], x: f32, y: f32, w: f32, h: f32, flags: u64) -> bool needs { Ax } {
+    if id == 0 || id > 9223372036854775807 { return false }
+    if s.root == 0 { return false }
+    let role = if kind < AX_APP { kind } else { 0 }
+    let address = ax_find(s, id)
+    let n = AxLayout {}
+    if address != 0 { let _ = Ax.layout(mut n, address, std.mem.size_of<AxLayout>()) }
+    let obj = n.obj
+    let first = obj == 0 || n.seen != s.generation
+    if obj != 0 && n.role != role {
+        let index = ax_index(obj)
+        let _ = Ax.erase(s.nodes, id)
+        if index >= 0 { ax_remove(s.frame, index.to_u32()) }
+        obj = 0
+    }
+    let fresh = obj == 0
+    if fresh {
+        obj = ax_create(role, id, label, s.actions)
+        address = Ax.data(obj, c"shadowroom-ax-node")
+        n = AxLayout { role, obj }
+        let _ = Ax.insert(s.nodes, id, address)
+    } else { ax_rename(obj, label) }
+    let rect = ax_bounds(x, y, w, h)
+    let moved = n.rect != rect
+    let changed = n.flags ^ flags
+    if !fresh && !moved && changed == 0 {
+        if first { ax_write(address, s.generation) }
+        return first
+    }
+    n.rect = rect
+    n.flags = flags
+    n.seen = s.generation
+    let _ = Ax.put_layout(address, n, std.mem.size_of<AxLayout>())
+    if fresh { ax_append(s.frame, obj) } else if moved { ax_moved(s, obj, rect) }
+    if changed != 0 { ax_update_flags(obj, changed, flags) }
+    first
+}
+
+priv fn ax_end_frame(s: AxSession, visible: u32) needs { Ax } {
+    if s.frame == 0 { return }
+    let a = ax_children(ax_node(s.frame).children)
+    // Most frames retain every control. Skip the removal walk in that case.
+    if visible == a.count { return }
+    let i = a.count
+    while i > 0 {
+        i -= 1
+        let n = ax_node(ax_child(a, i.to_u64()))
+        if n.layout.seen != s.generation {
+            let _ = Ax.erase(s.nodes, n.id)
+            ax_remove(s.frame, i)
+            a = ax_children(ax_node(s.frame).children)
+        }
+    }
+}

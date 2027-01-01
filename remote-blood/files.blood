@@ -1,0 +1,232 @@
+/// Approved roots, confined opens and the state folder.
+namespace shadowroom.remote
+
+/// Everything the server may use. There is no process or network service here.
+pub bundle Sys = { std.sys.Fs, std.os.Libc, std.sys.Stdio, std.sys.Clock, shadowroom.picture.Codecs }
+
+pub fn is_within(path: str, folder: str) -> bool {
+    path == folder || folder == "/" || path.starts_with("${folder}/")
+}
+
+pub fn millis(t: std.time.Timestamp) -> i64 { if t.ns < 0 { 0 } else { t.ns / 1_000_000 } }
+
+/// The names of a relative path. Only plain names are allowed.
+pub fn parts_of(relative: str) -> Vec<str> fails { Fault } {
+    if relative.starts_with("/") { fail refused("Absolute paths are forbidden") }
+    if relative.contains("\0") { fail refused("Paths may not contain NUL") }
+    let out: Vec<str> = []
+    for part in relative.split("/") {
+        if part == ".." { fail refused("Parent traversal is forbidden") }
+        if part != "" && part != "." { out.push(part.clone()) }
+    }
+    out
+}
+
+priv fn os_fault(path: str, e: std.os.Errno) -> Fault {
+    if e.code == std.os.ENOENT { return refused("${path}: no such file") }
+    if e.code == std.os.ENOTDIR { return refused("${path}: not a folder") }
+    if e.code == std.os.ELOOP { return refused("Symlinks are forbidden") }
+    refused("${path}: ${e.message()}")
+}
+
+/// The session owns one descriptor per configured root. Copies made while
+/// committing a new revision only refer to it, and never reopen its name.
+pub struct Approved { pub path: str, pub raw: i32, pub dev: u64, pub inode: u64 }
+
+fn approve(path: str) -> Approved needs { Sys } fails { Fault } {
+    let root = std.os.DirFd.open_dir_nofollow(path) catch { e => fail os_fault(path, e) }
+    let st = root.borrow().fstat() catch { e => { root.close_quiet(); fail os_fault(path, e) } }
+    Approved { path: path.clone(), raw: root.into_raw(), dev: std.sys.stat_dev(st), inode: std.sys.stat_ino(st) }
+}
+
+priv fn open_root(root: Approved) -> std.os.DirFd needs { Sys } fails { Fault } {
+    let name = std.sys.Fs.lstat(root.path) catch { e => fail io_fault(e) }
+    if name.kind != .Dir || name.dev != root.dev || name.inode != root.inode ||
+        (std.sys.Fs.resolve(root.path) catch { e => fail io_fault(e) }) != root.path {
+        fail refused("Root moved or became a symlink")
+    }
+    let held = std.os.DirFd.from_raw(root.raw)
+    let raw: i32 = -1
+    let code: i32 = 0
+    try { raw = held.open_dir_at_nofollow(".")?.into_raw() } catch { e => { code = e.code } }
+    let _ = held.into_raw()
+    if raw < 0 { fail os_fault(root.path, std.os.Errno { code }) }
+    std.os.DirFd.from_raw(raw)
+}
+
+/// Opens a file or folder below an approved root for reading. Each folder is
+/// opened from the one above it without following links, so a path that changes
+/// meanwhile cannot lead out of the root.
+pub fn open_confined(root: Approved, relative: str) -> std.os.Fd needs { Sys } fails { Fault } {
+    let parts = parts_of(relative)?
+    let last = parts.pop() ?? "."
+    let dir = open_root(root)?
+    for part in parts {
+        // POSIX openat can report both a link and a regular file as ENOTDIR.
+        // This is for the diagnostic. The open itself still refuses links.
+        let st = dir.fstatat_bytes(std.bytes.of_str(part), std.os.AT_SYMLINK_NOFOLLOW) catch { e => { dir.close_quiet(); fail os_fault(relative, e) } }
+        if std.sys.stat_mode(st) & 0xf000 == 0xa000 { dir.close_quiet(); fail refused("Symlinks are forbidden") }
+        let next = dir.open_dir_at_nofollow(part) catch { e => { std.os.DirFd.close_quiet(move dir); fail os_fault(relative, e) } }
+        std.os.DirFd.close_quiet(move dir)
+        dir = move next
+    }
+    let flags = std.sys.open_flags(.ReadNonBlockNoFollow) | std.os.O_CLOEXEC
+    let fd = dir.open_at_bytes(std.bytes.of_str(last), flags, 0) catch { e => { std.os.DirFd.close_quiet(move dir); fail os_fault(relative, e) } }
+    std.os.DirFd.close_quiet(move dir)
+    fd
+}
+
+pub fn stat_of(fd: std.os.Fd) -> std.sys.Stat needs { Sys } fails { Fault } {
+    std.sys.Fs.stat_fd(fd) catch { e => fail io_fault(e) }
+}
+
+pub fn stat_confined(root: Approved, relative: str) -> std.sys.Stat needs { Sys } fails { Fault } {
+    let fd = open_confined(root, relative)?
+    defer std.sys.Fs.close_quiet(move fd)
+    stat_of(fd)?
+}
+
+/// Enumerate the same directory we opened, even if a folder name is replaced
+/// after the confinement check. Keep invalid names so scans do not infer
+/// deletions from an incomplete listing.
+fn list_confined(root: Approved, folder: str) -> std.os.DirListing needs { Sys } fails { Fault } {
+    let fd = open_confined(root, folder)?
+    let dir = std.os.DirFd.from_raw(std.os.into_raw(move fd))
+    defer dir.close_quiet()
+    let cursor = std.os.DirCursor.new()
+    let buf = std.bytes.Bytes.new()
+    let out = std.os.DirListing { entries: [], invalid: [] }
+    loop {
+        let next = cursor.next(dir, mut buf, 32_768) catch { e => fail os_fault(folder, e) }
+        let .Some(e) = next else { break }
+        let raw = buf.view_of()[e.name_off..e.name_off + e.name_len]
+        let name = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => { out.invalid.push(raw.to_vec()); continue } }
+        let kind: std.sys.FileKind = match e.dtype {
+            4 => .Dir, 8 => .File, 10 => .Symlink,
+            0 => {
+                let st = dir.fstatat_bytes(raw, std.os.AT_SYMLINK_NOFOLLOW) catch { err => fail os_fault(folder, err) }
+                match std.sys.stat_mode(st) & 0xf000 { 0x4000 => .Dir, 0x8000 => .File, 0xa000 => .Symlink, _ => .Other }
+            },
+            _ => .Other,
+        }
+        out.entries.push(std.sys.DirEntry { name, kind })
+    }
+    out
+}
+
+/// At most `most` bytes from `at`; fewer at the end of the file.
+pub fn read_part(fd: std.os.Fd, at: u64, most: u64) -> std.bytes.Bytes needs { Sys } fails { Fault } {
+    let out = std.bytes.Bytes.new()
+    while out.len() < most {
+        let want = std.num.min<u64>(most - out.len(), 8_388_608)
+        let n = std.sys.Fs.read_at(fd, at + out.len(), want, mut out) catch { e => fail io_fault(e) }
+        if n == 0 { break }
+    }
+    out
+}
+
+pub fn write_private(path: str, bytes: [u8], durable: bool) needs { Sys } fails { Fault } {
+    let file = std.sys.AtomicFile.create(path, 384) catch { e => fail io_fault(e) }
+    file.write_all(bytes) catch { e => { std.sys.AtomicFile.abort(move file); fail io_fault(e) } }
+    std.sys.AtomicFile.commit_with(move file, if durable { .Some(.Stable) } else { .None }) catch { e => fail io_fault(e) }
+}
+
+/// The real path that a folder has or will have.
+pub fn future_folder(path: str, here: str) -> str needs { Sys } fails { Fault } {
+    let full = if std.path.is_abs(path) { path.clone() } else { std.path.join(here, path) }
+    if full.split("/").contains("..") { fail refused("State path may not contain ..") }
+    let rest: Vec<str> = []
+    let above = std.path.normalize(full)
+    loop {
+        let found = try std.sys.Fs.lstat(above)
+        if found is .Ok(_) { break }
+        if found is .Err(e) { if e.kind != .NotFound { fail io_fault(e) } }
+        rest.push(std.path.file_name(above) catch { _ => fail refused("Invalid state directory") })
+        above = std.path.parent(above) catch { _ => fail refused("Invalid state parent") }
+    }
+    let result = std.sys.Fs.resolve(above) catch { e => fail io_fault(e) }
+    rest.reverse()
+    for part in rest { result = std.path.join(result, part) }
+    result
+}
+
+pub fn random_id() -> str needs { std.sys.Random } fails { Fault } {
+    std.enc.hex_str(std.sys.Random.bytes(16) catch { e => fail refused("No random numbers: ${e.message()}") })
+}
+
+/// The identity of this state folder, made once.
+pub fn device_id(state: str) -> str needs { Sys, std.sys.Random } fails { Fault } {
+    let path = std.path.join(state, "device-id")
+    let known = try std.sys.Fs.read_regular_bounded_nofollow(path, 64)
+    if known is .Err(e) {
+        if e.kind != .NotFound { fail io_fault(e) }
+        let id = random_id()?
+        write_private(path, std.bytes.of_str(id), true)?
+        return id
+    }
+    let id = if known is .Ok(b) { b.to_str() ?? "" } else { "" }
+    let fine = id.len() == 32
+    for b in std.bytes.of_str(id) { if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) { fine = false } }
+    if !fine { fail refused("Invalid persisted device id") }
+    id
+}
+
+pub struct Volume { pub id: str, pub kind: str, pub mount: str, pub inner: str }
+
+priv fn unescape(s: str) -> str {
+    std.text.replace(std.text.replace(std.text.replace(std.text.replace(s, "\\040", " "), "\\011", "\t"), "\\012", "\n"), "\\134", "\\")
+}
+
+/// The file system that holds a root, named as the Rust helper names it.
+pub fn volume_of(path: str) -> Volume needs { Sys } {
+    let none = Volume { id: "mount:${path}", kind: "mount_path", mount: path.clone(), inner: "/" }
+    let table = std.sys.Fs.read_text("/proc/self/mountinfo") catch {
+        std.sys.IoError { .. } => return none,
+        std.Malformed { .. } => return none,
+    }
+    let best = Volume { id: "", kind: "mount_path", mount: "", inner: "/" }
+    let source = ""
+    for line in table.split("\n") {
+        let cut = std.text.find(line, " - ") catch { std.NotFound { .. } => continue }
+        let start = line[0..cut].clone(); let rest = line[cut + 3..line.len()].clone()
+        let left = start.split(" ")
+        let right = rest.split(" ")
+        if left.len() < 5 || right.len() < 2 { continue }
+        let mount = unescape(left[4])
+        if is_within(path, mount) && mount.len() > best.mount.len() {
+            best.inner = unescape(left[3])
+            source = unescape(right[1])
+            best.mount = mount
+        }
+    }
+    if best.mount == "" { return none }
+    best.id = "mount:${best.mount}"
+    let device = std.sys.Fs.resolve(source) catch { std.sys.IoError { .. } => return best }
+    for kind in ["uuid", "label"] {
+        let folder = "/dev/disk/by-${kind}"
+        for e in std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => continue } {
+            let target = std.sys.Fs.resolve(std.path.join(folder, e.name)) catch { std.sys.IoError { .. } => continue }
+            if target == device {
+                best.id = "${kind}:${e.name}"
+                best.kind = kind.clone()
+                return best
+            }
+        }
+    }
+    best
+}
+
+/// The opaque ID of a root: its volume and its place in that volume.
+pub fn root_id(path: str, v: Volume) -> str {
+    let below = if path == v.mount { "" } else if v.mount == "/" { path[1..path.len()].clone() } else { path[v.mount.len() + 1..path.len()].clone() }
+    let place = if v.inner.ends_with("/") { "${v.inner}${below}" } else { "${v.inner}/${below}" }
+    let text = std.bytes.Bytes.new()
+    text.push_byte('[')
+    std.json.push_str(mut text, v.id)
+    text.push_byte(',')
+    std.json.push_str(mut text, place)
+    text.push_byte(']')
+    let hash = std.hash.Blake3.new()
+    hash.update(text.view_of())
+    std.enc.hex_str(hash.finish())
+}

@@ -1,0 +1,139 @@
+// Adapted from the Photonic native launcher under Apache-2.0.
+// Resolve all helpers beside this executable. Keep argv[0] separate so that
+// an installed alias still determines the command and the MCP config path.
+priv extern service Posix {
+    fn mask(bits: u32) -> u32 = "umask"
+    fn set(key: std.ffi.CStr, value: std.ffi.CStr, replace: i32) -> i32 = "setenv"
+    fn access(path: std.ffi.CStr, mode: i32) -> i32 = "access"
+    fn start(path: std.ffi.CStr, @ptr args: [u64]) -> i32 = "execv"
+}
+
+@derive(Copy, Eq)
+priv enum Program { Desktop, Engine, Remote, Mcp, Config, ExportControls, PatchVia, Version, Help }
+
+priv fn launch_program(name: str, flag: str) -> (Program, u64) {
+    match name {
+        "shadowroom-cli" | "shadowroom-engine" => (.Engine, 0)
+        "shadowroom-remote" => (.Remote, 0)
+        "shadowroom-mcp" => (.Mcp, 0)
+        _ => match flag {
+            "--cli" | "--engine" => (.Engine, 1)
+            "--remote" => (.Remote, 1)
+            "--mcp" => (.Mcp, 1)
+            "--export-controls" => (.ExportControls, 1)
+            "--patch-via" => (.PatchVia, 1)
+            "--mcp-config" => (.Config, 1)
+            "--version" | "-V" => (.Version, 1)
+            "--help" | "-h" => (.Help, 1)
+            "--" => (.Desktop, 1)
+            _ => (.Desktop, 0)
+        }
+    }
+}
+
+// execvp leaves a bare alias in argv[0]. Keep its absolute symlink name so
+// an MCP client can call the installed command even with a different PATH.
+priv fn launch_name(invocation: str, exe: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.is_abs(invocation) { return std.path.normalize(invocation) }
+    let cwd = std.sys.Fs.resolve(".")?
+    if invocation.contains("/") { return std.path.normalize(std.path.join(cwd, invocation)) }
+    let path = std.sys.Env.var("PATH") ?? ""
+    let own = std.sys.Fs.stat(exe)?
+    for dir in path.split(":") {
+        let root = if std.path.is_abs(dir) { dir.clone() } else { std.path.join(cwd, dir) }
+        let file = std.path.join(root, invocation)
+        let .Ok(resolved) = try std.sys.Fs.resolve(file) else { continue }
+        if (try std.sys.Fs.stat(resolved)) is .Ok(found) {
+            if found.dev == own.dev && found.inode == own.inode { return std.path.normalize(file) }
+        }
+    }
+    exe.clone()
+}
+
+priv fn launch() -> u8 needs { Posix, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.mem.Arena }
+    fails { std.sys.IoError, std.Malformed } {
+    let _ = Posix.mask(63)
+    let word = std.sys.Env.arg0_bytes() ?? std.bytes.Bytes.new()
+    let invocation = word.to_str()?
+    let (program, skip) = launch_program(std.path.file_name(invocation) ?? "", std.sys.Env.arg(0) ?? "")
+    if program == .Version {
+        std.sys.Stdio.write_out("Shadowroom 0.3.0 (Blood)\n")?
+        return 0
+    }
+    if program == .Help {
+        std.sys.Stdio.write_out("Usage: shadowroom [--] [PATH ...]\n       shadowroom --import [FOLDER]\n       shadowroom --card [MOUNT]\n       shadowroom --cli help\n       shadowroom --mcp [OPTIONS] | --mcp-config\n       shadowroom --remote --help\n       shadowroom --export-controls NEW_FILE.json\n       shadowroom --patch-via BACKUP NEW_FILE [LAYER]\n")?
+        return 0
+    }
+    if program == .Config && std.sys.Env.arg(1).is_some() {
+        std.sys.Stdio.eprintln("Usage: shadowroom --mcp-config")
+        return 2
+    }
+    let exe = std.sys.Process.self_path()?
+    let dir = std.path.parent(exe) ?? "/"
+    let engine = std.ffi.CStr.from_str("$dir/shadowroom-engine")?
+    let remote = std.ffi.CStr.from_str("$dir/shadowroom-remote")?
+    let mcp = std.ffi.CStr.from_str("$dir/shadowroom-mcp")?
+    let file = match program {
+        .Engine | .Config | .ExportControls | .PatchVia => engine
+        .Mcp => mcp
+        .Remote => remote
+        _ => std.ffi.CStr.from_str("$dir/shadowroom")?
+    }
+    if Posix.access(file, 1) != 0 || (program == .Desktop && Posix.access(engine, 1) != 0) {
+        std.sys.Stdio.eprintln("Build Shadowroom with make build before running it.")
+        return 1
+    }
+    let argv: Vec<u64> = [file.as_ptr()]
+    if program == .Config {
+        let command = launch_name(invocation, exe)?
+        argv.push(c"mcp-config".as_ptr())
+        argv.push(std.ffi.CStr.from_str(command)?.as_ptr())
+    } else {
+        if program == .ExportControls { argv.push(c"export-controls".as_ptr()) }
+        if program == .PatchVia { argv.push(c"patch-via".as_ptr()) }
+        let i = skip
+        if program == .Engine {
+            let option = std.sys.Env.arg(i) ?? ""
+            if option == "--help" || option == "-h" { argv.push(c"help".as_ptr()); i += 1 }
+        }
+        loop {
+            let .Some(bytes) = std.sys.Env.arg_bytes(i) else { break }
+            argv.push(std.ffi.CStr.from_bytes(bytes)?.as_ptr())
+            i += 1
+        }
+    }
+    argv.push(0)
+    if Posix.set(c"SHADOWROOM_ENGINE", engine, 1) != 0 || Posix.set(c"SHADOWROOM_REMOTE", remote, 1) != 0 ||
+        Posix.set(c"SHADOWROOM_MCP", mcp, 1) != 0 {
+        std.sys.Stdio.eprintln("shadowroom: could not set the helper paths")
+        return 1
+    }
+    // The OpenMP runtime reads this before the engine's main. Put idle
+    // LibRaw workers to sleep between phases unless the caller has tuned
+    // the wait policy. This leaves thread counts and the parent untouched.
+    if std.os.target() is .Linux && (program == .Engine || program == .Desktop || program == .Mcp)
+        && std.sys.Env.var("GOMP_SPINCOUNT").is_none() && std.sys.Env.var("KMP_BLOCKTIME").is_none() {
+        let _ = Posix.set(c"OMP_WAIT_POLICY", c"PASSIVE", 0)
+    }
+    let _ = Posix.start(file, argv)
+    std.sys.Stdio.eprintln("shadowroom: could not start the requested program")
+    1
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.mem.Arena, Posix } {
+        launch() catch { _ => { std.sys.Stdio.eprintln("shadowroom: cannot read the command or installation path"); 1 } }
+    }
+}
+
+test "installed aliases own their options and paths behind -- open in the desktop" {
+    assert launch_program("shadowroom-cli", "-h") == (Program.Engine, 0u64)
+    assert launch_program("shadowroom-engine", "--mcp") == (Program.Engine, 0u64)
+    assert launch_program("shadowroom-remote", "--version") == (Program.Remote, 0u64)
+    assert launch_program("shadowroom-mcp", "--help") == (Program.Mcp, 0u64)
+    assert launch_program("shadowroom-blood", "--") == (Program.Desktop, 1u64)
+    assert launch_program("shadowroom", "photo.png") == (Program.Desktop, 0u64)
+    assert launch_program("run", "--export-controls") == (Program.ExportControls, 1u64)
+    assert launch_program("run", "--patch-via") == (Program.PatchVia, 1u64)
+    assert launch_program("run", "--mcp-config") == (Program.Config, 1u64)
+}

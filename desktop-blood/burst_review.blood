@@ -1,0 +1,151 @@
+/// A burst is actionable if it has two frames in scope, no pick and at least
+/// one undecided photo. Count group IDs, even when other filters hide a pick.
+namespace shadowroom.desktop
+
+pub fn Photo.undecided(p: Photo) -> bool { p.flag == 0 && p.rating == 0 }
+
+pub fn State.update_open_bursts(mut s: State) {
+    s.open_bursts = Set.new()
+    if !s.checked[1] { return }
+    let counts = Map.new<u64, u64>()
+    let kept = Set.new<u64>()
+    for p in s.photos {
+        if p.trashed || p.burst == 0 { continue }
+        if p.flag > 0 { let _ = kept.insert(p.burst) }
+        if s.in_scope(p) { counts.insert(p.burst, (counts.lookup(p.burst) ?? 0) + 1) }
+    }
+    for p in s.photos {
+        if p.burst > 0 && !p.trashed && s.in_scope(p) && p.undecided() && !kept.contains(p.burst) && (counts.lookup(p.burst) ?? 0) > 1 {
+            let _ = s.open_bursts.insert(p.burst)
+        }
+    }
+}
+
+/// Search the old visible order, before deciding a whole burst can remove
+/// every one of its members from the current filter. A burst can be interleaved.
+priv fn State.next_open_burst(s: State, group: u64) -> Option<u64> {
+    let first = Map.new<u64, u64>()
+    let pairs = Set.new<u64>()
+    let undecided = Set.new<u64>()
+    for at in 0..s.shown.len() {
+        let i = s.shown[at]
+        let g = s.photos[i].burst
+        if g == group || !s.open_bursts.contains(g) { continue }
+        if first.contains(g) { let _ = pairs.insert(g) } else { first.insert(g, at) }
+        if s.photos[i].undecided() { let _ = undecided.insert(g) }
+    }
+    for at in (s.cursor + 1)..s.shown.len() {
+        let i = s.shown[at]
+        let g = s.photos[i].burst
+        if first.lookup(g) == .Some(at) && pairs.contains(g) && undecided.contains(g) { return .Some(i) }
+    }
+    .None
+}
+
+/// The first path is the keeper. Never include a frame outside the displayed
+/// selection, or overwrite somebody's earlier decision on an alternative.
+priv fn State.winner_files(s: State) -> Vec<str> {
+    let .Some(best) = s.active() else { return [] }
+    let burst = s.photos[best].burst
+    let members: Vec<u64> = []
+    if s.mode == .Compare {
+        if s.left_index() is .Some(l) { members.push(l) }
+        if s.current() is .Some(r) { members.push(r) }
+    } else if s.mode == .Survey {
+        for at in s.survey() { members.push(s.shown[at]) }
+    } else if s.mode == .Review && burst > 0 {
+        let selected = !s.limited && s.selected_count() > 1
+        for i in s.shown {
+            if s.photos[i].burst == burst && (!selected || s.photos[i].picked) { members.push(i) }
+        }
+    }
+    if members.len() < 2 || !members.contains(best) { return [] }
+    let files: Vec<str> = [s.photos[best].path.clone()]
+    for i in members {
+        if best != i && s.photos[i].undecided() { files.push(s.photos[i].path.clone()) }
+    }
+    files
+}
+
+pub fn State.resolve(mut s: State) {
+    if s.mode == .Import || s.filter == .Trash || s.changing_files || s.loading { return }
+    let files = s.winner_files()
+    if files.is_empty() { s.say("No other burst frames in this view", .Quiet); return }
+    if files.len() >= 1000 {
+        s.reset_plan()
+        s.open_dialog(.Confirm)
+        s.intent = "resolve"
+        s.plan = files.clone()
+        for i in 0..files.len() { s.details.push(if i == 0 { "Keep · ${files[i]}" } else { "Reject · ${files[i]}" }) }
+        s.focus = "close"
+        s.focus_visible = true
+        return
+    }
+    s.keep_winner(files)
+}
+
+pub fn State.confirm_winner(mut s: State, files: Vec<str>) {
+    s.reset_plan()
+    if s.changing_files || s.loading || s.filter == .Trash || files != s.winner_files() {
+        s.say("The selection changed. Review the burst again.", .Bad)
+        return
+    }
+    s.keep_winner(files)
+}
+
+priv fn State.keep_winner(mut s: State, files: Vec<str>) {
+    let .Some(best) = s.active() else { return }
+    let group = s.photos[best].burst
+    let here = s.current()
+    let advance = s.auto_advance && !s.limited && s.selected_count() <= 1 && group != 0 && (s.mode is .Review | .Survey)
+    if advance && s.mode == .Survey {
+        let count: u64 = 0
+        for i in s.shown { if s.photos[i].burst == group { count += 1 } }
+        let visible = s.survey()
+        if count < 2 || count != visible.len() { advance = false }
+        for at in visible { if s.photos[s.shown[at]].burst != group { advance = false } }
+    }
+    let next: Option<u64> = if advance { s.next_open_burst(group) } else { .None }
+    let fallback: Option<u64> = .None
+    if advance && next.is_none() {
+        for at in (s.cursor + 1)..s.shown.len() {
+            if s.photos[s.shown[at]].burst != group { fallback = .Some(s.shown[at]); break }
+        }
+    }
+    let targets = Set.new<str>()
+    for path in files { let _ = targets.insert(path.clone()) }
+    let changes: Vec<Change> = []
+    for i in 0..s.photos.len() {
+        if !targets.contains(s.photos[i].path) { continue }
+        let old = (s.photos[i].rating, s.photos[i].flag, s.photos[i].label)
+        let flag: i64 = if i == best { 1 } else { -1 }
+        if old.1 == flag { continue }
+        s.photos[i].flag = flag
+        changes.push(Change { path: s.photos[i].path.clone(), before: old, after: (old.0, flag, old.2) })
+    }
+    let n = changes.len()
+    if n > 0 {
+        changes[0].return_to = s.photos[best].path.clone()
+        s.save_all(changes)
+        s.undo.push(move changes)
+        s.redo = []
+    }
+    s.say("Kept ${s.photos[best].name} · $n change${plural(n)}", .Good)
+    s.refilter(here)
+    let show: Option<u64> = if next.is_some() { next } else if !s.shown.contains(best) { fallback } else { .None }
+    if show is .Some(i) {
+        for at in 0..s.shown.len() { if s.shown[at] == i { s.go(at, false); return } }
+    }
+    s.reveal()
+}
+
+pub fn State.undo_title(s: State) -> str {
+    if s.undo.is_empty() { return "Undo move or rename" }
+    let k = s.undo.len() - 1
+    let count = s.undo[k].len()
+    if count == 0 { return "Undo" }
+    if !s.undo[k][0].return_to.is_empty() { return "Undo burst decision" }
+    if s.undo[k][0].trash > 0 { return "Undo move to Trash" }
+    if s.undo[k][0].trash < 0 { return "Undo restore" }
+    "Undo decisions on $count photo${plural(count)}"
+}

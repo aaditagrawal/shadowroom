@@ -1,0 +1,342 @@
+/// Previews and camera data. Originals are only read.
+namespace shadowroom.engine
+
+pub struct Meta {
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub orientation: u32 = 1
+    pub dimensions_source: str = ""
+    pub duration_ms: u64 = 0
+    pub codec: str = ""
+    pub fps: str = ""
+    pub offset: str = ""
+    pub subsecond: str = ""
+    pub make: str = ""
+    pub camera: str = ""
+    pub lens: str = ""
+    pub serial: str = ""
+    pub shutter: str = ""
+    pub aperture: f64 = 0.0
+    pub focal: f64 = 0.0
+    pub iso: i64 = 0
+    /// Camera wall time, `YYYY-MM-DD hh:mm:ss`, or empty.
+    pub taken: str = ""
+    /// Milliseconds since 1970, 0 when unknown.
+    pub taken_ms: i64 = 0
+}
+
+priv fn caps() -> image.Caps { image.Caps { max_pixels: 400_000_000 } }
+
+priv fn decode_problem(path: str, e: image.Error) -> Problem {
+    let why = match e {
+        .Malformed => "damaged or incomplete image",
+        .Unsupported => "this image format or variant is not supported",
+        .PixelLimit { w, h } => "${w} × ${h} pixels is over the limit",
+    }
+    Problem { text: "${path}: ${why}" }
+}
+
+priv fn is_jpeg(d: [u8]) -> bool { d.len() > 3 && d[0] == 255 && d[1] == 0xd8 && d[2] == 255 }
+
+/// Finds the TIFF block that holds the camera data, wherever the format keeps it.
+priv fn exif_block(kind: Kind, d: [u8]) -> [u8] from { d } {
+    let n = d.len()
+    if n < 16 { return d[0..0] }
+    if is_jpeg(d) {
+        let at: [u64; 2] = [0, 0]
+        if shadowroom.ingest.jpeg_exif_at(d[2..n], mut at) != 1 { return d[0..0] }
+        let from = 2 + at[0]
+        return if from <= n && at[1] <= n - from { d[from..from + at[1]] } else { d[0..0] }
+    }
+    if kind == .Png {
+        let at: u64 = 8
+        while at + 12 <= n {
+            let size = std.bytes.load_u32_be(d, at).to_u64()
+            if size > n - at - 12 { break }
+            if d[at + 4..at + 8] == b"eXIf" { return d[at + 8..at + 8 + size] }
+            at += 12 + size
+        }
+        return d[0..0]
+    }
+    if kind == .Webp {
+        let at: u64 = 12
+        while at + 8 <= n {
+            let size = std.bytes.load_u32_le(d, at + 4).to_u64()
+            if size > n - at - 8 { break }
+            if d[at..at + 4] == b"EXIF" {
+                let body = d[at + 8..at + 8 + size]
+                return if size > 6 && body[0..4] == b"Exif" { body[6..size] } else { body }
+            }
+            at += 8 + size + (size & 1)
+        }
+        return d[0..0]
+    }
+    if kind == .Tiff || (d[0] == d[1] && (d[0] == 'I' || d[0] == 'M')) { return d }
+    // HEIF stores the block behind this marker. The item table can hold the same bytes, so a TIFF header has to follow.
+    if kind == .Heif {
+        let end = std.num.min<u64>(n, 4_000_000)
+        let from: u64 = 0
+        while from < end {
+            let at = std.bytes.find(d, from, end, b"Exif\0\0")
+            if at + 10 >= end { break }
+            let head = d[at + 6..at + 10]
+            if head == b"II*\0" || head == b"MM\0*" { return d[at + 6..n] }
+            from = at + 1
+        }
+    }
+    d[0..0]
+}
+
+priv fn text_at(d: [u8], spans: [u32], at: u64) -> str {
+    let from = spans[at].to_u64(); let size = spans[at + 1].to_u64()
+    if size == 0 || from > d.len() || size > d.len() - from { return "" }
+    clean(std.text.from_utf8_lossy(d[from..from + size]))
+}
+
+/// Camera text ends up in tab-separated lines.
+priv fn clean(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(text) { if b >= 32 && b != 127 { out.push_byte(b) } }
+    out.to_str() ?? ""
+}
+
+/// Fills the camera fields from a TIFF block.
+priv fn read_exif(d: [u8], mut meta: Meta) {
+    if d.len() < 8 { return }
+    let numbers: [i64; 9] = [0; 9]
+    let reals: [f64; 2] = [0.0; 2]
+    let spans: [u32; 16] = [0; 16]
+    let text: [u8; 64] = [0; 64]
+    if shadowroom.ingest.exif_fields(d, 3, mut numbers, mut reals, mut spans, mut text) != 1 { loose_exif(d, mut meta); return }
+    let has = numbers[0]
+    if has & 4 != 0 { meta.orientation = numbers[3].to_u32() }
+    if has & 8 != 0 { meta.iso = numbers[4] }
+    if has & 16 != 0 { meta.aperture = reals[0] }
+    if has & 32 != 0 { meta.focal = reals[1] }
+    if has & 64 != 0 { meta.taken_ms = numbers[5] }
+    if has & 128 != 0 { meta.width = numbers[6].to_u64(); meta.height = numbers[7].to_u64() }
+    else if has & 3 == 3 && meta.width == 0 { meta.width = numbers[1].to_u64(); meta.height = numbers[2].to_u64() }
+    meta.make = text_at(d, spans, 0)
+    meta.camera = text_at(d, spans, 2)
+    meta.lens = text_at(d, spans, 4)
+    meta.serial = text_at(d, spans, 6)
+    meta.shutter = text_at(d, spans, 8)
+    if meta.shutter == "" && numbers[8] > 0 { meta.shutter = std.text.from_utf8_lossy(text[0..numbers[8].to_u64()]) }
+    meta.subsecond = text_at(d, spans, 12)
+    meta.offset = text_at(d, spans, 14)
+    let date = text_at(d, spans, 10)
+    meta.taken = date_text(date)
+}
+
+/// `2026:01:31 23:59:58` with dashes, or nothing if it is no date.
+priv fn date_text(date: str) -> str {
+    if date.len() < 19 || !is_date(date) { return "" }
+    "${date[0..4]}-${date[5..7]}-${date[8..10]} ${date[11..19]}"
+}
+
+priv fn is_date(s: str) -> bool {
+    for i in 0..19u64 {
+        let b = s.byte(i)
+        let mark = i == 4 || i == 7 || i == 10 || i == 13 || i == 16
+        if !mark && (b < '0' || b > '9') { return false }
+        if mark && b >= 128 { return false }
+    }
+    if s[11..13] > "23" || s[14..16] > "59" || s[17..19] > "60" { return false }
+    (try std.time.parse_date("${s[0..4]}-${s[5..7]}-${s[8..10]}")).is_ok()
+}
+
+/// Reads size and camera data. `d` may be the start of the file if `whole` is false.
+pub fn read_meta(path: str, d: [u8], whole: bool) -> Meta {
+    let meta = Meta {}
+    let kind = kind_of(path)
+    if kind == .Video { return meta }
+    if kind != .Raw && kind != .Tiff {
+        if (try image.inspect(d, caps())) is .Ok(h) {
+            meta.width = h.w.to_u64()
+            meta.height = h.h.to_u64()
+        }
+    }
+    if kind == .Tiff && whole {
+        let facts: Vec<u64> = Vec.filled(22, 0)
+        if shadowroom.codecs.tiff_inspect(d, [0, d.len(), 0], d.len(), 0, mut facts) == 1 {
+            meta.width = facts[0]
+            meta.height = facts[1]
+        }
+    }
+    if kind == .Heif {
+        let facts: Vec<u64> = Vec.filled(9, 0)
+        // This size is the upright one.
+        if shadowroom.codecs.heif_inspect(d, 1, mut facts) == 1 {
+            read_exif(exif_block(kind, d), mut meta)
+            meta.width = facts[0]
+            meta.height = facts[1]
+            return meta
+        }
+    }
+    let width = meta.width; let height = meta.height
+    // An explicit orientation of 1 also takes precedence over the preview.
+    if kind == .Raw { meta.orientation = 0 }
+    read_exif(exif_block(kind, d), mut meta)
+    // Some RAW formats keep their camera data only in the preview.
+    if kind == .Raw && whole && (meta.camera == "" || meta.width == 0 || meta.orientation == 0) {
+        for e in shadowroom.decode.embedded(d, caps()) {
+            let inner = Meta { orientation: 0 }
+            read_exif(exif_block(.Jpeg, d[e.at..e.end]), mut inner)
+            if meta.width == 0 {
+                meta.width = e.w
+                meta.height = e.h
+                meta.dimensions_source = "embedded"
+            }
+            if meta.orientation == 0 { meta.orientation = inner.orientation }
+            fill_from_partner(mut meta, inner)
+            if meta.camera != "" && meta.orientation != 0 { break }
+        }
+    }
+    if meta.orientation == 0 { meta.orientation = 1 }
+    // The pixels decide the size, not what an editor left in the camera data.
+    if width != 0 { meta.width = width; meta.height = height }
+    if meta.orientation >= 5 { let w = meta.width; meta.width = meta.height; meta.height = w }
+    meta
+}
+
+priv fn jpeg_at_least(path: str, d: [u8], edge: u64) -> image.Image fails { Problem } {
+    let h = image.inspect(d, caps()) catch { e => fail decode_problem(path, e) }
+    shadowroom.decode.jpeg(d, caps(), h.w.to_u64(), h.h.to_u64(), edge) catch { e => fail decode_problem(path, e) }
+}
+
+priv fn tiff_image(path: str, d: [u8]) -> image.Image fails { Problem } {
+    let refused = Problem { text: "${path}: this TIFF is damaged or uses an unsupported layout" }
+    let f: Vec<u64> = Vec.filled(22, 0)
+    if shadowroom.codecs.tiff_inspect(d, [0, d.len(), 0], d.len(), 0, mut f) != 1 { fail refused }
+    let w = f[0]; let h = f[1]; let depth = f[3]; let spp = f[5]
+    if w == 0 || h == 0 || w > 100_000 || h > 100_000 || w * h > 400_000_000 || f[6] > 2 { fail refused }
+    if depth != 8 && depth != 16 && depth != 32 { fail refused }
+    let colors: u64 = if f[6] == 2 { 3 } else { 1 }
+    if spp != colors && spp != colors + 1 { fail refused }
+    let samples: Vec<u8> = Vec.filled(w * h * spp * (depth / 8), 0)
+    if shadowroom.codecs.tiff_samples(d, mut samples) != 1 { fail refused }
+    let alpha: u32 = if spp == colors { 0 } else if f[8] & 8 != 0 { 2 } else { 1 }
+    let steps: Vec<f64> = []
+    if depth == 32 {
+        for k in 0..255u64 {
+            let code = (k.to_f64() + 0.5) / 255.0
+            steps.push(if code <= 0.04045 { code / 12.92 } else { std.f64.pow((code + 0.055) / 1.055, 2.4) })
+        }
+    }
+    let turn = if f[2] >= 1 && f[2] <= 8 { f[2].to_u32() } else { 1 }
+    let pixels: Vec<u8> = Vec.filled(w * h * 4, 0)
+    let done = shadowroom.codecs.tiff_rgba(samples, w.to_u32(), h.to_u32(), depth.to_u32(), colors.to_u32(), alpha,
+        if f[8] & 4 != 0 { 1 } else { 0 }, turn, [], [], [], steps, mut pixels)
+    if done != 1 { fail refused }
+    if turn >= 5 { image.Image { w: h.to_u32(), h: w.to_u32(), pixels } }
+    else { image.Image { w: w.to_u32(), h: h.to_u32(), pixels } }
+}
+
+priv fn tiff_profile(d: [u8]) -> Vec<u8> {
+    let f: Vec<u64> = Vec.filled(22, 0)
+    if shadowroom.codecs.tiff_inspect(d, [0, d.len(), 0], d.len(), 1, mut f) != 1 { return [] }
+    if f[12] > d.len() || f[10] > d.len() - f[12] { return [] }
+    d[f[12]..f[12] + f[10]].to_vec()
+}
+
+/// The picture, upright and no larger than `edge` on its long side.
+pub fn preview(path: str, edge: u64) -> image.Image needs { std.sys.Fs, Codecs } fails { Problem } {
+    let partner = if kind_of(path) == .Raw {
+        // A file may still be readable in a directory we cannot enumerate.
+        if (try partners_in([path.clone()])) is .Ok(pairs) { pairs.lookup(path) ?? "" } else { "" }
+    } else { "" }
+    preview_with(path, edge, partner)?
+}
+
+priv fn preview_with(path: str, edge: u64, partner: str) -> image.Image needs { std.sys.Fs, Codecs } fails { Problem } {
+    if kind_of(path) == .Raw && partner != "" {
+        let ready = try photo_preview(partner, edge)
+        if move ready is .Ok(image) { return image }
+    }
+    if kind_of(path) == .Video {
+        return video_still(path, edge) catch { e => {
+            // A camera thumbnail remains useful on machines without FFmpeg.
+            if partner != "" && extension(partner) == "thm" {
+                let ready = try photo_preview(partner, edge)
+                if move ready is .Ok(image) { return image }
+            }
+            for sidecar in entries_in(parent_of(path)) catch { Problem { .. } => [] } {
+                if extension(sidecar) != "thm" || sidecar == partner || !sidecar_matches(sidecar, path) { continue }
+                let fallback = try photo_preview(sidecar, edge)
+                if move fallback is .Ok(image) { return image }
+            }
+            fail e
+        } }
+    }
+    photo_preview(path, edge)?
+}
+
+/// Release source bytes before resampling or allocating a rotated copy.
+priv fn photo_source(path: str, edge: u64) -> (image.Image, u32, Vec<u8>) needs { std.sys.Fs, Codecs } fails { Problem } {
+    let kind = kind_of(path)
+    if kind == .Raw { return raw_image(path, edge)? }
+    let file = read_file(path)?
+    let d = file.view_of()
+    if is_jpeg(d) { return (jpeg_at_least(path, d, edge)?, read_meta(path, d, false).orientation, profile(d)) }
+    if kind == .Heif || kind == .Jxl { return (system_decode(path, kind, d)?, 1, []) }
+    if kind == .Tiff { return (tiff_image(path, d)?, 1, tiff_profile(d)) }
+    let picture = image.decode(d, caps()) catch { e => fail decode_problem(path, e) }
+    (move picture, read_meta(path, d, true).orientation, profile(d))
+}
+
+priv fn photo_preview(path: str, edge: u64) -> image.Image needs { std.sys.Fs, Codecs } fails { Problem } {
+    let (picture, turn, icc) = photo_source(path, edge)?
+    let long = std.num.max<u32>(picture.w, picture.h).to_u64()
+    if long > edge {
+        let w = std.num.max<u64>((picture.w.to_u64() * edge * 2 + long) / (long * 2), 1)
+        let h = std.num.max<u64>((picture.h.to_u64() * edge * 2 + long) / (long * 2), 1)
+        picture = image.resample(picture, w.to_u32(), h.to_u32(), .Lanczos) catch { e => fail decode_problem(path, e) }
+    }
+    to_srgb(mut picture.pixels, icc)
+    if turn >= 2 && turn <= 4 {
+        let w = picture.w; let h = picture.h
+        let _ = shadowroom.pixels.mirror(mut picture.pixels, w, h, 4, turn)
+    } else if turn >= 5 && turn <= 8 {
+        let out: Vec<u8> = Vec.filled(picture.pixels.len(), 0)
+        let _ = shadowroom.pixels.turn_pixels(picture.pixels, picture.w, picture.h, 4, turn, mut out)
+        picture = image.Image { w: picture.h, h: picture.w, pixels: out }
+    }
+    picture
+}
+
+/// Writes a preview as a new PNG file. An existing file is refused.
+pub fn write_preview(input: str, output: str, edge: u64) needs { std.sys.Fs, Codecs } fails { Problem } {
+    let picture = preview(real_file(input)?, edge)?
+    let png = image.png_encode(picture) catch { e => fail decode_problem(input, e) }
+    write_new(output, png)?
+}
+
+/// Creates a file with this content and removes it again if that fails.
+pub fn write_new(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Problem } {
+    let _ = write_stamped(path, bytes)?
+}
+
+priv fn write_stamped(path: str, bytes: [u8]) -> std.sys.Stat needs { std.sys.Fs } fails { Problem } {
+    let fd = std.sys.Fs.open(path, .CreateNew) catch { e => fail problem(e) }
+    let own = std.sys.Fs.stat_fd(fd) catch { e => { std.sys.Fs.close_quiet(move fd); fail problem(e) } }
+    errdefer discard_own(path, own)
+    let written = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, .Stable)?
+        std.sys.Fs.stat_fd(fd)?
+    }
+    let closed = try std.sys.Fs.close(move fd)
+    if closed is .Err(e) { fail problem(e) }
+    match written { .Ok(stamp) => stamp, .Err(e) => fail problem(e) }
+}
+
+pub fn discard(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
+
+test "HEIF skips the directory marker before the actual EXIF payload" {
+    let block = exif_block(.Heif, b"ftypheicExif\0\0itemmdatExif\0\0II*\0payload")
+    assert block == b"II*\0payload"
+    assert exif_block(.Heif, b"ftypheicExif\0\0itemnoimage").len() == 0
+    assert exif_block(.Heif, b"ftypheicExif\0\0MM\0*data") == b"MM\0*data"
+}

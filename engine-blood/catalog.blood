@@ -1,0 +1,127 @@
+/// Migration always works on an isolated, verified snapshot. SQLite never
+/// opens the source, including when the last commit is still in its WAL.
+namespace shadowroom.engine
+
+priv fn optional_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { Problem } {
+    let stamp = std.sys.Fs.lstat(path) catch { e => if e.kind == .NotFound { return .None } else { fail problem(e) } }
+    if stamp.kind != .File { fail Problem { text: "${path}: expected a regular file, not a link or folder" } }
+    .Some(stamp)
+}
+
+priv fn stable(a: Option<std.sys.Stat>, b: Option<std.sys.Stat>) -> bool {
+    if a is .Some(before) { if b is .Some(after) { return unchanged(before, after) }; return false }
+    b.is_none()
+}
+
+priv fn with_copy(file: str, adopt_rows: bool, with_history: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, shadowroom.sqlite.Native } fails { Problem } {
+    let path = real_file(file)?
+    if file_start(path, 16)?.view_of() != b"SQLite format 3\0" {
+        fail Problem { text: "${path}: expected a SQLite catalog" }
+    }
+    let state = state_folder()?
+    if path == std.path.join(state, "decisions.sqlite3") {
+        fail Problem { text: "Choose the original Shadowroom catalog, outside the active decisions store" }
+    }
+    let work = std.path.join(state, "catalog-${std.sys.Clock.wall().ns}")
+    std.sys.Fs.create_dir_mode(work, 448) catch { e => fail problem(e) }
+    defer discard_tree(work)
+    let copy = std.path.join(work, "catalog.sqlite3")
+    let journal = "${path}-journal"
+    let wal = "${path}-wal"
+    let busy = Problem { text: "The catalog is changing or has a pending journal. Quit Shadowroom and try again." }
+    let before = stat_file(path)?
+    let rollback = optional_stat(journal)?
+    if rollback is .Some(s) {
+        if s.len > 0 {
+            let header = file_start(journal, 8)?
+            for b in header.view_of() { if b != 0 { fail busy } }
+        }
+    }
+    let log = optional_stat(wal)?
+    let _ = copy_verified(path, copy)?
+    if log.is_some() { let _ = copy_verified(wal, "${copy}-wal")? }
+    if !unchanged(before, stat_file(path)?) || !stable(log, optional_stat(wal)?) || !stable(rollback, optional_stat(journal)?) {
+        fail busy
+    }
+    let rows: Vec<Restored> = []
+    let text = read_catalog(copy, adopt_rows, mut rows) catch { e => fail Problem { text: "${path}: ${e.message} (SQLite ${e.code})" } }
+    if !adopt_rows { return text }
+    let db = open_store()?
+    defer db.close()
+    if with_history {
+        let gate = import_lock(state)?
+        defer std.sys.Fs.close_quiet(move gate)
+        return merge_history(db, copy, rows) catch { e => fail db_problem(e) }
+    }
+    let added = adopt(db, rows)?
+    "decisions\t${rows.len()}\nadded\t${added}\nkept\t${rows.len() - added}\n"
+}
+
+priv fn discard_tree(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(path) }
+
+priv fn catalog_key(path: str) -> bool {
+    std.path.is_abs(path) && plain_name(path) && std.path.normalize(path) == path && media_path(path)
+}
+
+priv fn read_catalog(path: str, adopt_rows: bool, mut rows: Vec<Restored>) -> str needs { shadowroom.sqlite.Native } fails { shadowroom.sqlite.Error } {
+    // Only this disposable copy can receive a reconstructed WAL index.
+    let db = shadowroom.sqlite.Database.open(path, true)?
+    defer db.close()
+    db.run("PRAGMA trusted_schema=OFF")?
+    db.run("PRAGMA query_only=ON")?
+    let check = db.prepare("PRAGMA quick_check(1)")?
+    defer check.finish()
+    if !check.next(db)? { fail shadowroom.sqlite.Error { code: 11, message: "Catalog check returned no result" } }
+    let state = check.text(0)
+    if state != "ok" { fail shadowroom.sqlite.Error { code: 11, message: state } }
+    if adopt_rows {
+        if number(db, "SELECT count(*) FROM sqlite_master WHERE name='photos' AND type='table' AND sql NOT LIKE 'CREATE VIRTUAL%'")? != 1 {
+            fail shadowroom.sqlite.Error { code: 26, message: "Missing the Shadowroom photos table" }
+        }
+        let trash = if number(db, "SELECT count(*) FROM pragma_table_info('photos') WHERE name='trashed'")? > 0 { "trashed" } else { "0" }
+        let local = if number(db, "SELECT count(*) FROM pragma_table_info('photos') WHERE name='source_device'")? > 0 { "source_device IS NULL" } else { "1" }
+        let pair = if number(db, "SELECT count(*) FROM pragma_table_info('photos') WHERE name='data'")? > 0 {
+            "CASE WHEN length(data)<=4194304 THEN CASE WHEN json_valid(data) THEN json_extract(data,'$.companion_path') END END"
+        } else { "NULL" }
+        let sql = "SELECT path,rating,flag,label,${trash},${pair} FROM photos WHERE ${local} AND typeof(path)='text' AND length(path)<=8192 AND coalesce(length(flag),0)<128 AND coalesce(length(label),0)<128 AND typeof(rating)='integer' AND rating BETWEEN 0 AND 5 AND (rating>0 OR flag IN ('pick','reject') OR label<>'' OR ${trash}=1) ORDER BY path"
+        let s = db.prepare(sql)?
+        defer s.finish()
+        let companions: Vec<Restored> = []
+        let seen = Set.new<str>()
+        while s.next(db)? {
+            let file = s.text(0)
+            if !catalog_key(file) { continue }
+            let flag = s.text(2)
+            let d = Decision {
+                rating: s.int(1),
+                flag: if flag == "pick" { 1 } else if flag == "reject" { -1 } else { 0 },
+                label: label_number(s.text(3)) ?? 0,
+                trashed: if s.int(4) == 1 { 1 } else { 0 },
+            }
+            if (d == Decision {}) || !seen.insert(file.clone()) { continue }
+            rows.push(Restored { path: file.clone(), decision: d.clone() })
+            let other = s.text(5)
+            if kind_of(file) == .Raw && catalog_key(other) && (kind_of(other) == .Jpeg || kind_of(other) == .Heif)
+                && media_key(file) == media_key(other) {
+                companions.push(Restored { path: other, decision: d })
+            }
+        }
+        for r in companions { if seen.insert(r.path.clone()) { rows.push(r.clone()) } }
+        return ""
+    }
+    let out = "check\t${state}\n"
+    let tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND sql NOT LIKE 'CREATE VIRTUAL%' ORDER BY name")?
+    defer tables.finish()
+    while tables.next(db)? {
+        let name = tables.text(0)
+        if !plain_name(name) { fail shadowroom.sqlite.Error { code: 11, message: "Invalid table name in catalog" } }
+        let quoted = std.text.replace(name, "\"", "\"\"")
+        out.push("${name}\t${number(db, "SELECT count(*) FROM \"${quoted}\"")?}\n")
+    }
+    out
+}
+
+pub fn catalog(file: str, adopt_rows: bool, with_history: bool) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, shadowroom.sqlite.Native } fails { Problem } {
+    say(with_copy(file, adopt_rows, with_history)?)?
+    0
+}

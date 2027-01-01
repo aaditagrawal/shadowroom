@@ -1,0 +1,1728 @@
+/// The window's contents. Every frame is rebuilt from `State`; controls register themselves in
+/// `Ctx` as they are drawn, which gives keyboard focus and assistive technology the same list.
+namespace shadowroom.desktop
+
+pub struct Ctx {
+    pub th: Theme
+    pub shelf: Shelf
+    pub controls: Vec<Control>
+    pub area: u64 = 0
+    pub hover: str = ""
+    pub focus: str = ""
+    /// Histogram image is current for the active photo.
+    pub histogram: bool = false
+    pub bins: Vec<u32> = []
+    /// Narrow window: top bar tabs and buttons show icons only. Their names are still spoken.
+    pub compact: bool = false
+    pub panel_y: f32 = 0.0
+    pub side_label_width: f32 = 128.0
+    pub side_limit: f32 = 0.0
+    pub info_limit: f32 = 0.0
+}
+
+pub fn theme_at(i: u64) -> Theme {
+    match i {
+        1 => theme_light()
+        2 => theme_high_contrast_dark()
+        3 => theme_high_contrast_light()
+        _ => theme_dark()
+    }
+}
+pub fn theme_name(i: u64) -> str {
+    match i { 1 => "Shadowroom Light", 2 => "High Contrast Dark", 3 => "High Contrast Light", _ => "Shadowroom Dark" }
+}
+
+const ADVANCE: f32 = 0.6
+/// GPUI used D0; F5 looks the same over a white photo, because BloodUI blends in linear light.
+const SCRIM: u32 = 0x0F0F0FF5
+const ON_PHOTO: u32 = 0xE6E6E6FF
+
+/// Shorten to the width available, keeping the end: file names differ there.
+pub fn fit(text: str, width: f32, size: f32) -> str {
+    let room = std.num.max(1.0, width / (size * ADVANCE)).to_u64()
+    let chars: Vec<std.text.Char> = []
+    let from: u64 = 0
+    while from < text.len() {
+        let d = std.text.decode_char(text, from)
+        chars.push(d.c)
+        from += std.num.max(d.len, 1u64)
+    }
+    if chars.len() <= room { return text.clone() }
+    if room < 6 { return "…" }
+    let head = (room - 1) / 2
+    let tail = room - 1 - head
+    let out = std.text.Builder.new()
+    for i in 0..head { let _ = out.push_scalar(chars[i]) }
+    out.push_str("…")
+    for i in (chars.len() - tail)..chars.len() { let _ = out.push_scalar(chars[i]) }
+    out.finish()
+}
+
+priv fn words(move content: str, size: f32, color: bloodui.Rgba) -> bloodui.TextElement {
+    bloodui.text(move content).font_size(bloodui.px(size)).text_color(color).flex_shrink_0()
+}
+
+priv fn icon(name: str, size: f32, color: bloodui.Rgba) -> bloodui.Svg {
+    bloodui.Svg.new("icon:$name", bloodui.size(bloodui.px(size), bloodui.px(size))).tint(color)
+}
+
+priv fn line_h(color: bloodui.Rgba) -> bloodui.Div { bloodui.div().w_full().h(.Px(1.0)).flex_shrink_0().bg(color) }
+priv fn line_v(color: bloodui.Rgba) -> bloodui.Div { bloodui.div().h_full().w(.Px(1.0)).flex_shrink_0().bg(color) }
+priv fn divider(color: bloodui.Rgba) -> bloodui.Div { bloodui.div().h(.Px(16.0)).w(.Px(1.0)).mx(4.0).flex_shrink_0().bg(color) }
+priv fn space() -> bloodui.Div { bloodui.div().flex_1() }
+
+priv fn at(x: f32, y: f32, w: f32, h: f32) -> bloodui.Div {
+    bloodui.div().absolute().left(.Px(x)).top(.Px(y)).w(.Px(w)).h(.Px(h))
+}
+
+priv fn Ctx.add(mut c: Ctx, id: str, move label: str, role: Role, on: bool, disabled: bool) {
+    c.controls.push(Control { id: id.clone(), label: move label, role, on, disabled, area: c.area, panel_y: c.panel_y })
+}
+
+/// A named box: hover fill, on fill, focus ring, pointer and hit target in one place.
+priv fn Ctx.control(mut c: Ctx, id: str, move label: str, role: Role, on: bool) -> bloodui.Div {
+    c.add(id, move label, role, on, false)
+    let box = bloodui.div().id(bloodui.ElementId.new(id.clone())).items_center().flex_shrink_0().cursor_pointer().border_1()
+    box = box.border_color(if c.focus == id { c.th.focus } else { bloodui.rgba(0) })
+    if on { box.bg(c.th.selected) } else if c.hover == id { box.bg(c.th.hover) } else { box }
+}
+
+/// The shared 28 px control: optional icon, optional words. `keys` is spoken and shown in help.
+priv fn Ctx.button(mut c: Ctx, id: str, move label: str, glyph: str, show_label: bool, on: bool, keys: str) -> bloodui.Div {
+    let spoken = if keys.is_empty() { label.clone() } else { "$label, $keys" }
+    let box = c.control(id, move spoken, .Button, on).h(.Px(28.0)).justify_center().gap(8.0)
+    box = if show_label { box.px(8.0) } else { box.w(.Px(28.0)) }
+    if !glyph.is_empty() { box = box.child(icon(glyph, 16.0, if on { c.th.icon } else { c.th.icon_muted })) }
+    if show_label { box = box.child(words(move label, 12.0, c.th.text)) }
+    box
+}
+
+/// A toggle marks "on" with an underline as well as a fill, so state never rests on shade alone.
+priv fn Ctx.toggle(mut c: Ctx, id: str, move label: str, glyph: str, on: bool, keys: str) -> bloodui.Div {
+    let box = c.button(id, move label, glyph, false, on, keys).relative()
+    if on { box.child(at(5.0, 23.0, 16.0, 2.0).bg(c.th.text)) } else { box }
+}
+
+priv fn Ctx.tab(mut c: Ctx, id: str, move label: str, glyph: str, on: bool, h: f32, keys: str) -> bloodui.Div {
+    let ink = if on { c.th.text } else { c.th.muted }
+    let bare = c.compact && c.area == 0
+    let width = if bare { 44.0 } else { label.len().to_f32() * 7.2 + 50.0 }
+    let box = c.control(id, if keys.is_empty() { label.clone() } else { "$label, $keys" }, .Tab, false)
+        .relative().h(.Px(h)).w(.Px(width)).justify_center().gap(8.0)
+        .child(icon(glyph, 16.0, if on { c.th.icon } else { c.th.icon_muted }))
+    if !bare { box = box.child(words(move label, 12.0, ink)) }
+    if on {
+        for x in mut c.controls { if x.id == id { x.on = true } }
+        box.child(bloodui.div().absolute().left(.Px(0.0)).right(.Px(0.0)).top(.Px(h - 4.0)).h(.Px(2.0)).bg(c.th.accent))
+    } else { box }
+}
+
+priv fn mode_id(m: Mode) -> str {
+    match m { .Import => "mode:import", .Catalog => "mode:catalog", .Review => "mode:review", .Compare => "mode:compare", .Survey => "mode:survey" }
+}
+
+priv fn topbar(s: State, mut c: Ctx) -> bloodui.Div {
+    c.area = 0
+    let wide = s.width >= 1000.0
+    c.compact = s.width < 800.0
+    let left = bloodui.div().flex_1().items_center().gap(8.0)
+    if s.has_times() && !s.import_preview {
+        left = left.child(c.toggle("time-panel", "Time groups", "panel-left", s.times_visible(), "Ctrl+B"))
+    } else if s.mode != .Import { left = left.child(c.toggle("sidebar", "Library panel", "panel-left", s.sidebar, "Ctrl+B")) }
+    if wide { left = left.child(words("Shadowroom", 13.0, c.th.text)) }
+    let tabs = bloodui.div().items_center().flex_shrink_0()
+    for (m, name, glyph, keys) in [(Mode.Import, "Import", "import", "M"), (Mode.Catalog, "Catalog", "view-grid", "G"), (Mode.Review, "Review", "view-loupe", "L"), (Mode.Compare, "Compare", "view-compare", "C"), (Mode.Survey, "Survey", "layers", "S")] {
+        tabs = tabs.child(c.tab(mode_id(m), name.clone(), glyph, s.mode == m, 44.0, keys))
+    }
+    let right = bloodui.div().flex_1().items_center().justify_end().gap(4.0)
+        .child(c.button("search", "Find photo", "search", false, false, "Ctrl+F"))
+    c.add("help", "Keyboard shortcuts and getting started, F1", .Button, false, false)
+    let ring = if c.focus == "help" { c.th.focus } else { bloodui.rgba(0) }
+    right = right.child(bloodui.div().id(bloodui.ElementId.new("help")).size(.Px(28.0), .Px(28.0)).items_center().justify_center()
+        .cursor_pointer().border_1().border_color(ring).child(words("?", 12.0, c.th.text)))
+    if s.has("export") {
+        let picks: u64 = 0
+        for i in s.shown { if s.photos[i].flag > 0 { picks += 1 } }
+        let label = if picks == 0 { "Export picks…" } else { "Export $picks pick${plural(picks)}…" }
+        right = right.child(c.button("export-picks", move label, "export", !c.compact, false, "Ctrl+Shift+E").bg(c.th.element))
+    }
+    bloodui.div().w_full().h(.Px(44.0)).flex_shrink_0().px(8.0).items_center().bg(c.th.title).child(left).child(tabs).child(right)
+}
+
+priv fn side_row(mut c: Ctx, id: str, move label: str, glyph: str, count: Option<u64>, on: bool, ink: bloodui.Rgba) -> bloodui.Div {
+    let spoken = if count is .Some(n) { "$label, $n" } else { label.clone() }
+    let box = c.control(id, move spoken, .ListItem, on).relative().w_full().h(.Px(32.0)).px(15.0).gap(8.0)
+        .child(icon(glyph, 16.0, ink)).child(words(fit(label, c.side_label_width, 12.0), 12.0, c.th.text)).child(space())
+    c.panel_y += 32.0
+    if count is .Some(n) { box = box.child(words("$n", 11.0, c.th.muted)) }
+    if on { box.child(at(0.0, 0.0, 2.0, 30.0).bg(c.th.accent)) } else { box }
+}
+
+priv fn heading(mut c: Ctx, id: str, move label: str) -> bloodui.Div {
+    c.panel_y += if id == "h-library" { 45.0 } else { 44.0 }
+    c.add(id, label.clone(), .Heading, false, false)
+    bloodui.div().id(bloodui.ElementId.new(id.clone())).w_full().h(.Px(32.0)).px(16.0).items_center().flex_shrink_0().child(words(move label, 11.0, c.th.text))
+}
+
+priv fn sidebar(s: State, mut c: Ctx) -> bloodui.Div {
+    c.area = 1
+    let th = c.th
+    c.panel_y = 0.0
+    c.side_label_width = s.side_width() - 96.0
+    let col = bloodui.div().flex_col().flex_shrink_0().bg(th.panel)
+    let head = bloodui.div().w_full().h(.Px(32.0)).pl(16.0).pr(12.0).items_center().flex_shrink_0()
+        .child(words("Folders", 11.0, th.text)).child(space())
+        .child(c.button("choose:library", "Manage catalog", "gear", false, false, ""))
+        .child(c.button("choose:recent", "Open recent folder", "chevron-down", false, false, ""))
+        .child(c.button("open-folder", "Open folder", "add", false, false, "Ctrl+O"))
+    col = col.child(head)
+    c.panel_y = 32.0
+    if !s.folder.is_empty() {
+        if s.net.active {
+            col = col.child(side_row(mut c, "choose:network", s.net.title.clone(), "drive", .Some(s.net.count), true, th.icon_muted))
+        } else { col = col.child(side_row(mut c, "refresh", base_name(s.folder), "folder", .Some(s.count(.All)), false, th.icon_muted).pl(24.0)) }
+        let title = if s.scope.is_empty() { "Subfolders…" } else { base_name(s.scope) }
+        col = col.child(side_row(mut c, "choose:folders", title, "folder-opened", .None, !s.scope.is_empty(), th.icon_muted))
+    }
+    col = col.child(line_h(th.border)).child(bloodui.div().h(.Px(12.0)).flex_shrink_0()).child(heading(mut c, "h-library", "Library"))
+    for (f, id, name, glyph) in [(Filter.All, "filter:all", "All photos", "library"), (Filter.Picks, "filter:picks", "Picks", "pass"), (Filter.Unreviewed, "filter:unreviewed", "Unreviewed", "circle-large"), (Filter.Rejects, "filter:rejects", "Rejects", "circle-slash")] {
+        col = col.child(side_row(mut c, id, name.clone(), glyph, .Some(s.count(f)), s.filter == f, th.icon_muted))
+    }
+    if s.has("app-trash") {
+        col = col.child(side_row(mut c, "filter:trash", "Trash", "trash", .Some(s.count(.Trash)), s.filter == .Trash, th.icon_muted))
+    }
+    col = col.child(bloodui.div().h(.Px(12.0)).flex_shrink_0()).child(heading(mut c, "h-smart", "Smart filters"))
+        .child(side_row(mut c, "filter:stars", "3 stars and up", "star-empty", .Some(s.count(.Stars)), s.filter == .Stars, th.icon_muted))
+    if s.has("index") {
+        let camera = if s.camera is .Some(model) { camera_name(model) } else { "Camera…" }
+        col = col.child(side_row(mut c, "choose:cameras", camera, "device-camera", .None, s.camera.is_some(), th.icon_muted))
+    }
+    let videos = s.count(.Videos)
+    if videos > 0 { col = col.child(side_row(mut c, "filter:videos", "Videos", "view-loupe", .Some(videos), s.filter == .Videos, th.icon_muted)) }
+    for (what, id, glyph, feature) in [(Check.Duplicates, "check:duplicates", "layers", "duplicates"), (Check.Bursts, "check:bursts", "view-compare", "groups"), (Check.Eyes, "check:eyes", "circle-large", "eyes")] {
+        if !s.has(feature) || s.photos.is_empty() { continue }
+        let count: Option<u64> = if s.check_done(what) { .Some(s.count(check_filter(what))) } else { .None }
+        col = col.child(side_row(mut c, id, s.check_name(what), glyph, count, s.filter == check_filter(what), th.icon_muted))
+    }
+    if s.has("groups") && s.checked[1] {
+        col = col.child(side_row(mut c, "filter:unresolved", "Unresolved bursts", "layers", .Some(s.open_bursts.len()), s.filter == .Unresolved, th.icon_muted))
+    }
+    if s.has("groups") { col = col.child(side_row(mut c, "choose:groups", "Grouping…", "layers", .None, false, th.icon_muted)) }
+    if s.has("label") {
+        for l in 1..6 {
+            let n: u64 = 0
+            for p in s.photos { if !p.trashed && s.in_scope(p) && p.label == l { n += 1 } }
+            if n == 0 { continue }
+            col = col.child(side_row(mut c, "filter-label:$l", label_name(l), "stop-circle", .Some(n), s.filter == .Label && s.label_filter == l, label_color(th, l)))
+        }
+    }
+    panel_frame(s, mut c, col, true)
+}
+
+pub fn label_color(th: Theme, l: u64) -> bloodui.Rgba {
+    match l { 1 => th.red, 2 => th.yellow, 3 => th.green, 4 => th.blue, 5 => th.purple, _ => th.control }
+}
+
+priv fn filter_name(s: State) -> str {
+    if s.imported_only { return "Imported" }
+    if s.limited { return "Selection" }
+    match s.filter {
+        .All => "All photos"
+        .Picks => "Picks"
+        .Unreviewed => "Unreviewed"
+        .Rejects => "Rejects"
+        .Stars => "3 stars and up"
+        .Label => "${label_name(s.label_filter)} label"
+        .Duplicates => "Duplicates"
+        .Bursts => s.group_name()
+        .Unresolved => "Unresolved bursts"
+        .Eyes => "Closed eyes"
+        .Trash => "In-app Trash"
+        .Photos => "Photos only"
+        .Videos => "Videos only"
+    }
+}
+
+priv fn crumbs(s: State, mut c: Ctx) -> bloodui.Div {
+    c.area = 2
+    let th = c.th
+    let row = bloodui.div().w_full().h(.Px(44.0)).px(8.0).pl(16.0).items_center().gap(6.0).flex_shrink_0().bg(th.panel)
+        .child(words(filter_name(s), 12.0, th.text))
+    if s.mode == .Catalog {
+        row = row.child(words("· ${s.shown.len()} photo${plural(s.shown.len())}", 12.0, th.muted))
+    } else if s.mode == .Survey {
+        let n = s.survey().len()
+        row = row.child(words(if s.limited { "· $n photos" } else { "· Neighbours, $n photos" }, 12.0, th.muted))
+    } else if s.active() is .Some(i) {
+        row = row.child(icon("chevron-right", 16.0, th.icon_muted)).child(words(fit(s.photos[i].name, s.center_width() - 420.0, 12.0), 12.0, th.text))
+    }
+    let width = s.center_width()
+    if s.mode == .Catalog && s.filter == .Duplicates {
+        row = row.child(c.button("choose:duplicates", "Keepers and copies", "layers", width >= 680.0, true, ""))
+    }
+    if s.net.active && width >= 530.0 {
+        row = row.child(c.button("choose:net-menu", if s.net.offline { "Offline" } else { "Network" }, "drive", width >= 680.0, true, ""))
+    }
+    if s.camera is .Some(model) && width > 590.0 {
+        row = row.child(c.button("camera-clear", fit(camera_name(model), 130.0, 12.0), "close", true, true, ""))
+    }
+    if !s.scope.is_empty() && width > 720.0 {
+        row = row.child(c.button("scope:", fit(base_name(s.scope), 115.0, 12.0), "close", true, true, ""))
+    }
+    if (s.limited || s.imported_only) && width > 655.0 { row = row.child(c.button("show-full", "Show Full Folder", "", true, false, "")) }
+    row = row.child(space())
+    if s.mode == .Compare {
+        row = row.child(c.button("compare-sync", if s.compare_sync { "Linked" } else { "Unlinked" }, "layers", width >= 810.0, s.compare_sync, "Shift+C"))
+            .child(c.button("swap", "Swap Sides", "view-compare", width >= 870.0, false, "Shift+B"))
+    }
+    if !s.shown.is_empty() { row = row.child(c.button("choose:photo", "Actions", "chevron-down", width >= 735.0, false, "Shift+F10")) }
+    row = row.child(c.button("choose:filters", "Filters and sort order", "list-filter", false, false, ""))
+    let shown = if s.min_rating == 0 { "All ratings" } else if s.min_rating == 5 { "5 stars" } else { "${s.min_rating}+ stars" }
+    row.child(c.button("ratings", move shown, "star-empty", width >= 545.0, s.min_rating > 0, ""))
+        .child(c.toggle("inspector", "Inspector", "panel-right", s.inspector, "I"))
+}
+
+/// Flag and label badges on their dark plate; colours here sit on pixels, so they ignore the theme.
+priv fn badges(s: State, p: Photo) -> bloodui.Div {
+    let plate = bloodui.div().absolute().left(.Px(4.0)).top(.Px(4.0)).p(2.0).gap(2.0).items_center().bg(bloodui.rgba(SCRIM))
+    if p.flag > 0 { plate = plate.child(icon("pass-filled", 14.0, bloodui.rgba(0x7FBF7FFF))) }
+    if p.flag < 0 { plate = plate.child(icon("reject-filled", 14.0, bloodui.rgba(0xE07A7AFF))) }
+    if p.copies > 0 && s.duplicate_keepers.lookup(p.copies) == .Some(p.path.clone()) {
+        plate = plate.child(words("Keep", 11.0, bloodui.rgba(ON_PHOTO)))
+    }
+    if p.label > 0 {
+        plate = plate.child(bloodui.div().size(.Px(14.0), .Px(14.0)).items_center().justify_center().bg(label_color(theme_dark(), p.label))
+            .child(words(label_name(p.label)[0..1].clone(), 11.0, bloodui.rgba(0x0F0F0FFF))))
+    }
+    for hint in hints(p) { if !s.badges && hint == "Eyes?" { continue }; plate = plate.child(bloodui.div().px(3.0).child(words(hint.clone(), 11.0, bloodui.rgba(ON_PHOTO)))) }
+    plate
+}
+
+pub fn describe(p: Photo) -> str {
+    let out = p.name.clone()
+    if is_video(p.path) { out.push(", video") }
+    if p.flag > 0 { out.push(", picked") }
+    if p.flag < 0 { out.push(", rejected") }
+    if p.rating > 0 { out.push(", ${p.rating} star${plural(p.rating.to_u64())}") }
+    if p.label > 0 { out.push(", ${label_name(p.label)} label") }
+    if p.copies > 0 { out.push(", exact copy, group ${p.copies}") }
+    if p.burst > 0 { out.push(", burst ${p.burst}") }
+    if p.closed > 0 { out.push(", ${p.closed} of ${p.faces} face${plural(p.faces)} may have closed eyes") }
+    out
+}
+
+/// A preview fitted inside `w` × `h`, or a quiet word while it loads.
+priv fn picture(mut c: Ctx, path: str, size: Size, overlay: Overlay, w: f32, h: f32, dim: f32, source: bool) -> bloodui.Div {
+    let box = bloodui.div().relative().w(.Px(w)).h(.Px(h)).flex_shrink_0()
+    let i = c.shelf.want(path, size, overlay)
+    let show: Option<u64> = if c.shelf.texs[i].load == .Ready { .Some(i) } else {
+        // A smaller preview holds the place until the sharp one arrives.
+        let large = c.shelf.hold(path, .Large)
+        if large.is_some() { large } else { c.shelf.hold(path, .Thumb) }
+    }
+    if show is .Some(k) {
+        let (sprite, tw, th) = (c.shelf.texs[k].sprite.clone(), c.shelf.texs[k].w, c.shelf.texs[k].h)
+        let scale = std.num.min(w / tw, h / th)
+        let fw = tw * scale
+        let fh = th * scale
+        return box.child(at((w - fw) / 2.0, (h - fh) / 2.0, fw, fh).opacity(dim)
+            .child(bloodui.Img.new(sprite, bloodui.size(bloodui.px(fw), bloodui.px(fh)))))
+    }
+    let failed = c.shelf.texs[i].load == .Failed
+    if !failed && size == .Thumb { return box }
+    if failed && source {
+        let video = is_video(path)
+        let title = if video { "Video preview unavailable" } else { "Photo preview unavailable" }
+        let note = if video { "You can still import this clip." } else { "You can still import this photo." }
+        c.add("source-unavailable", "$title. $note", .Status, false, false)
+        return box.id(bloodui.ElementId.new("source-unavailable")).flex_col().items_center().justify_center().gap(8.0)
+            .child(words(fit(title, w, 13.0), 13.0, c.th.text)).child(words(fit(note, w, 11.0), 11.0, c.th.muted))
+    }
+    box.items_center().justify_center().child(words(if failed { "No preview" } else { "Loading…" }, 11.0, c.th.muted))
+}
+
+priv fn dim_of(s: State, p: Photo, active: bool) -> f32 {
+    if p.flag >= 0 || s.filter == .Rejects { 1.0 } else if active { 0.75 } else { 0.45 }
+}
+
+/// Keep a first launch useful without putting an overlay over a reopened shoot.
+priv fn welcome(s: State, mut c: Ctx, w: f32, h: f32) -> bloodui.Div {
+    let th = c.th
+    let wide = w >= 402.0
+    let tall = h >= 350.0
+    let col = bloodui.div().w(.Px(w)).h(.Px(h)).flex_col().items_center().justify_center().gap(12.0).bg(th.canvas)
+    let title = if s.folder.is_empty() { "Getting started" } else { "No photos in this folder" }
+    c.add("welcome", title.clone(), .Heading, false, false)
+    if tall { col = col.child(icon("view-loupe", 32.0, th.icon_muted)) }
+    col = col.child(bloodui.div().id(bloodui.ElementId.new("welcome")).child(words(title, 17.0, th.text)))
+    if wide && h >= 188.0 {
+        let note = "Open a folder in place or copy from a card."
+        c.add("welcome-note", note.clone(), .Label, false, false)
+        col = col.child(bloodui.div().id(bloodui.ElementId.new("welcome-note")).child(words(note, 12.0, th.muted)))
+    }
+    let actions = bloodui.div().items_center().gap(8.0)
+    if !wide { actions = actions.flex_col() }
+    actions = actions.child(c.button("start-folder", "Open Folder…", "folder-opened", true, false, "Ctrl+O").bg(th.element))
+    if s.has("drives") && (wide || h >= 208.0) {
+        actions = actions.child(c.button("choose:drives", "Import from Card…", "import", true, false, "Ctrl+Shift+I").bg(th.element))
+    }
+    col = col.child(actions)
+    if wide && tall && s.folder.is_empty() {
+        let list = bloodui.div().w(.Px(370.0)).flex_col().gap(10.0).py(8.0).child(line_h(th.border))
+        for (key, words_for_key) in [("Shift + arrows", "Select a range in the grid"), ("Enter", "Review only your selection"), ("P / X / U", "Pick, reject or clear the flag"), ("Ctrl+Z", "Undo your last decision")] {
+            let id = "welcome:$key"
+            c.add(id, "$key, $words_for_key", .Label, false, false)
+            list = list.child(bloodui.div().id(bloodui.ElementId.new(id)).items_center().justify_between().w_full()
+                .child(words(key.clone(), 12.0, th.accent)).child(words(words_for_key.clone(), 12.0, th.text)))
+        }
+        col = col.child(list)
+    }
+    if h >= 188.0 { col = col.child(c.button("getting-started", "Keyboard shortcuts · F1", "", true, false, "")) }
+    col
+}
+
+priv fn empty(s: State, mut c: Ctx, w: f32, h: f32) -> bloodui.Div {
+    let th = c.th
+    let col = bloodui.div().w(.Px(w)).h(.Px(h)).flex_col().items_center().justify_center().gap(12.0).bg(th.canvas)
+    if s.loading { return col.child(words("Opening ${base_name(s.folder)}…", 13.0, th.muted)) }
+    if s.filter == .Trash {
+        return col.child(words("In-app Trash is empty", 13.0, th.text)).child(c.button("clear-filters", "Back to Catalog", "library", true, false, "").bg(th.element))
+    }
+    if s.photos.is_empty() {
+        if s.mode == .Import { return col.child(words("Choose a source folder or mounted card to begin", 13.0, th.muted)) }
+        return welcome(s, mut c, w, h)
+    }
+    if s.mode == .Import {
+        let kind = if s.filter == .Videos { "videos" } else if s.filter == .Photos { "photos" } else { "items" }
+        let message = if s.new_only { "No new $kind match this view" } else { "No $kind in this source" }
+        return col.child(words(message, 13.0, th.text)).child(c.button("clear-filters", "Show all media", "library", true, false, "").bg(th.element))
+    }
+    col.child(words(if s.filter == .Unresolved { "No bursts left to decide" } else { "No photos match this filter" }, 13.0, th.text))
+        .child(c.button("clear-filters", "Show All Photos", "library", true, false, "").bg(th.element))
+}
+
+priv fn catalog(s: State, mut c: Ctx) -> bloodui.Div {
+    let w = s.center_width()
+    let h = s.center_height()
+    if s.shown.is_empty() { return empty(s, mut c, w, h) }
+    let th = c.th
+    let g = s.grid()
+    let view = bloodui.div().id(bloodui.ElementId.new("grid")).relative().w(.Px(w)).h(.Px(h)).flex_shrink_0().overflow_hidden().bg(th.canvas)
+    let first = (std.num.max(0.0, s.scroll - 24.0) / g.pitch).to_u64()
+    let many = s.selected_count() > 1
+    for row in first..std.num.min(g.rows, first + (h / g.pitch).to_u64() + 2) {
+        for col in 0..g.cols {
+            let k = row * g.cols + col
+            if k >= s.shown.len() { break }
+            let i = s.shown[k]
+            let id = "photo:$k"
+            let x = 16.0 + col.to_f32() * (g.cell_w + 12.0)
+            let y = 24.0 + row.to_f32() * g.pitch - s.scroll
+            let chosen = s.photos[i].picked && (many || k == s.cursor)
+            c.add(id, "${describe(s.photos[i])}, ${k + 1} of ${s.shown.len()}", .ListItem, chosen, false)
+            let cell = at(x, y, g.cell_w, g.cell_h).id(bloodui.ElementId.new(id.clone())).flex_col().p(4.0).cursor_pointer().border_1()
+            if chosen { cell = cell.bg(th.element) } else if c.hover == id { cell = cell.bg(th.hover) }
+            cell = cell.border_color(if k == s.cursor || c.focus == id { th.accent } else if chosen { th.control } else { bloodui.rgba(0) })
+            let iw = g.cell_w - 10.0
+            let well = picture(mut c, s.photos[i].path, .Thumb, .None, iw, g.well_h, dim_of(s, s.photos[i], k == s.cursor), false).bg(th.well)
+            if s.photos[i].flag != 0 || s.photos[i].label > 0 || !hints(s.photos[i]).is_empty() { well = well.child(badges(s, s.photos[i])) }
+            if s.photos[i].label > 0 { well = well.child(at(0.0, g.well_h - 3.0, iw, 3.0).bg(label_color(th, s.photos[i].label))) }
+            if s.mode == .Import {
+                let checked = s.photos[i].checked_in
+                let toggle = c.control("import-toggle:$k", "Import ${s.photos[i].name}", .Checkbox, checked)
+                    .absolute().top(.Px(4.0)).right(.Px(4.0)).size(.Px(26.0), .Px(26.0)).justify_center().bg(bloodui.rgba(SCRIM))
+                    .child(icon(if checked { "checkbox-checked" } else { "checkbox" }, 18.0, bloodui.rgba(ON_PHOTO)))
+                well = well.child(toggle)
+            }
+            if s.unsaved.contains(s.photos[i].path) {
+                well = well.child(at(4.0, g.well_h - 24.0, 76.0, 20.0).px(4.0).items_center().bg(bloodui.rgba(SCRIM)).child(words("Not saved", 11.0, bloodui.rgba(0xFFB0B0FF))))
+            }
+            let stars = s.photos[i].rating
+            let caption = bloodui.div().w_full().h(.Px(24.0)).px(4.0).items_center().gap(2.0)
+                .child(words(fit(s.photos[i].name, iw - 40.0, 11.0), 11.0, if k == s.cursor { th.text } else { th.muted })).child(space())
+            if stars > 0 { caption = caption.child(icon("star-full", 11.0, th.rating)).child(words("$stars", 11.0, th.rating)) }
+            view = view.child(cell.child(well).child(caption))
+        }
+    }
+    let bar = s.grid_scroll()
+    if bar.limit > 0.0 {
+        c.add("grid-scroll", if s.mode == .Import { "Import grid scroll position" } else { "Catalog grid scroll position" }, .Slider, false, false)
+        let hot = c.hover == "grid-scroll" || c.focus == "grid-scroll"
+        let thumb = at(if hot { 2.0 } else { 4.0 }, bar.top, if hot { 10.0 } else { 7.0 }, bar.thumb)
+            .bg(if c.focus == "grid-scroll" { th.focus } else if hot { th.text } else { th.control })
+        view = view.child(at(w - 15.0, 0.0, 15.0, h).id(bloodui.ElementId.new("grid-scroll")).cursor_pointer().bg(th.rail).child(thumb))
+    }
+    view
+}
+
+/// One zoomable photo pane. `tag` names the hit target.
+priv fn loupe(s: State, mut c: Ctx, i: u64, tag: str, w: f32, h: f32) -> bloodui.Div {
+    let overlay: Overlay = if s.clipping { .Clipping } else if s.peaking { .Peaking } else { .None }
+    let kind = if s.import_preview && is_video(s.photos[i].path) { "Video" } else { "Photo" }
+    c.add(tag, "$kind ${describe(s.photos[i])}", .Image, false, false)
+    let pane = bloodui.div().id(bloodui.ElementId.new(tag.clone())).relative().w(.Px(w)).h(.Px(h)).flex_shrink_0().overflow_hidden()
+    let path = s.photos[i].path.clone()
+    if s.clip_visible() && s.player.path == path && s.player.width > 0 && s.player.height > 0 {
+        let k = std.num.min(w / s.player.width.to_f32(), h / s.player.height.to_f32())
+        let pw = s.player.width.to_f32() * k
+        let ph = s.player.height.to_f32() * k
+        return pane.child(at((w - pw) / 2.0, (h - ph) / 2.0, pw, ph)
+            .child(bloodui.Img.new("playing-video", bloodui.size(bloodui.px(pw), bloodui.px(ph)))))
+    }
+    let (zoom, pan_x, pan_y) = s.pane_view(tag == "side:left")
+    if zoom == 0.0 {
+        pane = pane.child(picture(mut c, path, .Large, overlay, w, h, dim_of(s, s.photos[i], true), s.import_preview))
+        let ready = c.shelf.hold(path, .Large)
+        let showing = if ready.is_some() { ready } else { c.shelf.hold(path, .Thumb) }
+        if showing is .Some(k) {
+            let iw = c.shelf.texs[k].w
+            let ih = c.shelf.texs[k].h
+            let scale = std.num.min(w / iw, h / ih)
+            pane = outline_faces(s, c, i, move pane, (w - iw * scale) / 2.0, (h - ih * scale) / 2.0, iw * scale, ih * scale)
+        }
+        return pane
+    }
+    let k = c.shelf.want(path, .Full, overlay)
+    let full = c.shelf.texs[k].load == .Ready
+    if !full {
+        k = c.shelf.hold(path, .Large) ?? k
+        if c.shelf.texs[k].load != .Ready { return pane.child(picture(mut c, path, .Large, overlay, w, h, 1.0, s.import_preview)) }
+    }
+    let (natural, _) = natural_size(s.photos[i], c.shelf.texs[k].w, c.shelf.texs[k].h)
+    let iw = natural * zoom
+    let ih = iw * c.shelf.texs[k].h / c.shelf.texs[k].w
+    let left = (w - iw) / 2.0 + clamp_pan(pan_x, iw, w)
+    let top = (h - ih) / 2.0 + clamp_pan(pan_y, ih, h)
+    pane = pane.child(at(left, top, iw, ih).child(bloodui.Img.new(c.shelf.texs[k].sprite.clone(), bloodui.size(bloodui.px(iw), bloodui.px(ih)))))
+    pane = outline_faces(s, c, i, move pane, left, top, iw, ih)
+    let active = s.mode == .Review || (s.mode == .Compare && (tag == "side:left") == s.on_left)
+    if full && (iw > w || ih > h) && w >= 260.0 && h >= 160.0 && active {
+        let scale = std.num.min(138.0 / iw, 96.0 / ih)
+        let nw = iw * scale
+        let nh = ih * scale
+        let vx = std.num.max(0.0, -left * scale)
+        let vy = std.num.max(0.0, -top * scale)
+        let vw = std.num.min(nw, w * scale)
+        let vh = std.num.min(nh, h * scale)
+        c.add("navigator", "Zoom navigator, drag to pan or press Home to center", .Button, false, false)
+        let map = at(w - nw - 12.0, h - nh - 12.0, nw, nh).id(bloodui.ElementId.new("navigator")).cursor_pointer().border_1().border_color(bloodui.rgba(0xBBBBBBCC))
+            .child(bloodui.Img.new(c.shelf.texs[k].sprite.clone(), bloodui.size(bloodui.px(nw), bloodui.px(nh))))
+            .child(at(vx, vy, vw, vh).border_1().border_color(bloodui.rgba(0xFFFFFFFF)))
+            .child(at(vx + 1.0, vy + 1.0, std.num.max(1.0, vw - 2.0), std.num.max(1.0, vh - 2.0)).border_1().border_color(bloodui.rgba(0x111111FF)))
+        pane = pane.child(if c.focus == "navigator" { map.border_1().border_color(c.th.accent) } else { map })
+    }
+    if full { pane } else { pane.child(at(w - 140.0, h - 28.0, 132.0, 20.0).items_center().justify_center().bg(bloodui.rgba(SCRIM)).child(words("Loading detail…", 11.0, bloodui.rgba(ON_PHOTO)))) }
+}
+
+pub fn clamp_pan(pan: f32, image: f32, view: f32) -> f32 {
+    let room = std.num.max(0.0, (image - view) / 2.0)
+    std.num.clamp(pan, -room, room)
+}
+
+/// Source pixels when the engine reported them, otherwise the preview's own.
+pub fn natural_size(p: Photo, w: f32, h: f32) -> (f32, f32) {
+    let a = std.num.parse_u64(info(p, "width")) ?? 0
+    let b = std.num.parse_u64(info(p, "height")) ?? 0
+    if a == 0 || b == 0 { return (w, h) }
+    // EXIF rotation: reported sides may be the other way round.
+    if (a > b) == (w > h) { (a.to_f32(), b.to_f32()) } else { (b.to_f32(), a.to_f32()) }
+}
+
+pub fn info(p: Photo, key: str) -> str {
+    for row in p.info { if row.0 == key { return row.1.clone() } }
+    ""
+}
+
+priv fn stars_plate(s: State, p: Photo) -> bloodui.Div {
+    let plate = bloodui.div().absolute().left(.Px(8.0)).top(.Px(8.0)).p(4.0).gap(4.0).items_center().bg(bloodui.rgba(SCRIM))
+    if p.flag > 0 { plate = plate.child(icon("pass-filled", 14.0, bloodui.rgba(0x7FBF7FFF))) }
+    if p.flag < 0 { plate = plate.child(icon("reject-filled", 14.0, bloodui.rgba(0xE07A7AFF))).child(words("Rejected", 11.0, bloodui.rgba(0xE07A7AFF))) }
+    for _ in 0..p.rating { plate = plate.child(icon("star-full", 12.0, bloodui.rgba(0xE0B341FF))) }
+    if p.label > 0 {
+        plate = plate.child(bloodui.div().size(.Px(14.0), .Px(14.0)).items_center().justify_center().bg(label_color(theme_dark(), p.label))
+            .child(words(label_name(p.label)[0..1].clone(), 11.0, bloodui.rgba(0x0F0F0FFF))))
+    }
+    for hint in hints(p) { if !s.badges && hint == "Eyes?" { continue }; plate = plate.child(bloodui.div().px(2.0).child(words(hint.clone(), 11.0, bloodui.rgba(ON_PHOTO)))) }
+    plate
+}
+
+priv fn review(s: State, mut c: Ctx) -> bloodui.Div {
+    let w = s.preview_width()
+    let h = s.center_height()
+    let .Some(i) = s.current() else { return empty(s, mut c, w, h) }
+    let pad: f32 = if s.focus_mode { 0.0 } else { 16.0 }
+    let video = is_video(s.photos[i].path)
+    let bar: f32 = if video { 40.0 } else { 0.0 }
+    let pane = loupe(s, mut c, i, "canvas", w - pad * 2.0, h - pad * 2.0 - bar)
+    let p = s.photos.get_view(i)
+    if p is .Some(photo) && (photo.flag != 0 || photo.rating > 0 || photo.label > 0 || !hints(photo).is_empty()) { pane = pane.child(stars_plate(s, photo)) }
+    let col = bloodui.div().w(.Px(w)).h(.Px(h)).p(pad).flex_col().flex_shrink_0().bg(c.th.canvas).child(pane)
+    if video { col.child(transport(s, mut c, w - pad * 2.0)) } else { col }
+}
+
+priv fn compare(s: State, mut c: Ctx) -> bloodui.Div {
+    let w = s.center_width()
+    let h = s.center_height()
+    let .Some(right) = s.current() else { return empty(s, mut c, w, h) }
+    let left = s.left_index() ?? right
+    let each = (w - 40.0) / 2.0
+    let row = bloodui.div().w(.Px(w)).h(.Px(h)).p(16.0).gap(8.0).flex_shrink_0().bg(c.th.canvas)
+    for (i, name, active) in [(left, "left", s.on_left), (right, "right", !s.on_left)] {
+        let title = if name == "left" { "Left" } else { "Right" }
+        let file = fit(s.photos[i].name, each - 90.0, 11.0)
+        let tag = bloodui.div().absolute().left(.Px(8.0)).top(.Px(8.0)).flex_col().bg(bloodui.rgba(SCRIM))
+            .child(bloodui.div().p(5.0).gap(8.0).items_center().child(words(title.clone(), 11.0, bloodui.rgba(0xB8B8B8FF))).child(words(move file, 11.0, bloodui.rgba(ON_PHOTO))))
+        if active { tag = tag.child(bloodui.div().w_full().h(.Px(2.0)).bg(bloodui.rgba(0x7FB3E6FF))) }
+        let id = "side:$name"
+        let pane = loupe(s, mut c, i, id, each, h - 32.0).child(tag)
+        for x in mut c.controls { if x.id == id {
+            x.role = .Button
+            x.on = active
+        } }
+        if c.focus == id { pane = pane.border_1().border_color(c.th.focus) }
+        row = row.child(pane)
+    }
+    row
+}
+
+priv fn survey(s: State, mut c: Ctx) -> bloodui.Div {
+    let w = s.center_width()
+    let h = s.center_height()
+    let frames = s.survey()
+    if frames.is_empty() { return empty(s, mut c, w, h) }
+    // Choose the column count that gives 3:2 frames the most room.
+    let n = frames.len()
+    let cols: u64 = 1
+    let best: f32 = 0.0
+    for k in 1..(n + 1) {
+        let rows = (n + k - 1) / k
+        let cw = (w - 24.0) / k.to_f32() - 8.0
+        let ch = (h - 24.0) / rows.to_f32() - 8.0
+        let fits = std.num.min(cw, ch * 1.5)
+        if fits > best {
+            best = fits
+            cols = k
+        }
+    }
+    let rows = (n + cols - 1) / cols
+    let cw = (w - 24.0) / cols.to_f32() - 8.0
+    let ch = (h - 24.0) / rows.to_f32() - 8.0
+    let view = bloodui.div().relative().w(.Px(w)).h(.Px(h)).flex_shrink_0().overflow_hidden().bg(c.th.canvas)
+    for k in 0..n {
+        let i = s.shown[frames[k]]
+        // The filmstrip below shows the same photos, so these need their own ids.
+        let id = "frame:${frames[k]}"
+        let active = frames[k] == s.cursor
+        c.add(id, "${describe(s.photos[i])}, ${k + 1} of $n", .ListItem, active, false)
+        let size: Size = if n <= 4 { .Large } else { .Thumb }
+        let cell = at(16.0 + (k % cols).to_f32() * (cw + 8.0), 16.0 + (k / cols).to_f32() * (ch + 8.0), cw, ch)
+            .id(bloodui.ElementId.new(id.clone())).cursor_pointer().border_1().border_color(if active || c.focus == id { c.th.accent } else { bloodui.rgba(0) })
+            .child(picture(mut c, s.photos[i].path, size, .None, cw - 2.0, ch - 2.0, dim_of(s, s.photos[i], active), false))
+        if s.photos[i].flag != 0 || s.photos[i].rating > 0 || s.photos[i].label > 0 || !hints(s.photos[i]).is_empty() { cell = cell.child(stars_plate(s, s.photos[i])) }
+        view = view.child(cell)
+    }
+    view
+}
+
+/// Keep the last folder intact on long mount paths. The accessible name always has the full path.
+pub fn source_folder(path: str, room: f32) -> str {
+    let short = fit(path, room, 12.0)
+    if short == path { return short }
+    let name = base_name(path)
+    if short.ends_with("/$name") { return short }
+    fit("…/$name", room, 12.0)
+}
+
+priv fn source_properties(s: State, mut c: Ctx, p: Photo) -> bloodui.Div {
+    c.area = 3
+    c.panel_y = 12.0
+    let th = c.th
+    let inner = s.properties_width() - 29.0
+    let col = bloodui.div().flex_col().px(14.0).pt(12.0)
+    for (key, title, value) in source_rows(p, s.has("info")) {
+        let id = "source-property:$key"
+        let heading = value.is_empty()
+        let label = if heading { title.clone() } else if key == "name" { "Original file, $value" } else if title.is_empty() { value.clone() } else { "$title, $value" }
+        c.add(id, label, if heading || key == "name" { .Heading } else { .Label }, false, false)
+        let row = bloodui.div().id(bloodui.ElementId.new(id.clone())).w_full().flex_shrink_0()
+        let height: f32 = 25.0
+        if heading {
+            height = 36.0
+            row = row.pt(6.0).items_center().gap(10.0).child(words(title.clone(), 12.0, th.text))
+                .child(bloodui.div().flex_1().h(.Px(1.0)).bg(th.border))
+        } else if key == "name" {
+            row = row.items_center().child(words(fit(value, inner, 14.0), 14.0, th.text))
+        } else if key == "metadata" || key == "exposure" {
+            let color = if key == "metadata" { th.muted } else { th.text }
+            row = row.items_center().child(words(fit(value, inner, 11.0), 11.0, color))
+        } else {
+            let room = inner - title.len().to_f32() * 6.6 - 12.0
+            let wide = fit(value, room, 12.0) != value
+            let text = if key == "folder" { source_folder(value, inner) } else { fit(value, inner, 12.0) }
+            if wide {
+                height = 43.0
+                row = row.flex_col().justify_center().gap(3.0)
+            } else { row = row.items_center().justify_between() }
+            row = row.child(words(title.clone(), 11.0, th.muted)).child(words(move text, 12.0, th.text))
+        }
+        col = col.child(row.h(.Px(height)))
+        c.panel_y += height
+    }
+    panel_frame(s, mut c, move col, false)
+}
+
+priv fn source_toolbar(s: State, mut c: Ctx) -> bloodui.Div {
+    let w = s.width
+    let th = c.th
+    let wide = w >= 1060.0
+    let source_name = w >= 620.0
+    let card_name = w >= 750.0
+    let source = if s.folder.is_empty() { "No source selected" } else if !s.other_sources.is_empty() { "${1 + s.other_sources.len()} sources · ${s.folder}" } else { s.folder.clone() }
+    let top = bloodui.div().w_full().h(.Px(48.0)).px(12.0).gap(6.0).items_center().flex_shrink_0().bg(th.panel)
+        .child(c.button("import-source", "Source…", "folder-opened", source_name, false, "Ctrl+I").bg(th.element))
+    if s.has("import") && !s.folder.is_empty() {
+        top = top.child(c.button("choose:source-actions", "Source actions", "chevron-down", false, false, ""))
+    }
+    if s.has("drives") { top = top.child(c.button("choose:drives", "Card…", "import", card_name, false, "Ctrl+Shift+I")) }
+    if s.has("import-only") && !s.folder.is_empty() { top = top.child(c.button("add-source", "Add source", "add", false, false, "")) }
+    let names = "Source · $source"
+    for path in s.other_sources { names.push(" · $path") }
+    c.add("import-root", names, .Label, false, false)
+    let controls: f32 = if wide { 933.0 } else if card_name { 636.0 } else if source_name { 570.0 } else { 440.0 }
+    let new_width: f32 = if s.has("copy-report") && !s.photos.is_empty() { 80.0 } else { 0.0 }
+    let room = w - controls - new_width - (if s.has("import") && !s.folder.is_empty() { 34.0 } else { 0.0 }) + if s.photos.is_empty() { 230.0 } else { 0.0 }
+    top = top.child(bloodui.div().id(bloodui.ElementId.new("import-root")).flex_1().overflow_hidden().child(words(source_folder(source, room), 12.0, th.text)))
+    if !s.photos.is_empty() {
+        let filters = bloodui.div().items_center().gap(2.0).flex_shrink_0()
+        for (id, label, kind) in [("all", "All media", Filter.All), ("photos", "Photos", Filter.Photos), ("videos", "Videos", Filter.Videos)] {
+            let on = s.filter == kind
+            let choice = c.button("filter:$id", label.clone(), "", true, on, "").relative()
+            if on { choice = choice.child(bloodui.div().absolute().left(.Px(6.0)).right(.Px(6.0)).bottom(.Px(1.0)).h(.Px(2.0)).bg(th.accent)) }
+            filters = filters.child(choice)
+        }
+        if s.has("copy-report") {
+            let new = s.new_count()
+            let toggle = c.button("import-new", if w < 600.0 { "New" } else { "New $new" }, "", true, s.new_only, "").relative()
+            if s.new_only { toggle = toggle.child(bloodui.div().absolute().left(.Px(6.0)).right(.Px(6.0)).bottom(.Px(1.0)).h(.Px(2.0)).bg(th.accent)) }
+            filters = filters.child(toggle)
+        }
+        top = top.child(filters)
+    }
+    if s.has("import") {
+        if wide { top = top.child(c.button("edit:job", if s.job_code.is_empty() { "Job code…" } else { fit(s.job_code, 96.0, 12.0) }, "", true, false, "J")) }
+        top = top.child(c.button("choose:import", "Naming and destinations…", "gear", wide, false, ""))
+    }
+    if s.active().is_some() { top = top.child(c.button("import-preview", "Preview", "view-loupe", source_name, false, "Enter")) }
+    top
+}
+
+priv fn preview_toolbar(s: State, mut c: Ctx, p: Photo) -> bloodui.Div {
+    let w = s.width
+    let th = c.th
+    let wide = w >= 740.0
+    let position = "${s.cursor + 1} / ${s.shown.len()}"
+    let top = bloodui.div().w_full().h(.Px(48.0)).px(12.0).gap(6.0).items_center().flex_shrink_0().bg(th.panel)
+        .child(c.button("import-preview", "Back to Grid", "view-grid", wide, false, "Enter").bg(th.element))
+        .child(c.button("import-prev", "Previous file", "arrow-left", false, false, "Left"))
+    c.add("source-position", "File $position", .Status, false, false)
+    top = top.child(bloodui.div().id(bloodui.ElementId.new("source-position")).child(words(position, 12.0, th.muted)))
+        .child(c.button("import-next", "Next file", "arrow-right", false, false, "Right"))
+    let on = p.checked_in
+    let check = c.control("import-toggle:${s.cursor}", "Import ${p.name}", .Checkbox, on)
+        .size(.Px(28.0), .Px(28.0)).justify_center().child(icon(if on { "checkbox-checked" } else { "checkbox" }, 18.0, th.icon))
+    top = top.child(check)
+    c.add("source-filename", "Previewing ${p.name}", .Label, false, false)
+    let room = w - if wide { 588.0 } else { 390.0 }
+    top = top.child(bloodui.div().id(bloodui.ElementId.new("source-filename")).flex_1().overflow_hidden().child(words(fit(p.name, room, 12.0), 12.0, th.text)))
+    if !is_video(p.path) {
+        if w >= 510.0 { top = top.child(c.button("zoom-out", "Zoom out", "zoom-out", false, false, "−")) }
+        top = top.child(c.button("zoom", if s.zoom > 0.0 { "Fit" } else { "100%" }, "", true, false, "Z"))
+        if w >= 510.0 { top = top.child(c.button("zoom-in", "Zoom in", "zoom-in", false, false, "+")) }
+    } else if s.has("play") && s.preview_width() - 32.0 <= 585.0 {
+        top = top.child(c.button("video:external", "Open in Player", "export", wide, false, "P"))
+    }
+    top.child(c.button("import-properties", "Properties", "panel-right", wide, s.properties_visible(), "I"))
+}
+
+/// The timeline keeps one checkbox per visible session and one per day.
+/// The dash and the ATK indeterminate flag distinguish mixed checks from none.
+priv fn time_panel(s: State, mut c: Ctx) -> bloodui.Div {
+    c.area = 1
+    c.panel_y = 0.0
+    let th = c.th
+    let w = s.times_width() - 1.0
+    let h = s.center_height()
+    let body = std.num.max(0.0, h - TIME_HEADER)
+    let head = bloodui.div().w_full().h(.Px(TIME_HEADER)).flex_col().flex_shrink_0().px(12.0).pt(12.0).gap(8.0)
+        .child(words("Time groups", 13.0, th.text))
+    let explanation = "New group after a gap of"
+    c.add("time-explanation", "$explanation ${s.times.gap} minutes", .Label, false, false)
+    head = head.child(bloodui.div().id(bloodui.ElementId.new("time-explanation")).child(words(explanation, 11.0, th.muted)))
+    let options = bloodui.div().w_full().items_center().justify_between()
+    for (gap, label) in [(15u64, "15m"), (30u64, "30m"), (60u64, "1h"), (120u64, "2h")] {
+        let button = c.control("time-gap:$gap", "Group after $gap minutes", .Button, s.times.gap == gap)
+            .w(.Px((w - 36.0) / 4.0)).h(.Px(28.0)).justify_center().child(words(label.clone(), 12.0, th.text))
+        options = options.child(button)
+    }
+    let panel = bloodui.div().w(.Px(w)).h(.Px(h)).flex_col().flex_shrink_0().overflow_hidden().bg(th.panel)
+        .child(head.child(options))
+    let list = bloodui.div().relative().w_full().h(.Px(body)).overflow_hidden().flex_shrink_0()
+    if s.times.rows.is_empty() {
+        let note = if s.times.loading || s.times.requested <= s.other_sources.len() { "Reading capture times…" }
+            else if s.shown.is_empty() { "No matching files" } else { "Capture times unavailable" }
+        c.add("time-note", note.clone(), .Status, false, false)
+        return panel.child(list.child(bloodui.div().id(bloodui.ElementId.new("time-note")).px(12.0).child(words(note, 11.0, th.muted))))
+    }
+    let natural = s.times.rows.len().to_f32() * TIME_ROW
+    c.side_limit = std.num.max(0.0, natural - body)
+    let scroll = std.num.clamp(s.side_scroll, 0.0, c.side_limit)
+    let first = (scroll / TIME_ROW).to_u64()
+    for j in std.u64.saturating_sub(first, 1)..std.num.min(s.times.rows.len(), first + (body / TIME_ROW).to_u64() + 2) {
+        let row = s.times.rows[j].clone()
+        let checked = s.time_count(row)
+        let total = row.end - row.first
+        let all = checked == total
+        let mixed = checked > 0 && !all
+        let id = "time-check:$j"
+        let label = if row.day { "Day" } else { "Time group" }
+        let state = if mixed { ", partially checked" } else { "" }
+        c.panel_y = TIME_HEADER + j.to_f32() * TIME_ROW
+        let title = "$label ${row.label}, $checked of $total checked$state"
+        let item = c.control(id, move title, .Checkbox, all).absolute().left(.Px(4.0)).top(.Px(j.to_f32() * TIME_ROW - scroll))
+            .w(.Px(w - 9.0)).h(.Px(TIME_ROW - 2.0)).px(6.0).gap(6.0)
+        if mixed {
+            let k = c.controls.len() - 1
+            c.controls[k].mixed = true
+        }
+        if row.day { item = item.bg(if c.hover == id { th.hover } else { th.toolbar }) }
+        else { item = item.child(bloodui.div().w(.Px(6.0))) }
+        let glyph = if mixed { "checkbox-partial" } else if all { "checkbox-checked" } else { "checkbox" }
+        let mark = bloodui.div().size(.Px(18.0), .Px(18.0)).flex_shrink_0()
+            .child(icon(glyph, 18.0, if mixed { th.text } else { th.icon }))
+        let counts = "$checked/$total"
+        let room = w - 69.0 - counts.len().to_f32() * 6.6
+        item = item.child(mark).child(words(fit(row.label, room, 11.0), 11.0, th.text))
+            .child(space()).child(words(counts, 11.0, if mixed { th.text } else { th.muted }))
+        list = list.child(item)
+    }
+    if c.side_limit > 0.0 && body > 0.0 {
+        let size = std.num.min(body, std.num.max(20.0, body * body / natural))
+        list = list.child(at(w - 4.0, scroll / c.side_limit * (body - size), 3.0, size).bg(th.control))
+    }
+    panel.child(list)
+}
+
+priv fn importer(s: State, mut c: Ctx) -> bloodui.Div {
+    c.area = 2
+    let th = c.th
+    let w = s.width
+    let h = s.height - BAR_H - STATUS_H
+    let full = w > 845.0
+    let (n, total, hidden) = s.import_counts()
+    let (top, center) = if s.import_preview && s.current() is .Some(i) {
+        let top = preview_toolbar(s, mut c, s.photos[i])
+        let center = bloodui.div().w_full().h(.Px(s.center_height())).flex_shrink_0().child(review(s, mut c))
+        if s.properties_visible() { center = center.child(line_v(th.border)).child(source_properties(s, mut c, s.photos[i])) }
+        (top, center)
+    } else if s.times_visible() {
+        let top = source_toolbar(s, mut c)
+        let pane = bloodui.div().w_full().h(.Px(s.center_height())).flex_shrink_0().child(time_panel(s, mut c)).child(line_v(th.border))
+        c.area = 2
+        (top, pane.child(catalog(s, mut c)))
+    } else { (source_toolbar(s, mut c), catalog(s, mut c)) }
+    c.area = 2
+    let bottom = bloodui.div().w_full().h(.Px(48.0)).px(12.0).items_center().gap(8.0).flex_shrink_0().bg(th.toolbar)
+    let count = "$n of $total checked"
+    if hidden > 0 { count.push(" · $hidden hidden") }
+    c.add("import-count", count.clone(), .Status, false, false)
+    bottom = bottom.child(bloodui.div().id(bloodui.ElementId.new("import-count")).child(words(count, 12.0, th.text)))
+    if !s.photos.is_empty() && !s.import_preview {
+        if s.filter != .All || s.shown.len() < total {
+            if !s.shown.is_empty() {
+                bottom = bottom.child(c.button("check-visible", "All shown", "", true, false, ""))
+                    .child(c.button("clear-visible", "None shown", "", true, false, ""))
+            }
+        } else {
+            bottom = bottom.child(c.button("check-all", "All", "", true, false, "")).child(c.button("check-none", "None", "", true, false, ""))
+            if full { bottom = bottom.child(c.button("import-check", "Toggle selection", "checkbox", true, false, "Space")) }
+        }
+    }
+    if full && !s.photos.is_empty() && s.has("import-plan") { bottom = bottom.child(c.button("deep-check", if s.copies.running { "Checking…" } else if s.has("deep-check") { "Deep Check…" } else { "Check History…" }, "search", true, false, "D")) }
+    bottom = bottom.child(space())
+    if w > 1020.0 && !s.imported.is_empty() { bottom = bottom.child(c.button("cull-import", "Cull Imported Photos", "", true, false, "")) }
+    let eligible = n - hidden
+    if eligible > 0 && !s.importing && (s.has("import") || s.has("export")) {
+        bottom = bottom.child(c.button("export-all", if s.has("import") { "Import $eligible To…" } else { "Copy $eligible To…" }, "import", true, false, "Ctrl+Enter").bg(th.element))
+    }
+    bloodui.div().w(.Px(w)).h(.Px(h)).flex_col().bg(th.canvas).child(top).child(center).child(bottom)
+}
+
+/// Every photo in view on one rail: green above for picks, red below for rejects, grey for rated.
+priv fn ledger(s: State, mut c: Ctx, w: f32) -> bloodui.Div {
+    let th = c.th
+    let n = s.shown.len()
+    c.add("ledger", "Decisions, photo ${s.position()} of $n, ${s.reviewed()} reviewed", .Slider, false, false)
+    let track = bloodui.div().id(bloodui.ElementId.new("ledger")).relative().w(.Px(w)).h(.Px(16.0)).flex_shrink_0().cursor_pointer()
+        .child(at(0.0, 7.0, w, 1.0).bg(th.rail))
+    if n == 0 { return track }
+    let slots = std.num.min(n, std.num.max(1u64, (w / 4.0).to_u64()))
+    let step = w / slots.to_f32()
+    let gap: f32 = if step > 6.0 { 1.0 } else { 0.0 }
+    for k in 0..slots {
+        // A slot that covers several photos shows the strongest decision among them.
+        let kind: u64 = 0
+        for q in (k * n / slots)..std.num.max(k * n / slots + 1, (k + 1) * n / slots) {
+            let i = s.shown[q]
+            if s.photos[i].flag > 0 { kind = 3 } else if s.photos[i].flag < 0 { kind = std.num.max(kind, 2) } else if s.photos[i].rating > 0 { kind = std.num.max(kind, 1) }
+        }
+        let x = k.to_f32() * step
+        if kind == 3 { track = track.child(at(x, 4.0, step - gap, 4.0).bg(th.pick)) }
+        if kind == 2 { track = track.child(at(x, 8.0, step - gap, 4.0).bg(th.reject)) }
+        if kind == 1 { track = track.child(at(x, 6.0, step - gap, 3.0).bg(th.reviewed)) }
+    }
+    let place = s.position()
+    if place == 0 { return track }
+    track.child(at((place.to_f32() - 0.5) / n.to_f32() * w - 1.0, 2.0, 2.0, 12.0).bg(th.accent))
+}
+
+priv fn film(s: State, mut c: Ctx) -> bloodui.Div {
+    let w = s.center_width()
+    let th = c.th
+    let strip = bloodui.div().id(bloodui.ElementId.new("film")).relative().w(.Px(w)).h(.Px(FILM_H)).flex_shrink_0().overflow_hidden().bg(th.panel).child(line_h(th.border))
+    let n = s.shown.len()
+    if n == 0 { return strip }
+    let pitch: f32 = 104.0
+    let total = n.to_f32() * pitch - 8.0
+    let start = if total <= w - 32.0 { (w - total) / 2.0 } else {
+        std.num.clamp(w / 2.0 - (s.film_at ?? s.cursor).to_f32() * pitch - 48.0, w - 16.0 - total, 16.0)
+    }
+    let ledger_w = std.num.min(total, w - 32.0)
+    strip = strip.child(at((w - ledger_w) / 2.0, 1.0, ledger_w, 16.0).child(ledger(s, mut c, ledger_w)))
+    for k in 0..n {
+        let x = start + k.to_f32() * pitch
+        if x < -100.0 || x > w { continue }
+        let i = s.shown[k]
+        let id = "photo:$k"
+        let active = k == s.cursor
+        let pinned = s.mode == .Compare && s.left_index() == .Some(i)
+        let selected = s.mode == .Review && s.photos[i].picked
+        let note = if pinned { ", pinned left" } else if selected { ", selected" } else { "" }
+        c.add(id, "${describe(s.photos[i])}$note, ${k + 1} of $n", .ListItem, active || selected, false)
+        let cell = at(x - 2.0, 20.0, 100.0, 68.0).id(bloodui.ElementId.new(id.clone())).p(1.0).cursor_pointer().border_1()
+            .border_color(if active || c.focus == id { th.accent } else if selected || pinned { th.control } else { bloodui.rgba(0) })
+        let well = picture(mut c, s.photos[i].path, .Thumb, .None, 96.0, 64.0, dim_of(s, s.photos[i], active), false)
+        if s.photos[i].flag != 0 || s.photos[i].label > 0 || !hints(s.photos[i]).is_empty() { well = well.child(badges(s, s.photos[i])) }
+        if s.photos[i].rating > 0 {
+            well = well.child(at(68.0, 48.0, 26.0, 14.0).items_center().justify_center().gap(1.0).bg(bloodui.rgba(SCRIM))
+                .child(icon("star-full", 11.0, bloodui.rgba(0xE0B341FF))).child(words("${s.photos[i].rating}", 11.0, bloodui.rgba(0xE0B341FF))))
+        }
+        strip = strip.child(cell.child(well))
+    }
+    strip
+}
+
+priv fn decisions(s: State, mut c: Ctx) -> bloodui.Div {
+    c.area = 2
+    let th = c.th
+    let w = s.center_width()
+    if s.filter == .Trash {
+        let row = bloodui.div().w_full().h(.Px(44.0)).px(12.0).items_center().gap(8.0).flex_shrink_0().bg(th.toolbar)
+            .child(words("${s.targets().len()} selected", 11.0, th.text)).child(space())
+            .child(c.button("restore", "Restore", "arrow-left", true, false, "").bg(th.element))
+        if s.has("delete") { row = row.child(c.button("delete", "Delete Permanently…", "trash", w > 425.0, false, "Shift+Delete")) }
+        return row
+    }
+    let words_fit = w >= 820.0
+    let targets = s.targets()
+    let flag: i64 = 0
+    let rating: i64 = 0
+    // Several photos show only what all of them share.
+    for k in 0..targets.len() {
+        let i = targets[k]
+        if k == 0 {
+            flag = s.photos[i].flag
+            rating = s.photos[i].rating
+        } else {
+            if s.photos[i].flag != flag { flag = 0 }
+            if s.photos[i].rating != rating { rating = 0 }
+        }
+    }
+    let row = bloodui.div().w_full().h(.Px(44.0)).px(8.0).items_center().gap(4.0).flex_shrink_0().bg(th.toolbar)
+    for (id, name, key, off, on_glyph, on, ink) in [("flag:1", "Pick", "P", "pass", "pass-filled", flag > 0, th.pick), ("flag:-1", "Reject", "X", "circle-slash", "reject-filled", flag < 0, th.reject)] {
+        let b = c.control(id, "$name, $key", .Checkbox, on).h(.Px(28.0)).px(7.0).gap(8.0)
+            .child(icon(if on { on_glyph } else { off }, 16.0, if on { ink } else { th.icon_muted }))
+        if on { b = b.bg(bloodui.Rgba { a: 0.10, ..ink }) }
+        if words_fit { b = b.child(words(name.clone(), 12.0, if on { ink } else { th.text })).child(words(key.clone(), 11.0, th.muted)) }
+        row = row.child(b)
+    }
+    row = row.child(divider(th.border))
+    let stars = bloodui.div().items_center().flex_shrink_0()
+    for r in 1i64..6 {
+        let on = r <= rating
+        stars = stars.child(c.control("rate:$r", "Rate $r star${plural(r.to_u64())}, $r", .Checkbox, false).size(.Px(if w < 700.0 { 20.0 } else { 28.0 }), .Px(28.0)).justify_center()
+            .child(icon(if on { "star-full" } else { "star-empty" }, 16.0, if on { th.rating } else { th.icon_muted })))
+        for x in mut c.controls { if x.id == "rate:$r" { x.on = r == rating } }
+    }
+    row = row.child(stars)
+    if words_fit { row = row.child(words("1-5", 11.0, th.muted)) }
+    row = row.child(c.button("reset", "Reset", "reset-decision", words_fit, false, "R"))
+    if w >= 580.0 && (!s.undo.is_empty() || !s.moved_paths.is_empty()) {
+        row = row.child(c.button("undo", s.undo_title(), "undo", false, false, "Ctrl+Z"))
+    }
+    row = row.child(space())
+    let n = s.shown.len()
+    let place = if targets.len() > 1 { "${targets.len()} selected" } else { "${s.position()} / $n" }
+    c.add("position", "Photo $place, ${s.reviewed()} reviewed", .Status, false, false)
+    row = row.child(bloodui.div().id(bloodui.ElementId.new("position")).gap(6.0).px(6.0).items_center().flex_shrink_0().child(words(place, 11.0, th.text)))
+    if w >= 900.0 { row = row.child(words("${s.reviewed()} reviewed", 11.0, th.muted)) }
+    row = row.child(divider(th.border)).child(c.toggle("auto", "Automatic advance", "auto-advance", s.auto_advance, "Shift+A"))
+    if s.mode != .Survey { row = row.child(divider(th.border)) }
+    if s.mode == .Catalog {
+        row = row.child(c.button("smaller", "Smaller thumbnails", "zoom-out", false, false, "Minus")).child(c.button("bigger", "Larger thumbnails", "zoom-in", false, false, "Equals"))
+    } else if s.mode != .Survey {
+        let label = if s.zoom == 0.0 { "Fit" } else { "${(s.zoom * 100.0 + 0.5).to_u64()}%" }
+        row = row.child(c.button("zoom", "Zoom $label", "", false, false, "Z").w(.Px(48.0)).child(words(label, 12.0, th.text)))
+            .child(c.button("zoom-out", "Zoom out", "zoom-out", false, false, "Minus")).child(c.button("zoom-in", "Zoom in", "zoom-in", false, false, "Equals"))
+            .child(c.toggle("peaking", "Focus peaking", "peaking", s.peaking, "F"))
+    }
+    if s.has("trash") { row = row.child(divider(th.border)).child(c.button("trash", "Move to Trash", "trash", false, false, "Delete")) }
+    row
+}
+
+priv fn section(th: Theme) -> bloodui.Div { bloodui.div().w_full().py(16.0).flex_shrink_0().child(line_h(th.border)) }
+
+priv fn inspector(s: State, mut c: Ctx) -> bloodui.Div {
+    c.area = 3
+    let th = c.th
+    c.panel_y = 0.0
+    let inner = s.panel_width(false) - 33.0
+    let tab_w = (s.panel_width(false) - 17.0) / 2.0
+    let col = bloodui.div().flex_col().flex_shrink_0().bg(th.panel)
+    let tabs = bloodui.div().w_full().h(.Px(44.0)).px(8.0).flex_shrink_0().child(c.tab("info-tab:culling", "Culling", "culling", !s.info_tab, 44.0, "").w(.Px(tab_w)))
+        .child(c.tab("info-tab:info", "Info", "device-camera", s.info_tab, 44.0, "").w(.Px(tab_w)))
+    col = col.child(tabs).child(line_h(th.border))
+    c.panel_y = 61.0
+    let .Some(i) = s.active() else { return panel_frame(s, mut c, col.child(bloodui.div().p(16.0).child(words("No photo selected", 12.0, th.muted))), false) }
+    let body = bloodui.div().w_full().flex_col().flex_shrink_0().p(16.0)
+    let n = s.targets().len()
+    let title = if n > 1 { "$n photos selected" } else { s.photos[i].name.clone() }
+    c.add("title", title.clone(), .Heading, false, false)
+    body = body.child(bloodui.div().id(bloodui.ElementId.new("title")).w_full().h(.Px(18.0)).child(words(fit(title, inner, 13.0), 13.0, th.text)))
+    let p = s.photos.get_view(i)
+    let .Some(photo) = p else { return panel_frame(s, mut c, col, false) }
+    let facts: Vec<str> = []
+    if !info(photo, "width").is_empty() { facts.push("${info(photo, "width")} × ${info(photo, "height")}") }
+    if (std.num.parse_u64(info(photo, "bytes")) ?? 0) > 0 { facts.push(megabytes(std.num.parse_u64(info(photo, "bytes")) ?? 0)) }
+    let kind = photo.name.split(".")
+    facts.push(kind[kind.len() - 1].clone())
+    let summary = std.text.join(facts, " · ")
+    body = body.child(bloodui.div().pt(4.0).child(words(fit(summary, inner, 11.0), 11.0, th.muted)))
+    c.panel_y += 38.0
+    if s.info_tab {
+        body = body.child(section(th))
+        c.panel_y += 33.0
+        let rows: Vec<(str, str)> = [("Folder", parent_of(photo.path)), ("Rating", "${photo.rating}"), ("Flag", if photo.flag > 0 { "Pick" } else if photo.flag < 0 { "Reject" } else { "None" })]
+        if photo.copies > 0 { rows.push(("Exact copy", "Group ${photo.copies}")) }
+        if photo.burst > 0 { rows.push(("Burst", "${photo.burst}")) }
+        if s.check_done(.Eyes) { rows.push(("Closed eyes", if !photo.judged { "Not checked" } else if photo.faces == 0 { "No face found" } else { "${photo.closed} of ${photo.faces} faces" })) }
+        for row in photo.info { if row.0 != "width" && row.0 != "height" && row.0 != "bytes" && !row.1.is_empty() { rows.push((title_case(row.0), row.1.clone())) } }
+        for k in 0..rows.len() {
+            c.add("fact:$k", "${rows[k].0}: ${rows[k].1}", .Label, false, false)
+            body = body.child(bloodui.div().id(bloodui.ElementId.new("fact:$k")).w_full().h(.Px(24.0)).items_center().justify_between()
+                .child(words(rows[k].0.clone(), 11.0, th.muted)).child(words(fit(rows[k].1, inner - 75.0, 11.0), 11.0, th.text)))
+            c.panel_y += 24.0
+        }
+        return panel_frame(s, mut c, col.child(body), false)
+    }
+    let capture = exposure_line(photo)
+    for (id, detail) in [("exposure", capture), ("taken", photo.taken.clone()), ("camera", photo.camera.clone()), ("lens", info(photo, "lens"))] {
+        if detail.is_empty() { continue }
+        c.add(id, detail.clone(), .Label, false, false)
+        body = body.child(bloodui.div().id(bloodui.ElementId.new(id.clone())).w_full().pt(5.0)
+            .child(words(fit(detail, inner, 11.0), 11.0, th.muted)))
+        c.panel_y += 20.0
+    }
+    if s.histogram {
+        c.panel_y += 33.0
+        let head = bloodui.div().w_full().h(.Px(28.0)).items_center().gap(6.0).child(words("Histogram", 11.0, th.text)).child(space())
+            .child(c.toggle("clipping", "Clipping overlay", "clipping", s.clipping, "J"))
+        for (id, name, on) in [("log:0", "LIN", !s.log_scale), ("log:1", "LOG", s.log_scale)] {
+            let b = c.control(id, "$name histogram scale", .Tab, on).relative().w(.Px(37.0)).h(.Px(26.0)).justify_center().child(words(name.clone(), 11.0, if on { th.text } else { th.muted }))
+            if c.focus != id { b = b.border_color(th.hairline) }
+            if on { b = b.child(at(0.0, 22.0, 35.0, 2.0).bg(th.text)) }
+            head = head.child(b)
+        }
+        let plot = bloodui.div().w(.Px(inner)).h(.Px(94.0)).border_1().border_color(th.hairline).bg(th.plate)
+        let ends = "No clipping"
+        if c.histogram {
+            plot = plot.child(bloodui.Img.new("histogram", bloodui.size(bloodui.px(inner - 2.0), bloodui.px(92.0))).object_fit(.Fill))
+            let (low, high) = clipped(c.bins)
+            if low > 0 || high > 0 { ends = "Shadows ${low / 10}.${low % 10}% · Highlights ${high / 10}.${high % 10}%" }
+        } else { ends = "" }
+        c.add("histogram-ends", "Histogram: $ends", .Label, false, false)
+        let scale = bloodui.div().w_full().justify_between().pt(4.0)
+        for v in ["0", "64", "128", "192", "255"] { scale = scale.child(words(v.clone(), 11.0, th.muted)) }
+        body = body.child(section(th)).child(head).child(bloodui.div().h(.Px(10.0)).flex_shrink_0()).child(plot).child(scale)
+            .child(bloodui.div().id(bloodui.ElementId.new("histogram-ends")).w_full().h(.Px(14.0)).justify_end().child(words(ends, 11.0, th.muted)))
+        c.panel_y += 166.0
+    }
+    if s.has("label") {
+        c.panel_y += 60.0
+        let now = photo.label
+        let row = bloodui.div().w_full().pt(12.0).gap(4.0).items_center()
+        for l in 0..6 {
+            let key = match l { 1 => "6", 2 => "7", 3 => "8", 4 => "9", _ => "" }
+            let on = l == now
+            let b = c.control("label:$l", if key.is_empty() { "${label_name(l)} label" } else { "${label_name(l)} label, $key" }, .Checkbox, on).size(.Px(24.0), .Px(24.0)).justify_center()
+            if on && c.focus != "label:$l" { b = b.border_color(th.text) }
+            let swatch = bloodui.div().size(.Px(14.0), .Px(14.0)).items_center().justify_center()
+            swatch = if l == 0 { swatch.border_1().border_color(th.control) } else { swatch.bg(label_color(th, l)).child(words(key.clone(), 11.0, th.label_text)) }
+            // Purple has no key, so it carries a dot: no swatch relies on hue alone.
+            if l == 5 { swatch = swatch.child(bloodui.div().size(.Px(4.0), .Px(4.0)).rounded(2.0).bg(th.label_text)) }
+            row = row.child(b.child(swatch))
+        }
+        body = body.child(section(th)).child(bloodui.div().w_full().justify_between().child(words("Label", 11.0, th.text)).child(words(if now == 0 { "" } else { label_name(now) }, 11.0, th.text))).child(row)
+        c.panel_y += 24.0
+    }
+    if s.has("eyes") && s.filter != .Trash && !is_video(photo.path) {
+        c.panel_y += 33.0
+        body = body.child(section(th)).child(eye_controls(s, mut c, photo))
+    }
+    panel_frame(s, mut c, col.child(body), false)
+}
+
+priv fn title_case(key: str) -> str {
+    match key { "iso" => "ISO", "format" => "Format", "camera" => "Camera", "lens" => "Lens", "shutter" => "Shutter", "aperture" => "Aperture", "focal" => "Focal length", "taken" => "Taken", _ => key.clone() }
+}
+
+pub fn megabytes(n: u64) -> str { "${n / 1_000_000}.${n % 1_000_000 / 100_000} MB" }
+
+priv fn thumbnail_slider(s: State, mut c: Ctx) -> bloodui.Div {
+    let th = c.th
+    let w: f32 = if s.width >= 760.0 { 112.0 } else { 74.0 }
+    let ratio = (s.thumb - MIN_THUMB) / (MAX_THUMB - MIN_THUMB)
+    let x = (w - 10.0) * ratio
+    c.add("thumbnail-size", "Thumbnail size, pixels", .Slider, false, false)
+    let ink = if c.focus == "thumbnail-size" { th.focus } else if c.hover == "thumbnail-size" { th.accent } else { th.text }
+    let track = bloodui.div().id(bloodui.ElementId.new("thumbnail-size")).relative().w(.Px(w)).h(.Px(26.0)).cursor_pointer()
+        .child(at(5.0, 12.0, w - 10.0, 2.0).bg(th.control))
+        .child(at(5.0, 12.0, x, 2.0).bg(th.accent))
+        .child(at(x, 7.0, 10.0, 12.0).bg(ink))
+    bloodui.div().items_center().flex_shrink_0().gap(7.0)
+        .child(icon("view-grid", 14.0, th.icon_muted)).child(track)
+        .child(words("${s.thumb.to_u64()} px", 11.0, th.muted)).child(divider(th.border))
+}
+
+priv fn status(s: State, mut c: Ctx) -> bloodui.Div {
+    c.area = 0
+    let th = c.th
+    let n = s.photos.len()
+    let line = if s.quitting && s.pending > 0 { "Finishing saves, imports and exports · Esc to stay" }
+        else if !s.notice.is_empty() { s.notice.clone() } else if s.pending > 0 { "Saving…" }
+        else if s.mode == .Import { "${s.shown.len()} item${plural(s.shown.len())} shown" }
+        else { "$n photo${plural(n)}" }
+    c.add("status", line.clone(), .Status, false, false)
+    let ink = if s.tone == .Bad && !s.notice.is_empty() { th.error } else { th.muted }
+    let retry = !s.unsaved.is_empty() && !s.quitting && s.decision_writes == 0
+    let changed = s.folder_changed && !s.loading && !s.net.active && !s.quitting && !s.changing_files && !s.importing && !retry
+    let reserve: f32 = if retry { 240.0 } else { 140.0 }
+    let slider = !retry && s.width >= 480.0 && (s.mode == .Catalog || (s.mode == .Import && !s.import_preview))
+    if changed { reserve += if s.width >= 760.0 { 178.0 } else { 36.0 } }
+    if slider {
+        let extra: f32 = if s.width >= 760.0 { 208.0 } else { 170.0 }
+        reserve += extra
+    }
+    let bar = bloodui.div().w_full().h(.Px(28.0)).px(8.0).items_center().gap(4.0).flex_shrink_0().bg(th.status)
+        .child(bloodui.div().id(bloodui.ElementId.new("status")).child(words(fit(line, s.width - reserve, 11.0), 11.0, ink))).child(space())
+    if changed { bar = bar.child(c.button("source-refresh", "Source changed · Refresh", "refresh", s.width >= 760.0, false, "Ctrl+R")) }
+    if retry { bar = bar.child(c.button("retry", "Retry save", "", true, false, "")) }
+    if slider { bar = bar.child(thumbnail_slider(s, mut c)) }
+    bar.child(c.button("theme", "Switch light or dark theme, now ${s.palette_name()}", "color-mode", false, false, ""))
+        .child(c.toggle("histogram", "Histogram", "histogram", s.histogram, "H"))
+        .child(c.button("preferences", "Preferences", "gear", false, false, "Ctrl+,"))
+}
+
+pub fn help_count() -> u64 { HELP.len() }
+
+const HELP: [(str, str); 56] = [
+    ("Getting started", "Ctrl+O opens a folder. Ctrl+Shift+I finds a card.")
+    ("Time gap", "A longer pause starts a new group of photos.")
+    ("Color labels", "Choose your own meaning. Use 6–9 to mark photos.")
+    ("Preview cache", "Preloads stills on both sides for comparison.")
+    ("Import preferences", "Ctrl+, to edit naming. Ctrl+S applies the changes.")
+    ("Left / Right", "Previous / next photo")
+    ("Up / Down", "Move by a Catalog row")
+    ("Shift + arrows", "Extend the selection")
+    ("Home / End", "First / last photo")
+    ("Page Up / Down", "A screen of rows or nine frames in Review")
+    ("P / X / U", "Pick / reject / clear flag")
+    ("0-5", "Set star rating; 0 clears it")
+    ("6-9", "Red / yellow / green / blue label")
+    ("R", "Reset rating and flag")
+    ("[ / ]", "Previous / next burst")
+    ("Shift+P", "Keep this frame and reject undecided alternatives")
+    ("Shift+A", "Automatic advance")
+    ("Ctrl+Z / Ctrl+Shift+Z", "Undo / redo")
+    ("M / G / L / C / S", "Import, Catalog, Review, Compare, Survey")
+    ("Enter or Space", "Review the selection")
+    ("Z or Space", "Fit / 100% zoom")
+    ("= / -", "Zoom, or thumbnail size")
+    ("Alt+0 / 1 / 2 / 4", "Fit / 100% / 200% / 400%")
+    ("Tab in Compare", "Change sides")
+    ("Shift+C", "Link or unlink Compare zoom and pan")
+    ("F / J", "Focus peaking / clipping overlay")
+    ("H / I", "Histogram / inspector")
+    ("Ctrl+B", "Library panel")
+    ("Ctrl+.", "Focus mode")
+    ("Ctrl+K", "Command palette")
+    ("Ctrl+F", "Find a photo or folder by name")
+    ("Ctrl+O", "Open a folder")
+    ("Ctrl+E / Ctrl+Shift+E", "Export selection / picks")
+    ("Ctrl+C", "Copy file path")
+    ("F6 / Shift+F6", "Move between panels")
+    ("Ctrl+,", "Preferences")
+    ("Ctrl+Q", "Quit, after saves finish")
+    ("Shift+F10 / Menu", "Photo actions")
+    ("Shift+F2", "Rename photos")
+    ("Delete / Backspace", "Confirm Trash · Enter cancels")
+    ("Shift+Delete", "Confirm permanent deletion")
+    ("B / Shift+B", "Pin for Compare / swap sides")
+    ("Alt + arrows", "Pan a zoomed photo")
+    ("V / Space on video", "Play or pause the muted video")
+    ("Shift + Left / Right", "Seek five seconds in a video")
+    (", / . on video", "Step backward / forward")
+    ("Ctrl+I / Ctrl+Shift+I", "Import from folder / card")
+    ("Space in Import", "Check or clear highlighted items")
+    ("Enter in Import", "Open or close the import preview")
+    ("I in Import", "Show or hide Properties in an import preview")
+    ("J / D in Import", "Edit job code / check for duplicates")
+    ("P in Import preview", "Open video in system player")
+    ("Ctrl+Enter in Import", "Choose the library and verify copies")
+    ("Ctrl+R", "Refresh the open folder")
+    ("Ctrl+A / C / X / V", "Select, copy, cut or paste in a field")
+    ("F13–F24", "Controller shortcuts")
+]
+
+priv fn frame(mut c: Ctx, s: State, move title: str, w: f32, h: f32) -> bloodui.Div {
+    c.add("dialog", title.clone(), .Dialog, false, false)
+    let head = bloodui.div().w_full().h(.Px(44.0)).pl(16.0).pr(8.0).items_center().flex_shrink_0().child(words(move title, 13.0, c.th.text)).child(space())
+        .child(c.button("dialog-close", "Close", "close", false, false, "Escape"))
+    at((s.width - w) / 2.0, std.num.max(24.0, (s.height - h) / 3.0), w, h).id(bloodui.ElementId.new("dialog")).flex_col().bg(c.th.elevated).border_1().border_color(c.th.hairline)
+        .overflow_hidden().child(head).child(line_h(c.th.border))
+}
+
+priv fn listing(s: State, mut c: Ctx, w: f32, room: u64) -> bloodui.Div {
+    let th = c.th
+    let rows = s.rows()
+    let list = bloodui.div().w_full().flex_col().p(4.0).flex_1().overflow_hidden()
+    if rows.is_empty() {
+        let line = if !s.entries_error.is_empty() { s.entries_error.clone() } else if s.dialog == .Search && s.query.is_empty() { "Type part of a photo or folder name" } else { "Nothing matches" }
+        return list.child(bloodui.div().p(12.0).child(words(line, 12.0, th.muted)))
+    }
+    let first = if s.choice >= room { s.choice + 1 - room } else { 0 }
+    for k in first..std.num.min(rows.len(), first + room) {
+        let on = k == s.choice
+        c.add(rows[k].2, if rows[k].1.is_empty() { rows[k].0.clone() } else { "${rows[k].0}, ${rows[k].1}" }, .MenuItem, on, false)
+        let row = bloodui.div().id(bloodui.ElementId.new(rows[k].2.clone())).w_full().h(.Px(28.0)).px(8.0).items_center().gap(8.0).flex_shrink_0().cursor_pointer()
+        if on { row = row.bg(th.selected) } else if c.hover == rows[k].2 { row = row.bg(th.hover) }
+        if s.dialog is .Folder | .Export { row = row.child(icon("folder", 16.0, th.icon_muted)) }
+        if c.focus == rows[k].2 { row = row.border_1().border_color(th.focus) }
+        if s.dialog == .Choices && s.choices == "presets" && rows[k].2.starts_with("preset:") {
+            let column = bloodui.div().flex_col().justify_center()
+                .child(words(fit(rows[k].0, w - 48.0, 11.0), 11.0, th.text))
+                .child(words(fit(rows[k].1, w - 48.0, 10.0), 10.0, th.muted))
+            list = list.child(row.child(column))
+            continue
+        }
+        list = list.child(row.child(words(fit(rows[k].0, w - if rows[k].1.is_empty() { 60.0 } else { 180.0 }, 12.0), 12.0, th.text)).child(space()).child(words(fit(rows[k].1, 140.0, 11.0), 11.0, th.muted)))
+    }
+    list
+}
+
+priv fn field(s: State, mut c: Ctx, move label: str) -> bloodui.Div {
+    c.add("field", "$label: ${s.query}", .TextInput, false, false)
+    let th = c.th
+    let visible = !s.caret_hidden && (!s.focus_visible || c.focus == "field")
+    let caret = bloodui.div().w(.Px(2.0)).h(.Px(17.0)).flex_shrink_0().bg(if visible { th.text } else { bloodui.rgba(0) })
+    let row = bloodui.div().id(bloodui.ElementId.new("field")).h(.Px(34.0)).mx(12.0).my(8.0).px(8.0).items_center().flex_shrink_0()
+        .border_1().border_color(if c.focus == "field" || !s.focus_visible { th.accent } else { th.control }).overflow_hidden().cursor_text()
+    if s.query.is_empty() { return row.child(caret).child(words(move label, 12.0, th.muted)) }
+    let at = s.caret_at()
+    let (lo, hi) = s.selected_text()
+    let first = s.field_start()
+    if lo != hi {
+        if first < lo { row = row.child(words(s.query[first..lo].clone(), 12.0, th.text)) }
+        if at == lo { row = row.child(caret.clone()) }
+        let start = std.num.max(first, lo)
+        row = row.child(bloodui.div().h(.Px(20.0)).items_center().bg(th.selected).flex_shrink_0().child(words(s.query[start..hi].clone(), 12.0, th.text)))
+        if at == hi { row = row.child(caret) }
+        if hi < s.query.len() { row = row.child(words(s.query[hi..s.query.len()].clone(), 12.0, th.text)) }
+        return row
+    }
+    if first < at { row = row.child(words(s.query[first..at].clone(), 12.0, th.text)) }
+    row = row.child(caret)
+    if at < s.query.len() { row = row.child(words(s.query[at..s.query.len()].clone(), 12.0, th.text)) }
+    row
+}
+
+priv fn entry_hint(key: str) -> str {
+    match key {
+        "rename" => "Templates include {original}, {date}, {job}, {seq:3} and {camera}."
+        "naming" => "Use a stem. The original extension is kept automatically."
+        "preset" => "Save both templates together. Your job code stays separate."
+        "subfolder" => "Use a relative path. Clear the field to use the library root."
+        "add-backup" => "Use a separate absolute path. Each additional copy is verified."
+        "backup" => "Use an absolute path. Clear this field to turn off all backups."
+        "videos" => "Use a folder name inside the library or a separate absolute path."
+        "theme" => "Paste the absolute path to a Zed .json or .jsonc file, up to 4 MiB."
+        "host" => "Enter the local JSON config path. Connect starts SSH to its approved host."
+        "offline" => "Enter the same local JSON config path to use saved metadata without SSH."
+        "catalog" => "Enter an absolute file path. Shadowroom checks a private copy."
+        "move" | "move-folder" => "Enter an absolute path. Review the destination before moving."
+        "rename-folder" => "The folder stays in its current parent. Existing names are protected."
+        "gap" => "A longer pause starts a new group. 2000 ms means 2 seconds."
+        "distance" => "Lower numbers require more similarity. The default is 8."
+        "job" => "This value replaces {job} in the naming and folder templates."
+        "day" => "For example, 4 counts images before 04:00 with the previous day."
+        _ => ""
+    }
+}
+
+priv fn notice_row(mut c: Ctx, id: str, move message: str, w: f32, bad: bool) -> bloodui.Div {
+    c.add(id, message.clone(), .Label, false, false)
+    bloodui.div().id(bloodui.ElementId.new(id.clone())).w_full().h(.Px(26.0)).px(14.0).items_center().flex_shrink_0()
+        .child(words(fit(message, w - 32.0, 11.0), 11.0, if bad { c.th.error } else { c.th.muted }))
+}
+
+priv fn detail_rows(s: State, mut c: Ctx, w: f32, room: u64) -> bloodui.Div {
+    let list = bloodui.div().w_full().p(6.0).flex_col().flex_1().overflow_hidden()
+    let total = s.details.len()
+    let start = if s.choice >= room { s.choice - room + 1 } else { 0 }
+    for k in start..std.num.min(total, start + room) {
+        let item = s.details[k].clone()
+        let jump = s.copies.visible && s.copy_row(k) < s.copies.rows.len()
+        let id = if jump { "copy-jump:$k" } else { "detail:$k" }
+        c.add(id, item.clone(), if jump { .Button } else { .Label }, jump && s.choice == k, false)
+        let row = bloodui.div().id(bloodui.ElementId.new(id.clone())).w_full().h(.Px(25.0)).px(8.0).items_center().flex_shrink_0()
+        if jump { row = row.cursor_pointer() }
+        if s.choice == k { row = row.bg(if jump { c.th.selected } else { c.th.element }) }
+        else if jump && c.hover == id { row = row.bg(c.th.hover) }
+        if jump && c.focus == id { row = row.border_1().border_color(c.th.focus) }
+        list = list.child(row.child(words(fit(item, w - 36.0, 11.0), 11.0, c.th.text)))
+    }
+    list
+}
+
+pub fn State.confirm_labels(s: State) -> (str, str, str) {
+    let n = s.plan.len()
+    if !s.duplicate_input.is_empty() {
+        let where = if s.intent == "app-trash" { "in-app Trash" } else { "system Trash" }
+        let noun = if n == 1 { "copy" } else { "copies" }
+        return ("Move $n extra $noun to $where?", "The keepers and copies will be checked again before moving.", "Trash Copies")
+    }
+    match s.intent {
+        "app-trash" => ("Move $n to in-app Trash?", "Files stay in place. Use Restore or Ctrl+Z to bring them back.", "Move to Trash")
+        "delete" => ("Delete $n permanently?", "This bypasses both Trash destinations and cannot be undone.", "Delete Permanently")
+        "restore" => ("Restore $n from Trash?", "Restore the original catalog entries.", "Restore")
+        "rename" | "rename-batch" => ("Rename $n photo${plural(n)}?", "Review the proposed names. Existing paths are protected.", "Rename")
+        "undo-move" => ("Undo the last move or rename?", "Each path is checked before restoring the original locations.", "Undo Move")
+        "move" => ("Move $n photo${plural(n)}?", "Paired media and their own sidecars move together.", "Move")
+        "rename-folder" => ("Rename this folder?", "The catalog will follow all files inside the folder.", "Rename Folder")
+        "move-folder" => ("Move this folder?", "The catalog will follow all files inside the folder.", "Move Folder")
+        "resolve" => ("Keep one frame from $n photos?", "Pick the first photo and reject the other undecided frames. Ctrl+Z undoes this batch.", "Keep Frame")
+        "eyes" => ("Reject $n possible blink${plural(n)}?", "Only undecided photos will be flagged. Ctrl+Z undoes the batch.", "Reject")
+        "import-catalog" => if s.planned_args.contains("--with-history") {
+            ("Import decisions and history?", "Keeps existing decisions and adds import records and sequence counters.", "Import Both")
+        } else { ("Import decisions from this catalog?", "Existing decisions stay intact. The source catalog is read from a copy.", "Import Decisions") }
+        "mark-imported" => ("Mark $n as imported?", "Future imports skip this content. No copies or backups will be made.", "Mark Imported")
+        "unmark-imported" => ("Clear manual marks for $n?", "Verified imports and files stay in place. These items will be checked again.", "Clear Marks")
+        "import" => (if s.planning { "Checking the import…" } else { s.panel_title.clone() }, "Originals stay in place. Each new copy will be verified.", "Import")
+        _ => ("Move $n to system Trash?", "Restore these files together from your system file manager.", "Move to Trash")
+    }
+}
+
+priv fn confirm_panel(s: State, mut c: Ctx, w: f32, tall: f32) -> bloodui.Div {
+    let (title, explanation, act) = s.confirm_labels()
+    let permanent = s.intent == "delete"
+    let impacted = s.important_count
+    let warn = impacted > 0 && s.dialog == .Trash
+    let n = s.details.len()
+    let kept: u64 = 0
+    for line in s.details { if line.starts_with("Stays · ") { kept += 1 } }
+    let height = std.num.min(tall, 208.0 + std.num.min(10u64, n).to_f32() * 25.0)
+    let panel = frame(mut c, s, title, w, height).child(notice_row(mut c, "explanation", explanation, w, permanent))
+    if warn { panel = panel.child(notice_row(mut c, "important", "$impacted picked or rated 3 stars and up", w, true)) }
+    if s.planning { panel = panel.child(notice_row(mut c, "plan", "Checking files and destinations…", w, false)) }
+    else if !s.input_error.is_empty() { panel = panel.child(notice_row(mut c, "plan-error", s.input_error.clone(), w, true)) }
+    else if s.dialog == .Trash {
+        let counts = if s.intent == "app-trash" { "${n - kept} catalog entries · no files moved" } else { "${n - kept} files affected · $kept stay in place" }
+        panel = panel.child(notice_row(mut c, "affected", counts, w, false))
+    } else if s.intent == "import" && s.planned_args.len() >= 3 {
+        panel = panel.child(notice_row(mut c, "destination", "Library · ${s.planned_args[2]}", w, false))
+    }
+    let room = std.num.max(1.0, (height - if warn { 188.0 } else { 162.0 }) / 25.0).to_u64()
+    panel = panel.child(detail_rows(s, mut c, w, room)).child(line_h(c.th.border))
+    let foot = bloodui.div().w_full().h(.Px(48.0)).px(12.0).items_center().gap(8.0).flex_shrink_0()
+    if n > room { foot = foot.child(words("${s.choice + 1} / $n", 11.0, c.th.muted)) }
+    foot = foot.child(space()).child(c.button("close", "Cancel", "", true, false, "Escape"))
+    if !s.planning && s.input_error.is_empty() && !s.plan.is_empty() {
+        let id = if s.dialog == .Trash { "trash-now" } else { "confirm" }
+        let confirm = c.button(id, act, if s.dialog == .Trash { "trash" } else { "check" }, true, false, "")
+        foot = foot.child(if permanent { confirm.bg(c.th.reject).text_color(c.th.background) } else { confirm.bg(c.th.element) })
+    }
+    panel.child(foot)
+}
+
+priv fn shortcuts(s: State, mut c: Ctx, w: f32, tall: f32) -> bloodui.Div {
+    let columns: u64 = if w > 560.0 { 2 } else { 1 }
+    let room = std.num.max(1.0, (tall - 90.0) / 32.0).to_u64()
+    let page = room * columns
+    let first = s.choice / page * page
+    let last = std.num.min(HELP.len(), first + page)
+    let body = bloodui.div().w_full().px(16.0).pt(10.0).gap(16.0).flex_1()
+    for side in 0..columns {
+        let col = bloodui.div().flex_1().flex_col()
+        let begin = first + side * room
+        if begin < last {
+            for k in begin..std.num.min(last, begin + room) {
+                c.add("help:$k", "${HELP[k].0}: ${HELP[k].1}", .Label, false, false)
+                let row = bloodui.div().id(bloodui.ElementId.new("help:$k")).w_full().h(.Px(32.0)).flex_col().flex_shrink_0()
+                if k == s.choice { row = row.bg(c.th.element) }
+                col = col.child(row.child(words(HELP[k].0.clone(), 11.0, c.th.text))
+                    .child(words(fit(HELP[k].1, w / columns.to_f32() - 40.0, 11.0), 11.0, c.th.muted)))
+            }
+        }
+        body = body.child(col)
+    }
+    frame(mut c, s, "Keyboard shortcuts", w, tall).child(body)
+        .child(notice_row(mut c, "help-count", "${first + 1}–$last of ${HELP.len()} · arrows, Page Up / Down or scroll", w, false))
+}
+
+priv fn preference_footer(s: State, mut c: Ctx, w: f32) -> bloodui.Div {
+    let row = bloodui.div().w_full().h(.Px(44.0)).px(10.0).gap(6.0).items_center().flex_shrink_0()
+    if s.preferences.page != s.preferences.root { row = row.child(c.button("pref-back", "Back", "", true, false, "Escape")) }
+    if s.unsaved_preferences() && w > 422.0 {
+        c.add("pref-status", "Unsaved changes", .Status, false, false)
+        row = row.child(bloodui.div().id(bloodui.ElementId.new("pref-status")).child(words("Unsaved changes", 11.0, c.th.accent)))
+    }
+    row = row.child(space()).child(c.button("pref-cancel", "Cancel", "", true, false, ""))
+    if w > 320.0 { row = row.child(c.button("pref-apply", "Apply", "", true, false, "Ctrl+S")) }
+    row.child(c.button("pref-done", "Apply & Close", "", true, false, "Ctrl+Enter").bg(c.th.element))
+}
+
+priv fn dialog(s: State, mut c: Ctx) -> bloodui.Div {
+    c.area = 4
+    c.controls.clear()
+    let th = c.th
+    let scrim = at(0.0, 0.0, s.width, s.height).id(bloodui.ElementId.new("scrim")).bg(th.scrim)
+    let w = std.num.min(s.width - 32.0, if s.dialog == .Ratings { 280.0 } else if s.dialog == .Help || s.copies.visible { 760.0 } else { 560.0 })
+    let tall = std.num.min(s.height - 48.0, 520.0)
+    let foot = bloodui.div().w_full().h(.Px(44.0)).px(12.0).items_center().justify_end().gap(8.0).flex_shrink_0()
+    let panel = match s.dialog {
+        .Palette => frame(mut c, s, "Command palette", w, tall).child(field(s, mut c, "Type a command, folder or file name")).child(listing(s, mut c, w, std.num.max(1.0, (tall - 110.0) / 28.0).to_u64()))
+        .Search => frame(mut c, s, "Find photo or folder", w, tall).child(field(s, mut c, "File or folder name")).child(listing(s, mut c, w, std.num.max(1.0, (tall - 110.0) / 28.0).to_u64()))
+        .Ratings => frame(mut c, s, "Show ratings", w, 230.0).child(listing(s, mut c, w, 6))
+        .Folder | .Export => {
+            let files = if s.export_scope == 2 { s.import_files().len() } else if !s.export_snapshot.is_empty() { s.export_snapshot.len() } else { s.export_files(s.export_scope).len() }
+            let title = if s.dialog == .Folder { if s.source_add { "Add a second source folder" } else if s.source_picker { "Choose an import source" } else { "Open folder" } } else if s.export_xmp { "Export decision sidecars to" } else if s.export_scope == 2 && s.deep_check { "Search the library for matching content" } else if s.export_scope == 2 { "Import $files photo${plural(files)} into" } else { "Export $files photo${plural(files)} to" }
+            let act = if s.dialog == .Folder { "Open This Folder" } else if s.deep_check && s.has("copy-report") { "Check This Library" } else if s.export_scope == 2 { if s.has("import-plan") { "Check Import…" } else { "Import Here" } } else { "Export Here" }
+            c.add("place", "Current folder: ${s.place}", .Label, false, false)
+            let top = frame(mut c, s, move title, w, tall)
+                .child(bloodui.div().id(bloodui.ElementId.new("place")).px(12.0).pt(10.0).flex_shrink_0().child(words(fit(s.place, w - 32.0, 12.0), 12.0, th.text)))
+                .child(field(s, mut c, "Filter, or type a path")).child(listing(s, mut c, w, std.num.max(1.0, (tall - 192.0) / 28.0).to_u64())).child(line_h(th.border))
+            if !s.input_error.is_empty() { top = top.child(notice_row(mut c, "folder-error", s.input_error.clone(), w, true)) }
+            top.child(foot.child(c.button("close", "Cancel", "", true, false, "Escape")).child(c.button("use-folder", move act, "check", true, false, "Ctrl+Enter").bg(th.element)))
+        }
+        .Help => shortcuts(s, mut c, w, tall)
+        .Choices => {
+            let editing = s.in_preferences() && s.preferences.leaving.is_none() && s.choices != "tokens" && s.choices != "presets"
+            let status = if editing && w <= 422.0 && s.unsaved_preferences() { " · Unsaved" } else { "" }
+            let title = fit("${s.chooser_title()}$status", w - 76.0, 13.0)
+            let rows = s.rows()
+            let count = rows.len()
+            let info = if s.choices == "cameras" && s.indexing { "Indexing camera models and capture times…" }
+                else if !s.entries_error.is_empty() { s.entries_error.clone() }
+                else if s.choices == "cameras" { "Select a model again to clear it. Other filters stay in place." }
+                else if s.choices == "eyes" { "Checks are hints. Review proposed rejects before setting flags." }
+                else if s.choices == "groups" { "A pause longer than the time gap starts a new group." }
+                else if s.choices == "labels" { "Colors are yours to define. Filter by color to find them again." }
+                else if s.choices == "discard-preferences" { "Changes you already applied will be kept." }
+                else if s.choices == "import" && s.choice < rows.len() && (rows[s.choice].2 is "shoot-day" | "edit:day") {
+                    "Shoot day groups late photos with the previous day. File names keep the capture date."
+                }
+                else if s.choices == "import" { s.example_path() }
+                else if s.choices == "tokens" { "Choose a token to insert it at the caret or replace selected text." }
+                else if s.choices == "presets" { "Choose both templates together. Esc goes back." }
+                else if s.choices == "duplicates" {
+                    if s.checked[0] { s.duplicate_summary() } else { "Only this folder and its subfolders are checked." }
+                }
+                else if s.choices == "themes" { "Select a palette or import one from a local Zed file." }
+                else if s.choices == "network" { "Choose SSH to connect or Offline to use the private local cache." }
+                else if s.choices == "roots" { "Only approved folders are listed. Decisions stay on this computer." }
+                else if s.choices == "drives" && s.drives.is_empty() { "Looking for removable storage…" }
+                else { "" }
+            let footer: f32 = if editing { 45.0 } else { 0.0 }
+            let extra: f32 = footer + if info.is_empty() { 0.0 } else { 26.0 }
+            let room = std.num.max(1.0, (tall - 84.0 - extra) / 28.0).to_u64()
+            let height = std.num.min(tall, 58.0 + extra + std.num.min(room, std.num.max(1u64, count)).to_f32() * 28.0 + if count > room { 26.0 } else { 0.0 })
+            let top = frame(mut c, s, title, w, height)
+            if !info.is_empty() { top = top.child(notice_row(mut c, "choice-hint", info, w, !s.entries_error.is_empty())) }
+            top = top.child(listing(s, mut c, w, room))
+            if count > room { top = top.child(notice_row(mut c, "choice-count", "${s.choice + 1} of $count · arrows or scroll for more", w, false)) }
+            if editing { top = top.child(line_h(th.border)).child(preference_footer(s, mut c, w)) }
+            top
+        }
+        .Entry => {
+            let hint = if s.input_error.is_empty() { entry_hint(s.editing) } else { s.input_error.clone() }
+            let label = if s.in_preferences() { "Done" } else if s.editing == "rename" || s.editing == "move" || s.editing.ends_with("-folder") { "Review…" } else if s.editing == "catalog" { "Check" } else if s.editing == "theme" { "Import Theme" } else if s.editing == "host" { "Connect" } else if s.editing == "offline" { "Open Offline" } else { "Apply" }
+            let h: f32 = if s.template_field() { 218.0 } else { 188.0 }
+            let top = frame(mut c, s, s.panel_title.clone(), w, std.num.min(h, tall))
+                .child(field(s, mut c, "Enter a value"))
+            if s.template_field() {
+                top = top.child(notice_row(mut c, "template-example", s.example_path(), w, false))
+                foot = foot.child(c.button("choose:tokens", "Insert token…", "", true, false, "")).child(space())
+            }
+            top.child(notice_row(mut c, "edit-hint", hint, w, !s.input_error.is_empty())).child(space())
+                .child(foot.child(c.button("close", "Cancel", "", true, false, "Escape"))
+                    .child(c.button("apply-entry", label, "check", true, false, "Enter").bg(th.element)))
+        }
+        .Confirm | .Trash => confirm_panel(s, mut c, w, tall)
+        .Report => {
+            let n = s.details.len()
+            let title = if s.panel_title.is_empty() { "Details" } else { s.panel_title.clone() }
+            let tools = s.copies.visible && s.copies.complete && !s.copies.rows.is_empty()
+            let path = if tools && tall >= 220.0 { s.report_path() } else { "" }
+            let overhead: f32 = if tools { if path.is_empty() { 153.0 } else { 179.0 } } else { 115.0 }
+            let capacity = std.num.max(1.0, (tall - overhead) / 25.0).to_u64()
+            let h = std.num.min(tall, overhead + std.num.max(1u64, std.num.min(n, capacity)).to_f32() * 25.0)
+            let top = frame(mut c, s, fit(title, w - 64.0, 13.0), w, h)
+            if tools {
+                let actions = bloodui.div().w_full().h(.Px(38.0)).px(12.0).items_center().gap(6.0).flex_shrink_0()
+                if s.copies.skipped > 0 {
+                    let toggle = if s.copies.skipped_only { "All results" } else { "Skipped paths (${s.copies.skipped})" }
+                    actions = actions.child(c.button("copy-skips", toggle, "", true, false, "V"))
+                }
+                actions = actions.child(c.button("copy-path", "Copy Path", "", true, false, "Ctrl+C"))
+                if w >= 560.0 {
+                    let skipped = s.copies.skipped_only || s.choice >= s.copies.rows.len() - s.copies.skipped
+                    let hint = if skipped { "Enter copies the selected path" } else { "Enter selects the source photo" }
+                    actions = actions.child(space()).child(words(hint, 11.0, th.muted))
+                }
+                top = top.child(actions)
+            }
+            top = top.child(detail_rows(s, mut c, w, capacity))
+            if !path.is_empty() { top = top.child(notice_row(mut c, "report-path", move path, w, false)) }
+            top = top.child(line_h(th.border))
+            let row = foot
+            if n > capacity && (!s.copies.visible || w >= 660.0) { row = row.child(words("${s.choice + 1} / $n", 11.0, th.muted)).child(space()) }
+            if s.copies.visible {
+                if s.copies.running {
+                    row = row.child(c.button("copy-cancel", "Cancel Check", "", true, false, ""))
+                } else {
+                    let checked = s.checked_matches()
+                    if w > 508.0 { row = row.child(c.button("copy-choose", "Change Library…", "", true, false, "")) }
+                    row = row.child(c.button("copy-again", "Check Again", "", true, false, ""))
+                    if checked > 0 && !s.copies.skipped_only {
+                        let label = if w <= 480.0 { "Uncheck $checked" } else if checked == 1 { "Uncheck 1 Match" } else { "Uncheck $checked Matches" }
+                        row = row.child(c.button("copy-uncheck", label, "", true, false, "U").bg(th.element))
+                    }
+                    if s.copies.restore.len() > 0 { row = row.child(c.button("copy-undo", "Undo", "", true, false, "Ctrl+Z")) }
+                }
+            }
+            if s.panel_title == "Catalog check" && s.catalog_checked && s.has("import-catalog") {
+                if s.has("import-catalog-history") {
+                    row = row.child(c.button("catalog-history", "With History…", "import", w > 452.0, false, ""))
+                }
+                row = row.child(c.button("catalog-import", "Import Decisions…", "import", true, false, "").bg(th.element))
+            }
+            top.child(row.child(c.button("close", if s.copies.visible && s.copies.skipped_only { "Back" } else if s.copies.visible && w > 480.0 { "Back to Import" } else { "Close" }, "", true, false, "Escape")))
+        }
+        .Unsaved => {
+            let n = s.unsaved.len()
+            frame(mut c, s, "Quit without saving?", w, 170.0).child(bloodui.div().p(16.0).flex_col().gap(6.0).child(words("$n decision${plural(n)} could not be saved.", 12.0, th.text)).child(words("Keep Shadowroom open to try them again.", 11.0, th.muted))).child(space())
+                .child(foot.child(c.button("quit-anyway", "Quit Without Saving", "", true, false, "")).child(c.button("close", "Keep Open", "", true, false, "Enter").bg(th.element)))
+        }
+        _ => {
+            let p = s.preference_values()
+            let list = bloodui.div().w_full().flex_col().flex_1().p(12.0).gap(3.0).child(words("Theme", 11.0, th.muted))
+            let auto = p.theme_from == .System
+            list = list.child(c.control("theme:system", "Follow system", .Checkbox, auto).w_full().h(.Px(30.0)).px(8.0).gap(8.0).child(icon(if auto { "pass-filled" } else { "circle-large" }, 16.0, if auto { th.accent } else { th.icon_muted })).child(words("Follow system", 12.0, th.text)))
+            for t in 0..4 {
+                let on = !auto && p.theme == t
+                list = list.child(c.control("theme:$t", theme_name(t), .Checkbox, on).w_full().h(.Px(30.0)).px(8.0).gap(8.0).child(icon(if on { "pass-filled" } else { "circle-large" }, 16.0, if on { th.accent } else { th.icon_muted })).child(words(theme_name(t), 12.0, th.text)))
+            }
+            list = list.child(c.button("choose:themes", if p.theme >= 4 { fit("Theme · ${s.preference_palette(p)}", w - 96.0, 12.0) } else { "More themes and Zed import…" }, "color-mode", true, p.theme >= 4, ""))
+            let sizes = bloodui.div().items_center().gap(4.0).pt(8.0).child(words("Text size", 11.0, th.muted)).child(space())
+            let same = !p.text_chosen
+            sizes = sizes.child(c.control("text-size:system", "Text size follows system, now ${s.system.text}%", .Checkbox, same).h(.Px(28.0)).px(8.0).child(words("System", 12.0, if same { th.text } else { th.muted })))
+            for size in [100u64, 110, 125, 150] {
+                let on = !same && p.text_size == size
+                sizes = sizes.child(c.control("text-size:$size", "Text size $size%", .Checkbox, on).h(.Px(28.0)).px(8.0).child(words("$size%", 12.0, if on { th.text } else { th.muted })))
+            }
+            list = list.child(sizes).child(bloodui.div().h(.Px(8.0))).child(words("Culling", 11.0, th.muted))
+            for (id, name, on) in [("auto", "Automatic advance after a decision", p.auto_advance), ("sidebar", "Show library panel", p.sidebar), ("inspector", "Show inspector", p.inspector), ("histogram", "Show histogram", p.histogram)] {
+                list = list.child(c.control(id, name.clone(), .Checkbox, on).bg(bloodui.rgba(0)).w_full().h(.Px(30.0)).px(8.0).gap(8.0).child(icon(if on { "checkbox-checked" } else { "checkbox" }, 16.0, th.icon)).child(words(name.clone(), 12.0, th.text)))
+            }
+            if s.has("app-trash") {
+                let text = if p.app_trash { "Trash destination · In-app" } else { "Trash destination · System" }
+                list = list.child(c.button("trash-destination", text, "trash", true, p.app_trash, ""))
+            }
+            let actions = bloodui.div().w_full().gap(6.0)
+            if s.has("eyes") { actions = actions.child(c.button("choose:eyes", "Eyes…", "", true, false, "")) }
+            if s.has("groups") { actions = actions.child(c.button("choose:groups", "Grouping…", "", true, false, "")) }
+            if s.has("import") { actions = actions.child(c.button("choose:import", "Import…", "", true, false, "")) }
+            frame(mut c, s, "Preferences", w, std.num.min(s.height - 48.0, 600.0)).child(list.child(actions))
+                .child(line_h(th.border)).child(preference_footer(s, mut c, w))
+        }
+    }
+    scrim.child(panel)
+}
+
+pub fn view(s: State, mut c: Ctx) -> bloodui.Div {
+    c.controls.clear()
+    c.side_limit = 0.0
+    c.info_limit = 0.0
+    c.th = s.palette()
+    c.focus = if s.focus_visible { s.focus.clone() } else { "" }
+    let th = c.th
+    let root = bloodui.div().relative().w(.Px(s.width)).h(.Px(s.height)).flex_col().bg(th.background).text_color(th.text)
+    if !s.focus_mode { root = root.child(topbar(s, mut c)).child(line_h(th.border)) }
+    if s.mode == .Import && !s.focus_mode {
+        root = root.child(importer(s, mut c))
+    } else {
+        let body = bloodui.div().w_full().flex_1()
+        if s.side_visible() { body = body.child(sidebar(s, mut c)).child(line_v(th.border)) }
+        let center = bloodui.div().w(.Px(s.center_width())).h_full().flex_col().flex_shrink_0().child(crumbs(s, mut c)).child(line_h(th.border))
+        center = center.child(match s.mode { .Review => review(s, mut c), .Compare => compare(s, mut c), .Survey => survey(s, mut c), _ => catalog(s, mut c) })
+        center = center.child(line_h(th.border)).child(decisions(s, mut c))
+        center = if s.mode != .Catalog && s.film_visible() { center.child(film(s, mut c)) } else {
+            center.child(bloodui.div().w_full().h(.Px(16.0)).px(16.0).flex_shrink_0().bg(th.panel).child(ledger(s, mut c, s.center_width() - 32.0)))
+        }
+        body = body.child(center)
+        if s.info_visible() { body = body.child(line_v(th.border)).child(inspector(s, mut c)) }
+        root = root.child(body)
+    }
+    root = root.child(line_h(th.border)).child(status(s, mut c))
+    if s.dialog != .None { root = root.child(dialog(s, mut c)) }
+    root
+}
+priv fn transport(s: State, mut c: Ctx, w: f32) -> bloodui.Div {
+    let th = c.th
+    let playing = s.player.playing
+    let ms = s.player.at_ms
+    let duration = s.player.duration_ms
+    let elapsed = video_time(ms)
+    let end = if duration == 0 { "" } else { " / ${video_time(duration)}" }
+    let action = if playing { "Pause" } else if s.player.ended { "Replay" } else { "Play" }
+    let row = bloodui.div().w(.Px(w)).h(.Px(40.0)).px(6.0).items_center().gap(6.0).flex_shrink_0().bg(th.toolbar)
+        .child(c.button("video:play", action, "", true, playing, "Space").bg(th.element))
+    if w >= 385.0 {
+        row = row.child(c.button("video:back", "Back five seconds", "arrow-left", false, false, "Shift+Left"))
+            .child(c.button("video:forward", "Forward five seconds", "arrow-right", false, false, "Shift+Right"))
+    }
+    c.add("video-position", "Video $elapsed$end, muted", .Status, false, false)
+    row = row.child(bloodui.div().id(bloodui.ElementId.new("video-position")).child(words("$elapsed$end", 11.0, th.text)))
+    if duration > 0 && w >= 385.0 {
+        let ratio = std.num.clamp(ms.to_f32() / duration.to_f32(), 0.0, 1.0)
+        let width = std.num.max(48.0, w - if w > 585.0 && s.has("play") { 435.0 } else { 295.0 })
+        c.add("timeline", "Seek video, milliseconds", .Slider, false, false)
+        let track = bloodui.div().id(bloodui.ElementId.new("timeline")).relative().w(.Px(width)).h(.Px(24.0)).cursor_pointer()
+            .child(at(0.0, 11.0, width, 2.0).bg(th.rail))
+            .child(at(0.0, 11.0, width * ratio, 2.0).bg(th.accent))
+            .child(at((width - 8.0) * ratio, 6.0, 8.0, 12.0).bg(if c.focus == "timeline" { th.focus } else { th.text }))
+        row = row.child(track)
+    }
+    row = row.child(space())
+    if w > 585.0 && s.has("play") { row = row.child(c.button("video:external", "Open in Player", "", true, false, "")) }
+    row
+}
+priv fn outline_faces(s: State, c: Ctx, i: u64, move pane: bloodui.Div, x: f32, y: f32, w: f32, h: f32) -> bloodui.Div {
+    if s.active() != .Some(i) { return pane }
+    let choice = s.eye_focus
+    if c.hover.starts_with("face:") { choice = (try std.num.parse_u64(c.hover[5..c.hover.len()])).ok() }
+    else if c.focus.starts_with("face:") { choice = (try std.num.parse_u64(c.focus[5..c.focus.len()])).ok() }
+    let .Some(k) = choice else { return pane }
+    if k >= s.photos[i].outlines.len() { return pane }
+    let face = s.photos[i].outlines[k]
+    let fx = x + w * face.left.to_f32() / 10000.0
+    let fy = y + h * face.top.to_f32() / 10000.0
+    let fw = w * face.width.to_f32() / 10000.0
+    let fh = h * face.height.to_f32() / 10000.0
+    let ink = bloodui.rgba(if face.closed { 0xFFD06CFF } else { 0x8BF1CFFF })
+    let label = if face.closed { "Face ${k + 1} · blink?" } else { "Face ${k + 1}" }
+    pane.child(at(fx - 1.0, fy - 1.0, fw + 2.0, fh + 2.0).border_1().border_color(bloodui.rgba(0x181818FF)))
+        .child(at(fx, fy, fw, fh).border_1().border_color(ink))
+        .child(at(fx, std.num.max(0.0, fy - 19.0), if face.closed { 125.0 } else { 62.0 }, 19.0).px(4.0)
+            .items_center().bg(bloodui.rgba(SCRIM)).child(words(label, 11.0, ink)))
+}
+
+priv fn eye_controls(s: State, mut c: Ctx, p: Photo) -> bloodui.Div {
+    let th = c.th
+    let label = if s.checking == .Some(.Eyes) { "Stop · ${s.eyes_at}/${s.photos.len()}" }
+        else if !s.check_done(.Eyes) { "Check closed eyes" } else { "Closed-eye badges" }
+    let on = s.badges && (s.checking == .Some(.Eyes) || s.check_done(.Eyes))
+    let id = if s.check_done(.Eyes) { "eye-badges" } else { "eye-scan" }
+    let top = bloodui.div().w_full().items_center().gap(6.0)
+        .child(c.control(id, label.clone(), .Checkbox, on).px(5.0).h(.Px(28.0)).gap(6.0)
+            .child(icon(if on { "checkbox-checked" } else { "checkbox" }, 14.0, th.icon)).child(words(label, 11.0, th.text)))
+        .child(space()).child(c.button("choose:eyes", "Eye detection settings", "gear", false, false, ""))
+    let col = bloodui.div().w_full().flex_col().gap(6.0).child(top)
+    c.panel_y += 34.0
+    let row = bloodui.div().w_full().items_center().gap(4.0).child(words("Sensitivity", 11.0, th.muted)).child(space())
+    for (value, name, letter) in [("low", "Low", "L"), ("medium", "Medium", "M"), ("high", "High", "H")] {
+        let on = s.sensitivity == value
+        let opt = c.control("sensitivity:$value", "$name sensitivity", .Checkbox, on).w(.Px(28.0)).h(.Px(24.0)).justify_center()
+            .child(words(letter.clone(), 11.0, if on { th.text } else { th.muted }))
+        row = row.child(if on { opt.border_color(th.accent) } else { opt })
+    }
+    col = col.child(row)
+    c.panel_y += 30.0
+    let count = s.selected_count()
+    let target = if count > 1 { "$count selected" } else { "in view" }
+    col = col.child(c.button("eye-reject", "Auto-Reject · $target…", "", true, false, "").bg(th.element))
+    c.panel_y += 34.0
+    if p.judged {
+        c.panel_y += 26.0
+        let summary = if p.faces == 0 { "No face found" } else { "${p.closed} possible blink${plural(p.closed)} · ${p.faces} face${plural(p.faces)}" }
+        c.add("face-result", summary.clone(), .Status, false, false)
+        col = col.child(bloodui.div().id(bloodui.ElementId.new("face-result")).pt(4.0).child(words(summary, 11.0, th.muted)))
+    }
+    let n = p.outlines.len()
+    let first = if s.faces_page < n { s.faces_page } else { 0 }
+    for k in first..std.num.min(first + 3, n) {
+        let f = p.outlines[k]
+        let name = if f.closed { "Face ${k + 1} · blink? ${f.confidence}%" } else { "Face ${k + 1} · open" }
+        col = col.child(c.button("face:$k", name, "", true, s.eye_focus == .Some(k), ""))
+        c.panel_y += 34.0
+    }
+    if n > 3 {
+        col = col.child(c.button("face-page:${if first + 3 >= n { 0 } else { first + 3 }}", "More faces", "chevron-right", true, false, ""))
+        c.panel_y += 34.0
+    }
+    col
+}
+/// Clip hit targets and visuals together. A narrow grab area beside the divider
+/// also acts as an AT-SPI slider, with arrow-key and double-click reset paths.
+priv fn panel_frame(s: State, mut c: Ctx, move inner: bloodui.Div, side: bool) -> bloodui.Div {
+    let properties = !side && s.properties_visible()
+    let h = if properties { s.center_height() } else { s.panel_room() }
+    let width = (if properties { s.properties_width() } else { s.panel_width(side) }) - 1.0
+    let natural = std.num.max(h, c.panel_y + 16.0)
+    let limit = natural - h
+    if side { c.side_limit = limit } else { c.info_limit = limit }
+    let scroll = std.num.clamp(if side { s.side_scroll } else { s.info_scroll }, 0.0, limit)
+    let box = bloodui.div().relative().w(.Px(width)).h(.Px(h)).flex_shrink_0().bg(c.th.panel).overflow_hidden()
+        .child(inner.absolute().left(.Px(0.0)).top(.Px(-scroll)).w(.Px(width)).h(.Px(natural)))
+    if limit > 0.0 {
+        let thumb = std.num.clamp(h * h / natural, std.num.min(16.0, h), h)
+        box = box.child(at(if side { width - 9.0 } else { width - 4.0 }, scroll / limit * (h - thumb), 3.0, thumb).bg(c.th.control))
+    }
+    if properties { return box }
+    let id = if side { "size-side" } else { "size-info" }
+    let name = if side { "Library panel width" } else { "Inspector width" }
+    c.add(id, "$name, pixels", .Slider, false, false)
+    let grab = at(if side { width - 6.0 } else { 0.0 }, 0.0, 6.0, h).id(bloodui.ElementId.new(id.clone())).cursor_pointer().items_center().justify_center()
+    if c.hover == id || c.focus == id { grab = grab.bg(c.th.selected) }
+    let bar = if c.hover == id || c.focus == id { c.th.focus } else { c.th.control }
+    box.child(grab.child(bloodui.div().w(.Px(2.0)).h(.Px(std.num.min(h, 42.0))).bg(bar)))
+}

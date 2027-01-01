@@ -1,0 +1,86 @@
+/// Original Creator Micro Save+Load interchange. These commands only read a
+/// user-supplied backup and create a separate file. They never address a device.
+namespace shadowroom.engine
+
+priv const CREATOR_PRODUCT: u64 = 0x574ce6e3
+
+priv fn via_layers(v: std.json.Value, target: u64) -> (u64, str) fails { Problem } {
+    let bad = Problem { text: "Expected 16 keycodes in every original Creator Micro layer" }
+    let layers = std.json.decode<Vec<Vec<str>>>(v.encode()) catch { _ => fail bad }
+    if layers.is_empty() { fail bad }
+    for keys in layers { if keys.len() != 16 { fail bad } }
+    if target >= layers.len() { fail Problem { text: "The selected VIA layer does not exist" } }
+    // Dials occupy the first row's two corners. The bottom corners change
+    // layers and belong to the owner's layout, even on the selected layer.
+    let codes = ["KC_F21", "KC_F13", "KC_F14", "KC_F22",
+                 "KC_F15", "KC_F16", "KC_F17", "KC_F18",
+                 "KC_F19", "KC_F20", "KC_F21", "KC_F22",
+                 "", "KC_F23", "KC_F24", ""]
+    for i in 0..16 { if codes[i] != "" { layers[target][i] = codes[i].clone() } }
+    (layers.len(), std.json.encode(layers))
+}
+
+priv fn via_encoders(v: std.json.Value, count: u64, target: u64) -> str fails { Problem } {
+    let bad = Problem { text: "Expected two encoder arrays with one counterclockwise/clockwise pair per layer" }
+    let wheels = std.json.decode<Vec<Vec<Vec<str>>>>(v.encode()) catch { _ => fail bad }
+    if wheels.is_empty() { return "[]" }
+    if wheels.len() != 2 { fail bad }
+    for wheel in wheels {
+        if wheel.len() != count { fail bad }
+        for pair in wheel { if pair.len() != 2 { fail bad } }
+    }
+    wheels[0][target] = ["KC_LEFT", "KC_RGHT"]
+    wheels[1][target] = ["KC_F16", "KC_F17"]
+    std.json.encode(wheels)
+}
+
+pub fn patch_controller(input: [u8], target: u64) -> str fails { Problem } {
+    let v = std.json.Value.parse_bytes(input) catch { _ => fail Problem { text: "Cannot parse VIA Save+Load JSON" } }
+    let product = v.get("vendorProductId") ?? std.json.Value.Null
+    if (product.as_u64() ?? 0) != CREATOR_PRODUCT {
+        fail Problem { text: "Expected the original Creator Micro (574C:E6E3). Micro 2 uses Input." }
+    }
+    if !(v.get("name") ?? std.json.Value.Null).is_str() { fail Problem { text: "The VIA backup requires a name" } }
+    let (count, layers) = via_layers(v.get("layers") ?? std.json.Value.Null, target)?
+    let .Object { keys, values } = v else { fail Problem { text: "Expected a VIA object" } }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    let seen = Set.new<str>()
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        if seen.contains(key) { fail Problem { text: "Repeated field in the VIA backup" } }
+        let _ = seen.insert(key.clone())
+        if i != 0 { out.push_byte(',') }
+        std.json.push_str(mut out, key)
+        out.push_byte(':')
+        match key {
+            "layers" => out.push_str(layers)
+            "encoders" => out.push_str(via_encoders(values[i], count, target)?)
+            _ => out.push_str(values[i].encode())
+        }
+    }
+    out.push_str("}\n")
+    std.text.from_utf8_slice(out.view_of()) catch { _ => fail Problem { text: "Invalid text in the VIA backup" } }
+}
+
+pub fn control_command(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { Problem } {
+    match args[0] {
+        "export-controls" => {
+            if args.len() != 2 { fail Problem { text: "Usage: export-controls NEW_FILE.json" } }
+            write_new(args[1], std.bytes.of_str(CREATOR_MICRO_PROFILE))?
+        }
+        "patch-via" => {
+            if args.len() < 3 || args.len() > 4 { fail Problem { text: "Usage: patch-via BACKUP.json NEW_FILE.json [LAYER]" } }
+            let layer = if args.len() == 4 { parse_number(args[3], 0, 65535, "The VIA layer")? } else { 0 }
+            let input = std.sys.Fs.read_regular_bounded_nofollow(args[1], 4194304) catch { e => fail problem(e) }
+            let patched = patch_controller(input.view_of(), layer)?
+            write_new(args[2], std.bytes.of_str(patched))?
+        }
+        "mcp-config" => {
+            if args.len() != 2 { fail Problem { text: "Usage: mcp-config LAUNCHER" } }
+            say("{\"mcpServers\":{\"shadowroom\":{\"command\":${std.json.encode(args[1])},\"args\":[\"--mcp\"]}}}\n")?
+        }
+        _ => fail Problem { text: "Unknown control command" }
+    }
+    0
+}

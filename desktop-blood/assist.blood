@@ -1,0 +1,71 @@
+namespace shadowroom.desktop
+
+// Adapted from Photonic for Shadowroom under Apache-2.0.
+
+/// Linux accessibility. IDs map to the same actions used for mouse and keyboard.
+pub service Assist {
+    fn begin(title: [u8], width: f32, height: f32)
+    fn node(id: u64, role: u64, label: [u8], x: f32, y: f32, width: f32, height: f32, flags: u64)
+    fn end_frame()
+    fn wait_ms(idle: u64) -> u64
+    fn slider(id: u64, current: i64, low: i64, high: i64, increment: i64, divisor: u64)
+    fn has_value() -> u64
+    fn value() -> i64
+    /// Desktop settings revision, text factor (1000 = 100%), contrast, motion, dark theme.
+    fn preference(key: u64) -> u64
+    fn text(id: u64, bytes: [u8], cursor: u64, anchor: u64)
+    fn take_text() -> Option<str>
+    fn poll() -> i64
+    fn close()
+}
+
+// Only native ATK and GSettings callbacks cross the C ABI. Publishing from
+// the desktop and receiving a proposed edit use ordinary Blood calls and strings.
+
+priv layer LinuxAssist(bridge: bool): Assist needs { Ax } {
+    let desktop: std.cell.Cell<AxSession> = std.cell.Cell.new(AxSession {})
+    let visible: std.cell.Cell<u32> = std.cell.Cell.new(0u32)
+    let preferences: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
+
+    fn begin(title: [u8], width: f32, height: f32) {
+        let s = desktop.get()
+        ax_begin(mut s, title, width, height, bridge)
+        visible.set(0)
+        desktop.set(s)
+    }
+    fn node(id: u64, role: u64, label: [u8], x: f32, y: f32, width: f32, height: f32, flags: u64) {
+        if ax_publish(desktop.get(), id, role, label, x, y, width, height, flags) { visible.set(visible.get() + 1) }
+    }
+    fn end_frame() { ax_end_frame(desktop.get(), visible.get()) }
+    fn wait_ms(idle: u64) -> u64 { ax_wait_ms(desktop.get().until, idle) }
+    fn slider(id: u64, current: i64, low: i64, high: i64, increment: i64, divisor: u64) {
+        ax_slider(desktop.get(), id, current, low, high, increment, divisor)
+    }
+    fn has_value() -> u64 { desktop.get().last.has_value }
+    fn value() -> i64 { desktop.get().last.value }
+    fn preference(key: u64) -> u64 {
+        if preferences.get() == 0 { preferences.set(ax_open_settings(0)) }
+        ax_preference(preferences.get(), key)
+    }
+    fn text(id: u64, bytes: [u8], cursor: u64, anchor: u64) {
+        ax_text(desktop.get(), id, bytes, cursor, anchor)
+    }
+    fn take_text() -> Option<str> {
+        let ptr = desktop.get().last.text
+        if ptr == 0 { return .None }
+        ax_copy_string(ptr, Ax.length(ptr, AX_TEXT_LIMIT + 1))
+    }
+    fn poll() -> i64 {
+        let s = desktop.get()
+        ax_poll(mut s)
+        desktop.set(s)
+        s.last.id
+    }
+    fn close() {
+        ax_close_settings(preferences.replace(0))
+        ax_close(desktop.replace(AxSession {}))
+    }
+}
+
+/// A proposed empty string clears the field. No edit returns None.
+pub fn assist_take_text() -> Option<str> needs { Assist } { Assist.take_text() }

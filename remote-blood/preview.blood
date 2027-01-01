@@ -1,0 +1,215 @@
+/// Previews and the folder of finished JPEGs.
+namespace shadowroom.remote
+
+/// Names the renderer in every cache key, here and in the client. Change it
+/// whenever the pixels change.
+pub const RENDERER: str = "previews-blood-v2-0.2.26-linux-x86_64"
+pub const SOURCE_LIMIT: u64 = 536_870_912
+priv const HOUR_NS: i64 = 3_600_000_000_000
+
+pub struct Cache { pub folder: str, pub budget: u64, pub used: u64 = 0 }
+
+pub struct Preview {
+    pub jpeg: Vec<u8>
+    pub width: u64
+    pub height: u64
+    pub embedded: bool
+    pub rendered: bool
+    pub note: str
+}
+
+pub fn Preview.json(p: Preview) -> str {
+    let o = std.bytes.Bytes.new()
+    o.push_byte('{')
+    put_text(mut o, "type", "preview")
+    put_u64(mut o, "width", p.width)
+    put_u64(mut o, "height", p.height)
+    put_text(mut o, "mime", "image/jpeg")
+    put_json(mut o, "rendered_raw", "${p.rendered}")
+    put_json(mut o, "embedded_raw", "${p.embedded}")
+    put_text(mut o, "rendering_note", p.note)
+    o.push_byte('}')
+    done(o)
+}
+
+fn digest(bytes: [u8]) -> str {
+    let hash = std.hash.Blake3.new()
+    hash.update(bytes)
+    std.enc.hex_str(hash.finish())
+}
+
+/// A file holds the hash of the rest, a line of JSON and the JPEG.
+priv fn cached(c: Cache, path: str, kind: str) -> Option<Preview> needs { Sys } {
+    if c.budget == 0 { return .None }
+    let own = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .None }
+    if own.kind != .File || own.nlink != 1 || own.mode & 63 != 0 { return .None }
+    let file = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_PAYLOAD + 65_536) catch { std.sys.IoError { .. } => return .None }
+    let d = file.view_of()
+    if d.len() < 66 || d[64] != '\n' { return .None }
+    let named = std.text.from_utf8_slice(d[0..64]) catch { std.Malformed { .. } => return .None }
+    if digest(d[65..d.len()]) != named { return .None }
+    let end = std.bytes.find_byte(d, 65, d.len(), '\n')
+    if end >= d.len() { return .None }
+    let v = std.json.Value.parse_bytes(d[65..end]) catch { std.json.Bad { .. } => return .None }
+    let _ = preview_info(v, d[end + 1..d.len()], kind, false) catch { Fault { .. } => return .None }
+    let found = try { Preview {
+        jpeg: d[end + 1..d.len()].to_vec(), width: u64_of(v, "width")?, height: u64_of(v, "height")?,
+        embedded: if v.get_view("embedded_raw") is .Some(x) { x.as_bool() ?? false } else { false },
+        rendered: if v.get_view("rendered_raw") is .Some(x) { x.as_bool() ?? false } else { false },
+        note: text_of(v, "rendering_note")?,
+    } } catch { Fault { .. } => return .None }
+    // Recency is only needed to the hour.
+    if std.sys.Clock.wall().ns.saturating_sub(own.modified.ns) > HOUR_NS {
+        std.sys.Fs.set_times_nofollow(path, .Omit, .Now) catch { std.sys.IoError { .. } => return .Some(found) }
+    }
+    .Some(found)
+}
+
+/// Keeps a finished preview. A failure costs only time later.
+priv fn keep(mut c: Cache, path: str, p: Preview) needs { Sys } {
+    if c.budget == 0 { return }
+    let body = std.bytes.Bytes.new()
+    body.push_str(p.json())
+    body.push_byte('\n')
+    body.push_bytes(p.jpeg)
+    let file = std.bytes.Bytes.new()
+    file.push_str(digest(body.view_of()))
+    file.push_byte('\n')
+    file.push_bytes(body.view_of())
+    if file.len() > c.budget { return }
+    if (try write_private(path, file.view_of(), false)) is .Err(e) { std.sys.Stdio.eprintln("Preview cache: ${e.text}"); return }
+    c.used += file.len()
+    if c.used > c.budget { trim(mut c) }
+}
+
+priv struct Old { path: str, size: u64, when: i64 }
+
+priv fn agent_entry(name: str) -> bool {
+    if name.len() != 72 || !name.ends_with(".preview") { return false }
+    for b in std.bytes.of_str(name)[..64] {
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+/// Counts the folder and removes the oldest files above the budget.
+pub fn trim(mut c: Cache) needs { Sys } {
+    let files: Vec<Old> = []
+    c.used = 0
+    for e in std.sys.Fs.list(c.folder) catch { std.sys.IoError { .. } => return } {
+        if e.kind != .File || !agent_entry(e.name) { continue }
+        let path = std.path.join(c.folder, e.name)
+        let own = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => continue }
+        if own.kind != .File || own.nlink != 1 { continue }
+        c.used = c.used.saturating_add(own.len)
+        files.push(Old { path, size: own.len, when: own.modified.ns })
+    }
+    if c.used <= c.budget { return }
+    files.sort_by { (a: Old, b: Old) -> Ordering => a.when.cmp(b.when) }
+    for f in files {
+        if c.used <= c.budget / 10 * 9 { break }
+        std.sys.Fs.remove(f.path) catch { std.sys.IoError { .. } => continue }
+        c.used -= std.num.min<u64>(f.size, c.used)
+    }
+}
+
+/// The bytes of an indexed source, if it still is the indexed file.
+priv fn source_bytes(root: Approved, path: str, size: u64, modified: i64, what: str) -> std.bytes.Bytes needs { Sys } fails { Fault } {
+    let fd = open_unchanged(root, path, size, modified, what)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if size > SOURCE_LIMIT { fail refused("${path}: the file is over the limit of 512 MiB") }
+    let before = stat_of(fd)?
+    let bytes = read_part(fd, 0, size)?
+    if bytes.len() != size { fail refused("${what} changed; re-index first") }
+    let after = stat_of(fd)?
+    if after != before || after.len != size || millis(after.modified) != modified { fail refused("${what} changed; re-index first") }
+    bytes
+}
+
+fn open_unchanged(root: Approved, path: str, size: u64, modified: i64, what: str) -> std.os.Fd needs { Sys } fails { Fault } {
+    let fd = open_confined(root, path)?
+    let now = stat_of(fd) catch { e => { std.sys.Fs.close_quiet(move fd); fail e } }
+    if now.kind != .File || now.len != size || millis(now.modified) != modified {
+        std.sys.Fs.close_quiet(move fd)
+        fail refused("${what} changed; re-index first")
+    }
+    fd
+}
+
+priv fn edge_of(kind: str) -> u64 { match kind { "Thumbnail" => 384, "Fit" => 2560, _ => 0 } }
+
+pub fn cache_path(s: Session, key: Key, kind: str) -> str {
+    let o = std.bytes.Bytes.new()
+    o.push_byte('[')
+    std.json.push_str(mut o, RENDERER)
+    o.push_byte(',')
+    std.json.push_str(mut o, s.device)
+    o.push_str(",\"${kind}\",${key.json()}]")
+    std.path.join(s.cache.folder, "${digest(o.view_of())}.preview")
+}
+
+/// A damaged companion can fall back to the RAW. A stale key, failed source
+/// check or confinement error must still stop the request before any fallback.
+priv fn render_source(root: Approved, path: str, size: u64, modified: i64, edge: u64, budget: u64)
+    -> Result<shadowroom.picture.Rendered, shadowroom.picture.Problem> needs { Sys } fails { Fault } {
+    if size + 33_554_432 > budget { fail refused("The source needs more memory than --decode-budget-mb allows") }
+    let bytes = source_bytes(root, path, size, modified, "Preview source")?
+    try shadowroom.picture.render(path, bytes.view_of(), edge, budget)
+}
+
+/// Renders a photo, or takes it from the cache. The source was not changed
+/// since it was indexed. Remembers the photo's hash for the next revision.
+pub fn make_preview(mut s: Session, at: u64, key: Key, kind: str) -> Preview needs { Sys } fails { Fault } {
+    let root = s.roots[at].folder.clone()
+    let paired = key.companion != ""
+    let from = if paired { key.companion.clone() } else { key.path.clone() }
+    let size = if paired { key.companion_size } else { key.size }
+    let modified = if paired { key.companion_modified } else { key.modified }
+    // Both files must be the indexed ones, also before a cached answer.
+    let first = open_unchanged(root, key.path, key.size, key.modified, "Source")?
+    std.sys.Fs.close_quiet(move first)
+    if paired {
+        let second = open_unchanged(root, from, size, modified, "Preview source")?
+        std.sys.Fs.close_quiet(move second)
+    }
+    let file = cache_path(s, key, kind)
+    if cached(s.cache, file, kind) is .Some(p) { return p }
+    let attempt = render_source(root, from, size, modified, edge_of(kind), s.budget)?
+    let r = match move attempt {
+        .Ok(done) => move done,
+        .Err(e) => {
+            // A smaller fallback would survive a budget increase in both
+            // JPEG caches and keep hiding a perfectly usable companion.
+            if !paired || e.over_budget { fail refused(e.text) }
+            paired = false
+            let backup = render_source(root, key.path, key.size, key.modified, edge_of(kind), s.budget)?
+            match move backup { .Ok(done) => move done, .Err(bad) => fail refused(bad.text) }
+        },
+    }
+    let w = r.picture.w.to_u64(); let h = r.picture.h.to_u64()
+    if kind == "Full" && (w != r.width || h != r.height) { fail refused("Full preview is not at source resolution") }
+    let hash = shadowroom.picture.difference_hash(key.path, r.picture) catch { e => fail refused(e.text) }
+    s.roots[at].hashes.insert(key.path.clone(), Hash { key: key.clone(), value: hash })
+    let jpeg = shadowroom.picture.encode_jpeg(key.path, r.picture) catch { e => fail refused(e.text) }
+    if jpeg.len() > MAX_PAYLOAD { fail refused("Preview exceeds protocol payload limit") }
+    let full = if kind == "Full" { "Full resolution · " } else { "" }
+    let pair = if paired { " · paired companion" } else if key.companion != "" { " · companion unavailable" } else { "" }
+    let raw = if r.embedded { " · embedded RAW preview" } else if r.rendered { " · LibRaw sensor rendering" } else { "" }
+    let made = Preview { jpeg, width: w, height: h, embedded: r.embedded, rendered: r.rendered, note: "${full}Remote JPEG (quality 85) · ${w} × ${h} pixels${pair}${raw}" }
+    keep(mut s.cache, file, made)
+    made
+}
+
+fn preview(mut s: Session, id: u64, key: Key, kind: str, most: u64) needs { Sys } fails { Fault } {
+    if most == 0 || most > MAX_PAYLOAD { fail refused("Preview byte budget outside bounds") }
+    let at = root_at(s, key.root)?
+    if key.volume != s.roots[at].volume { fail refused("Volume identity mismatch") }
+    let .Some(place) = s.roots[at].places.lookup(key.path) else { fail refused("Photo not indexed") }
+    if s.roots[at].records[place].key != key { fail refused("Stale photo key; sync metadata again") }
+    let p = make_preview(mut s, at, key, kind)?
+    // Explicit, never a silently smaller picture.
+    if p.jpeg.len() > most { fail refused("Preview exceeds max_bytes") }
+    pump(mut s, 0)?
+    check(s, id)?
+    send(id, true, p.json(), p.jpeg)?
+}

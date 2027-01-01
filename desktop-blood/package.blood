@@ -1,0 +1,24 @@
+/// Shadowroom's desktop app in Blood, drawn with BloodUI. `build.sh` points `bloodui` at $BLOODUI_DIR.
+Package {
+    name: "shadowroom.desktop"
+    version: "0.3.0"
+    entry: "shadowroom.desktop.main"
+    caps: [.Fs, .Process, .Env, .Stdio, .Clock, .Scheduler, .Net, .Random]
+    deps: [
+        Dep { name: "bloodui", source: .Path { path: "../bloodui" }, allow_ffi: true, caps: [.Fs] },
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "image", source: .Blood },
+        Dep { name: "abi", source: .Blood },
+    ]
+    ffi: Ffi {
+        symbols: [
+            "g_unix_mount_monitor_get", "g_file_new_for_path", "g_file_monitor_directory", "g_file_monitor_cancel",
+            "shadowroom_mount_event", "shadowroom_directory_event",
+            "setenv", "photo_ax_cb_*", "atk_*", "g_type_*", "g_object_*", "g_settings_*", "g_signal_*", "g_value_*",
+            "g_ptr_array_*", "g_hash_table_*", "g_queue_*", "g_utf8_*", "g_unichar_isspace",
+            "g_strdup", "g_strndup", "g_strcmp0", "g_malloc0", "g_free", "g_quark_from_static_string",
+            "g_get_prgname", "g_set_prgname", "g_get_monotonic_time", "g_main_context_iteration",
+            "memcpy", "memcmp", "strnlen", "g_memory_settings_backend_new"
+        ]
+    }
+}

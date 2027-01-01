@@ -1,0 +1,279 @@
+/// Copy reports belong to a particular set of sources. They are independent
+/// of the import dialog and cannot create a receipt or uncheck a file.
+namespace shadowroom.desktop
+
+pub struct CopyReport {
+    pub serial: u64 = 0
+    pub quick_requested: bool = false
+    pub quick_token: u64 = 0
+    pub quick: Map<str, str> = Map.new()
+    pub exact: Set<str> = Set.new()
+    pub running: bool = false
+    pub complete: bool = false
+    pub visible: bool = false
+    pub library: str = ""
+    pub rows: Vec<(str, str, str)> = []
+    pub restore: Set<str> = Set.new()
+    pub skipped: u64 = 0
+    pub skipped_only: bool = false
+    pub previous_row: u64 = 0
+    pub review: u64 = 0
+    pub error: str = ""
+}
+
+pub fn State.is_new(s: State, path: str) -> bool {
+    !s.copies.quick.contains(path) && !s.copies.exact.contains(path)
+}
+
+pub fn State.new_count(s: State) -> u64 {
+    let count: u64 = 0
+    for p in s.photos {
+        if p.trashed || (s.filter == .Videos && !is_video(p.path)) || (s.filter == .Photos && is_video(p.path)) { continue }
+        if s.is_new(p.path) { count += 1 }
+    }
+    count
+}
+
+pub fn State.reset_copies(mut s: State) {
+    if s.copies.running { s.gen += 1 }
+    s.new_only = false
+    s.copies = CopyReport { serial: s.copies.serial + 1 }
+}
+
+priv fn State.copy_args(s: State, library: str) -> Vec<str> {
+    let args: Vec<str> = ["check-copies", s.folder.clone(), library.clone()]
+    if s.card_source { args.push("--card") }
+    for path in s.other_sources { args.push("--source"); args.push(path.clone()) }
+    args
+}
+
+/// This normally returns before visiting the source if there are no receipts.
+pub fn State.request_quick_copies(mut s: State) {
+    if !s.has("copy-report") || s.mode != .Import || s.copies.quick_requested || s.copies.running ||
+        s.loading || s.quitting || s.net.active || s.photos.is_empty() || s.folder.is_empty() || !s.adding.is_empty() { return }
+    s.copies.quick_requested = true
+    s.copies.quick_token = s.copies.serial
+    let args = s.copy_args("--quick")
+    s.ops.push(.Library(LibraryJob { kind: "copy-quick", folder: s.folder.clone(), args, token: s.copies.serial }))
+}
+
+pub fn State.choose_check(mut s: State) {
+    if s.mode != .Import || !s.has("copy-report") || s.net.active || s.photos.is_empty() { return }
+    s.deep_check = true
+    s.export_xmp = false
+    s.export_scope = 2
+    if !s.copies.library.is_empty() { s.place = s.copies.library.clone() }
+    else if !s.last_destination.is_empty() { s.place = s.last_destination.clone() }
+    else if s.place == s.folder || s.place.is_empty() { s.place = parent_of(s.folder) }
+    s.open_dialog(.Export)
+}
+
+pub fn State.start_copy_check(mut s: State, library: str) {
+    if s.mode != .Import || s.quitting || s.net.active || s.copies.running { return }
+    if s.loading || !s.adding.is_empty() || s.importing { s.input_error = "Wait for the current scan or import"; return }
+    if !std.path.is_abs(library) || inside(library, s.folder) || inside(s.folder, library) {
+        s.input_error = "Choose a library separate from the source"
+        return
+    }
+    for source in s.other_sources {
+        if inside(library, source) || inside(source, library) { s.input_error = "Choose a library separate from each source"; return }
+    }
+    s.deep_check = false
+    s.copies.library = library.clone()
+    s.copies.running = true
+    s.copies.error = ""
+    s.copies.complete = false
+    s.copies.rows = []
+    s.copies.exact = Set.new()
+    s.copies.review = 0
+    s.copies.skipped = 0
+    s.copies.skipped_only = false
+    s.copies.previous_row = 0
+    s.copies.serial += 1
+    let args = s.copy_args(library)
+    s.ops.push(.Library(LibraryJob { kind: "copy-report", folder: s.folder.clone(), args, token: s.copies.serial, generation: s.gen }))
+    if s.new_only { s.refresh_view() }
+    s.show_copy_report()
+}
+
+priv fn State.copy_summary(s: State) -> str {
+    "${s.copies.exact.len()} exact · ${s.copies.review} to review · ${s.copies.skipped} skipped library path${plural(s.copies.skipped)}"
+}
+
+pub fn State.show_copy_report(mut s: State) {
+    let lines: Vec<str> = []
+    let title = "Deep Check"
+    if s.copies.running {
+        lines.push("Checking all source photos, including hidden and unchecked items.")
+        lines.push("You can return to Import while this runs. Videos are skipped.")
+    } else if !s.copies.error.is_empty() { lines.push(s.copies.error.clone()) }
+    else {
+        title = if s.copies.skipped_only { "Skipped library paths · ${s.copies.skipped}" } else { s.copy_summary() }
+        for item in s.copies.rows {
+            if s.copies.skipped_only && item.0 != "SKIPPED" { continue }
+            if item.0 == "EXACT" { lines.push("Exact · ${base_name(item.1)} → ${item.2}") }
+            else if item.0 == "REVIEW" { lines.push("Review · ${base_name(item.1)} · ${item.2}") }
+            else { lines.push("Skipped · ${item.2} · ${item.1}") }
+        }
+        if lines.is_empty() { lines.push("No still photos to check. Video clips stay in New.") }
+    }
+    s.report(title, move lines)
+    s.copies.visible = true
+}
+
+pub fn State.copies_result(mut s: State, job: LibraryJob, text: str, error: str) {
+    if s.mode != .Import || s.folder != job.folder { return }
+    if job.kind == "copy-quick" {
+        if !s.copies.quick_requested || s.copies.quick_token != job.token { return }
+    } else if s.copies.serial != job.token { return }
+    let current = Set.new<str>()
+    for p in s.photos { if !p.trashed { let _ = current.insert(p.path.clone()) } }
+    if job.kind == "copy-quick" {
+        if !error.is_empty() { return }
+        for row in text.lines() {
+            let parts = row.split("\t")
+            if parts.len() == 3 && parts[0] == "KNOWN" && current.contains(parts[1]) && parts[2].starts_with("/") {
+                // A newer content check in this library takes precedence over metadata.
+                if s.copies.complete && !is_video(parts[1]) && inside(s.copies.library, parts[2]) && !s.copies.exact.contains(parts[1]) { continue }
+                s.copies.quick.insert(parts[1].clone(), parts[2].clone())
+            }
+        }
+    } else {
+        if !s.copies.running { return }
+        s.copies.running = false
+        s.copies.complete = error.is_empty()
+        s.copies.error = error.clone()
+        if error.is_empty() {
+            let seen = Set.new<str>()
+            let matches: Vec<(str, str, str)> = []
+            let misses: Vec<(str, str, str)> = []
+            for row in text.lines() {
+                let p = row.split("\t")
+                if p.len() != 3 || !p[1].starts_with("/") { continue }
+                if p[0] == "SKIPPED" {
+                    misses.push((p[0].clone(), p[1].clone(), p[2].clone()))
+                    continue
+                }
+                if !current.contains(p[1]) || is_video(p[1]) { continue }
+                if p[0] != "REVIEW" && !(p[0] == "EXACT" && p[2].starts_with("/") && inside(s.copies.library, p[2])) { continue }
+                if !seen.insert(p[1].clone()) { continue }
+                if p[0] == "EXACT" {
+                    let _ = s.copies.exact.insert(p[1].clone())
+                    matches.push((p[0].clone(), p[1].clone(), p[2].clone()))
+                } else if p[0] == "REVIEW" {
+                    s.copies.rows.push((p[0].clone(), p[1].clone(), p[2].clone()))
+                }
+            }
+            // A card can lose files between opening Import and running this check.
+            // Account for every displayed still and leave unresolved checks intact.
+            for photo in s.photos {
+                if photo.trashed || is_video(photo.path) || s.copies.exact.contains(photo.path) { continue }
+                if !seen.contains(photo.path) {
+                    s.copies.rows.push(("REVIEW", photo.path.clone(), "Missing from the latest scan · Ctrl+R to refresh sources"))
+                }
+                if s.copies.quick.lookup(photo.path) is .Some(dest) && inside(s.copies.library, dest) {
+                    let _ = s.copies.quick.remove(photo.path)
+                }
+            }
+            s.copies.review = s.copies.rows.len()
+            s.copies.skipped = misses.len()
+            for row in matches { s.copies.rows.push(row.clone()) }
+            for row in misses { s.copies.rows.push(row.clone()) }
+        }
+        if s.copies.visible && s.dialog == .Report { s.show_copy_report() }
+        else if error.is_empty() { s.say(s.copy_summary(), .Good) }
+        else { s.say("Deep Check · $error", .Bad) }
+    }
+    if s.new_only { s.refresh_view() }
+    s.dirty = true
+}
+
+/// Rows are stored as uncertain, exact, then skipped. A filtered view keeps
+/// the original row identity, including when two locations share a filename.
+pub fn State.copy_row(s: State, n: u64) -> u64 {
+    if s.copies.skipped_only { s.copies.rows.len() - s.copies.skipped + n } else { n }
+}
+
+/// The path shown below the list must be the exact value put on the clipboard.
+pub fn State.report_path(s: State) -> str {
+    if !s.copies.visible { return "" }
+    let index = s.copy_row(s.choice)
+    if index >= s.copies.rows.len() { return "" }
+    let row = s.copies.rows[index]
+    if row.0 == "EXACT" { row.2.clone() } else { row.1.clone() }
+}
+
+pub fn State.undo_copy_checks(mut s: State) {
+    let count = s.copies.restore.len()
+    if count == 0 { return }
+    for p in mut s.photos { if s.copies.restore.contains(p.path) { p.checked_in = true } }
+    s.copies.restore = Set.new()
+    s.say("Restored $count import check${plural(count)}", .Good)
+}
+
+pub fn State.checked_matches(s: State) -> u64 {
+    let n: u64 = 0
+    for p in s.photos { if p.checked_in && !p.trashed && s.copies.exact.contains(p.path) { n += 1 } }
+    n
+}
+
+pub fn State.copy_report_action(mut s: State, name: str, n: u64) {
+    if s.mode != .Import || s.net.active { return }
+    match name {
+        "import-new" => {
+            s.new_only = !s.new_only
+            s.refresh_view()
+            if s.shown.is_empty() { s.set_import_preview(false) }
+        }
+        "copy-choose" => s.choose_check()
+        "copy-again" => {
+            let path = s.copies.library.clone()
+            s.start_copy_check(path)
+        }
+        "copy-cancel" => if s.copies.running {
+            s.copies.serial += 1
+            s.gen += 1
+            s.copies.running = false
+            s.copies.visible = false
+            s.dialog = .None
+            s.say("Deep Check cancelled. Checks were kept.", .Quiet)
+        }
+        "copy-uncheck" => if s.copies.complete && s.checked_matches() > 0 {
+            let restore = Set.new<str>()
+            for p in mut s.photos {
+                if p.checked_in && !p.trashed && s.copies.exact.contains(p.path) {
+                    let _ = restore.insert(p.path.clone())
+                    p.checked_in = false
+                }
+            }
+            s.copies.restore = move restore
+            s.say("Unchecked ${s.copies.restore.len()} exact matches · Ctrl+Z to undo", .Good)
+        }
+        "copy-undo" => s.undo_copy_checks()
+        "copy-skips" => if s.copies.visible && s.copies.skipped > 0 {
+            let limited = s.copies.skipped_only
+            if !limited { s.copies.previous_row = s.choice }
+            s.copies.skipped_only = !limited
+            s.show_copy_report()
+            if limited { s.choice = s.copies.previous_row }
+        }
+        "copy-path" => {
+            let path = s.report_path()
+            if !path.is_empty() {
+                s.ops.push(.Copy(move path))
+                s.say("File path copied", .Good)
+            }
+        }
+        "copy-jump" => if s.copies.visible && s.copy_row(n) < s.copies.rows.len() {
+            let row = s.copies.rows[s.copy_row(n)].clone()
+            if row.0 == "SKIPPED" { s.choice = n; s.run("copy-path"); return }
+            s.copies.visible = false
+            s.dialog = .None
+            s.new_only = false
+            s.clear_filters()
+            if s.index_of(row.1) is .Some(i) { s.refilter(.Some(i)); s.pick_only(); s.reveal() }
+            s.say("${row.2} · D to return to Deep Check", .Quiet)
+        }
+        _ => {}
+    }
+}

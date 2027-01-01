@@ -1,0 +1,365 @@
+/// One session: the folder, its photos as the engine lists them, and what the
+/// client selected, filtered and changed.
+namespace shadowroom.mcp
+
+@derive(Eq)
+pub struct Marks { pub rating: i64 = 0, pub flag: i64 = 0, pub label: str = "none" }
+
+pub struct Photo { pub id: u64, pub path: str, pub marks: Marks }
+
+/// One photo's part of a decision change.
+pub struct Item { pub path: str, pub before: Marks, pub after: Marks }
+
+pub struct Session {
+    pub initialized: bool = false,
+    /// The desktop's private folder when it answers the calls; "" works on `folder`.
+    pub live: str = "",
+    /// As the user gave them; "" when not given.
+    pub folder: str,
+    pub exports: str,
+    pub engine: str,
+    /// The engine is known to have `apply`.
+    pub atomic: bool = false,
+    /// The folder with links followed, once it has been read.
+    pub root: str = "",
+    pub tools: Vec<std.json.Value> = [],
+    pub photos: Vec<Photo> = [],
+    /// Paths keep their ID for the whole session.
+    pub ids: Map<str, u64> = Map.new<str, u64>(),
+    pub warnings: Vec<str> = [],
+    pub warning_count: u64 = 0,
+    pub selection: Vec<u64> = [],
+    pub current: u64 = 0,
+    pub filter: str = "all",
+    pub min_rating: i64 = 0,
+    pub scope: str = "",
+    pub undone: Vec<Vec<Item>> = [],
+    pub done: Vec<Vec<Item>> = [],
+    /// The last duplicate scan as JSON.
+    pub duplicates: str = "null",
+    /// Its sets, and the size and time of every photo when it began.
+    pub sets: Vec<Vec<u64>> = [],
+    pub sources: Map<u64, str> = Map.new<u64, str>(),
+    pub duplicates_only: bool = false,
+    /// The desktop's defaults, which differ from the engine's.
+    pub grouping: str = "off",
+    pub gap_ms: i64 = 2000,
+    pub threshold: i64 = 8,
+    /// As on the desktop, a photo that fits no other is a group of its own.
+    pub groups: Vec<Vec<u64>> = [],
+}
+
+pub const LIST_LIMIT: u64 = 67_108_864
+pub const REPLY_LIMIT: u64 = 1_048_576
+pub const SECOND: u64 = 1_000_000_000
+priv const MAX_IDS: u64 = 1000
+priv const MAX_STEPS: u64 = 100
+/// Below the usual client limit of 60 s, so that the answer still arrives.
+priv const WRITE_SECONDS: u64 = 45
+
+pub fn clip(text: str, most: u64) -> str {
+    if text.len() <= most { return text.clone() }
+    let end = text.floor_char_boundary(most)
+    "${text[0..end]}..."
+}
+
+
+pub fn is_within(path: str, folder: str) -> bool { path == folder || path.starts_with("${folder}/") }
+
+pub struct Ran { pub ok: bool, pub out: str, pub err: str, pub ms: u64 }
+
+/// Runs the engine with exactly these arguments; no shell is involved.
+pub fn run_engine(engine: str, args: [str], limit: u64, seconds: u64) -> Ran needs { std.sys.Process } fails { Problem } {
+    if engine == "" { fail Problem { text: "The Shadowroom engine was not found. Set SHADOWROOM_ENGINE to its absolute path." } }
+    let cmd = std.sys.command(engine)
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, seconds * SECOND)
+    let got = std.sys.run_bytes(cmd, limit) catch { e => fail Problem { text: "The Shadowroom engine did not run (${e.kind.message()})" } }
+    if got.timed_out { fail Problem { text: "The Shadowroom engine took longer than ${seconds} s and was stopped" } }
+    if got.truncated { fail Problem { text: "The Shadowroom engine's answer is too large; choose a smaller folder" } }
+    let out = std.text.from_utf8_slice(got.stdout) catch { _ => fail Problem { text: "The Shadowroom engine's answer is not UTF-8" } }
+    let err = std.text.from_utf8_slice(got.stderr) catch { _ => "unreadable message" }
+    let ok = got.status is .Code { code: 0 }
+    Ran { ok, out, err, ms: got.elapsed_ms }
+}
+
+priv fn reason(r: Ran) -> str { if r.err.trim() == "" { "no reason given" } else { clip(r.err.trim(), 1000) } }
+
+/// The real path of the session's folder. It may not change during a session.
+priv fn find_root(mut s: Session) needs { std.sys.Fs } fails { Problem } {
+    if s.folder == "" { fail Problem { text: "No folder was chosen. Start this server with --folder /path/to/photos." } }
+    let full = std.sys.Fs.resolve(s.folder) catch { e => fail Problem { text: "${s.folder}: ${e.kind.message()}" } }
+    let what = std.sys.Fs.stat(full) catch { e => fail Problem { text: "${s.folder}: ${e.kind.message()}" } }
+    if what.kind != .Dir { fail Problem { text: "${s.folder}: not a folder" } }
+    if full == "/" { fail Problem { text: "Choose a photo folder, not the whole file system" } }
+    if s.root != "" && s.root != full { fail Problem { text: "${s.folder} now leads to another folder. Restart this server to use it." } }
+    s.root = full
+}
+
+/// Reads the folder and its decisions again.
+pub fn refresh(mut s: Session) needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    find_root(mut s)?
+    let r = run_engine(s.engine, ["list", "--labels", s.root.clone()], LIST_LIMIT, 60)?
+    if !r.ok { fail Problem { text: "The folder could not be read: ${reason(r)}" } }
+    let photos: Vec<Photo> = []
+    for line in r.out.split("\n") {
+        if line == "" { continue }
+        let f = line.split("\t")
+        if f.len() != 4 || !is_within(f[3], s.root) { fail Problem { text: "The Shadowroom engine gave an unexpected listing" } }
+        let rating = std.num.parse_i64(f[0]) catch { _ => fail Problem { text: "The Shadowroom engine gave an unexpected rating" } }
+        let flag = std.num.parse_i64(f[1]) catch { _ => fail Problem { text: "The Shadowroom engine gave an unexpected flag" } }
+        let id = if s.ids.lookup(f[3]) is .Some(known) { known } else {
+            let next = s.ids.len() + 1
+            s.ids.insert(f[3].clone(), next)
+            next
+        }
+        photos.push(Photo { id, path: f[3].clone(), marks: Marks { rating, flag, label: f[2].clone() } })
+    }
+    s.photos = photos
+    s.warnings = []
+    s.warning_count = 0
+    for line in r.err.split("\n") {
+        if line.trim() == "" { continue }
+        s.warning_count += 1
+        if s.warnings.len() < 20 { s.warnings.push(clip(line, 500)) }
+    }
+    // Photos that are gone cannot stay selected.
+    let here = Set.new<u64>()
+    for p in s.photos { let _ = here.insert(p.id) }
+    s.selection = [id for id in s.selection if here.contains(id)]
+    if !here.contains(s.current) { s.current = 0 }
+    let left = [[id for id in g if here.contains(id)] for g in s.groups]
+    s.groups = [g.clone() for g in left if g.len() > 0]
+    check_duplicates(mut s)
+}
+
+/// What tells whether a file changed since a scan.
+pub fn source_of(path: str) -> str needs { std.sys.Fs } {
+    let now = std.sys.Fs.stat(path) catch { _ => return "gone" }
+    "${now.len} ${now.modified.ns} ${now.inode}"
+}
+
+/// Results of files that changed or went away are no longer shown, until the next scan.
+pub fn check_duplicates(mut s: Session) needs { std.sys.Fs } {
+    if s.sets.len() == 0 { return }
+    let paths = Map.new<u64, str>()
+    for p in s.photos { paths.insert(p.id, p.path.clone()) }
+    for g in s.sets {
+        for id in g {
+            let now = if paths.lookup(id) is .Some(path) { source_of(path) } else { "gone" }
+            if now == (s.sources.lookup(id) ?? "") { continue }
+            s.sets = []
+            s.duplicates = "{\"phase\":\"stale\",\"groups\":[],\"total_groups\":0,\"total_photos\":0,\"extra_copies\":0}"
+            return
+        }
+    }
+}
+
+/// Reads the folder if this session has not done so.
+pub fn ready(mut s: Session) needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    if s.root == "" || s.photos.len() == 0 { refresh(mut s)? }
+}
+
+priv fn shown(s: Session, p: Photo) -> bool {
+    let fits = match s.filter {
+        "picks" => p.marks.flag == 1,
+        "rejects" => p.marks.flag == -1,
+        "unrated" => p.marks.rating == 0 && p.marks.flag == 0,
+        _ => true,
+    }
+    fits && p.marks.rating >= s.min_rating && (s.scope == "" || is_within(p.path, s.scope))
+}
+
+/// Positions in `photos` that pass the filter. Duplicates are listed set by set.
+pub fn visible(s: Session) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if s.duplicates_only {
+        let at = Map.new<u64, u64>()
+        for i in 0..s.photos.len() { at.insert(s.photos[i].id, i) }
+        for g in s.sets { for id in g {
+            if at.lookup(id) is .Some(i) { if shown(s, s.photos[i]) { out.push(i) } }
+        } }
+        return out
+    }
+    for i in 0..s.photos.len() { if shown(s, s.photos[i]) { out.push(i) } }
+    out
+}
+
+pub fn position(s: Session, id: u64) -> u64 fails { Problem } {
+    for i in 0..s.photos.len() { if s.photos[i].id == id { return i } }
+    fail Problem { text: "Unknown photo ID: ${id}" }
+}
+
+/// The explicit IDs of a call without repeats, or the selection.
+pub fn chosen(s: Session, args: std.json.Value) -> Vec<u64> fails { Problem } {
+    let out: Vec<u64> = []
+    if args.get_view("ids") is .Some(list) {
+        let seen = Set.new<u64>()
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(v) {
+                let id = v.as_u64() ?? 0
+                if seen.insert(id) { out.push(id) }
+            }
+        }
+    } else {
+        for id in s.selection { out.push(id) }
+        if out.len() == 0 && s.current > 0 { out.push(s.current) }
+        if out.len() == 0 { fail Problem { text: "Nothing is selected; pass ids or call select first" } }
+        if out.len() > MAX_IDS { fail Problem { text: "${out.len()} photos are selected; pass at most ${MAX_IDS} ids per call" } }
+    }
+    let known = Set.new<u64>()
+    for p in s.photos { let _ = known.insert(p.id) }
+    for id in out { if !known.contains(id) { fail Problem { text: "Unknown photo ID: ${id}" } } }
+    out
+}
+
+/// One line for the engine: the fields to write, "-" for those to leave alone.
+priv struct Row { path: str, rating: str, flag: str, label: str }
+
+priv enum Written { Yes, No { why: str }, Unknown { why: str } }
+
+/// Every path has to be a file of the session's folder at this moment too.
+priv fn still_inside(s: Session, rows: Vec<Row>) needs { std.sys.Fs } fails { Problem } {
+    let known = Set.new<str>()
+    for r in rows {
+        let parent = std.path.parent(r.path) catch { _ => fail Problem { text: "${r.path}: not a file path" } }
+        if known.contains(parent) { continue }
+        let full = std.sys.Fs.resolve(parent) catch { e => fail Problem { text: "${r.path}: ${e.kind.message()}" } }
+        if full != parent || !is_within(full, s.root) { fail Problem { text: "${r.path}: no longer inside the chosen folder" } }
+        let _ = known.insert(parent)
+    }
+}
+
+/// Gives the rows to one engine run, which saves all of them in one
+/// transaction or none. Only an exit code of the engine settles which.
+priv fn apply_rows(engine: str, rows: Vec<Row>) -> Written needs { std.sys.Process } {
+    let text = std.bytes.Bytes.new()
+    for r in rows { text.push_str("${r.rating}\t${r.flag}\t${r.label}\t${r.path}\n") }
+    let cmd = std.sys.command(engine)
+    std.sys.arg(mut cmd, "apply")
+    std.sys.timeout(mut cmd, WRITE_SECONDS * SECOND)
+    let child = std.sys.spawn_stdin(cmd) catch { e => return Written.No { why: "The Shadowroom engine did not run (${e.kind.message()})" } }
+    // An engine that stops early says why, so a failed write is not the answer yet.
+    // What did arrive ends in a cut-off row, which the engine refuses.
+    let sent = try child.write_all(text.view_of())
+    if sent is .Err(e) { if e.kind == .TimedOut { child.abort(); return Written.Unknown { why: "The Shadowroom engine took too long" } } }
+    let got = child.close() catch { e => return Written.Unknown { why: "The Shadowroom engine was stopped (${e.kind.message()})" } }
+    if got.timed_out { return Written.Unknown { why: "The Shadowroom engine took too long" } }
+    let why = if got.stderr.trim() == "" { "The Shadowroom engine gave no reason" } else { clip(got.stderr.trim(), 1000) }
+    match got.status {
+        .Code { code: 0 } => if sent.is_ok() { Written.Yes } else { Written.Unknown { why: "The Shadowroom engine did not read all decisions" } },
+        .Code { code: 1 } | .Code { code: 2 } => Written.No { why },
+        _ => Written.Unknown { why: "The Shadowroom engine ended unexpectedly" },
+    }
+}
+
+priv fn holds(m: Marks, r: Row) -> bool {
+    (r.rating == "-" || r.rating == "${m.rating}") && (r.flag == "-" || r.flag == "${m.flag}") && (r.label == "-" || r.label == m.label)
+}
+
+/// Saves all rows or fails with nothing changed, then reads the folder again.
+priv fn write_rows(mut s: Session, rows: Vec<Row>) needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    if !s.atomic {
+        let r = run_engine(s.engine, ["features"], REPLY_LIMIT, 20)?
+        if !r.out.split("\n").contains("apply") { fail Problem { text: "This Shadowroom engine is too old to save decisions together; update it. Nothing was changed." } }
+        s.atomic = true
+    }
+    still_inside(s, rows)?
+    let result = apply_rows(s.engine, rows)
+    if result is .No { why } { fail Problem { text: "${why}. Nothing was changed." } }
+    let read = try refresh(mut s)
+    // Without a new reading the next call must not trust the old one.
+    if read is .Err(_) { s.photos = [] }
+    if result is .Unknown { why } {
+        let now = Map.new<str, Marks>()
+        for p in s.photos { now.insert(p.path.clone(), p.marks.clone()) }
+        for r in rows {
+            let there = if now.get_view(r.path) is .Some(m) { holds(m, r) } else { false }
+            if !there { fail Problem { text: "${why}, and the decisions do not appear as saved. Read library_list before retrying." } }
+        }
+    }
+}
+
+/// Calls return after the engine has written, so nothing is ever pending.
+pub const SAVED: str = "{\"state\":\"durable\",\"pending_batches\":0,\"queued_batches\":0,\"unsaved_ids\":[]}"
+
+priv fn keep(mut steps: Vec<Vec<Item>>, move step: Vec<Item>) {
+    if step.len() == 0 { return }
+    if steps.len() >= MAX_STEPS { let _ = steps.remove(0) catch { _ => return } }
+    steps.push(move step)
+}
+
+/// `ids` are the photos of the call, as the desktop reports them.
+priv fn report(ids: Vec<u64>, count: u64) -> str {
+    "{\"accepted\":true,\"changed_ids\":${std.json.encode<Vec<u64>>(ids)},\"changed\":${count},\"persistence\":${SAVED}}"
+}
+
+/// Changes the given parts of the decisions of these photos, all or none.
+pub fn decide(mut s: Session, args: std.json.Value, rating: Option<i64>, flag: Option<i64>, label: Option<str>) -> str needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    // For undo, and to know which photos there are.
+    refresh(mut s)?
+    let ids = chosen(s, args)?
+    let wanted = Set.new<u64>()
+    for id in ids { let _ = wanted.insert(id) }
+    let stars = if rating is .Some(n) { "${n}" } else { "-" }
+    let pick = if flag is .Some(n) { "${n}" } else { "-" }
+    let color = label.clone() ?? "-"
+    let rows: Vec<Row> = []
+    let items: Vec<Item> = []
+    for p in s.photos {
+        if !wanted.contains(p.id) { continue }
+        // Photos that already fit are sent too: another program may change them just now.
+        rows.push(Row { path: p.path.clone(), rating: stars.clone(), flag: pick.clone(), label: color.clone() })
+        let after = Marks { rating: rating ?? p.marks.rating, flag: flag ?? p.marks.flag, label: label.clone() ?? p.marks.label.clone() }
+        if after != p.marks { items.push(Item { path: p.path.clone(), before: p.marks.clone(), after }) }
+    }
+    write_rows(mut s, rows)?
+    let count = items.len()
+    if count > 0 { s.undone = [] }
+    keep(mut s.done, items)
+    report(ids, count)
+}
+
+/// Takes back the last change, or with `again` repeats the last one undone.
+/// Only the fields that step changed are compared and written.
+pub fn step_back(mut s: Session, again: bool) -> str needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let last = if again { s.undone.pop() catch { _ => fail Problem { text: "Nothing to redo in this session" } } }
+        else { s.done.pop() catch { _ => fail Problem { text: "Nothing to undo in this session" } } }
+    let rows: Vec<Row> = []
+    let expected: Vec<Row> = []
+    for i in last {
+        let from = if again { i.before.clone() } else { i.after.clone() }
+        let to = if again { i.after.clone() } else { i.before.clone() }
+        rows.push(difference(i.path, from, to))
+        expected.push(difference(i.path, to, from))
+    }
+    let read = try refresh(mut s)
+    if read is .Err(e) {
+        if again { s.undone.push(last.clone()) } else { s.done.push(last.clone()) }
+        fail Problem { text: e.text.clone() }
+    }
+    let now = Map.new<str, Marks>()
+    for p in s.photos { now.insert(p.path.clone(), p.marks.clone()) }
+    for r in expected {
+        let same = if now.get_view(r.path) is .Some(m) { holds(m, r) } else { false }
+        if !same { fail Problem { text: "${r.path} was changed or removed outside this session, so this step was dropped and nothing was changed" } }
+    }
+    let wrote = try write_rows(mut s, rows)
+    if wrote is .Err(e) {
+        if again { s.undone.push(last.clone()) } else { s.done.push(last.clone()) }
+        fail Problem { text: e.text.clone() }
+    }
+    let ids = [s.ids.lookup(i.path) ?? 0 for i in last]
+    if again { keep(mut s.done, last.clone()) } else { keep(mut s.undone, last.clone()) }
+    report(ids, last.len())
+}
+
+/// The fields of `to` that `from` does not have already.
+priv fn difference(path: str, from: Marks, to: Marks) -> Row {
+    Row {
+        path: path.clone(),
+        rating: if from.rating == to.rating { "-" } else { "${to.rating}" },
+        flag: if from.flag == to.flag { "-" } else { "${to.flag}" },
+        label: if from.label == to.label { "-" } else { to.label.clone() },
+    }
+}

@@ -1,0 +1,377 @@
+/// A preference session owns only the values it edits. Autosaves, imports and live requests
+/// continue to see committed settings until Apply. Returning to a field preserves its selection.
+namespace shadowroom.desktop
+
+@derive(Eq)
+pub struct PreferenceValues {
+    pub theme: u64 = 0
+    pub theme_from: Chooser = .Default
+    pub preferred_theme: str = ""
+    pub text_size: u64 = 100
+    pub text_chosen: bool = false
+    pub auto_advance: bool = false
+    pub sidebar: bool = true
+    pub inspector: bool = true
+    pub histogram: bool = true
+    pub app_trash: bool = false
+    pub group_mode: str = "burst"
+    pub group_gap: u64 = 2000
+    pub group_distance: u64 = 8
+    pub sensitivity: str = "medium"
+    pub badges: bool = true
+    pub automatic_eyes: bool = false
+    pub better_only: bool = true
+    pub naming: str = "{original}"
+    pub targets_folder: str = "{YYYY}/{YYYY}-{MM}-{DD}"
+    pub dated: bool = true
+    pub backup: str = ""
+    pub other_backups: Vec<str> = []
+    pub video_folder: str = ""
+    pub day_start: u64 = 3
+    pub shoot_day: bool = false
+    pub restart_day: bool = false
+    pub skip_collisions: bool = false
+    pub presets: Vec<NamePreset> = []
+}
+
+pub struct PriorInput {
+    pub dialog: Dialog = .None
+    pub choices: str = ""
+    pub editing: str = ""
+    pub panel_title: str = ""
+    pub query: str = ""
+    pub caret: u64 = std.u64.MAX
+    pub selection: Option<u64> = .None
+    pub choice: u64 = 0
+    pub input_error: str = ""
+    pub entries_error: str = ""
+    pub focus: str = ""
+    pub focus_visible: bool = false
+}
+
+pub struct PreferenceEditor {
+    pub page: str = ""
+    pub root: str = ""
+    pub prior: PriorInput = PriorInput {}
+    pub base: PreferenceValues = PreferenceValues {}
+    pub values: PreferenceValues = PreferenceValues {}
+    pub theme_file: str = ""
+    pub parent_choice: u64 = 0
+    pub field_start: str = ""
+    pub leaving: Option<PriorInput> = .None
+}
+
+pub fn State.in_preferences(s: State) -> bool { !s.preferences.page.is_empty() }
+
+pub fn State.preference_values(s: State) -> PreferenceValues {
+    if s.in_preferences() { return s.preferences.values.clone() }
+    PreferenceValues {
+        theme: s.theme
+        theme_from: s.theme_from
+        preferred_theme: s.preferred_theme.clone()
+        text_size: s.text_size
+        text_chosen: s.text_chosen
+        auto_advance: s.auto_advance
+        sidebar: s.sidebar
+        inspector: s.inspector
+        histogram: s.histogram
+        app_trash: s.app_trash
+        group_mode: s.group_mode.clone()
+        group_gap: s.group_gap
+        group_distance: s.group_distance
+        sensitivity: s.sensitivity.clone()
+        badges: s.badges
+        automatic_eyes: s.automatic_eyes
+        better_only: s.better_only
+        naming: s.naming.clone()
+        targets_folder: s.targets_folder.clone()
+        dated: s.dated
+        backup: s.backup.clone()
+        other_backups: s.other_backups.clone()
+        video_folder: s.video_folder.clone()
+        day_start: s.day_start
+        shoot_day: s.shoot_day
+        restart_day: s.restart_day
+        skip_collisions: s.skip_collisions
+        presets: s.presets.clone()
+    }
+}
+
+pub fn State.unsaved_preferences(s: State) -> bool {
+    s.in_preferences() && (s.preferences.base != s.preferences.values || !s.preferences.theme_file.is_empty())
+}
+
+pub fn State.capture_input(s: State) -> PriorInput {
+    PriorInput {
+        dialog: s.dialog
+        choices: s.choices.clone()
+        editing: s.editing.clone()
+        panel_title: s.panel_title.clone()
+        query: s.query.clone()
+        caret: s.caret
+        selection: s.selection
+        choice: s.choice
+        input_error: s.input_error.clone()
+        entries_error: s.entries_error.clone()
+        focus: s.focus.clone()
+        focus_visible: s.focus_visible
+    }
+}
+
+pub fn State.begin_preferences(mut s: State, importing: bool) {
+    s.begin_preferences_page(if importing { "import" } else { "preferences" })
+}
+
+/// A toolbar shortcut goes directly to its page, with the same Apply/Cancel contract.
+pub fn State.begin_preferences_page(mut s: State, page: str) {
+    let prior = s.capture_input()
+    let values = s.preference_values()
+    s.preferences = PreferenceEditor { root: page.clone(), page: page.clone(), prior, base: values.clone(), values }
+    s.preferences_page(page)
+}
+
+priv fn State.preferences_page(mut s: State, page: str) {
+    s.preferences.page = page.clone()
+    if page == "preferences" && s.height >= 644.0 && s.width >= 512.0 { s.open_dialog(.Preferences) }
+    else { s.open_choices(page) }
+}
+
+pub fn State.restore_input(mut s: State, prior: PriorInput) {
+    s.reset_caret()
+    s.dialog = prior.dialog
+    s.choices = prior.choices.clone()
+    s.editing = prior.editing.clone()
+    s.panel_title = prior.panel_title.clone()
+    s.query = prior.query.clone()
+    s.caret = prior.caret
+    s.selection = prior.selection
+    s.choice = prior.choice
+    s.input_error = prior.input_error.clone()
+    s.entries_error = prior.entries_error.clone()
+    s.focus = prior.focus.clone()
+    s.focus_visible = prior.focus_visible
+    s.dirty = true
+}
+
+/// Closing an edited session by shortcut or the window's close affordance
+/// first offers to keep editing. Preserve even the unaccepted field contents.
+pub fn State.close_preferences(mut s: State) {
+    if s.preferences.leaving is .Some(before) {
+        let back = before.clone()
+        s.preferences.leaving = .None
+        s.restore_input(back)
+        return
+    }
+    if !s.unsaved_preferences() && (s.dialog != .Entry || s.query == s.preferences.field_start) {
+        s.finish_preferences(false)
+        return
+    }
+    let input = s.capture_input()
+    s.preferences.leaving = .Some(move input)
+    s.open_choices("discard-preferences")
+}
+
+pub fn State.finish_preferences(mut s: State, apply: bool) {
+    if apply { s.apply_draft() }
+    let prior = s.preferences.prior.clone()
+    s.preferences = PreferenceEditor {}
+    s.restore_input(prior)
+}
+
+pub fn State.apply_draft(mut s: State) {
+    if !s.unsaved_preferences() { return }
+    let edit = s.preferences.clone()
+    s.commit_preferences(edit.base, edit.values)
+    s.preferences.base = edit.values.clone()
+    s.preferences.theme_file = ""
+    if !edit.theme_file.is_empty() {
+        s.pending += 1
+        s.ops.push(.ThemeFile(edit.theme_file.clone()))
+    }
+}
+
+/// Merge the fields actually changed here so an unrelated live setting survives Apply.
+pub fn State.commit_preferences(mut s: State, before: PreferenceValues, p: PreferenceValues) {
+    if before.theme != p.theme { s.theme = p.theme }
+    if before.theme_from != p.theme_from { s.theme_from = p.theme_from }
+    if before.preferred_theme != p.preferred_theme { s.preferred_theme = p.preferred_theme.clone() }
+    if before.text_size != p.text_size { s.text_size = p.text_size }
+    if before.text_chosen != p.text_chosen { s.text_chosen = p.text_chosen }
+    if before.auto_advance != p.auto_advance { s.auto_advance = p.auto_advance }
+    if before.sidebar != p.sidebar { s.sidebar = p.sidebar }
+    if before.inspector != p.inspector { s.inspector = p.inspector }
+    if before.histogram != p.histogram { s.histogram = p.histogram }
+    if before.app_trash != p.app_trash { s.app_trash = p.app_trash }
+    if before.group_mode != p.group_mode { s.group_mode = p.group_mode.clone() }
+    if before.group_gap != p.group_gap { s.group_gap = p.group_gap }
+    if before.group_distance != p.group_distance { s.group_distance = p.group_distance }
+    if before.sensitivity != p.sensitivity { s.sensitivity = p.sensitivity.clone() }
+    if before.badges != p.badges { s.badges = p.badges }
+    if before.automatic_eyes != p.automatic_eyes { s.automatic_eyes = p.automatic_eyes }
+    if before.better_only != p.better_only { s.better_only = p.better_only }
+    if before.naming != p.naming { s.naming = p.naming.clone() }
+    if before.targets_folder != p.targets_folder { s.targets_folder = p.targets_folder.clone() }
+    if before.dated != p.dated { s.dated = p.dated }
+    if before.backup != p.backup { s.backup = p.backup.clone() }
+    if before.other_backups != p.other_backups { s.other_backups = p.other_backups.clone() }
+    if before.video_folder != p.video_folder { s.video_folder = p.video_folder.clone() }
+    if before.day_start != p.day_start { s.day_start = p.day_start }
+    if before.shoot_day != p.shoot_day { s.shoot_day = p.shoot_day }
+    if s.mode == .Import && (before.shoot_day != p.shoot_day || before.day_start != p.day_start) { s.group_times() }
+    if before.restart_day != p.restart_day { s.restart_day = p.restart_day }
+    if before.skip_collisions != p.skip_collisions { s.skip_collisions = p.skip_collisions }
+    if before.presets != p.presets { s.presets = p.presets.clone() }
+    let system = s.system
+    s.follow(system)
+    let group = before.group_mode != p.group_mode || before.group_gap != p.group_gap || before.group_distance != p.group_distance
+    let eyes = before.sensitivity != p.sensitivity
+    if group { s.invalidate_groups() }
+    if eyes { s.invalidate_eyes() }
+    s.remember()
+    s.say("Preferences applied", .Good)
+    if s.checking.is_some() || s.net.active || s.mode == .Import || s.folder.is_empty() || s.loading { return }
+    if group && s.group_mode != "off" { s.check(.Bursts) }
+    else if (eyes || (!before.automatic_eyes && p.automatic_eyes)) && !s.check_done(.Eyes) { s.check(.Eyes) }
+}
+
+pub fn State.preference_palette(s: State, p: PreferenceValues) -> str {
+    if p.theme >= 4 && p.theme - 4 < s.themes.len() { s.themes[p.theme - 4].name.clone() } else { theme_name(p.theme) }
+}
+
+/// A field's Done button accepts just that field. It never commits the surrounding session.
+pub fn State.back_to_preferences(mut s: State) {
+    let page = s.preferences.page.clone()
+    let choice = s.preferences.parent_choice
+    s.preferences_page(page)
+    s.choice = std.num.min(choice, std.num.max(1u64, s.rows().len()) - 1)
+}
+
+pub fn State.preference_command(mut s: State, id: str) {
+    let cut = id.find(":") ?? id.len()
+    let name = id[0..cut].clone()
+    let arg = if cut < id.len() { id[(cut + 1)..id.len()].clone() } else { "" }
+    if s.preferences.leaving.is_some() {
+        if id == "pref-discard" { s.finish_preferences(false) }
+        else if id is "pref-keep" | "close" | "dialog-close" | "preferences" { s.close_preferences() }
+        return
+    }
+    match name {
+        "pref-apply" => s.apply_draft()
+        "pref-done" => s.finish_preferences(true)
+        "pref-cancel" => s.finish_preferences(false)
+        "preferences" => s.close_preferences()
+        "pref-back" | "close" | "dialog-close" => {
+            if s.dialog == .Entry { s.back_to_preferences() }
+            else if s.preferences.page == "presets" { s.preferences_page("import") }
+            else if s.preferences.page != s.preferences.root {
+                let page = s.preferences.root.clone()
+                s.preferences_page(page)
+            } else { s.close_preferences() }
+        }
+        "choose" => {
+            if arg == "themes" || arg == "import" || arg == "groups" || arg == "eyes" || arg == "presets" {
+                s.preferences_page(arg)
+                if arg == "presets" { s.choice = s.preferences.values.active_preset() ?? 0 }
+            }
+        }
+        "edit" => {
+            s.preferences.parent_choice = s.choice
+            s.edit_command(arg)
+            s.preferences.field_start = s.query.clone()
+        }
+        "apply-entry" => s.accept_entry()
+        "insert-token" => s.insert_token(arg)
+        "preset" => {
+            let n = std.num.parse_u64(arg) ?? std.u64.MAX
+            if s.preferences.values.choose_preset(n) { s.preferences_page("import") }
+        }
+        "forget-preset" => {
+            s.preferences.values.forget_preset()
+            s.preferences_page("import")
+        }
+        "theme" => {
+            s.preferences.theme_file = ""
+            s.preferences.values.preferred_theme = ""
+            if arg == "system" { s.preferences.values.theme_from = .System }
+            else {
+                s.preferences.values.theme = std.num.min(std.num.parse_u64(arg) ?? 0, 3 + s.themes.len())
+                s.preferences.values.theme_from = .User
+            }
+        }
+        "text-size" => {
+            s.preferences.values.text_chosen = arg != "system"
+            if arg != "system" { s.preferences.values.text_size = std.num.clamp(std.num.parse_u64(arg) ?? 100, 100, 150) }
+        }
+        _ => s.preferences.values.change_option(name, arg)
+    }
+}
+
+priv fn PreferenceValues.change_option(mut p: PreferenceValues, name: str, arg: str) {
+    match name {
+        "auto" => { p.auto_advance = !p.auto_advance }
+        "sidebar" => { p.sidebar = !p.sidebar }
+        "inspector" => { p.inspector = !p.inspector }
+        "histogram" => { p.histogram = !p.histogram }
+        "trash-destination" => { p.app_trash = !p.app_trash }
+        "group" => { p.group_mode = arg.clone() }
+        "sensitivity" => { p.sensitivity = arg.clone() }
+        "eye-policy" => { p.better_only = arg == "better" }
+        "eye-badges" => { p.badges = !p.badges }
+        "eye-auto" => { p.automatic_eyes = !p.automatic_eyes }
+        "import-dated" => { p.dated = !p.dated }
+        "shoot-day" => { p.shoot_day = !p.shoot_day }
+        "restart-day" => { p.restart_day = !p.restart_day }
+        "collision-policy" => { p.skip_collisions = !p.skip_collisions }
+        "remove-backup" => {
+            let kept: Vec<str> = []
+            for path in p.other_backups { if path != arg { kept.push(path.clone()) } }
+            p.other_backups = move kept
+        }
+        _ => {}
+    }
+}
+
+/// Shared validation for single-field commands and draft edits.
+pub fn PreferenceValues.edit_value(mut p: PreferenceValues, key: str, value: str) -> str {
+    match key {
+        "gap" | "distance" => {
+            let n = std.num.parse_u64(value) ?? std.u64.MAX
+            if key == "gap" && (n < 1 || n > 3600000) { return "Use a number from 1 to 3600000" }
+            if key == "distance" && n > 64 { return "Use a number from 0 to 64" }
+            if key == "gap" { p.group_gap = n } else { p.group_distance = n }
+        }
+        "naming" => {
+            if !valid_name(value) { return "Use a name or template without folders" }
+            p.naming = value.clone()
+        }
+        "subfolder" => {
+            if std.path.is_abs(value) || value.split("/").contains("..") { return "Use a relative path within the library" }
+            p.dated = !value.is_empty()
+            p.targets_folder = if p.dated { value.clone() } else { "{YYYY}/{YYYY}-{MM}-{DD}" }
+        }
+        "backup" | "add-backup" => {
+            if (key == "add-backup" || !value.is_empty()) && !std.path.is_abs(value) { return "Enter an absolute backup path" }
+            if p.other_backups.contains(value) || (key == "add-backup" && value == p.backup) { return "That destination is already configured" }
+            if key == "add-backup" { p.other_backups.push(value.clone()) }
+            else {
+                if value.is_empty() { p.other_backups = [] }
+                p.backup = value.clone()
+            }
+        }
+        "videos" => {
+            if value.split("/").contains("..") { return "Choose a folder without parent segments" }
+            p.video_folder = value.clone()
+        }
+        "day" => {
+            let n = std.num.parse_u64(value) ?? 99
+            if n > 23 { return "Enter an hour from 0 to 23" }
+            p.day_start = n
+        }
+        "preset" => {
+            let preset = p.current_preset(value)
+            return add_preset(mut p.presets, preset)
+        }
+        _ => {}
+    }
+    ""
+}

@@ -1,0 +1,150 @@
+namespace shadowroom.desktop
+
+priv fn second_card() -> State {
+    let s = shoot()
+    s.features.push("copy-report")
+    s.features.push("deep-check")
+    s.set_mode(.Import)
+    s
+}
+
+test "Deep Check includes hidden and unchecked photos but never changes their checks on its own" {
+    let s = second_card()
+    s.photos[1].checked_in = false
+    s.run("filter:videos")
+    assert s.import_files() == ["/shoot/B/04.MP4"]
+    send_key(mut s, "d")
+    assert s.dialog == .Export && s.deep_check
+    s.prepare_import("/library")
+    let job = latest_job(s)
+    assert job.args == ["check-copies", "/shoot", "/library"] && !job.durable
+    assert s.copies.running && s.copies.visible
+    s.library_result(job, "EXACT\t/shoot/A/01.jpg\t/library/a.jpg\nEXACT\t/shoot/A/02.jpg\t/library/b.jpg\nREVIEW\t/shoot/AB/03.jpg\tIncomplete pair\nSKIPPED\t/library/old.jpg\tFile moved\n", "")
+    assert s.panel_title == "2 exact · 1 to review · 1 skipped library path"
+    assert s.photos[0].checked_in && !s.photos[1].checked_in
+    assert s.details[0].contains("Incomplete pair") && s.details[3].contains("old.jpg")
+    assert s.new_count() == 1 && s.checked_matches() == 1
+    send_key(mut s, "u")
+    assert !s.photos[0].checked_in && !s.photos[1].checked_in && s.photos[2].checked_in
+    send_key(mut s, "ctrl-z")
+    assert s.photos[0].checked_in && !s.photos[1].checked_in
+    send_key(mut s, "enter")
+    assert s.dialog == .None && s.active() == .Some(2) && s.filter == .All
+    send_key(mut s, "d")
+    assert s.copies.visible && !s.copies.running
+    send_key(mut s, "escape")
+    s.run("import-new")
+    assert s.new_only && s.shown == [2, 3] && s.import_files() == ["/shoot/AB/03.jpg", "/shoot/B/04.MP4"]
+    s.run("filter:photos")
+    assert s.shown == [2] && s.import_files() == ["/shoot/AB/03.jpg"]
+    s.prepare_import("/library")
+    let plan = latest_job(s)
+    assert plan.args.contains("--deep-check") && plan.args.contains("--only") && !plan.args.contains("/shoot/A/01.jpg")
+    assert s.photos[0].checked_in && !s.photos[1].checked_in
+}
+
+test "New de-duplicates quick and exact matches, disregards stale reports and rechecks after a new source" {
+    let s = second_card()
+    s.request_quick_copies()
+    let quick = latest_job(s)
+    assert quick.args == ["check-copies", "/shoot", "--quick"]
+    s.library_result(quick, "KNOWN\t/shoot/A/01.jpg\t/library/1.jpg\n", "")
+    assert s.new_count() == 3
+    s.run("import-new")
+    assert s.shown == [1, 2, 3]
+    s.run("deep-check")
+    s.prepare_import("/library")
+    let deep = latest_job(s)
+    send_key(mut s, "escape")
+    assert s.copies.running && s.dialog == .None
+    s.library_result(deep, "EXACT\t/shoot/A/01.jpg\t/library/1.jpg\nEXACT\t/shoot/A/02.jpg\t/library/2.jpg\n", "")
+    assert s.shown == [2, 3] && s.new_count() == 2 && s.dialog == .None
+    s.run("deep-check")
+    s.run("copy-again")
+    let stale = latest_job(s)
+    s.run("copy-cancel")
+    assert !s.copies.running && s.new_count() == 3
+    s.library_result(stale, "EXACT\t/shoot/AB/03.jpg\t/library/stale.jpg\n", "")
+    assert s.is_new("/shoot/AB/03.jpg")
+    s.load("/other", [Photo { path: "/other/new.jpg", name: "new.jpg" }])
+    s.library_result(quick, "KNOWN\t/other/new.jpg\t/library/old.jpg\n", "")
+    assert s.new_count() == 1 && !s.new_only && !s.copies.complete
+}
+
+test "Deep Check can run with no checked files and cannot copy to the card" {
+    let s = second_card()
+    s.run("check-none")
+    s.run("deep-check")
+    assert s.dialog == .Export
+    s.prepare_import("/shoot/also")
+    assert !s.input_error.is_empty() && !s.copies.running
+    s.prepare_import("/library")
+    let job = latest_job(s)
+    assert job.kind == "copy-report" && !job.durable
+    s.library_result(job, "", "Drive disconnected")
+    assert s.dialog == .Report && s.details == ["Drive disconnected"]
+    assert s.import_files().is_empty() && s.pending == 0
+}
+
+test "Skipped paths are navigable, copy the full path, and return to the selected photo" {
+    let s = second_card()
+    send_key(mut s, "d")
+    s.prepare_import("/library")
+    let job = latest_job(s)
+    s.library_result(job, "EXACT\t/shoot/A/01.jpg\t/library/other.jpg\nREVIEW\t/shoot/A/02.jpg\tMissing JPEG\nREVIEW\t/shoot/AB/03.jpg\tNo match\nSKIPPED\t/library/A/frame.jpg\tMissing\nSKIPPED\t/library/B/frame.jpg\tOffline\n", "")
+    send_key(mut s, "down")
+    send_key(mut s, "down")
+    send_key(mut s, "ctrl-c")
+    assert s.ops[s.ops.len() - 1] is .Copy("/library/other.jpg")
+    send_key(mut s, "v")
+    assert s.copies.skipped_only && s.details.len() == 2 && s.choice == 0
+    send_key(mut s, "end")
+    send_key(mut s, "enter")
+    assert s.ops[s.ops.len() - 1] is .Copy("/library/B/frame.jpg")
+    assert s.dialog == .Report && s.copies.visible && s.photos[0].checked_in
+    send_key(mut s, "escape")
+    assert !s.copies.skipped_only && s.details.len() == 5 && s.choice == 2
+    send_key(mut s, "escape")
+    assert s.dialog == .None && !s.copies.visible
+}
+
+test "a large selection is snapshotted once for both the plan and the verified import" {
+    let s = second_card()
+    s.features.push("import-stdin")
+    let batch: Vec<Photo> = []
+    for i in 0..25000 {
+        batch.push(Photo { name: "$i.jpg", path: "/shoot/set with second camera and long folder names/second roll from the same session/$i.jpg" })
+    }
+    s.load("/shoot", move batch)
+    s.photos[1].checked_in = false
+    s.prepare_import("/library")
+    let plan = latest_job(s)
+    assert plan.args.len() < 20 && plan.args.contains("--only-stdin") && plan.args.contains("24999")
+    assert !plan.input.contains("/1.jpg\n") && plan.input.len() > 2_100_000 && plan.input.ends_with("/24999.jpg\n")
+    s.library_result(plan, "NEW\t/shoot/A.jpg\t/library/A.jpg\n", "")
+    s.photos[1].checked_in = true
+    s.run("confirm")
+    let copy = latest_job(s)
+    assert copy.durable && copy.input == plan.input && copy.files.len() == 24999
+    assert !copy.args.contains("--dry-run") && copy.args.contains("--only-stdin")
+}
+
+test "content wins over stale receipts in either order and missing photos stay in review" {
+    for quick_first in [true, false] {
+        let s = second_card()
+        s.request_quick_copies()
+        let quick = latest_job(s)
+        let known = "KNOWN\t/shoot/A/01.jpg\t/library/old.jpg\nKNOWN\t/shoot/B/04.MP4\t/library/video.MP4\n"
+        s.run("deep-check")
+        s.prepare_import("/library")
+        let deep = latest_job(s)
+        if quick_first { s.library_result(quick, known, ""); assert s.new_count() == 2 }
+        s.library_result(deep, "REVIEW\t/shoot/A/01.jpg\tEdit changed\nEXACT\t/shoot/A/02.jpg\t/library/A.jpg\nEXACT\t/shoot/AB/03.jpg\t/elsewhere/c.jpg\n", "")
+        if !quick_first { s.library_result(quick, known, "") }
+        assert s.copies.review == 2 && s.details[1].contains("Missing from the latest scan")
+        assert s.is_new("/shoot/A/01.jpg") && !s.is_new("/shoot/B/04.MP4")
+        assert s.new_count() == 2 && s.checked_matches() == 1
+        s.run("copy-uncheck")
+        assert s.photos[0].checked_in && !s.photos[1].checked_in && s.photos[2].checked_in
+    }
+}

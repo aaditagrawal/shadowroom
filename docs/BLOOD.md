@@ -1,55 +1,39 @@
-# Blood kernels
+# Blood application and native integration
 
-Shadowroom's computing code is also written in [Blood](https://blood-lang.org/)
-and linked into the app as a C library. It covers previews, JPEG, TIFF, HEIF
-and JPEG XL pixels, color, closed eyes, the preview cache, overlays, metadata,
-import planning, sorting, filtering, grouping and sidecars. The source is in
-[`kernels/`](../kernels), and [`src/kernels/`](../src/kernels) calls it.
+The Linux x86-64 source build uses Blood 0.0.23. It produces five executables beside the Dawn library, fonts and license files. The optional catalog inspector builds separately.
 
-The Rust versions remain. A build without Blood uses them, and so does an older
-CPU or a kernel that fails. Both must give the same result, down to the byte;
-the tests compare them. Set `SHADOWROOM_BLOOD=0` to use Rust only.
+| Package | What it owns |
+| --- | --- |
+| [Launcher](../scripts/blood-native/launcher/main.blood) | Installed aliases, arguments, local helper paths and MCP configuration |
+| [Desktop](../desktop-blood/README.md) | BloodUI views, input, accessibility, preferences, workers and automation |
+| [Renderer adapter](../scripts/blood-native/renderer/adapter) | Dawn compatibility, GPU callbacks, X11 and Wayland event handling |
+| [Engine](../engine-blood/README.md) | Local media, catalog decisions, import receipts, file verification and recovery |
+| [MCP](../mcp-blood/README.md) | Standard input and output for the live window or a selected folder |
+| [Remote](../remote-blood/README.md) | Remote review, approved roots and local preview caching |
+| [Kernels](../kernels) | Image processing, file planning and catalog algorithms |
+| [Inspector](../agent) | Optional read-only SQLite catalog report |
 
-## What stays in Rust
+## Where the native boundary sits
 
-Blood 0.0.19 is an early pre-release. Three of its limits decide what moves:
+The desktop uses [Mail-0 BloodUI at the pinned revision](https://github.com/Mail-0/BloodUI/tree/150b63f09a00503fe28c4d69764e4e62eab9f5c6). The build verifies the compiler and dependency graph and prepares private copies for host integration. The checked-out dependency and shared package store keep their original bytes.
 
-- A failed run-time check returns zero and skips Blood's cleanup. Code that owns
-  a file, lock, thread or database transaction must stay in Rust. This covers
-  copying, verifying, moving, trashing and every SQLite write.
-- Its hash functions are unaudited, so verification keeps the Rust BLAKE3 crate.
-- Its interface toolkit lacks file dialogs and right click on Linux, and its
-  SQLite package cannot write existing catalogs. GPUI and SQLite stay.
+- **Window and input.** The [Blood callbacks](../scripts/blood-native/renderer/adapter/src/input_host.blood) handle extended keys, key release, repeat and secondary clicks. The [Linux overlay](../scripts/blood-native/linux-input.patch) wires the upstream C host to those callbacks. The [WebGPU declarations](../scripts/blood-native/renderer/wgpu.h) map SDK calls to the [Blood adapter](../scripts/blood-native/renderer/adapter/src/adapter.blood). [ABI checks](../scripts/blood-native/renderer/abi.h) compare layouts against Dawn during compilation.
+- **Accessibility and change notifications.** The [accessibility bridge](../desktop-blood/assist.blood) uses Blood callbacks into ATK, AT-SPI and GSettings. A build helper reads the installed ATK layouts. [GIO subscriptions](../desktop-blood/folder_events.blood) listen for mount, open source folder and imported theme changes. Direct folder watches are nonrecursive. Ctrl+R remains available for nested or unreported changes.
+- **Media and data.** Blood handles codec selection, preview fallbacks, camera metadata, video subprocesses and [SQLite calls](../engine-blood/sqlite/sqlite.blood). The build verifies and stages upstream SQLite C sources for the engine and inspector. System codecs, FFmpeg, Dawn, the upstream UI runtime and Linux libraries retain their own implementations.
+- **Tooling.** Shell and Python handle builds, asset generation, packaging and integration tests. The checkout’s `scripts/blood-native/run` forwards to the Blood launcher. Installed aliases target the executable directly.
 
-A port that measured slower than Rust was dropped.
+## Check the boundary
 
-## Build
+Follow the [build guide](BUILD.md). After `make build`, run the following command.
 
 ```sh
-bun scripts/fetch-release-inputs.ts \
-  --kind blood-linux-x86_64 --output .local/release-inputs
-scripts/build-kernels.sh
-LCMS2_STATIC=1 cargo build --locked --release --features desktop,blood
+uv run --no-project python scripts/audit-blood.py --binaries target/blood-native/bin
 ```
 
-The script checks the pinned compiler's SHA-256 and builds without a network,
-with a local Clang or in a Podman container. Repeat it after editing `kernels/`.
+The audit inventories Blood source files including manifests and tests, checks the permitted build and test files, reports the external SQLite input and native interface files, and inspects the linked ELF executables. It rejects unexpected application scripts, native source files, Cargo inputs and known obsolete runtime dependencies. It does not establish that every third-party library is written in Blood.
 
-| Build | Kernels |
-| --- | --- |
-| Portable Linux archive and AppImage, x86-64 | Blood |
-| Fedora RPM and COPR | Rust |
-| macOS | Rust |
-| Linux on Arm | Rust; Blood has a library target, not tried |
-
-Kernels need AVX2 and the other x86-64-v3 instructions. The app checks first.
+In the full repository the standalone kernel development helper has its own pinned compiler. The desktop and engine build directly from kernel sources. Use `scripts/build-agent.sh test` for the optional inspector.
 
 ## Add a kernel
 
-Export a function that takes slices and numbers and has no side effects. Return
-1 when done, 2 or more for another valid outcome, and 0 or less for a failure.
-Wrap it in `src/kernels/`, keep the Rust version, and test that both agree. In
-tests a failing kernel panics. In the app it prints a line, uses Rust, and stays
-off after three failures.
-
-Measurements are in [Performance](PERFORMANCE.md#blood-kernels).
+Keep image routines deterministic and explicit about ranges, pixel formats and bounds. Put processing work off the event thread. Cover empty inputs, malformed data and realistic image sizes. Add a test for the engine command that consumes the result. Use generated input or redistributable fixtures and check that originals retain their initial bytes.

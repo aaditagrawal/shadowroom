@@ -1,0 +1,341 @@
+/// Decisions in the engine's own SQLite file. The catalog of the Rust
+/// application is a different file, which only `import-catalog` reads.
+namespace shadowroom.engine
+
+@derive(Eq, std.Show)
+pub struct Decision {
+    pub rating: i64 = 0
+    pub flag: i64 = 0
+    pub label: i64 = 0
+    pub trashed: i64 = 0
+}
+
+pub const LABELS: [str; 6] = ["none", "red", "yellow", "green", "blue", "purple"]
+
+pub fn label_number(name: str) -> i64 fails { Problem } {
+    let low = std.text.ascii_lower_str(name)
+    for i in 0..6u64 { if LABELS[i] == low { return i.to_i64() } }
+    fail Problem { text: "The label must be none, red, yellow, green, blue or purple" }
+}
+
+pub fn db_problem(e: shadowroom.sqlite.Error) -> Problem {
+    Problem { text: "Decisions: ${e.message} (SQLite ${e.code})" }
+}
+
+/// The private folder for decisions, created for this user only.
+priv fn state_path() -> str needs { std.sys.Env } fails { Problem } {
+    let folder = if std.sys.Env.var_non_empty("SHADOWROOM_STATE_DIR") is .Some(dir) { dir }
+        else if std.sys.Env.var_non_empty("XDG_DATA_HOME") is .Some(data) { std.path.join(data, "shadowroom-blood") }
+        else if std.sys.Env.var_non_empty("HOME") is .Some(home) { std.path.join(home, ".local/share/shadowroom-blood") }
+        else { fail Problem { text: "Set HOME or SHADOWROOM_STATE_DIR" } }
+    if !std.path.is_abs(folder) || !plain_name(folder) { fail Problem { text: "The state folder must be a plain absolute path" } }
+    folder
+}
+
+pub fn state_folder() -> str needs { std.sys.Env, std.sys.Fs, shadowroom.sqlite.Native } fails { Problem } {
+    let folder = state_path()?
+    let there = std.sys.Fs.exists(folder) catch { e => fail problem(e) }
+    if !there {
+        let parent = std.path.parent(folder) ?? "/"
+        std.sys.Fs.make_dir_all(parent) catch { e => fail problem(e) }
+        std.sys.Fs.create_dir_mode(folder, 448) catch { e => if e.kind != .Exists { fail problem(e) } }
+    }
+    let root = real_folder(folder)?
+    let dir = std.sys.Fs.lstat(root) catch { e => fail problem(e) }
+    if (dir.mode & 2) != 0 || !shadowroom.sqlite.owned_directory(root) {
+        fail Problem { text: "Choose a private state directory owned by the current user" }
+    }
+    root
+}
+
+priv const SCHEMA: [str; 8] = [
+    "CREATE TABLE IF NOT EXISTS decisions(path TEXT PRIMARY KEY, rating INTEGER NOT NULL DEFAULT 0 CHECK(rating BETWEEN 0 AND 5), flag INTEGER NOT NULL DEFAULT 0 CHECK(flag BETWEEN -1 AND 1), label INTEGER NOT NULL DEFAULT 0 CHECK(label BETWEEN 0 AND 5)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS history(id INTEGER PRIMARY KEY, path TEXT NOT NULL, rating INTEGER NOT NULL, flag INTEGER NOT NULL, label INTEGER NOT NULL, new_rating INTEGER NOT NULL, new_flag INTEGER NOT NULL, new_label INTEGER NOT NULL, undone INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, size INTEGER NOT NULL, modified INTEGER NOT NULL, info TEXT NOT NULL) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS sources(path TEXT PRIMARY KEY) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS imports(hash TEXT NOT NULL, size INTEGER NOT NULL, path TEXT NOT NULL, PRIMARY KEY(hash, path)) WITHOUT ROWID",
+    "CREATE INDEX IF NOT EXISTS history_undone ON history(undone, id)",
+    ADD_BATCH,
+    "PRAGMA user_version=2",
+]
+/// Changes made by one command share the number of the first one, and undo takes them back together.
+priv const ADD_BATCH: str = "ALTER TABLE history ADD COLUMN batch INTEGER NOT NULL DEFAULT 0"
+
+priv fn check_store_files(folder: str) needs { std.sys.Fs } fails { Problem } {
+    for name in ["open.lock", "decisions.sqlite3", "decisions.sqlite3-shm", "decisions.sqlite3-wal", "decisions.sqlite3-journal"] {
+        let path = std.path.join(folder, name)
+        let s = std.sys.Fs.lstat(path) catch { e => if e.kind == .NotFound { continue } else { fail problem(e) } }
+        if s.kind != .File || s.nlink != 1 { fail Problem { text: "${path}: the store must use private regular files" } }
+    }
+}
+
+/// Opens the store. The caller closes it.
+pub fn open_store() -> shadowroom.sqlite.Database needs { std.sys.Env, std.sys.Fs, shadowroom.sqlite.Native } fails { Problem } {
+    let folder = state_folder()?
+    check_store_files(folder)?
+    // Two first starts must not race to choose the journal mode.
+    let gate = std.sys.Fs.open(std.path.join(folder, "open.lock"), .ReadWriteCreateNoFollow) catch { e => fail problem(e) }
+    defer std.sys.Fs.close_quiet(move gate)
+    std.sys.Fs.lock(gate, .Exclusive) catch { e => fail problem(e) }
+    check_store_files(folder)?
+    let db = shadowroom.sqlite.Database.create(std.path.join(folder, "decisions.sqlite3")) catch { e => fail db_problem(e) }
+    errdefer db.close()
+    prepare_store(db) catch { e => fail db_problem(e) }
+    db
+}
+
+/// SQLite application_id "SRBL". Earlier untagged engine stores are
+/// accepted only when their schema and version match before changing modes.
+priv const STORE_ID: i64 = 0x5352424c
+
+priv fn checked_version(db: shadowroom.sqlite.Database) -> i64 needs { shadowroom.sqlite.Native } fails { shadowroom.sqlite.Error } {
+    let tag = number(db, "PRAGMA application_id")?
+    let version = number(db, "PRAGMA user_version")?
+    if (tag != 0 && tag != STORE_ID) || version < 0 || version > 5 || (version == 0 && number(db, "SELECT count(*) FROM sqlite_master")? > 0)
+        || (version > 0 && number(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('decisions','history','sources','files','imports')")? != 5) {
+        fail shadowroom.sqlite.Error { code: 26, message: "Unknown or newer decisions store. Choose a separate SHADOWROOM_STATE_DIR." }
+    }
+    version
+}
+
+priv fn prepare_store(db: shadowroom.sqlite.Database) needs { shadowroom.sqlite.Native } fails { shadowroom.sqlite.Error } {
+    db.run("PRAGMA trusted_schema=OFF")?
+    let version = checked_version(db)?
+    db.run("PRAGMA journal_mode=WAL")?
+    db.run("PRAGMA synchronous=FULL")?
+    if version == 5 && number(db, "PRAGMA application_id")? == STORE_ID { return }
+    db.run("BEGIN IMMEDIATE")?
+    errdefer { db.rollback_on_error() }
+    if version == 0 { for sql in SCHEMA { db.run(sql)? } }
+    if version == 1 { db.run(ADD_BATCH)? }
+    if number(db, "SELECT count(*) FROM pragma_table_info('decisions') WHERE name='trashed'")? == 0 {
+        db.run("ALTER TABLE decisions ADD COLUMN trashed INTEGER NOT NULL DEFAULT 0 CHECK(trashed IN (0,1))")?
+    }
+    if number(db, "SELECT count(*) FROM pragma_table_info('history') WHERE name='trashed'")? == 0 {
+        db.run("ALTER TABLE history ADD COLUMN trashed INTEGER NOT NULL DEFAULT 0")?
+        db.run("ALTER TABLE history ADD COLUMN new_trashed INTEGER NOT NULL DEFAULT 0")?
+    }
+    db.run("CREATE TABLE IF NOT EXISTS eye_cache(path TEXT PRIMARY KEY, stamp TEXT NOT NULL, faces TEXT NOT NULL) WITHOUT ROWID")?
+    db.run("CREATE TABLE IF NOT EXISTS sequences(scope TEXT PRIMARY KEY, value INTEGER NOT NULL CHECK(value>=0)) WITHOUT ROWID")?
+    db.run("CREATE TABLE IF NOT EXISTS identities(path TEXT PRIMARY KEY, device TEXT NOT NULL, inode TEXT NOT NULL, changed INTEGER NOT NULL) WITHOUT ROWID")?
+    db.run("CREATE INDEX IF NOT EXISTS imports_size ON imports(size)")?
+    db.run("CREATE INDEX IF NOT EXISTS imports_path ON imports(path)")?
+    db.run("CREATE TABLE IF NOT EXISTS import_log(path TEXT PRIMARY KEY,source TEXT NOT NULL,completed INTEGER NOT NULL,job TEXT NOT NULL,hash TEXT NOT NULL) WITHOUT ROWID")?
+    db.run("CREATE TABLE IF NOT EXISTS last_move(ordinal INTEGER PRIMARY KEY,old TEXT NOT NULL,new TEXT NOT NULL,device TEXT NOT NULL,inode TEXT NOT NULL,modified INTEGER NOT NULL,size INTEGER NOT NULL,folder INTEGER NOT NULL)")?
+    if number(db, "SELECT count(*) FROM pragma_table_info('identities') WHERE name='partner'")? == 0 {
+        db.run("ALTER TABLE identities ADD COLUMN partner TEXT NOT NULL DEFAULT ''")?
+    }
+    if number(db, "SELECT count(*) FROM pragma_table_info('last_move') WHERE name='changed'")? == 0 {
+        db.run("ALTER TABLE last_move ADD COLUMN changed INTEGER NOT NULL DEFAULT 0")?
+    }
+    db.run("CREATE TABLE IF NOT EXISTS move_dirs(ordinal INTEGER PRIMARY KEY,path TEXT NOT NULL,device TEXT NOT NULL,inode TEXT NOT NULL)")?
+    db.run("PRAGMA application_id=${STORE_ID}")?
+    db.run("PRAGMA user_version=5")?
+    db.run("COMMIT")?
+}
+
+pub fn number(db: shadowroom.sqlite.Database, sql: str) -> i64 needs { shadowroom.sqlite.Native } fails { shadowroom.sqlite.Error } {
+    let s = db.prepare(sql)?
+    defer s.finish()
+    if s.next(db)? { s.int(0) } else { 0 }
+}
+
+priv fn checked_decision(d: Decision) -> Decision fails { shadowroom.sqlite.Error } {
+    if d.rating < 0 || d.rating > 5 || d.flag < -1 || d.flag > 1 || d.label < 0 || d.label > 5 || d.trashed < 0 || d.trashed > 1 {
+        fail shadowroom.sqlite.Error { code: 11, message: "Invalid rating, flag, label or Trash value in decisions store" }
+    }
+    d.clone()
+}
+
+/// Decisions of the files below `folder`.
+pub fn decisions_under(db: shadowroom.sqlite.Database, folder: str) -> Map<str, Decision> needs { shadowroom.sqlite.Native } fails { Problem } {
+    let out = Map.new<str, Decision>()
+    // '0' follows '/', so this range is exactly the paths below the folder.
+    let base = if folder.ends_with("/") { folder[0..folder.len() - 1].clone() } else { folder.clone() }
+    try {
+        let s = db.prepare("SELECT path, rating, flag, label, trashed FROM decisions WHERE path > ?1 AND path < ?2")?
+        defer s.finish()
+        s.bind_text(db, 1, "${base}/")?
+        s.bind_text(db, 2, "${base}0")?
+        while s.next(db)? {
+            out.insert(s.text(0), checked_decision(Decision { rating: s.int(1), flag: s.int(2), label: s.int(3), trashed: s.int(4) })?)
+        }
+    } catch { e => fail db_problem(e) }
+    out
+}
+
+pub fn decision_of(db: shadowroom.sqlite.Database, path: str) -> Decision needs { shadowroom.sqlite.Native } fails { shadowroom.sqlite.Error } {
+    stored_decision(db, path)? ?? Decision {}
+}
+
+priv fn stored_decision(db: shadowroom.sqlite.Database, path: str) -> Option<Decision> needs { shadowroom.sqlite.Native } fails { shadowroom.sqlite.Error } {
+    let s = db.prepare("SELECT rating, flag, label, trashed FROM decisions WHERE path = ?1")?
+    defer s.finish()
+    s.bind_text(db, 1, path)?
+    if s.next(db)? { .Some(checked_decision(Decision { rating: s.int(0), flag: s.int(1), label: s.int(2), trashed: s.int(3) })?) } else { .None }
+}
+
+priv fn put_decision(db: shadowroom.sqlite.Database, path: str, d: Decision) needs { shadowroom.sqlite.Native } fails { shadowroom.sqlite.Error } {
+    let s = db.prepare("INSERT INTO decisions(path,rating,flag,label,trashed) VALUES(?1, ?2, ?3, ?4, ?5) ON CONFLICT(path) DO UPDATE SET rating = excluded.rating, flag = excluded.flag, label = excluded.label, trashed = excluded.trashed")?
+    defer s.finish()
+    s.bind_text(db, 1, path)?
+    s.bind_int(db, 2, d.rating)?
+    s.bind_int(db, 3, d.flag)?
+    s.bind_int(db, 4, d.label)?
+    s.bind_int(db, 5, d.trashed)?
+    let _ = s.next(db)?
+}
+
+/// What a command changes. Fields without a value stay as they are.
+pub struct Change { pub rating: Option<i64> = .None, pub flag: Option<i64> = .None, pub label: Option<i64> = .None, pub trashed: Option<i64> = .None, pub undecided_only: bool = false }
+
+/// One line of a batch.
+pub struct Edit { pub path: str, pub change: Change }
+
+/// Applies all edits or none, and remembers them as one step for undo.
+priv fn change(db: shadowroom.sqlite.Database, edits: [Edit], pairs: Map<str, str>) needs { shadowroom.sqlite.Native } fails { Problem } {
+    try {
+        db.run("BEGIN IMMEDIATE")?
+        errdefer { db.rollback_on_error() }
+        // A JPEG may have been rated before its RAW appeared. Establish a
+        // missing partner's old decision before changing either side.
+        if pairs.len() > 0 {
+            let sync = db.prepare("INSERT OR IGNORE INTO decisions(path,rating,flag,label,trashed) SELECT ?1,rating,flag,label,trashed FROM decisions WHERE path=?2")?
+            defer sync.finish()
+            for e in edits {
+                let .Some(other) = pairs.lookup(e.path) else { continue }
+                sync.again()
+                sync.bind_text(db, 1, e.path)?
+                sync.bind_text(db, 2, other)?
+                let _ = sync.next(db)?
+            }
+        }
+        let batch: i64 = 0
+        for e in edits {
+            let old = decision_of(db, e.path)?
+            if e.change.undecided_only {
+                if old.flag != 0 || old.trashed != 0 { continue }
+                if pairs.lookup(e.path) is .Some(other) {
+                    let partner = decision_of(db, other)?
+                    if partner.flag > 0 || partner.trashed != 0 { continue }
+                }
+            }
+            let new = Decision { rating: e.change.rating ?? old.rating, flag: e.change.flag ?? old.flag, label: e.change.label ?? old.label, trashed: e.change.trashed ?? old.trashed }
+            if new == old { continue }
+            if batch == 0 {
+                db.run("DELETE FROM history WHERE undone = 1")?
+                batch = number(db, "SELECT ifnull(max(id), 0) + 1 FROM history")?
+            }
+            put_decision(db, e.path, new)?
+            let s = db.prepare("INSERT INTO history(path, rating, flag, label, new_rating, new_flag, new_label, batch, trashed, new_trashed) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)")?
+            defer s.finish()
+            s.bind_text(db, 1, e.path)?
+            s.bind_int(db, 2, old.rating)?
+            s.bind_int(db, 3, old.flag)?
+            s.bind_int(db, 4, old.label)?
+            s.bind_int(db, 5, new.rating)?
+            s.bind_int(db, 6, new.flag)?
+            s.bind_int(db, 7, new.label)?
+            s.bind_int(db, 8, batch)?
+            s.bind_int(db, 9, old.trashed)?
+            s.bind_int(db, 10, new.trashed)?
+            let _ = s.next(db)?
+        }
+        // Old steps go as a whole, and the newest always stays.
+        if batch > 0 {
+            db.run("DELETE FROM history WHERE batch <> ${batch} AND max(id * (batch = 0), batch) <= (SELECT max(id) FROM history) - 10000")?
+        }
+        db.run("COMMIT")?
+    } catch { e => fail db_problem(e) }
+}
+
+pub struct Restored { pub path: str, pub decision: Decision }
+
+/// Takes back the last step, or repeats the last one taken back. Nothing is left if the list is empty.
+pub fn step_history(db: shadowroom.sqlite.Database, back: bool) -> Vec<Restored> needs { shadowroom.sqlite.Native } fails { Problem } {
+    let out: Vec<Restored> = []
+    try {
+        db.run("BEGIN IMMEDIATE")?
+        errdefer { db.rollback_on_error() }
+        let state = if back { "0" } else { "1" }
+        let id = number(db, "SELECT ifnull(${if back { "max" } else { "min" }}(id), 0) FROM history WHERE undone = ${state}")?
+        let batch = number(db, "SELECT batch FROM history WHERE id = ${id}")?
+        let step = "undone = ${state} AND ${if batch == 0 { "id = ${id}" } else { "batch = ${batch}" }}"
+        {
+            let s = db.prepare(if back { "SELECT path, rating, flag, label, trashed FROM history WHERE ${step} ORDER BY id DESC" }
+                else { "SELECT path, new_rating, new_flag, new_label, new_trashed FROM history WHERE ${step} ORDER BY id" })?
+            defer s.finish()
+            while s.next(db)? {
+                out.push(Restored { path: s.text(0), decision: checked_decision(Decision { rating: s.int(1), flag: s.int(2), label: s.int(3), trashed: s.int(4) })? })
+            }
+        }
+        for r in out { put_decision(db, r.path, r.decision)? }
+        db.run("UPDATE history SET undone = 1 - undone WHERE ${step}")?
+        db.run("COMMIT")?
+    } catch { e => fail db_problem(e) }
+    out
+}
+
+/// Adds decisions made elsewhere, unless this store already has one for the file.
+pub fn adopt(db: shadowroom.sqlite.Database, rows: [Restored]) -> u64 needs { shadowroom.sqlite.Native } fails { Problem } {
+    let added: u64 = 0
+    try {
+        db.run("BEGIN IMMEDIATE")?
+        errdefer { db.rollback_on_error() }
+        added = adopt_decisions(db, rows)?
+        db.run("COMMIT")?
+    } catch { e => fail db_problem(e) }
+    added
+}
+
+priv fn adopt_decisions(db: shadowroom.sqlite.Database, rows: [Restored]) -> u64 needs { shadowroom.sqlite.Native } fails { shadowroom.sqlite.Error } {
+    let added: u64 = 0
+    let known = db.prepare("SELECT 1 FROM decisions WHERE path = ?1")?
+    defer known.finish()
+    for r in rows {
+        known.again()
+        known.bind_text(db, 1, r.path)?
+        if known.next(db)? { continue }
+        put_decision(db, r.path, r.decision)?
+        added += 1
+    }
+    known.again()
+    added
+}
+
+/// Runs a statement with text values.
+pub fn write_row(db: shadowroom.sqlite.Database, sql: str, values: [str]) needs { shadowroom.sqlite.Native } fails { Problem } {
+    try {
+        let s = db.prepare(sql)?
+        defer s.finish()
+        for i in 0..values.len() { s.bind_text(db, i.to_i32() + 1, values[i])? }
+        let _ = s.next(db)?
+    } catch { e => fail db_problem(e) }
+}
+
+/// The first column of every row.
+pub fn read_column(db: shadowroom.sqlite.Database, sql: str, values: [str]) -> Vec<str> needs { shadowroom.sqlite.Native } fails { Problem } {
+    let out: Vec<str> = []
+    try {
+        let s = db.prepare(sql)?
+        defer s.finish()
+        for i in 0..values.len() { s.bind_text(db, i.to_i32() + 1, values[i])? }
+        while s.next(db)? { out.push(s.text(0)) }
+    } catch { e => fail db_problem(e) }
+    out
+}
+
+/// Background checks should not compare or reject photos hidden in app Trash.
+priv fn visible_scan(folder: str, photos_only: bool) -> Found needs { std.sys.Fs, std.sys.Env, shadowroom.sqlite.Native } fails { Problem } {
+    let root = real_folder(folder)?
+    let found = scan(root) { k => k.is_photo() || (!photos_only && k == .Video) }?
+    let db = open_store()?
+    defer db.close()
+    let known = decisions_under(db, root)?
+    let active: Vec<str> = []
+    let pairs = pair_map(found.files)
+    for f in primary_media(found.files) {
+        if (known.lookup(f) ?? known.lookup(pairs.lookup(f) ?? "") ?? Decision {}).trashed == 0 { active.push(f.clone()) }
+    }
+    Found { files: active, warnings: found.warnings }
+}

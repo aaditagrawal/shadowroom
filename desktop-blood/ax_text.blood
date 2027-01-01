@@ -1,0 +1,220 @@
+namespace shadowroom.desktop
+
+// Adapted from Photonic for Shadowroom under Apache-2.0.
+
+// ATK indices count Unicode scalar values. BloodUI cursors count UTF-8 bytes.
+// Every string crossing the native boundary is bounded, validated and copied
+// before the application or a bridge client can release its original storage.
+priv fn ax_characters(bytes: [u8]) -> i32 {
+    let count: i32 = 0
+    for b in bytes { if (b & 0xc0) != 0x80 { count += 1 } }
+    count
+}
+
+priv fn ax_byte_at(text: str, index: i32) -> u64 {
+    let bytes = std.bytes.of_str(text)
+    let count: i32 = 0
+    for i in 0..bytes.len() {
+        if (bytes[i] & 0xc0) == 0x80 { continue }
+        if count >= index { return i }
+        count += 1
+    }
+    bytes.len()
+}
+
+priv fn ax_caret(bytes: [u8], cursor: u64) -> i32 {
+    let at = std.num.min(cursor, bytes.len())
+    while at > 0 && at < bytes.len() && (bytes[at] & 0xc0) == 0x80 { at -= 1 }
+    ax_characters(bytes[..at])
+}
+
+priv fn ax_single_line(text: str) -> bool {
+    if text.len() > AX_TEXT_LIMIT { return false }
+    for c in text.chars() {
+        if c < 32 || (c >= 127 && c < 160) || c == 0x2028 || c == 0x2029 { return false }
+    }
+    true
+}
+
+priv fn ax_copy_string(ptr: u64, len: u64) -> Option<str> needs { Ax } {
+    if ptr == 0 || len > AX_TEXT_LIMIT { return .None }
+    let bytes = Vec.filled<u8>(len, 0)
+    if len != 0 { let _ = Ax.bytes(mut bytes, ptr, len) }
+    let text = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => { return .None } }
+    .Some(text)
+}
+
+priv fn ax_contents(n: AxNode) -> str needs { Ax } { ax_copy_string(n.text, n.bytes) ?? "" }
+
+// A single GLib dispatch can deliver multiple edits before the next frame.
+// Compose those edits against this exact entry's latest queued proposal.
+// ATK reads still observe the text the application has actually published.
+priv fn ax_edit_source(n: AxNode) -> Option<str> needs { Ax } {
+    if !ax_interactive(n) || n.queue == 0 { return .None }
+    let i = Ax.queued(n.queue)
+    while i != 0 {
+        i -= 1
+        let event = AxEvent {}
+        let _ = Ax.event(mut event, Ax.peek(n.queue, i), std.mem.size_of<AxEvent>())
+        if event.origin == n.layout.obj && event.text != 0 {
+            return ax_copy_string(event.text, Ax.length(event.text, AX_TEXT_LIMIT + 1))
+        }
+    }
+    ax_copy_string(n.text, n.bytes)
+}
+
+priv fn ax_duplicate(bytes: [u8]) -> u64 needs { Ax } {
+    if bytes.len() == 0 { Ax.duplicate(c"".as_ptr()) } else { Ax.copy_text(bytes) }
+}
+
+priv fn ax_substring(n: AxNode, start: i32, end: i32) -> u64 needs { Ax } {
+    let first = std.num.clamp(start, 0, n.count)
+    let last = if end < 0 { n.count } else { std.num.clamp(end, first, n.count) }
+    Ax.substring(n.text, first.to_i64(), last.to_i64())
+}
+
+@c_fn("photo_ax_cb_substring")
+pub fn ax_cb_substring(obj: u64, start: i32, end: i32) -> u64 needs { Ax } {
+    ax_substring(ax_node(obj), start, end)
+}
+
+@c_fn("photo_ax_cb_character")
+pub fn ax_cb_character(obj: u64, offset: i32) -> u32 needs { Ax } {
+    let n = ax_node(obj)
+    if offset < 0 || offset >= n.count { return 0 }
+    Ax.scalar(Ax.offset(n.text, offset.to_i64()))
+}
+
+@c_fn("photo_ax_cb_length")
+pub fn ax_cb_length(obj: u64) -> i32 needs { Ax } { ax_node(obj).count }
+
+@c_fn("photo_ax_cb_caret")
+pub fn ax_cb_caret(obj: u64) -> i32 needs { Ax } { ax_node(obj).caret }
+
+@c_fn("photo_ax_cb_selected")
+pub fn ax_cb_selected(obj: u64) -> i32 needs { Ax } {
+    let n = ax_node(obj)
+    ax_bool(n.caret != n.anchor && n.count != 0)
+}
+
+@c_fn("photo_ax_cb_selection")
+pub fn ax_cb_selection(obj: u64, index: i32, begin: u64, end: u64) -> u64 needs { Ax } {
+    let n = ax_node(obj)
+    if index != 0 || n.caret == n.anchor || n.count == 0 { return 0 }
+    let lo = std.num.min(n.caret, n.anchor)
+    let hi = std.num.max(n.caret, n.anchor)
+    ax_integer(begin, lo)
+    ax_integer(end, hi)
+    ax_substring(n, lo, hi)
+}
+
+priv fn ax_word_range(text: str, offset: i32) -> [i32; 2] needs { Ax } {
+    let start: i32 = 0
+    let i: i32 = 0
+    let space = false
+    for cp in text.chars() {
+        let next = Ax.space(cp) != 0
+        if next != space {
+            if i > offset { return [start, i] }
+            start = i
+            space = next
+        }
+        i += 1
+    }
+    [start, i]
+}
+
+@c_fn("photo_ax_cb_text_at")
+pub fn ax_cb_text_at(obj: u64, offset: i32, granularity: i32, begin: u64, end: u64) -> u64 needs { Ax } {
+    let n = ax_node(obj)
+    if offset < 0 || offset >= n.count {
+        ax_integer(begin, -1)
+        ax_integer(end, -1)
+        return 0
+    }
+    // ATK_TEXT_GRANULARITY_CHAR and WORD. Other granularities select the
+    // whole field, which is always a single line.
+    let pair: [i32; 2] = match granularity {
+        0 => [offset, offset + 1]
+        1 => ax_word_range(ax_contents(n), offset)
+        _ => [0, n.count]
+    }
+    ax_integer(begin, pair[0])
+    ax_integer(end, pair[1])
+    ax_substring(n, pair[0], pair[1])
+}
+
+priv fn ax_replace(obj: u64, n: AxNode, text: str) -> bool needs { Ax } {
+    if !ax_single_line(text) { return false }
+    let ptr = ax_duplicate(std.bytes.of_str(text))
+    if ax_enqueue(obj, n, false, AxEvent { text: ptr }) != 0 { return true }
+    Ax.free(ptr)
+    false
+}
+
+@c_fn("photo_ax_cb_replace")
+pub fn ax_cb_replace(obj: u64, ptr: u64) needs { Ax } {
+    if ptr == 0 { return }
+    let .Some(text) = ax_copy_string(ptr, Ax.length(ptr, AX_TEXT_LIMIT + 1)) else { return }
+    let _ = ax_replace(obj, ax_node(obj), text)
+}
+
+@c_fn("photo_ax_cb_insert")
+pub fn ax_cb_insert(obj: u64, ptr: u64, len: i32, position: u64) needs { Ax } {
+    if ptr == 0 || position == 0 || len < -1 || len > AX_TEXT_LIMIT.to_i32() { return }
+    let size = if len < 0 { Ax.length(ptr, AX_TEXT_LIMIT + 1) } else { len.to_u64() }
+    if size == 0 || size > AX_TEXT_LIMIT || Ax.length(ptr, size) != size { return }
+    let n = ax_node(obj)
+    let .Some(text) = ax_edit_source(n) else { return }
+    if text.len() + size > AX_TEXT_LIMIT { return }
+    let .Some(insert) = ax_copy_string(ptr, size) else { return }
+    let index: [i32; 1] = [0]
+    let _ = Ax.integer(mut index, position, 4)
+    let cursor = std.num.clamp(index[0], 0, ax_characters(std.bytes.of_str(text)))
+    let at = ax_byte_at(text, cursor)
+    if ax_replace(obj, n, "${text[..at]}$insert${text[at..]}") {
+        ax_integer(position, cursor + ax_characters(std.bytes.of_str(insert)))
+    }
+}
+
+@c_fn("photo_ax_cb_delete")
+pub fn ax_cb_delete(obj: u64, begin: i32, end: i32) needs { Ax } {
+    if begin < 0 || (end != -1 && end < begin) { return }
+    let n = ax_node(obj)
+    let .Some(text) = ax_edit_source(n) else { return }
+    let first = ax_byte_at(text, begin)
+    let last = if end < 0 { text.len() } else { ax_byte_at(text, end) }
+    if first != last { let _ = ax_replace(obj, n, "${text[..first]}${text[last..]}") }
+}
+
+priv fn ax_text(s: AxSession, id: u64, bytes: [u8], cursor: u64, anchor: u64) needs { Ax } {
+    let address = ax_find(s, id)
+    let n = ax_at(address)
+    let obj = n.layout.obj
+    if n.layout.role != AX_ENTRY || bytes.len() > AX_TEXT_LIMIT || !std.bytes.is_valid_utf8(bytes) { return }
+    for b in bytes { if b == 0 { return } }
+    let index = ax_caret(bytes, cursor)
+    let mark = if cursor == anchor { index } else { ax_caret(bytes, anchor) }
+    let moved = n.caret != index
+    let selection = (moved || n.anchor != mark) && (n.caret != n.anchor || index != mark)
+    let replaced = n.bytes != bytes.len() || (bytes.len() != 0 && Ax.compare(n.text, bytes) != 0)
+    if !replaced && !moved && n.anchor == mark { return }
+    let old = n.text
+    if replaced {
+        if n.count > 0 { ax_text_changed(obj, c"text-changed::delete", 0, n.count) }
+        n.text = ax_duplicate(bytes)
+        n.bytes = bytes.len()
+        n.count = ax_characters(bytes)
+    }
+    // ATK listeners can query the field synchronously from the insert signal.
+    // Publish a consistent snapshot before any of them read its offsets.
+    n.caret = index
+    n.anchor = mark
+    ax_store_at(address, n)
+    if replaced {
+        Ax.free(old)
+        if n.count > 0 { ax_text_changed(obj, c"text-changed::insert", 0, n.count) }
+    }
+    if moved { ax_text_changed(obj, c"text-caret-moved", index, -1) }
+    if selection { ax_signal(obj, c"text-selection-changed") }
+}

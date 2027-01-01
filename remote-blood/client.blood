@@ -1,0 +1,293 @@
+/// JSON-lines desktop API. Local cache access and decisions remain separate
+/// from the read-only server. A preview never falls back to reading originals.
+namespace shadowroom.remote
+
+const CLIENT_HELP: str = "\nshadowroom-remote client COMMAND --config /abs/host.json --cache /abs/private-dir [options] [--] [ROOT [PATH]]\n  roots [--offline]\n  index ROOT [--analyze] [--progress] [--full] [--thumbs N]\n  sync ROOT [--full] [--thumbs N]\n  list ROOT                         saved metadata only\n  preview ROOT PATH [PATH...] [--kind Thumbnail|Fit|Full] [--offline]\n  decide ROOT PATH [--rating 0..5] [--flag none|pick|reject] [--label COLOR] [--trashed true|false] or --reset (local only)\n  --offset N --limit N              window into index, sync or list\n  --timeout-seconds N               request deadline 1..3600, default 300\n  --cache-budget-mb N               JPEG budget in MiB, default 2048\n"
+
+priv struct Options {
+    verb: str = ""
+    config: str = ""
+    cache: str = ""
+    root: str = ""
+    path: str = ""
+    paths: Vec<str> = []
+    kind: str = "Fit"
+    thumbs: u64 = 0
+    offset: u64 = 0
+    limit: u64 = 250_000
+    budget: u64 = 2_147_483_648
+    offline: bool = false
+    full: bool = false
+    analyze: bool = false
+    progress: bool = false
+    timeout: u64 = 300
+    edit: DecisionEdit = DecisionEdit {}
+}
+
+priv fn number_arg(value: str, name: str, high: u64) -> u64 fails { Fault } {
+    let n = std.num.parse_u64(value) catch { _ => fail refused("Expected a whole number for ${name}") }
+    if n > high { fail refused("${name} exceeds ${high}") }
+    n
+}
+
+priv fn options_of(args: Vec<str>) -> Options fails { Fault } {
+    let o = Options {}
+    let fields: Vec<str> = []
+    let plain = false
+    let seen = Set.new<str>()
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if !plain && arg == "--" { plain = true; continue }
+        if plain || !arg.starts_with("--") { fields.push(arg); continue }
+        if !seen.insert(arg.clone()) { fail refused("Duplicate option: ${arg}") }
+        if arg == "--offline" { o.offline = true; continue }
+        if arg == "--full" { o.full = true; continue }
+        if arg == "--analyze" { o.analyze = true; continue }
+        if arg == "--progress" { o.progress = true; continue }
+        if arg == "--reset" { o.edit.reset = true; continue }
+        if i == args.len() { fail refused("Missing option value for ${arg}") }
+        let value = args[i].clone()
+        i += 1
+        match arg {
+            "--config" => { o.config = value },
+            "--cache" => { o.cache = value },
+            "--kind" => { o.kind = value },
+            "--rating" => { o.edit.rating = .Some(number_arg(value, arg, 5)?) },
+            "--flag" => { o.edit.flag = flag_name(value)? },
+            "--label" => { o.edit.label = label_name(value)? },
+            "--trashed" => {
+                if value != "true" && value != "false" { fail refused("--trashed needs true or false") }
+                o.edit.trashed = .Some(value == "true")
+            },
+            "--thumbs" => { o.thumbs = number_arg(value, arg, 4096)? },
+            "--offset" => { o.offset = number_arg(value, arg, 250_000)? },
+            "--limit" => { o.limit = number_arg(value, arg, 250_000)? },
+            "--cache-budget-mb" => { o.budget = number_arg(value, arg, 16_777_216)? * 1_048_576 },
+            "--timeout-seconds" => {
+                o.timeout = number_arg(value, arg, 3600)?
+                if o.timeout == 0 { fail refused("--timeout-seconds must be positive") }
+            },
+            _ => fail refused("Unknown client option ${arg}"),
+        }
+    }
+    if fields.len() == 0 { fail refused("Choose a client command. See client --help.") }
+    o.verb = fields[0].clone()
+    let count: u64 = match o.verb {
+        "roots" => 1, "list" | "index" | "sync" => 2, "preview" | "decide" => 3,
+        _ => fail refused("Unknown client command. See client --help."),
+    }
+    if o.verb == "preview" {
+        if fields.len() < 3 || fields.len() > 258 { fail refused("Supply 1 to 256 preview paths") }
+    } else if fields.len() != count { fail refused("Wrong number of arguments. See client --help.") }
+    if count > 1 {
+        o.root = fields[1].clone()
+        if !plain_text(o.root, 256) { fail refused("Invalid root id") }
+    }
+    if count == 3 {
+        o.path = fields[2].clone()
+        for i in 2..fields.len() {
+            if !relative_name(fields[i]) { fail refused("Expected a relative photo path") }
+            if o.paths.contains(fields[i]) { fail refused("Duplicate preview path") }
+            o.paths.push(fields[i].clone())
+        }
+    }
+    if o.config == "" || o.cache == "" { fail refused("Both --config and --cache are required") }
+    if o.kind != "Thumbnail" && o.kind != "Fit" && o.kind != "Full" { fail refused("Unknown preview kind") }
+    if seen.contains("--kind") && o.verb != "preview" { fail refused("--kind applies to preview") }
+    if o.analyze && o.verb != "index" { fail refused("--analyze applies to index") }
+    if o.progress && o.verb != "index" { fail refused("--progress applies to index") }
+    if (seen.contains("--offset") || seen.contains("--limit")) && count != 2 { fail refused("Pagination applies to index, sync and list") }
+    if o.verb == "index" || o.verb == "sync" {
+        if o.offline { fail refused("Use list for saved metadata offline") }
+    } else if seen.contains("--thumbs") || o.full { fail refused("--thumbs and --full apply to index and sync") }
+    if o.verb == "list" { o.offline = true }
+    if o.verb == "decide" {
+        if o.edit.changed() == o.edit.reset { fail refused("Choose decision fields or --reset") }
+        o.offline = true
+    } else if o.edit.changed() || o.edit.reset { fail refused("Decision options apply only to decide") }
+    if o.budget == 0 && (o.verb == "preview" || o.thumbs > 0) { fail refused("JPEG paths require a nonzero cache budget") }
+    o
+}
+
+priv fn show_preview(p: Published, hit: bool, device: str, relative: str) needs { std.sys.Stdio } fails { Fault } {
+    let o = std.bytes.Bytes.new()
+    o.push_byte('{')
+    put_text(mut o, "availability", if hit { "cached_offline" } else { "live" })
+    put_text(mut o, "device_id", device)
+    if relative != "" { put_text(mut o, "relative_path", relative) }
+    put_text(mut o, "path", p.path)
+    put_text(mut o, "kind", p.kind)
+    put_json(mut o, "cache_hit", "${hit}")
+    put_json(mut o, "preview", p.info)
+    o.push_byte('}')
+    print_line(done(o))?
+}
+
+priv struct Choice { key: Key, preview: Option<Published>, hit: bool }
+
+/// Check every requested path against the saved catalog before connecting.
+/// Only validated keys from that catalog can become protocol requests.
+priv fn selected(s: Snapshot, peer: Peer, mut j: Jpegs, o: Options) -> Vec<Choice> needs { Sys } fails { Fault } {
+    let choices: Vec<Choice> = []
+    for name in o.paths {
+        let .Some(row) = s.rows.get_view(name) else { fail refused("Photo is not in the synced catalog. Index or sync first.") }
+        let preview = j.find(peer, row.key, o.kind)
+        let hit = preview is .Some(_)
+        choices.push(Choice { key: row.key.clone(), preview, hit })
+    }
+    choices
+}
+
+priv fn show_selected(choices: [Choice], device: str) needs { std.sys.Stdio } fails { Fault } {
+    for item in choices {
+        let .Some(p) = item.preview else { fail refused("Preview unavailable offline") }
+        show_preview(p, item.hit, device, if choices.len() == 1 { "" } else { item.key.path.clone() })?
+    }
+}
+
+priv fn show_photos(s: Snapshot, peer: Peer, mut j: Jpegs, o: Options, errors: u64) needs { Sys } fails { Fault } {
+    let state = if o.offline { "cached_offline" } else { "live" }
+    let decisions = client_folder(std.path.join(o.cache, "decisions-v1"))?
+    let paths = s.sorted()
+    let start = std.num.min(paths.len(), o.offset)
+    let end = std.num.min(paths.len(), start + o.limit)
+    for i in start..end {
+        let .Some(row) = s.rows.lookup(paths[i]) else { fail refused("Missing photo") }
+        let line = std.bytes.Bytes.new()
+        line.push_byte('{')
+        put_text(mut line, "type", "photo")
+        put_text(mut line, "availability", state)
+        put_text(mut line, "device_id", peer.device)
+        put_json(mut line, "key", row.key.json())
+        put_json(mut line, "source_decision", row.photo.decision.json())
+        if local_decision(decisions, peer.device, row.key)? is .Some(d) {
+            row.photo.decision = d
+            put_text(mut line, "decision_origin", "local")
+        } else { put_text(mut line, "decision_origin", "remote") }
+        put_json(mut line, "metadata", row.photo_for(peer.device))
+        put_u64(mut line, "revision", row.revision)
+        if j.find(peer, row.key, "Thumbnail") is .Some(p) {
+            put_text(mut line, "path", p.path)
+            put_text(mut line, "kind", p.kind)
+        }
+        line.push_byte('}')
+        print_line(done(line))?
+    }
+    print_line("{\"type\":\"synced\",\"availability\":\"${state}\",\"revision\":${s.revision},\"count\":${paths.len()},\"returned\":${end - start},\"errors\":${errors}}")?
+}
+
+priv fn warm(mut c: Link, s: Snapshot, peer: Peer, mut j: Jpegs, o: Options) -> u64 needs { Sys } fails { Fault } {
+    if o.thumbs == 0 { return 0 }
+    let errors: u64 = 0
+    let paths = s.sorted()
+    let start = std.num.min(paths.len(), o.offset)
+    let end = std.num.min(paths.len(), start + std.num.min(o.limit, o.thumbs))
+    for i in start..end {
+        let .Some(row) = s.rows.get_view(paths[i]) else { fail refused("Missing photo") }
+        if j.find(peer, row.key, "Thumbnail") is .Some(_) { continue }
+        let made = try fetch_preview(mut c, mut j, peer, row.key, "Thumbnail")
+        if made is .Err(e) {
+            // Only an explicit per-file refusal is recoverable. A broken
+            // frame or disconnected SSH session terminates the operation.
+            if e.code != "remote_error" { fail e }
+            errors += 1
+            if errors <= 100 { std.sys.Stdio.eprintln("Thumbnail: ${e.text}") }
+        }
+    }
+    errors
+}
+
+priv fn scan_errors(summary: std.json.Value) -> u64 fails { Fault } {
+    let .Some(p) = summary.get_view("progress") else { fail broken("Missing scan progress") }
+    u64_of(p, "errors")?
+}
+
+priv fn live_command(mut c: Link, spec: HostSpec, known: Option<Peer>, peer_file: str, o: Options, mut j: Jpegs) needs { Sys } fails { Fault } {
+    let peer = identify(mut c, spec, known)?
+    remember_peer(peer_file, peer)?
+    if o.verb == "roots" { print_line(peer.json("live"))?; return }
+    let volume = peer.volume(o.root)?
+    let s = Snapshot { device: peer.device.clone(), root: o.root.clone(), volume }
+    let path = s.path(o.cache, spec.scope)
+    if !o.full { let _ = s.load(path)? }
+    if o.verb == "preview" {
+        let choices = selected(s, peer, mut j, o)?
+        for item in choices {
+            if item.preview is .Some(p) { j.hold_preview(peer, item.key, p.kind)? }
+        }
+        for item in mut choices {
+            if item.hit { continue }
+            let p = fetch_preview(mut c, mut j, peer, item.key, o.kind)?
+            j.hold_preview(peer, item.key, p.kind)?
+            item.preview = .Some(p)
+        }
+        show_selected(choices, peer.device)?
+        return
+    }
+    let minimum: u64 = 0
+    let errors: u64 = 0
+    if o.verb == "index" {
+        if o.analyze && !peer.analyze { fail refused("The remote agent cannot analyze photos") }
+        let indexed = scan_request(mut c, "index", o.root)?
+        minimum = u64_of(indexed, "revision")?
+        errors = scan_errors(indexed)?
+        if o.analyze {
+            let analyzed = scan_request(mut c, "analyze", o.root)?
+            minimum = std.num.max(minimum, u64_of(analyzed, "revision")?)
+            errors = errors.saturating_add(scan_errors(analyzed)?)
+        }
+    }
+    let before = s.revision
+    s.sync(mut c, minimum)?
+    if before == 0 || before != s.revision { s.save(path)? }
+    errors = errors.saturating_add(warm(mut c, s, peer, mut j, o)?)
+    show_photos(s, peer, mut j, o, errors)?
+}
+
+priv fn local_command(spec: HostSpec, known: Option<Peer>, o: Options, mut j: Jpegs) -> bool needs { Sys } fails { Fault } {
+    let .Some(peer) = known else { fail refused("Device metadata is not cached. Request roots or index first.") }
+    if o.verb == "roots" { print_line(peer.json("cached_offline"))?; return true }
+    let s = Snapshot { device: peer.device.clone(), root: o.root.clone(), volume: peer.volume(o.root)? }
+    if !s.load(s.path(o.cache, spec.scope))? { fail refused("Metadata unavailable offline. Index or sync first.") }
+    if o.verb == "list" { show_photos(s, peer, mut j, o, 0)?; return true }
+    if o.verb == "preview" {
+        let choices = selected(s, peer, mut j, o)?
+        for item in choices {
+            if !item.hit {
+                if o.offline { fail refused("Preview unavailable offline") }
+                return false
+            }
+        }
+        show_selected(choices, peer.device)?
+        return true
+    }
+    let .Some(row) = s.rows.get_view(o.path) else { fail refused("Photo is not in the synced catalog") }
+    if o.verb != "decide" { fail refused("Unsupported offline command") }
+    let folder = client_folder(std.path.join(o.cache, "decisions-v1"))?
+    edit_decision(folder, peer.device, row, o.edit)?
+    true
+}
+
+fn client(args: Vec<str>) needs { Caller } fails { Fault } {
+    if args.len() == 2 && (args[1] == "--help" || args[1] == "-h") { print_line(CLIENT_HELP)?; return }
+    let o = options_of(args)?
+    let spec = host_spec(o.config)?
+    o.cache = client_folder(o.cache)?
+    let lock = cache_guard(o.cache)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let peer_file = std.path.join(o.cache, "device-${spec.scope}.record")
+    let known = saved_peer(peer_file, spec)?
+    let j = if o.verb == "roots" || o.verb == "decide" { Jpegs { folder: "", budget: 0 } }
+        else { open_jpegs(o.cache, o.budget)? }
+    if o.offline || o.verb == "preview" {
+        if local_command(spec, known, o, mut j)? { return }
+    }
+    let c = open_ssh(spec.host, spec.command, true)?
+    c.timeout_ns = o.timeout * 1_000_000_000
+    c.progress = o.progress
+    let result = try live_command(mut c, spec, known, peer_file, o, mut j)
+    close_ssh(move c, result is .Ok(_))?
+    if result is .Err(e) { fail e }
+}

@@ -1,0 +1,237 @@
+namespace shadowroom.desktop
+
+priv fn preference_fixture() -> State {
+    State { features: ["import", "backup", "sequence", "groups", "eyes", "app-trash"] }
+}
+
+priv fn preference_key(mut s: State, key: str) {
+    s.key(bloodui.Keystroke { key: key.clone(), modifiers: bloodui.Modifiers { control: true } }, [])
+}
+
+priv fn visible_preference(s: State, id: str) -> bool {
+    let c = Ctx { th: theme_dark(), shelf: Shelf {}, controls: [] }
+    let _ = view(s, mut c)
+    for x in c.controls { if x.id == id { return true } }
+    false
+}
+
+test "Preferences is an isolated draft until Apply, on large and small windows" {
+    for h in [440.0f32, 800.0] {
+        let s = preference_fixture()
+        s.height = h
+        let old = s.settings_text()
+        preference_key(mut s, ",")
+        assert s.in_preferences() && !s.unsaved_preferences()
+        assert visible_preference(s, "pref-cancel") && visible_preference(s, "pref-apply") && visible_preference(s, "pref-done")
+        s.run("theme:3")
+        s.run("text-size:125")
+        s.run("auto")
+        s.run("trash-destination")
+        assert s.unsaved_preferences() && visible_preference(s, "pref-status")
+        assert s.settings_text() == old && s.pending == 0 && s.ops.is_empty()
+        s.run("pref-cancel")
+        assert s.settings_text() == old && s.dialog == .None
+        s.run("preferences")
+        s.run("theme:3")
+        s.run("auto")
+        s.run("choose:groups")
+        s.run("group:time")
+        s.run("edit:gap")
+        s.fill("0")
+        s.run("apply-entry")
+        assert s.dialog == .Entry && !s.input_error.is_empty() && s.ops.is_empty()
+        s.fill("6300")
+        s.run("apply-entry")
+        assert s.choices == "groups" && s.group_gap == 2000 && s.ops.is_empty()
+        s.run("pref-back")
+        s.run("choose:eyes")
+        s.run("sensitivity:high")
+        s.run("eye-auto")
+        assert !s.automatic_eyes && s.pending == 0 && s.ops.is_empty()
+        preference_key(mut s, "s")
+        assert s.in_preferences() && !s.unsaved_preferences() && s.pending == 1
+        assert s.theme == 3 && s.auto_advance && s.group_mode == "time" && s.group_gap == 6300
+        assert s.sensitivity == "high" && s.automatic_eyes && s.ops.len() == 1 && s.ops[0] is .Settings(_)
+        s.run("eye-auto")
+        s.run("pref-cancel")
+        assert s.automatic_eyes && s.pending == 1 && s.dialog == .None
+    }
+}
+
+test "dismissing a draft does not enqueue a theme import, even on Ctrl+Q" {
+    let s = preference_fixture()
+    s.run("preferences")
+    s.run("choose:themes")
+    s.run("edit:theme")
+    s.fill("/tmp/studio.jsonc")
+    s.run("apply-entry")
+    assert s.unsaved_preferences() && s.ops.is_empty()
+    s.pending = 1
+    preference_key(mut s, "q")
+    assert s.quitting && !s.can_exit() && s.ops.is_empty() && !s.in_preferences()
+    finish(mut s)
+    assert s.can_exit()
+}
+
+test "Import preferences restore a partially edited Unicode field, checked sources and preview" {
+    let s = preference_fixture()
+    s.mode = .Import
+    s.photos = [Photo { name: "A.jpg", path: "/card/A.jpg", picked: true }, Photo { name: "B.jpg", path: "/card/B.jpg" }]
+    s.shown = [0, 1]
+    s.cursor = 1
+    s.import_preview = true
+    s.run("edit:job")
+    s.fill("été Trip")
+    s.selection = .Some(2)
+    s.caret = 3
+    preference_key(mut s, ",")
+    assert s.dialog == .Choices && s.choices == "import" && s.in_preferences()
+    s.run("edit:backup")
+    s.fill("/archive")
+    s.run("apply-entry")
+    assert s.dialog == .Choices && s.backup.is_empty() && s.pending == 0
+    preference_key(mut s, "enter")
+    assert s.dialog == .Entry && s.editing == "job" && s.query == "été Trip" && s.selection == .Some(2) && s.caret == 3
+    assert s.photos[0].picked && !s.photos[1].picked && s.cursor == 1 && s.import_preview
+    assert s.backup == "/archive" && s.pending == 1 && s.job_code.is_empty()
+    preference_key(mut s, ",")
+    s.run("collision-policy")
+    preference_key(mut s, ",")
+    assert s.choices == "discard-preferences" && s.rows()[0].2 == "pref-keep"
+    s.run("pref-discard")
+    assert !s.skip_collisions && s.pending == 1 && s.dialog == .Entry && s.selection == .Some(2)
+}
+
+test "preset choices round trip, mark the active pair and never capture the job code" {
+    let s = preference_fixture()
+    s.mode = .Import
+    s.job_code = "Trip"
+    preference_key(mut s, ",")
+    s.run("choose:presets")
+    assert s.rows()[s.choice].0 == "Selected · Original by day"
+    s.run("preset:2")
+    assert s.preferences.values.preset_name() == "Date + sequence"
+    assert s.example_path() == "Example · 2026/10/20261002_0001.CR3"
+    s.run("edit:naming")
+    s.fill("{job}-{original}")
+    assert s.example_path() == "Example · 2026/10/Trip-IMG_0123.CR3"
+    s.run("apply-entry")
+    assert s.preferences.values.preset_name() == "Custom" && s.presets.is_empty()
+    s.run("choose:presets")
+    s.run("edit:preset")
+    s.fill("Field report")
+    s.run("apply-entry")
+    assert s.preferences.values.preset_name() == "Field report" && !s.settings_text().contains("Field report")
+    s.run("pref-done")
+    assert s.naming == "{job}-{original}" && !s.settings_text().contains("Trip") && s.pending == 1
+    let t = preference_fixture()
+    let _ = t.apply_settings(s.settings_text())
+    assert t.presets.len() == 1 && t.preference_values().preset_name() == "Field report"
+    t.run("choose:import")
+    t.run("choose:presets")
+    assert t.rows()[t.choice].0 == "Selected · Field report"
+    t.run("forget-preset")
+    assert t.preferences.values.preset_name() == "Custom"
+    t.run("pref-cancel")
+    assert t.presets.len() == 1 && t.pending == 0
+}
+
+test "the token reference inserts at the grapheme selection and cancels without field loss" {
+    let s = preference_fixture()
+    s.run("edit:naming")
+    s.fill("Aé東")
+    s.caret = 3
+    s.selection = .Some(1)
+    assert visible_preference(s, "choose:tokens") && visible_preference(s, "template-example")
+    s.run("choose:tokens")
+    assert s.choices == "tokens" && s.rows().len() == TEMPLATE_TOKENS.len()
+    s.run("close")
+    assert s.dialog == .Entry && s.caret == 3 && s.selection == .Some(1)
+    s.run("choose:tokens")
+    s.run("insert-token:{date}")
+    assert s.query == "A{date}東" && s.caret == 7 && s.selection.is_none()
+    assert s.example_path().contains("A20261002東.CR3")
+    for row in TEMPLATE_TOKENS { assert sample_template(row.0, "Trip") == .Some(row.2.clone()) }
+    assert sample_template("{seq_day:18}", "") == .Some("000000000000000001")
+    assert sample_template("{seq:19}", "").is_none() && sample_template("bad{", "").is_none()
+    assert sample_template("{import:YYMMDD}", "") == .Some("261003")
+}
+
+test "a typed caret blinks, resets after input and stays solid with reduced motion" {
+    let s = preference_fixture()
+    s.run("edit:job")
+    s.fill("école")
+    s.point_in_field(16.0, false, false)
+    assert s.caret == 2
+    s.tick_caret(100, true)
+    assert !s.caret_hidden
+    s.tick_caret(560_000_100, true)
+    assert s.caret_hidden
+    s.insert_text("!")
+    assert !s.caret_hidden && s.query == "é!cole"
+    s.follow(System { reduced_motion: true })
+    s.tick_caret(600_000_000, true)
+    s.tick_caret(2_000_000_000, true)
+    assert !s.caret_hidden && s.blink_after == 0
+}
+
+test "settings shortcuts stage changes and source actions stay outside the draft" {
+    let s = preference_fixture()
+    s.mode = .Import
+    s.folder = "/card"
+    let old = s.settings_text()
+    for (page, command) in [("import", "import-dated"), ("groups", "group:time"), ("eyes", "eye-auto"), ("themes", "theme:3")] {
+        s.run("choose:$page")
+        assert s.in_preferences() && s.choices == page && s.preferences.root == page
+        s.run(command)
+        assert s.unsaved_preferences() && s.settings_text() == old && s.ops.is_empty()
+        s.run("pref-cancel")
+        assert s.dialog == .None && s.settings_text() == old && s.ops.is_empty()
+    }
+    s.run("choose:source-actions")
+    assert !s.in_preferences() && s.rows()[0].2 == "refresh"
+    s.run("choose:import")
+    s.run("edit:backup")
+    s.fill("/archive")
+    s.run("apply-entry")
+    assert s.backup.is_empty() && s.unsaved_preferences()
+    s.run("pref-done")
+    assert s.backup == "/archive" && s.pending == 1 && s.dialog == .None
+}
+
+test "Ctrl+Comma and Escape protect drafts and return to the same field or import setting" {
+    let s = preference_fixture()
+    s.mode = .Import
+    s.run("folder-dates")
+    assert s.in_preferences() && s.rows()[s.choice].2 == "shoot-day"
+    s.run("shoot-day")
+    s.run("close")
+    assert s.choices == "discard-preferences" && !s.shoot_day && s.pending == 0
+    send_key(mut s, "enter")
+    assert s.choices == "import" && s.preferences.values.shoot_day && s.rows()[s.choice].2 == "shoot-day"
+    s.run("pref-apply")
+    assert s.shoot_day && s.pending == 1
+    s.run("edit:naming")
+    s.fill("café {date}")
+    s.selection = .Some(1)
+    s.caret = 4
+    preference_key(mut s, ",")
+    assert s.choices == "discard-preferences" && s.pending == 1
+    send_key(mut s, "escape")
+    assert s.dialog == .Entry && s.query == "café {date}" && s.selection == .Some(1) && s.caret == 4
+    preference_key(mut s, ",")
+    preference_key(mut s, "enter")
+    assert s.choices == "discard-preferences"
+    s.run("pref-discard")
+    assert s.dialog == .None && s.shoot_day && s.pending == 1 && s.naming == "{original}"
+}
+
+test "quit always wins over a pending discard prompt" {
+    let s = preference_fixture()
+    s.run("choose:groups")
+    s.run("group:time")
+    s.run("close")
+    assert s.preferences.leaving.is_some()
+    preference_key(mut s, "q")
+    assert s.can_exit() && s.group_mode == "burst" && s.ops.is_empty()
+}

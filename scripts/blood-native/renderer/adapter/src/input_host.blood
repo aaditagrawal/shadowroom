@@ -1,0 +1,87 @@
+namespace photonic_dawn
+
+// The Linux host owns the window, the XKB keymap and both event queues. Its
+// callbacks are borrowed for one synchronous call. Never retain their addresses.
+@repr(C) @derive(Copy)
+pub struct InputMethods {
+    pub symbol: u64
+    pub scalar: u64
+    pub named: u64
+    pub modifiers: u64
+    pub update: u64
+    pub clock: u64
+    pub push: u64
+}
+
+// Mirrors HostEvent in the pinned window host, which asserts every field offset.
+@repr(C) @derive(Copy)
+pub struct InputEvent {
+    pub kind: u32
+    pub mods: u32
+    pub a: i32
+    pub b: i32 = 0
+    pub t_ns: u64
+}
+
+priv extern service InputHost {
+    @indirect priv fn symbol(callback: u64, state: u64, key: u32) -> u32
+    @indirect priv fn scalar(callback: u64, sym: u32) -> u32
+    @indirect priv fn named(callback: u64, sym: u32) -> i32
+    @indirect priv fn modifiers(callback: u64, state: u64) -> u32
+    @indirect priv fn update(callback: u64, state: u64, mods: u32, latched: u32, locked: u32, depressed_layout: u32, latched_layout: u32, group: u32) -> u32
+    @indirect priv fn core(callback: u64, shell: u64, key: u8, state: u16, sym: u32, mut overridden: bool) -> u32
+    @indirect priv fn clock(callback: u64) -> u64
+    @indirect priv fn push(callback: u64, shell: u64, move event: InputEvent)
+    @indirect priv fn point(callback: u64, shell: u64, kind: u32, mods: u32, x: f64, y: f64)
+}
+
+priv fn release_key(api: InputMethods, shell: u64, keyboard: u64, sym: u32) needs { InputHost } {
+    let code = input_key_up(InputHost.named(api.named, sym), InputHost.scalar(api.scalar, sym))
+    if code == 0 { return }
+    let event = InputEvent { kind: 18, mods: InputHost.modifiers(api.modifiers, keyboard), a: code, t_ns: InputHost.clock(api.clock) }
+    InputHost.push(api.push, shell, event)
+}
+
+/// The host records the release for its own repeat detection first. Reproduce the
+/// host's press-side group, modifier and core-map lookup only for a genuine release.
+@export("bloodInputX11Up")
+pub fn input_x11_up(move api: InputMethods, shell: u64, keyboard: u64, connection: u64, mut pending: u64, disabled: bool, synthetic: bool,
+    key: u8, time: u32, state: u16, mods: u32, group: u32, lookup: u64) {
+    if disabled || keyboard == 0 { return }
+    provide { std.Unsafe } { provide { InputHost, InputXcb } {
+        if !input_x11_release(connection, mut pending, synthetic, key.to_u32(), time) { return }
+        let _ = InputHost.update(api.update, keyboard, mods, 0, 0, 0, 0, group)
+        let sym = InputHost.symbol(api.symbol, keyboard, key.to_u32())
+        let override = false
+        let core = InputHost.core(lookup, shell, key, state, sym, mut override)
+        release_key(api, shell, keyboard, if override { core } else { sym })
+    } }
+}
+
+@export("bloodInputWaylandUp")
+pub fn input_wayland_up(move api: InputMethods, shell: u64, keyboard: u64, state: u32, key: u32, mut active: bool, repeating: u32) {
+    if state != 0 { return }
+    input_wayland_release(key, mut active, repeating)
+    if keyboard == 0 { return }
+    provide { std.Unsafe } { provide { InputHost } {
+        release_key(api, shell, keyboard, InputHost.symbol(api.symbol, keyboard, key))
+    } }
+}
+
+priv fn deliver_button(push: u64, shell: u64, kind: u32, mods: u32, x: f64, y: f64) needs { InputHost } {
+    if kind != 0 { InputHost.point(push, shell, kind, mods, x, y) }
+}
+
+@export("bloodInputX11Point")
+pub fn input_x11_point(push: u64, shell: u64, button: u32, type_id: u32, modifiers: u32, x: f64, y: f64) {
+    let mods = modifiers
+    let kind = input_x11_button(button, type_id == 4, mut mods)
+    provide { std.Unsafe } { provide { InputHost } { deliver_button(push, shell, kind, mods, x, y) } }
+}
+
+@export("bloodInputWaylandPoint")
+pub fn input_wayland_point(push: u64, shell: u64, button: u32, state: u32, mut left: bool, modifiers: u32, x: f64, y: f64) {
+    let mods = modifiers
+    let kind = input_wayland_button(button, state == 1, mut left, mut mods)
+    provide { std.Unsafe } { provide { InputHost } { deliver_button(push, shell, kind, mods, x, y) } }
+}

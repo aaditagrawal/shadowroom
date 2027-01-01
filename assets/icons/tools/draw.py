@@ -147,6 +147,11 @@ def _():
     return [stroke([a, b, c, d, a]), stroke([(3.5, 7.5), (8.5, 12.5)]),
             stroke([(9.5, 14.5), (14.5, 14.5)])]
 
+@icon("undo", "Undo")
+def _():
+    return [stroke([(5.5, 2), (2, 5.5), (5.5, 9)]),
+            "M2 5H10A4.5 4.5 0 0 1 10 14H6A.5.5 0 0 1 6 13H10A3.5 3.5 0 0 0 10 6H2Z"]
+
 @icon("peaking", "Focus peaking")
 def _():
     # a focus reticle: ring, four edge ticks and a centre dot (not the
@@ -191,6 +196,9 @@ def _():
 # --- Selection: square family, distinct from circular pick/reject ---
 @icon("checkbox", "Not selected")
 def _(): return [frame(2, 2, 14, 14, 2)]
+
+@icon("checkbox-partial", "Partially selected")
+def _(): return [frame(2, 2, 14, 14, 2), rrect(5, 7, 11, 9)]
 
 @icon("checkbox-checked", "Selected")
 def _(): return [rrect(2, 2, 14, 14, 2), stroke([(4.75, 8.25), (7, 10.5), (11.25, 6)], w=1.1, cw=False)]

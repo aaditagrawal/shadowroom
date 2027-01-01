@@ -1,0 +1,103 @@
+/// A forgiving reader for camera data that the kernel refuses: other TIFF
+/// signatures such as Olympus and Panasonic RAW, odd value types and damaged
+/// directories. It never reads outside the block and keeps what is readable.
+namespace shadowroom.engine
+
+priv struct Block { little: bool, entries: u64 }
+
+priv fn n16(d: [u8], at: u64, b: Block) -> u64 {
+    if d.len() < 2 || at > d.len() - 2 { return 0 }
+    (if b.little { std.bytes.load_u16_le(d, at) } else { std.bytes.load_u16_be(d, at) }).to_u64()
+}
+
+priv fn n32(d: [u8], at: u64, b: Block) -> u64 {
+    if d.len() < 4 || at > d.len() - 4 { return 0 }
+    (if b.little { std.bytes.load_u32_le(d, at) } else { std.bytes.load_u32_be(d, at) }).to_u64()
+}
+
+/// Bytes of one value of each field type.
+priv const SIZES: [u64; 14] = [0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8, 4]
+
+/// Where the values of the entry at `at` start, and how many bytes they fill.
+priv fn place(d: [u8], at: u64, b: Block) -> (u64, u64) {
+    let kind = n16(d, at + 2, b)
+    if kind >= 14 { return (0, 0) }
+    let size = SIZES[kind] * n32(d, at + 4, b)
+    let from = if size <= 4 { at + 8 } else { n32(d, at + 8, b) }
+    if from > d.len() || size > d.len() - from { return (0, 0) }
+    (from, size)
+}
+
+/// The value as a number, or as a fraction for a pair of numbers.
+priv fn value(d: [u8], at: u64, b: Block) -> (u64, u64) {
+    let (from, size) = place(d, at, b)
+    let kind = n16(d, at + 2, b)
+    if size == 0 { return (0, 1) }
+    let count = n32(d, at + 4, b)
+    match kind {
+        1 => (d[from].to_u64(), 1),
+        3 | 8 => (n16(d, from, b), if count == 2 { n16(d, from + 2, b) } else { 1 }),
+        4 | 9 | 13 => (n32(d, from, b), if count == 2 { n32(d, from + 4, b) } else { 1 }),
+        5 | 10 => (n32(d, from, b), n32(d, from + 4, b)),
+        _ => (0, 1),
+    }
+}
+
+priv fn words(d: [u8], at: u64, b: Block) -> str {
+    let (from, size) = place(d, at, b)
+    if n16(d, at + 2, b) != 2 || size > 4096 { return "" }
+    let end = std.bytes.find_byte(d, from, from + size, 0)
+    clean(std.text.from_utf8_lossy(d[from..end])).trim()
+}
+
+priv fn ratio(v: (u64, u64)) -> f64 { if v.1 == 0 { 0.0 } else { v.0.to_f64() / v.1.to_f64() } }
+
+priv fn read_folder(d: [u8], start: u64, exif: bool, mut b: Block, mut meta: Meta) -> u64 {
+    if start < 8 || start > d.len() { return 0 }
+    let below: u64 = 0
+    for i in 0..n16(d, start, b) {
+        let at = start + 2 + i * 12
+        b.entries += 1
+        if at + 12 > d.len() || b.entries > 2000 { break }
+        let tag = n16(d, at, b)
+        let v = value(d, at, b)
+        if !exif {
+            match tag {
+                0x100 => { if v.0 > 0 && v.0 <= 100_000 { meta.width = v.0 } },
+                0x101 => { if v.0 > 0 && v.0 <= 100_000 { meta.height = v.0 } },
+                0x10f => { meta.make = words(d, at, b) },
+                0x110 => { meta.camera = words(d, at, b) },
+                0x112 => { if v.0 >= 1 && v.0 <= 8 { meta.orientation = v.0.to_u32() } },
+                0x8769 => { below = v.0 },
+                _ => {},
+            }
+            continue
+        }
+        match tag {
+            0x829a => {
+                if v.0 > 0 && v.1 > 0 {
+                    meta.shutter = if v.0 >= v.1 { "${short(ratio(v))} s" } else { "1/${(v.1 + v.0 / 2) / v.0} s" }
+                }
+            },
+            0x829d => { meta.aperture = ratio(v) },
+            0x8827 => { meta.iso = v.0.to_i64() },
+            0x920a => { meta.focal = ratio(v) },
+            0x9003 => { meta.taken = date_text(words(d, at, b)) },
+            0x9011 => { meta.offset = words(d, at, b) },
+            0x9291 => { meta.subsecond = words(d, at, b) },
+            0xa002 => { if v.0 > 0 && v.0 <= 100_000 { meta.width = v.0 } },
+            0xa003 => { if v.0 > 0 && v.0 <= 100_000 { meta.height = v.0 } },
+            0xa431 => { meta.serial = words(d, at, b) },
+            0xa434 => { meta.lens = words(d, at, b) },
+            _ => {},
+        }
+    }
+    below
+}
+
+pub fn loose_exif(d: [u8], mut meta: Meta) {
+    if d.len() < 16 || d[0] != d[1] || (d[0] != 'I' && d[0] != 'M') { return }
+    let b = Block { little: d[0] == 'I', entries: 0 }
+    let below = read_folder(d, n32(d, 4, b), false, mut b, mut meta)
+    if below != 0 { let _ = read_folder(d, below, true, mut b, mut meta) }
+}

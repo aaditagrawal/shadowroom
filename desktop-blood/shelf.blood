@@ -1,0 +1,186 @@
+/// Preview textures by photo. The view asks for what it draws; `main.blood` loads what is missing,
+/// most recently asked first, and reuses the oldest slots so memory stays bounded.
+namespace shadowroom.desktop
+
+@derive(Copy, Eq)
+pub enum Size { Thumb, Large, Full }
+
+@derive(Copy, Eq)
+pub enum Load { Wanted, Loading, Ready, Failed }
+
+pub struct Tex {
+    pub key: str
+    pub path: str
+    pub size: Size
+    pub overlay: Overlay
+    pub load: Load = .Wanted
+    pub sprite: str = ""
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub bins: Vec<u32> = []
+    pub used: u64 = 0
+    pub order: u64 = 0
+    pub ahead: bool = false
+}
+
+pub struct Shelf {
+    pub texs: Vec<Tex> = []
+    pub index: Map<str, u64> = Map.new()
+    pub frame: u64 = 0
+    pub revision: u64 = 0
+    pub asked: u64 = 0
+}
+
+pub fn Size.edge(size: Size) -> u64 { match size { .Thumb => 480, .Large => 2048, .Full => 8000 } }
+priv fn Size.limit(size: Size) -> u64 { match size { .Thumb => 260, .Large => 12, .Full => 2 } }
+
+/// Reuse sprite slots after a reload. Jobs for the preceding scan cannot
+/// publish a stale preview to the same filename on a newly inserted card.
+pub fn Shelf.use_source(mut shelf: Shelf, revision: u64) {
+    if revision != shelf.revision { shelf = Shelf { revision } }
+}
+
+priv fn tex_key(revision: u64, path: str, size: Size, overlay: Overlay) -> str {
+    let s = match size { .Thumb => "t", .Large => "l", .Full => "f" }
+    let o = match overlay { .None => "n", .Clipping => "c", .Peaking => "p" }
+    "$revision/$s$o$path"
+}
+
+/// The slot for this preview, created or recycled if needed. The caller checks `load`.
+pub fn Shelf.want(mut shelf: Shelf, path: str, size: Size, overlay: Overlay) -> u64 {
+    let key = tex_key(shelf.revision, path, size, overlay)
+    shelf.asked += 1
+    if shelf.index.lookup(key) is .Some(i) {
+        if shelf.texs[i].used != shelf.frame || shelf.texs[i].ahead { shelf.texs[i].order = shelf.asked }
+        shelf.texs[i].used = shelf.frame
+        shelf.texs[i].ahead = false
+        return i
+    }
+    let same: u64 = 0
+    let oldest: Option<u64> = .None
+    for i in 0..shelf.texs.len() {
+        if shelf.texs[i].size != size { continue }
+        same += 1
+        if shelf.texs[i].load == .Loading || shelf.texs[i].used >= shelf.frame { continue }
+        if oldest is .Some(o) && shelf.texs[o].used <= shelf.texs[i].used { continue }
+        oldest = .Some(i)
+    }
+    let fresh = Tex { key: key.clone(), path: path.clone(), size, overlay, used: shelf.frame, order: shelf.asked }
+    if same >= size.limit() && oldest is .Some(o) {
+        // Keep the sprite name: registering it again frees the old texture.
+        fresh.sprite = shelf.texs[o].sprite.clone()
+        let _ = shelf.index.remove(shelf.texs[o].key)
+        shelf.texs[o] = move fresh
+        shelf.index.insert(move key, o)
+        return o
+    }
+    let at = shelf.texs.len()
+    fresh.sprite = "img$at"
+    shelf.texs.push(move fresh)
+    shelf.index.insert(move key, at)
+    at
+}
+
+/// Only request adjacent stills in the visible order. A pinned pane is
+/// already visible and must never be demoted to a read-ahead request.
+pub fn Shelf.neighbours(mut shelf: Shelf, s: State) {
+    if s.quitting || s.loading || s.shown.len() < 2 || (!(s.mode is .Review | .Compare) && !s.import_preview) { return }
+    for back in [s.going_back, !s.going_back] {
+        if (back && s.cursor == 0) || (!back && s.cursor + 1 >= s.shown.len()) { continue }
+        let at = if back { s.cursor - 1 } else { s.cursor + 1 }
+        let path = s.photos[s.shown[at]].path.clone()
+        if is_video(path) || (s.mode == .Compare && s.left == .Some(path.clone())) { continue }
+        let key = tex_key(shelf.revision, path, .Large, .None)
+        if shelf.index.lookup(key) is .Some(i) && shelf.texs[i].used == shelf.frame { continue }
+        let slot = shelf.want(path, .Large, .None)
+        shelf.texs[slot].ahead = true
+    }
+}
+
+priv fn Tex.priority(t: Tex) -> u64 {
+    if t.ahead { return 3 }
+    match t.size { .Full => 0, .Large => 1, .Thumb => 2 }
+}
+
+/// Start work for the current frame only. Both visible Compare panes get
+/// their detailed images before we spend a worker on thumbnails or neighbours.
+pub fn Shelf.next(shelf: Shelf) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..shelf.texs.len() {
+        if shelf.texs[i].load != .Wanted || shelf.texs[i].used != shelf.frame { continue }
+        if best is .Some(b) {
+            let first = shelf.texs[i].priority()
+            let second = shelf.texs[b].priority()
+            if first > second || (first == second && shelf.texs[i].order >= shelf.texs[b].order) { continue }
+        }
+        best = .Some(i)
+    }
+    best
+}
+
+/// A lower-resolution substitute is still being drawn. Keep its sprite
+/// alive until a later frame so another pane cannot recycle it mid-draw.
+pub fn Shelf.hold(mut shelf: Shelf, path: str, size: Size) -> Option<u64> {
+    let slot = shelf.ready(path, size)
+    if slot is .Some(i) { shelf.texs[i].used = shelf.frame }
+    slot
+}
+
+pub fn Shelf.ready(shelf: Shelf, path: str, size: Size) -> Option<u64> {
+    let .Some(i) = shelf.index.lookup(tex_key(shelf.revision, path, size, .None)) else { return .None }
+    if shelf.texs[i].load == .Ready { .Some(i) } else { .None }
+}
+
+/// Paint the three channels of a histogram into RGBA pixels.
+pub fn histogram_image(bins: Vec<u32>, log: bool, light: bool) -> image.Image {
+    let w: u64 = 512
+    let h: u64 = 184
+    let tops: Vec<u64> = []
+    let peak: f32 = 1.0
+    let scaled: Vec<f32> = []
+    for i in 0..768 {
+        let v = bins[i].to_f32()
+        let y = if log { std.f32.ln(1.0 + v) } else { v }
+        scaled.push(y)
+        // The first and last bins hold clipping; they must not flatten the rest.
+        if i % 256 != 0 && i % 256 != 255 { peak = std.num.max(peak, y) }
+    }
+    for c in 0..3 {
+        for x in 0..w {
+            let y = std.num.min(1.0, scaled[c * 256 + x / 2] / peak)
+            tops.push(h - (y * (h - 4).to_f32()).to_u64())
+        }
+    }
+    let pixels: Vec<u8> = Vec.with_capacity<u8>(w * h * 4)
+    for y in 0..h {
+        for x in 0..w {
+            let any = y >= tops[x] || y >= tops[w + x] || y >= tops[2 * w + x]
+            for c in 0..3 {
+                let inside = y >= tops[c * w + x]
+                let v: u8 = if any { if light { if inside { 170 } else { 95 } } else if inside { 125 } else { 45 } }
+                    else if light { 255 } else if x == 128 || x == 256 || x == 384 { 28 } else { 15 }
+                pixels.push(v)
+            }
+            pixels.push(255)
+        }
+    }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels }
+}
+
+/// Shares of the photo at either end of the range, in tenths of a percent.
+pub fn clipped(bins: Vec<u32>) -> (u64, u64) {
+    let total: u64 = 0
+    for i in 0..256 { total += bins[i].to_u64() }
+    if total == 0 { return (0, 0) }
+    let low = std.u64.MAX
+    let high: u64 = 0
+    for c in 0..3 {
+        let l: u64 = 0
+        for i in 0..3 { l += bins[c * 256 + i].to_u64() }
+        let u: u64 = 0
+        for i in 254..256 { u += bins[c * 256 + i].to_u64() }
+        low = std.num.min(low, l)
+        high = std.num.max(high, u)
+    }
+    (low * 1000 / total, high * 1000 / total)
+}

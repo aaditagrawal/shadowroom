@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# The exact SQLite amalgamation used by the catalog. Cargo is unnecessary.
+set -euo pipefail
+cache=${1:?pass a private cache}
+output=${2:?pass an empty output directory}
+digest=387991de2834b5da2894119ff4173a9ea0779ea55ebcf53d9a40b24d1dc2484e
+zip=$cache/sqlite-amalgamation-3500200.zip
+mkdir -p "$output"
+(
+    flock 8
+    if [[ ! -f $zip ]]; then
+        stage=$(mktemp "$cache/sqlite.XXXXXXXX")
+        trap 'rm -f -- "$stage"' EXIT
+        curl -fsSL --retry 3 -o "$stage" https://www.sqlite.org/2025/sqlite-amalgamation-3500200.zip
+        echo "$digest  $stage" | sha256sum -c -
+        mv -T "$stage" "$zip"
+    fi
+    echo "$digest  $zip" | sha256sum -c -
+    unzip -qj "$zip" 'sqlite-amalgamation-3500200/sqlite3.c' 'sqlite-amalgamation-3500200/sqlite3.h' -d "$output"
+) 8>"$cache/sqlite.lock"
+(
+    cd "$output"
+    sha256sum -c - <<'HASHES'
+c9a0b6829b81d5f1b78392181f09744c818117a725667411d517b98149fcd3be  sqlite3.c
+7db44ac3e95c465c30eea8d45d81474c7cda49ab76e8a681e752e535d1560f2e  sqlite3.h
+HASHES
+)

@@ -1,0 +1,282 @@
+/// Explicit, non-overwriting file and folder relocation. Validate the entire
+/// batch, stage its database changes, then move entries under one transaction.
+namespace shadowroom.engine
+
+priv struct Relocation { old: str, new: str, stamp: std.sys.Stat, folder: bool = false }
+
+priv fn validate_move(item: Relocation) needs { std.sys.Fs } fails { Problem } {
+    let current = std.sys.Fs.lstat(item.old) catch { e => fail problem(e) }
+    if !unchanged(item.stamp, current) || current.kind != (if item.folder { .Dir } else { .File }) {
+        fail Problem { text: "${item.old}: the source changed. Check the selection again." }
+    }
+    if item.old != item.new && there(item.new) { fail Problem { text: "${item.new}: already exists" } }
+    if item.old != (std.sys.Fs.resolve(item.old) catch { e => fail problem(e) })
+        || item.new != (std.sys.Fs.resolve(item.new) catch { e => fail problem(e) }) {
+        fail Problem { text: "${item.old}: a folder link changed. Nothing can be moved safely." }
+    }
+}
+
+priv fn file_moves(group: MediaSet, target: str, name: str, preserve_names: bool) -> Vec<Relocation> needs { std.sys.Fs } fails { Problem } {
+    if !preserve_names { name_component(name)? }
+    let files: Vec<str> = [group.lead.clone()]
+    for p in group.media { if p != group.lead { files.push(p.clone()) } }
+    for s in group.sidecars { files.push(s.clone()) }
+    let out: Vec<Relocation> = []
+    for p in files {
+        let leaf = if preserve_names { leaf_of(p) } else { "${name}${member_suffix(p)}" }
+        name_component(leaf)?
+        out.push(Relocation { old: p.clone(), new: std.path.join(target, leaf), stamp: stat_file(p)? })
+    }
+    out
+}
+
+priv fn batch_moves(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, shadowroom.sqlite.Native, Codecs } fails { Problem } {
+    let o = ImportOptions {}
+    let root = ""
+    let i: u64 = 1
+    while i < args.len() && args[i].starts_with("--") {
+        if args[i] == "--dry-run" { o.dry = true; i += 1; continue }
+        if args[i] == "--shoot-day" { o.shoot_day = true; i += 1; continue }
+        let value = option_value(args, i)?
+        match args[i] {
+            "--root" => { root = real_folder(value)? },
+            "--folder" => { o.folder = value },
+            "--name" => { o.name = value },
+            "--job" => { o.job = value },
+            "--day-start" => { o.day_start = parse_number(value, 0, 23, "Day start")? },
+            other => fail Problem { text: "Unknown rename option ${other}" },
+        }
+        i += 2
+    }
+    if i >= args.len() { fail Problem { text: "Select at least one file to rename" } }
+    if o.folder != "" && root == "" { fail Problem { text: "A subfolder template requires --root" } }
+    let groups = chronological(selected_groups(args[i..args.len()])?, o.day_start)?
+    let today = time_text(std.sys.Clock.wall().ns / 1_000_000)[0..10].clone()
+    let numbers = Map.new<str, u64>()
+    let reserved = Set.new<str>()
+    let moves: Vec<Relocation> = []
+    for shot in groups {
+        let lead = shot.group.lead
+        if root != "" && !is_within(lead, root) { fail Problem { text: "${lead}: outside the rename root" } }
+        let seq = next_number(numbers, shot.day, shot.time / 1000, today)
+        let target = if o.folder == "" { parent_of(lead) } else { named_folder(root, shot, o, seq)? }
+        let base = expand_named(o.name, lead, shot.meta, o.job, seq)?
+        let suffix: u64 = 0
+        loop {
+            let planned = if suffix == 0 { file_moves(shot.group, target, base, false)? }
+                else { file_moves(shot.group, target, "${base}-${suffix}", false)? }
+            let collision = false
+            for p in planned {
+                if reserved.contains(p.new) || (p.old != p.new && there(p.new)) { collision = true; break }
+            }
+            if collision {
+                suffix += 1
+                if suffix > 10_000 { fail Problem { text: "${base}: too many name collisions" } }
+                continue
+            }
+            check_capture(shot)?
+            for p in planned { let _ = reserved.insert(p.new.clone()); moves.push(p.clone()) }
+            break
+        }
+        advance(mut numbers, shot.day, shot.time / 1000, seq)
+    }
+    apply_moves(moves, o.dry, false)?
+}
+
+priv fn move_files(files: [str], value: str, rename: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, shadowroom.sqlite.Native } fails { Problem } {
+    let groups = selected_groups(files)?
+    let moves: Vec<Relocation> = []
+    let destination = if rename { "" } else { absolute_target(value)? }
+    let name = value.clone()
+    if rename {
+        name_component(value)?
+        if media_path(value) {
+            if extension(value) != extension(files[0]) { fail Problem { text: "Renaming cannot change the media extension" } }
+            name = stem(value)
+        }
+    }
+    for group in groups {
+        let planned = if rename { file_moves(group, parent_of(group.lead), name, false)? }
+            else { file_moves(group, destination, name, true)? }
+        for p in planned { moves.push(p.clone()) }
+    }
+    apply_moves(moves, false, false)?
+}
+
+priv fn move_folder(folder: str, value: str, rename: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, shadowroom.sqlite.Native } fails { Problem } {
+    if (std.sys.Fs.lstat(folder) catch { e => fail problem(e) }).kind != .Dir { fail Problem { text: "Choose a folder without a link" } }
+    let old = real_folder(folder)?
+    if !plain_name(old) || old == "/" { fail Problem { text: "Choose a photo folder outside the decisions store" } }
+    if rename { name_component(value)? }
+    let new = if rename { std.path.join(parent_of(old), value) } else { std.path.join(absolute_target(value)?, leaf_of(old)) }
+    if old != new && is_within(new, old) { fail Problem { text: "A folder cannot move into itself" } }
+    let stamp = std.sys.Fs.lstat(old) catch { e => fail problem(e) }
+    apply_moves([Relocation { old, new, stamp, folder: true }], false, false)?
+}
+
+/// SQLite substr uses characters. Let SQLite compute the prefix length too,
+/// so paths with multibyte UTF-8 names keep every byte of their suffix.
+priv fn relink(db: shadowroom.sqlite.Database, item: Relocation) needs { shadowroom.sqlite.Native } fails { Problem } {
+    rekey(db, item.old, item.new, item.folder) catch { e => fail db_problem(e) }
+}
+
+priv fn rekey(db: shadowroom.sqlite.Database, old: str, new: str, folder: bool) needs { shadowroom.sqlite.Native } fails { shadowroom.sqlite.Error } {
+    let scope = if folder { "(path=?1 OR (path>?1||'/' AND path<?1||'0'))" } else { "path=?1" }
+    for table in ["decisions", "history", "files", "identities", "imports", "import_log", "eye_cache", "sources"] {
+        let s = db.prepare("UPDATE ${table} SET path=?2||substr(path,length(?1)+1) WHERE ${scope}")?
+        defer s.finish()
+        s.bind_text(db, 1, old)?
+        s.bind_text(db, 2, new)?
+        let _ = s.next(db)?
+    }
+}
+
+/// Build missing folders one by one so rollback can remove exactly the empty
+/// directories created by this batch, never a pre-existing parent.
+priv fn make_parents(path: str, mut created: Vec<PathStamp>) needs { std.sys.Fs } fails { Problem } {
+    let missing: Vec<str> = []
+    let here = path.clone()
+    while !there(here) { missing.push(here.clone()); here = parent_of(here) }
+    if real_folder(here)? != here { fail Problem { text: "${here}: the destination folder is a link" } }
+    missing.reverse()
+    for dir in missing {
+        std.sys.Fs.create_dir(dir) catch { e => fail problem(e) }
+        let stamp = std.sys.Fs.lstat(dir) catch { e => fail problem(e) }
+        if stamp.kind != .Dir || real_folder(dir)? != dir { fail Problem { text: "${dir}: the destination changed" } }
+        created.push(PathStamp { path: dir.clone(), stamp })
+    }
+}
+
+priv fn remove_folders(created: [PathStamp]) needs { std.sys.Fs } {
+    let n = created.len()
+    while n > 0 {
+        n -= 1
+        let dir = created[n]
+        if dir.stamp.kind == .Dir && same_entry(dir.path, dir.stamp) {
+            let _ = try std.sys.Fs.remove_os(std.path.OsPath.from_str(dir.path))
+        }
+    }
+}
+
+priv fn rollback_moves(moved: [Relocation], created: [PathStamp]) needs { std.sys.Stdio, std.sys.Fs, shadowroom.sqlite.Native } {
+    let i = moved.len()
+    while i > 0 {
+        i -= 1
+        let item = moved[i]
+        if !same_entry(item.new, item.stamp) || (try shadowroom.sqlite.publish(item.new, item.old)) is .Err(_) {
+            std.sys.Stdio.eprintln("Could not restore ${item.old}. Check ${item.new}.")
+        }
+    }
+    remove_folders(created)
+}
+
+priv fn commit_moves(db: shadowroom.sqlite.Database, planned: [Relocation], reverse: bool) needs { std.sys.Fs, std.sys.Stdio, shadowroom.sqlite.Native } fails { Problem } {
+    let moved: Vec<Relocation> = []
+    let created: Vec<PathStamp> = []
+    db.run("BEGIN IMMEDIATE") catch { e => fail db_problem(e) }
+    errdefer {
+        rollback_moves(moved, created)
+        db.rollback_on_error()
+    }
+    // The desktop preview and an explicit undo can be separated by a move
+    // in another process. Check every identity again under the writer lock.
+    let remove_dirs: Vec<str> = []
+    if reverse {
+        let current = move_rows(db)?
+        let stale = Problem { text: "The last move changed. No files were restored." }
+        if current.len() != planned.len() { fail stale }
+        for i in 0..current.len() {
+            let item = planned[i]; let s = item.stamp
+            let kind = if item.folder { "1" } else { "0" }
+            if current[i] != "${item.old}\t${item.new}\t${s.dev}\t${s.inode}\t${s.modified.ns}\t${s.len}\t${kind}\t${s.changed.ns}" { fail stale }
+        }
+        remove_dirs = read_column(db, "SELECT path||char(9)||device||char(9)||inode FROM move_dirs ORDER BY ordinal DESC", [])?
+    }
+    write_row(db, "DELETE FROM last_move", [])?
+    write_row(db, "DELETE FROM move_dirs", [])?
+    let dirs = Set.new<str>()
+    for p in planned {
+        if p.old == p.new { continue }
+        let parent = parent_of(p.new)
+        make_parents(parent, mut created)?
+        if device(parent)? != p.stamp.dev { fail Problem { text: "${p.old}: choose a destination on the same filesystem" } }
+        let _ = dirs.insert(parent)
+        let _ = dirs.insert(parent_of(p.old))
+        relink(db, p)?
+    }
+    for p in planned {
+        if p.old == p.new { continue }
+        validate_move(p)?
+        shadowroom.sqlite.publish(p.old, p.new) catch { e => fail problem(e) }
+        moved.push(p.clone())
+        if !same_entry(p.new, p.stamp) { fail Problem { text: "${p.new}: the moved entry was replaced" } }
+        if !reverse {
+            let current = std.sys.Fs.lstat(p.new) catch { e => fail problem(e) }
+            write_row(db, "INSERT INTO last_move(old,new,device,inode,modified,size,folder,changed) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                [p.old.clone(), p.new.clone(), "${current.dev}", "${current.inode}", "${current.modified.ns}", "${current.len}", if p.folder { "1" } else { "0" }, "${current.changed.ns}"])?
+        }
+    }
+    if !reverse {
+        for dir in created {
+            if !same_entry(dir.path, dir.stamp) { fail Problem { text: "${dir.path}: a new folder was replaced" } }
+            write_row(db, "INSERT INTO move_dirs(path,device,inode) VALUES(?1,?2,?3)", [dir.path.clone(), "${dir.stamp.dev}", "${dir.stamp.inode}"])?
+        }
+    }
+    for d in dirs.items_view() { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(d)) catch { e => fail problem(e) } }
+    db.run("COMMIT") catch { e => fail db_problem(e) }
+    // Only empty folders that the forward move actually created are eligible.
+    for entry in remove_dirs {
+        let parts = entry.split("\t")
+        if parts.len() != 3 { continue }
+        let path = parts[0]
+        let .Ok(dir) = try std.sys.Fs.lstat(path) else { continue }
+        if dir.kind == .Dir && "${dir.dev}" == parts[1] && "${dir.inode}" == parts[2] {
+            let _ = try std.sys.Fs.remove_os(std.path.OsPath.from_str(path))
+        }
+    }
+}
+
+priv fn apply_moves(planned: [Relocation], dry: bool, reverse: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, shadowroom.sqlite.Native } fails { Problem } {
+    let reserved = Set.new<str>()
+    let changing = false
+    let state_dir = state_path()?
+    let state = std.sys.Fs.resolve(state_dir) catch { e => fail problem(e) }
+    for p in planned {
+        if overlaps(p.old, state) || overlaps(p.new, state) { fail Problem { text: "Keep moves separate from the decisions store" } }
+        if !reserved.insert(p.new.clone()) { fail Problem { text: "${p.new}: two selected files need the same name" } }
+        validate_move(p)?
+        if p.old != p.new { changing = true }
+    }
+    if changing && !dry {
+        let db = open_store()?
+        defer db.close()
+        commit_moves(db, planned, reverse)?
+    }
+    for p in planned { say("${p.old}\t${p.new}\n")? }
+    0
+}
+
+priv fn move_rows(db: shadowroom.sqlite.Database) -> Vec<str> needs { shadowroom.sqlite.Native } fails { Problem } {
+    read_column(db, "SELECT new||char(9)||old||char(9)||device||char(9)||inode||char(9)||modified||char(9)||size||char(9)||folder||char(9)||changed FROM last_move ORDER BY ordinal DESC", [])?
+}
+
+priv fn reverse_move(expected: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, shadowroom.sqlite.Native } fails { Problem } {
+    let db = open_store()?
+    defer db.close()
+    let moves: Vec<Relocation> = []
+    let rows = move_rows(db)?
+    if rows.len() == 0 { fail Problem { text: "No rename or move to undo" } }
+    let matches = expected == ""
+    for line in rows {
+        let f = line.split("\t")
+        if f.len() != 8 || !std.path.is_abs(f[0]) || !std.path.is_abs(f[1]) { fail Problem { text: "Invalid move history" } }
+        let s = std.sys.Fs.lstat(f[0]) catch { e => fail problem(e) }
+        if f[0] == expected { matches = true }
+        if f[7] != "${s.changed.ns}" || f[2] != "${s.dev}" || f[3] != "${s.inode}" || f[4] != "${s.modified.ns}" || f[5] != "${s.len}" {
+            fail Problem { text: "${f[0]}: the moved entry changed. It was left in place." }
+        }
+        moves.push(Relocation { old: f[0].clone(), new: f[1].clone(), stamp: s, folder: f[6] == "1" })
+    }
+    if !matches { fail Problem { text: "This was not the most recent move. No files were restored." } }
+    apply_moves(moves, false, true)?
+}

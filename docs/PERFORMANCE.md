@@ -1,5 +1,7 @@
 # Performance
 
+> **Historical results for the Rust edition.** Measurements, paths and reproduction steps here refer to that version. See the [current build instructions](BUILD.md), [Blood components](BLOOD.md) and [Fedora distribution](FEDORA.md) for the current release.
+
 The [interaction map](INTERACTION-PERFORMANCE.md) defines what counts as a
 response in each view. The window tests start with a real key or pointer
 event and stop when the expected pixels appear. The worker tests measure
@@ -55,8 +57,8 @@ GPUI's 60 Hz timer on X11.
 All runs used one laptop with an Intel Core i5-10300H and alternated builds.
 Another project was compiling at the time, so the jump timings overlap between
 runs. The photos are synthetic except the one with a color profile. Run
-[`pixel_benchmark`](../examples/pixel_benchmark.rs) and
-[`codec_benchmark`](../examples/codec_benchmark.rs) to repeat the first table.
+`pixel_benchmark` (formerly `examples/pixel_benchmark.rs`) and
+`codec_benchmark` (formerly `examples/codec_benchmark.rs`) to repeat the first table.
 
 [All timings](benchmarks/blood.json)
 
@@ -151,7 +153,7 @@ uv run --no-project python scripts/native-import-events.py \
 
 For the calculation alone, copy just the ignored
 `benchmark_import_timeline_filters` test from
-[the Import UI](../src/desktop/ingest_ui.rs) into the same test module in
+the Import UI (formerly `src/desktop/ingest_ui.rs`) into the same test module in
 0.2.23. Leave the implementation of each version unchanged. Run the
 following command from each tree. For the recorded comparison, the
 compiled test executables ran on one logical CPU, with the older version
@@ -352,7 +354,7 @@ The sampled pixels matched across builds. The opening times include the
 default animation. All times include X11 readback with a 2 ms pause
 between samples and exclude physical display scan-out.
 
-The [planner](../src/rename.rs) used to build 2,098,176 candidate names
+The planner (formerly `src/rename.rs`) used to build 2,098,176 candidate names
 per edit in this example. Tracking the reserved suffix ranges cuts that
 to 4,095. Each file in a RAW, JPEG and sidecar set can rule out a number.
 Only names claimed by this plan can be skipped. An existing file can
@@ -369,10 +371,10 @@ still keep its own name.
 | Scan 128 selected files and verify 64 duplicate pairs | 221 ms | 17.3 ms |
 | Paint focus peaking on 24 megapixels | 244 ms | 55.3 ms |
 
-The [catalog](../src/catalog.rs) now looks up selected IDs by primary
+The catalog (formerly `src/catalog.rs`) now looks up selected IDs by primary
 key. The old path loaded and decoded all 100,000 records even for a single
 selection. The desktop wakes when preparation or a duplicate scan finishes.
-[Focus peaking](../src/peaking.rs) reuses three luminance rows in strips up
+Focus peaking (formerly `src/peaking.rs`) reuses three luminance rows in strips up
 to 8,192 pixels wide. The output hash matched across all runs.
 
 The [raw samples](benchmarks/selection-runtime.json) compare
@@ -380,7 +382,7 @@ The [raw samples](benchmarks/selection-runtime.json) compare
 Fedora 45 and an i5-10300H. Each table reports medians. The four desktop
 runs alternated which build went first, each with a fresh 100,000-path
 catalog on a private Xwayland display using Intel UHD Graphics. The
-[core test](../tests/runtime.rs) used six pairs of runs with the same
+core test (formerly `tests/runtime.rs`) used six pairs of runs with the same
 catalog size, 2,048 generated 16 × 16 BMP files, and a separate synthetic
 6,000 × 4,000 image for the overlay. Setup, image decoding and GPU upload
 are outside the overlay timing. Real duplicate scans also depend on file
@@ -501,7 +503,7 @@ With no EXIF, the median time to finish scanning fell by **57%**. All
 three runs of 0.2.11 finished that scan sooner than any run of 0.2.10.
 With EXIF, the changes were smaller and went in both directions.
 
-The [JPEG reader](../src/indexer.rs) now skips escaped bytes in its input
+The JPEG reader (formerly `src/indexer.rs`) now skips escaped bytes in its input
 buffer. Previously the container reader copied data into temporary buffers
 as it looked for markers. Both versions search up to 2 MiB because EXIF can
 follow the first scan inside a JPEG. A slow card can still spend substantial
@@ -528,9 +530,9 @@ decoding the first screen still took about half a second. With no EXIF,
 the 5 ms difference in first-screen time is smaller than the sampling
 interval.
 
-Two changes reduced scan time. The [import history lookup](../src/ingest/store.rs)
+Two changes reduced scan time. The import history lookup (formerly `src/ingest/store.rs`)
 now lets Fedora's SQLite reuse one indexed query as the source filename,
-size and timestamp change. The [JPEG reader](../src/indexer.rs) can read
+size and timestamp change. The JPEG reader (formerly `src/indexer.rs`) can read
 an early EXIF record in the initial 8 KiB. For later records it checks
 compressed data in larger blocks, up to the same 2 MiB limit. On the test
 JPEG with EXIF at that limit, the reader needed at most 66 reads. On a
@@ -539,8 +541,8 @@ physical card the time spent transferring those bytes can dominate.
 ### Moving 1,131 duplicate copies to Trash
 
 The median wait after confirming **OS Trash** fell from **26.08 s to
-5.32 s** on XFS. Linux now [saves up to 16 restore records at a
-time](../src/deletion/linux_trash.rs). Shadowroom still rechecks each
+5.32 s** on XFS. Linux now saves up to 16 restore records at a
+time (formerly `src/deletion/linux_trash.rs`). Shadowroom still rechecks each
 file and moves files one at a time. In-app Trash keeps originals in place
 and saves the decision to the catalog and sidecars. Its median went up by
 80.5 ms in the same runs.

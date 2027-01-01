@@ -1,0 +1,635 @@
+/// The same command IDs drive the palette, menus, accessibility and shortcuts.
+namespace shadowroom.desktop
+
+/// Open the menu on the pointed photo. A selected photo keeps the rest of the batch.
+pub fn State.context_actions(mut s: State, id: str) {
+    if s.dialog != .None || s.quitting || s.loading || s.shown.is_empty() { return }
+    if id.starts_with("photo:") || id.starts_with("frame:") || id.starts_with("import-toggle:") {
+        let start: u64 = if id.starts_with("import-toggle:") { 14 } else { 6 }
+        let at = std.num.parse_u64(id[start..id.len()]) ?? s.shown.len()
+        if at >= s.shown.len() { return }
+        let i = s.shown[at]
+        if (s.mode == .Catalog || s.mode == .Import) && s.photos[i].picked && s.selected_count() > 1 {
+            s.cursor = at
+            s.reveal()
+        } else if s.mode == .Compare && s.left_index() == .Some(i) {
+            s.select_side(true)
+        } else {
+            if s.mode == .Compare { s.select_side(false) }
+            s.go(at, false)
+        }
+    } else if id == "side:left" || id == "side:right" {
+        s.select_side(id == "side:left")
+    } else if id != "canvas" { return }
+    s.open_choices("photo")
+}
+
+pub fn State.chooser_title(s: State) -> str {
+    match s.choices {
+        "photo" => if s.targets().len() > 1 { "${s.targets().len()} selected" } else if s.active() is .Some(i) { s.photos[i].name.clone() } else { "Photo actions" }
+        "library" => "Manage catalog"
+        "preferences" => "Preferences"
+        "presets" => "Naming presets"
+        "tokens" => "Insert a template token"
+        "themes" => "Themes"
+        "network" => if s.net.busy { "Reading network library…" } else { "Network libraries" }
+        "roots" => if s.net.pending_offline { "Choose a cached folder" } else { "Choose a folder to index" }
+        "folders" => "Filter by folder"
+        "recent" => "Open recent folder"
+        "cameras" => "Filter by camera"
+        "groups" => "Grouping"
+        "eyes" => "Eye detection"
+        "filters" => "Filters and order"
+        "drives" => "Import from a mounted card"
+        "source-actions" => "Source actions"
+        "discard-preferences" => "Discard unsaved changes?"
+        "import" => "Import preferences"
+        "labels" => "Color labels"
+        "ratings" => "Rate selection"
+        "duplicates" => "Duplicate copies"
+        _ => "Photo actions"
+    }
+}
+
+pub fn camera_name(name: str) -> str { if name.is_empty() { "Unknown camera" } else { name.clone() } }
+
+priv fn mark_choice(on: bool) -> str { if on { "Selected" } else { "" } }
+
+pub fn State.choice_rows(s: State) -> Vec<(str, str, str)> {
+    let rows: Vec<(str, str, str)> = []
+    let p = s.preference_values()
+    match s.choices {
+        "discard-preferences" => {
+            rows.push(("Keep editing", "Escape", "pref-keep"))
+            rows.push(("Discard changes", "", "pref-discard"))
+        }
+        "network" | "roots" => { return s.network_rows() }
+        "presets" => { return p.preset_rows() }
+        "tokens" => { return token_rows() }
+        "preferences" => {
+            rows.push(("Themes and Zed import…", s.preference_palette(p), "choose:themes"))
+            rows.push(("Text follows system", mark_choice(!p.text_chosen), "text-size:system"))
+            for size in [100u64, 110, 125, 150] { rows.push(("Text size $size%", mark_choice(p.text_chosen && p.text_size == size), "text-size:$size")) }
+            for (key, label, on) in [("auto", "Automatic advance", p.auto_advance), ("sidebar", "Library panel", p.sidebar), ("inspector", "Inspector", p.inspector), ("histogram", "Histogram", p.histogram)] {
+                rows.push((label.clone(), if on { "On" } else { "Off" }, key.clone()))
+            }
+            if s.has("app-trash") { rows.push(("Trash destination", if p.app_trash { "In-app" } else { "System" }, "trash-destination")) }
+            if s.has("eyes") { rows.push(("Eye detection…", "", "choose:eyes")) }
+            if s.has("groups") { rows.push(("Grouping…", "", "choose:groups")) }
+            if s.has("import") { rows.push(("Naming and destinations…", "", "choose:import")) }
+        }
+        "themes" => {
+            rows.push(("Import Zed theme…", if s.preferences.theme_file.is_empty() { "JSON / JSONC" } else { base_name(s.preferences.theme_file) }, "edit:theme"))
+            rows.push(("Follow system", mark_choice(p.theme_from == .System), "theme:system"))
+            for t in 0..4 { rows.push((theme_name(t), mark_choice(p.theme_from != .System && p.theme == t), "theme:$t")) }
+            for k in 0..s.themes.len() {
+                let t = k + 4
+                rows.push((s.themes[k].name.clone(), if p.theme == t { "Selected" } else if s.themes[k].light { "Light" } else { "Dark" }, "theme:$t"))
+            }
+        }
+        "photo" => {
+            if s.mode == .Import {
+                rows.push((if s.import_preview { "Back to grid" } else { "Preview" }, "Enter", "import-preview"))
+                rows.push((if s.import_preview { "Check or uncheck this file" } else { "Check or uncheck selected" }, if s.clip_visible() { "" } else { "Space" }, "import-check"))
+                if s.import_preview { rows.push((if s.properties_visible() { "Hide Properties" } else { "Show Properties" }, "I", "import-properties")) }
+                rows.push(("Naming and destinations…", "", "choose:import"))
+                rows.push(("Review checked files…", "Ctrl+Enter", "export-all"))
+                rows.push(("Copy file path", "Ctrl+C", "copy"))
+            } else if s.mode != .Review { rows.push(("Open in Review", "L", "mode:review")) }
+            if !s.net.active && (s.clip_visible() || (s.active() is .Some(i) && is_video(s.photos[i].path))) {
+                rows.push(("Play / Pause", "V", "video:play"))
+                if s.has("play") { rows.push(("Open in Player", "", "video:external")) }
+            }
+            if s.mode == .Import { return rows }
+            if s.check_done(.Duplicates) && s.active() is .Some(i) && s.photos[i].copies != 0 {
+                rows.push(("Keep this copy in set ${s.photos[i].copies}", "", "duplicate-keep"))
+                rows.push(("Review all duplicate copies…", "", "choose:duplicates"))
+            }
+            if s.filter == .Trash {
+                rows.push(("Restore", "", "restore"))
+            } else {
+                rows.push(("Survey", "S", "mode:survey"))
+                rows.push(("Compare", "C", "mode:compare"))
+                rows.push(("Pin for comparison", "B", "pin"))
+                if s.mode == .Compare { rows.push((if s.compare_sync { "Unlink compare panes" } else { "Link compare panes" }, "Shift+C", "compare-sync")) }
+                rows.push(("Pick", "P", "flag:1"))
+                rows.push(("Reject", "X", "flag:-1"))
+                rows.push(("Clear flag", "U", "flag:0"))
+                rows.push(("Rating…", "0–5", "choose:ratings"))
+                if s.has("label") { rows.push(("Color label…", "6–9", "choose:labels")) }
+                rows.push(("Reset rating and flag", "R", "reset"))
+                if s.has("export") {
+                    rows.push(("Export Photo…", "", "export-photo"))
+                    if s.selected_count() > 1 && s.mode != .Compare { rows.push(("Export Selection…", "Ctrl+E", "export")) }
+                }
+                if s.has("xmp") { rows.push(("Export decision XMP…", "", "export-xmp")) }
+                if s.has("rename") { rows.push(("Rename photos…", "Shift+F2", "edit:rename")) }
+                if s.has("move") { rows.push(("Move photos…", "", "edit:move")) }
+            }
+            rows.push(("Copy file path", "Ctrl+C", "copy"))
+            if !s.net.active { rows.push(("Show in Files", "", "reveal")) }
+            if s.has("trash") && s.filter != .Trash { rows.push(("Move to Trash…", "Delete", "trash")) }
+            if s.has("delete") { rows.push(("Delete permanently…", "Shift+Delete", "delete")) }
+        }
+        "ratings" => for n in 0..6 { rows.push((if n == 0 { "Clear rating" } else { "$n star${plural(n)}" }, "$n", "rate:$n")) }
+        "labels" => for n in 0..LABELS.len() { rows.push((label_name(n), if n > 0 && n < 5 { "${n + 5}" } else { "" }, "label:$n")) }
+        "folders" => {
+            if s.has("duplicates") && !s.net.active && s.mode != .Import {
+                rows.push(("Scan ${base_name(s.duplicate_folder())} for duplicates", "", "duplicate-rescan"))
+            }
+            rows.push(("All folders", mark_choice(s.scope.is_empty()), "scope:"))
+            for row in s.folders() { rows.push((row.0.clone(), "${row.1}", "scope:${row.0}")) }
+        }
+        "recent" => {
+            for name in s.recent { rows.push((name.clone(), mark_choice(name == s.folder), "recent:$name")) }
+            rows.push(("Open another folder…", "Ctrl+O", "open-folder"))
+            if !s.recent.is_empty() { rows.push(("Clear recent folders", "", "forget-recent")) }
+        }
+        "cameras" => {
+            rows.push(("All cameras", mark_choice(s.camera.is_none()), "camera-clear"))
+            if !s.indexing {
+                for item in s.cameras() {
+                    let suffix = if s.camera == .Some(item.0.clone()) { " · selected" } else { "" }
+                    rows.push((camera_name(item.0), "${item.1}$suffix", "camera:${item.0}"))
+                }
+            }
+            if !s.indexed && !s.indexing { rows.push(("Index camera metadata", "", "index")) }
+        }
+        "groups" => {
+            for (kind, title) in [("burst", "Burst · time and similarity"), ("time", "Time only"), ("visual", "Visual similarity"), ("off", "Off")] {
+                rows.push((title.clone(), mark_choice(p.group_mode == kind), "group:$kind"))
+            }
+            if s.has("pairs") && !s.has("grouped-list") { rows.push(("RAW + JPEG pairs", mark_choice(p.group_mode == "pairs"), "group:pairs")) }
+            rows.push(("Maximum gap…", "${p.group_gap} ms", "edit:gap"))
+            rows.push(("Hash distance…", "${p.group_distance} / 64", "edit:distance"))
+            if !s.in_preferences() && s.checked[1] { rows.push(("Show groups", "${s.count(.Bursts)}", "check:bursts")) }
+        }
+        "eyes" => {
+            if !s.in_preferences() {
+                rows.push((s.check_name(.Eyes), "", "check:eyes"))
+                rows.push(("Check eyes in view", "", "eye-view"))
+            }
+            rows.push(("Closed-eye badges", if p.badges && (s.in_preferences() || s.check_done(.Eyes) || s.checking == .Some(.Eyes)) { "On" } else { "Off" }, "eye-badges"))
+            rows.push(("Check automatically on open", if p.automatic_eyes { "On" } else { "Off" }, "eye-auto"))
+            for (kind, label) in [("low", "Low · clearest blinks"), ("medium", "Medium sensitivity"), ("high", "High · includes squints")] {
+                rows.push((label.clone(), mark_choice(p.sensitivity == kind), "sensitivity:$kind"))
+            }
+            rows.push(("Reject only with a better frame", mark_choice(p.better_only), "eye-policy:better"))
+            rows.push(("Reject any undecided blink", mark_choice(!p.better_only), "eye-policy:always"))
+            if !s.in_preferences() { rows.push(("Auto-Reject Closed Eyes in Selection…", if s.selected_count() > 1 { "${s.selected_count()} selected" } else { "Current view" }, "eye-reject")) }
+        }
+        "filters" => {
+            rows.push(("Clear all filters", "", "clear-filters"))
+            if s.check_done(.Duplicates) { rows.push(("Only duplicate photos", mark_choice(s.copies_only), "copies-only")) }
+            rows.push(("Filter by folder…", "", "choose:folders"))
+            if s.has("index") { rows.push(("Filter by camera…", "", "choose:cameras")) }
+            rows.push(("Photos only", "", "filter:photos"))
+            rows.push(("Videos only", "", "filter:videos"))
+            rows.push(("Minimum rating…", "", "ratings"))
+            if s.has("label") { for k in 1..LABELS.len() { rows.push(("${label_name(k)} label", "", "filter-label:$k")) } }
+            for (id, label) in [("name", "File name"), ("time", "Capture time"), ("camera", "Camera"), ("stars", "Highest rated"), ("path", "Folder and name")] {
+                rows.push(("Sort by $label", mark_choice(s.sort == id), "sort:$id"))
+            }
+            rows.push(("Reverse order", mark_choice(s.reversed), "reverse"))
+        }
+        "library" => {
+            rows.push(("Open folder…", "Ctrl+O", "open-folder"))
+            rows.push(("Network libraries…", if s.net.active { s.net.title.clone() } else { "" }, "choose:network"))
+            rows.push(("Recent folders…", "", "choose:recent"))
+            rows.push(("Refresh folder", "Ctrl+R", "refresh"))
+            rows.push(("Filter by subfolder…", "", "choose:folders"))
+            if !s.net.active && s.has("index") { rows.push(("Index folder and adopt missing XMP", "", "index")) }
+            if s.has("catalog") { rows.push(("Check or import a catalog…", "", "edit:catalog")) }
+            if s.has("drives") { rows.push(("Import from card…", "Ctrl+Shift+I", "choose:drives")) }
+            if s.has("import-history") { rows.push(("Verified imports…", "", "history")) }
+            if s.has("app-trash") {
+                rows.push(("In-app Trash", "${s.count(.Trash)}", "filter:trash"))
+                rows.push(("Trash destination", if p.app_trash { "In-app" } else { "System" }, "trash-destination"))
+            }
+            if s.has("rename-folder") { rows.push(("Rename folder…", "", "edit:rename-folder")) }
+            if s.has("move-folder") { rows.push(("Move folder…", "", "edit:move-folder")) }
+            if !s.moved_paths.is_empty() { rows.push(("Undo last move or rename…", "", "undo-move")) }
+            if s.has("duplicates") { rows.push(("Review duplicate copies…", "", "choose:duplicates")) }
+        }
+        "duplicates" => {
+            rows.push((if s.checked[0] { "Scan this folder again" } else { "Scan this folder for duplicates" }, base_name(s.duplicate_folder()), "duplicate-rescan"))
+            if s.checked[0] && s.count(.Duplicates) > 0 {
+                rows.push(("Show all matching photos", "${s.count(.Duplicates)}", "check:duplicates"))
+                if s.active() is .Some(i) && s.photos[i].copies != 0 {
+                    rows.push(("Keep this copy in set ${s.photos[i].copies}", s.photos[i].name.clone(), "duplicate-keep"))
+                }
+                rows.push(("Review proposed keepers", "", "duplicate-keepers"))
+                if s.has("duplicate-guard") {
+                    rows.push(("Select extra copies", "", "duplicate-select"))
+                    if s.has("trash") && s.mode != .Import && !s.net.active {
+                        rows.push(("Trash duplicate copies…", if s.app_trash { "In-app" } else { "System" }, "duplicate-trash"))
+                    }
+                }
+            }
+        }
+        "drives" => {
+            for item in s.drives {
+                if s.has("card-roots") { rows.push((item.0.clone(), item.1.clone(), "card:${item.0}")) }
+                else { rows.push((item.1.clone(), base_name(item.0), "drive:${item.1}")) }
+            }
+            rows.push(("Choose a source folder…", "", "import-source"))
+        }
+        "source-actions" => {
+            if s.mode == .Import {
+                rows.push(("Refresh sources", "Ctrl+R", "refresh"))
+                if s.has("import-only") && !s.folder.is_empty() { rows.push(("Add source folder…", "", "add-source")) }
+                if !s.other_sources.is_empty() { rows.push(("Remove additional sources", "${s.other_sources.len()}", "drop-sources")) }
+                rows.push(("Check photos only", "", "check-photos"))
+                rows.push(("Check videos only", "", "check-videos"))
+                if s.has("mark-imported") {
+                    rows.push(("Mark checked as imported…", "No copies", "mark-imported"))
+                    rows.push(("Clear manual import marks…", "Checked files", "unmark-imported"))
+                }
+            }
+            rows.push(("Job code…", s.job_code.clone(), "edit:job"))
+            if s.has("import-history") { rows.push(("Import history…", "", "history")) }
+        }
+        "import" => {
+            rows.push(("Naming preset…", p.preset_name(), "choose:presets"))
+            rows.push(("Name template…", p.naming.clone(), "edit:naming"))
+            rows.push(("Folder template…", if p.dated { p.targets_folder.clone() } else { "Off" }, "edit:subfolder"))
+            rows.push(("Sort into folders by day", if p.dated { "On" } else { "Off" }, "import-dated"))
+            if s.has("backup") {
+                rows.push(("Backup destination…", if p.backup.is_empty() { "Off" } else { base_name(p.backup) }, "edit:backup"))
+                if !p.backup.is_empty() {
+                    rows.push(("Add backup destination…", "", "edit:add-backup"))
+                    for path in p.other_backups { rows.push(("Remove extra backup · $path", "", "remove-backup:$path")) }
+                }
+                rows.push(("Video folder…", if p.video_folder.is_empty() { "Same library" } else { base_name(p.video_folder) }, "edit:videos"))
+            }
+            if s.has("sequence") {
+                rows.push(("Start a new day at…", "${p.day_start}:00", "edit:day"))
+                rows.push(("Folder and timeline dates", if p.shoot_day { "Shoot day" } else { "Capture date" }, "shoot-day"))
+                rows.push(("Restart daily counter for each import", if p.restart_day { "On" } else { "Off" }, "restart-day"))
+                rows.push(("Existing name", if p.skip_collisions { "Skip" } else { "Add a suffix" }, "collision-policy"))
+            }
+        }
+        _ => {}
+    }
+    rows
+}
+
+pub fn State.more_commands(s: State) -> Vec<(str, str, str)> {
+    let rows: Vec<(str, str, str)> = [
+        ("Photo Actions…", "Shift+F10", "choose:photo")
+        ("Manage Catalog…", "", "choose:library")
+        ("Open Recent Folder…", "", "choose:recent")
+        ("Filter by Folder…", "", "choose:folders")
+        ("Filters and Sort Order…", "", "choose:filters")
+        ("Show Full Folder", "", "show-full")
+        ("Clear All Filters", "", "clear-filters")
+        ("Show Videos Only", "", "filter:videos")
+        ("Show Photos Only", "", "filter:photos")
+        ("Show Picks", "", "filter:picks")
+        ("Show Rejects", "", "filter:rejects")
+        ("Show Unreviewed", "", "filter:unreviewed")
+        ("Pin for Comparison", "B", "pin")
+        ("Swap Sides", "Shift+B", "swap")
+        ("Toggle Compare Sync", "Shift+C", "compare-sync")
+        ("Keep This and Reject Alternatives", "Shift+P", "resolve")
+        ("Choose a Theme…", "", "choose:themes")
+        ("Import Zed Theme…", "", "edit:theme")
+        ("Network Libraries…", "", "choose:network")
+        ("Open Network Configuration…", "SSH", "edit:host")
+        ("Open Cached Configuration…", "Offline", "edit:offline")
+        ("Refresh Folder", "Ctrl+R", "refresh")
+        ("Retry Unsaved Decisions", "", "retry")
+        ("Retry Preview", "", "retry-preview")
+        ("Next Unreviewed Photo", "", "unreviewed:next")
+        ("Previous Unreviewed Photo", "", "unreviewed:previous")
+        ("Toggle Histogram Log Scale", "", "histogram-log")
+        ("Widen Library Panel", "", "panel:side-more")
+        ("Narrow Library Panel", "", "panel:side-less")
+        ("Widen Inspector", "", "panel:info-more")
+        ("Narrow Inspector", "", "panel:info-less")
+        ("Reset Panel Widths", "", "panel:reset")
+    ]
+    for k in 0..s.themes.len() { rows.push(("Theme · ${s.themes[k].name}", "", "theme:${k + 4}")) }
+    if s.net.active {
+        rows.push(("Disconnect Network Library", "", "network:close"))
+        rows.push(("Reload Cached Catalog", "Offline", "network:cached"))
+        rows.push(("Sync Host Changes", "SSH", "network:sync"))
+    } else { rows.push(("Show in Files", "", "reveal")) }
+    if s.has("label") { rows.push(("Set Color Label…", "", "choose:labels")) }
+    if s.has("index") {
+        rows.push(("Filter by Camera…", "", "choose:cameras"))
+        if !s.net.active { rows.push(("Index Folder and Adopt Missing XMP", "", "index")) }
+    }
+    if s.has("catalog") { rows.push(("Check or Import a Catalog…", "", "edit:catalog")) }
+    if s.has("groups") {
+        rows.push(("Grouping Settings…", "", "choose:groups"))
+        rows.push(("Group by Time Only", "", "group:time"))
+        rows.push(("Group by Visual Similarity", "", "group:visual"))
+        rows.push(("Group by Burst", "", "group:burst"))
+        rows.push(("Turn Grouping Off", "", "group:off"))
+    }
+    if s.has("eyes") {
+        rows.push(("Eye Detection Settings…", "", "choose:eyes"))
+        rows.push(("Check Eyes in View", "", "eye-view"))
+        rows.push(("Toggle Closed-Eye Badges", "", "eye-badges"))
+        rows.push(("Auto-Reject Closed Eyes in Selection…", "", "eye-reject"))
+    }
+    if s.has("duplicates") {
+        rows.push(("Review Duplicate Copies…", "", "choose:duplicates"))
+        if s.check_done(.Duplicates) && s.has("duplicate-guard") && s.count(.Duplicates) > 0 {
+            rows.push(("Select Extra Copies", "", "duplicate-select"))
+            if s.has("trash") && s.mode != .Import && !s.net.active { rows.push(("Trash Duplicate Copies…", "", "duplicate-trash")) }
+        }
+    }
+    if s.has("app-trash") {
+        rows.push(("Show In-App Trash", "", "filter:trash"))
+        rows.push(("Toggle Trash Destination", "", "trash-destination"))
+        if s.filter == .Trash { rows.push(("Restore from Trash", "", "restore")) }
+    }
+    if s.has("delete") { rows.push(("Delete Permanently…", "Shift+Delete", "delete")) }
+    if s.has("rename") { rows.push(("Rename Photos…", "Shift+F2", "edit:rename")) }
+    if s.has("move") { rows.push(("Move Photos…", "", "edit:move")) }
+    if !s.moved_paths.is_empty() { rows.push(("Undo Last Move or Rename…", "", "undo-move")) }
+    if s.has("rename-folder") { rows.push(("Rename Folder…", "", "edit:rename-folder")) }
+    if s.has("move-folder") { rows.push(("Move Folder…", "", "edit:move-folder")) }
+    if s.has("xmp") { rows.push(("Export Decision XMP…", "", "export-xmp")) }
+    if s.has("import") {
+        rows.push(("Import from Folder…", "Ctrl+I", "import-source"))
+        rows.push(("Import Naming and Destinations…", "", "choose:import"))
+        if s.has("sequence") { rows.push(("Folder and Timeline Dates…", "", "folder-dates")) }
+        rows.push(("Import Settings…", if s.mode == .Import { "Ctrl+," } else { "" }, "import-settings"))
+        rows.push(("Set Import Job Code…", "J in Import", "edit:job"))
+        if s.mode == .Import {
+            if s.has("import-only") { rows.push(("Add Source Folder…", "", "add-source")) }
+            if !s.other_sources.is_empty() { rows.push(("Remove Additional Sources", "", "drop-sources")) }
+            rows.push(("Check Photos Only", "", "check-photos"))
+            rows.push(("Check Videos Only", "", "check-videos"))
+            if s.has("import-plan") { rows.push((if s.has("deep-check") { "Deep Check Library for Copies…" } else { "Check Import History…" }, "D", "deep-check")) }
+            if s.has("mark-imported") {
+                rows.push(("Mark Checked as Imported…", "No copies", "mark-imported"))
+                rows.push(("Clear Manual Import Marks…", "Checked files", "unmark-imported"))
+            }
+        }
+    }
+    if s.has("drives") { rows.push(("Import from Card…", "Ctrl+Shift+I", "choose:drives")) }
+    if s.has("import-history") { rows.push(("Import History…", "", "history")) }
+    if !s.imported.is_empty() { rows.push(("Cull Imported Photos", "", "cull-import")) }
+    if !s.last_destination.is_empty() { rows.push(("Reveal Last Destination", "", "reveal-destination")) }
+    rows
+}
+pub fn State.edit_command(mut s: State, id: str) {
+    let p = s.preference_values()
+    let folder = if !s.scope.is_empty() { s.scope.clone() } else { s.folder.clone() }
+    match id {
+        "theme" => { let path = s.preferences.theme_file.clone(); s.edit_value(id, "Import a Zed theme or family", path) }
+        "preset" => s.edit_value(id, "Name this preset", "")
+        "host" => s.edit_value(id, "Open network configuration over SSH", "")
+        "offline" => s.edit_value(id, "Open cached configuration offline", "")
+        "rename" => if s.active() is .Some(i) && s.filter != .Trash && s.mode != .Import {
+            let many = s.targets().len() > 1
+            let name = if many { "{original}_{seq:3}" } else { s.photos[i].name.clone() }
+            s.edit_value(id, if many { "Rename photos with a template" } else { "Rename photo" }, name)
+        }
+        "move" => if !s.targets().is_empty() && s.filter != .Trash && s.mode != .Import { s.edit_value(id, "Move photos to folder", "") }
+        "rename-folder" => if folder != "/" && !folder.is_empty() && s.mode != .Import { s.edit_value(id, "Rename folder", base_name(folder)) }
+        "move-folder" => if folder != "/" && !folder.is_empty() && s.mode != .Import { s.edit_value(id, "Move folder into", "") }
+        "catalog" => { let old = s.catalog_path.clone(); s.edit_value(id, "Check a Shadowroom catalog", old) }
+        "gap" => { let n = p.group_gap; s.edit_value(id, "Maximum time gap in milliseconds", "$n") }
+        "distance" => { let n = p.group_distance; s.edit_value(id, "Maximum visual distance (0–64)", "$n") }
+        "job" => { let old = s.job_code.clone(); s.edit_value(id, "Import job code", old) }
+        "naming" => { let old = p.naming.clone(); s.edit_value(id, "Name template", old) }
+        "subfolder" => { let old = if p.dated { p.targets_folder.clone() } else { "" }; s.edit_value(id, "Folder template", old) }
+        "add-backup" => s.edit_value(id, "Additional backup folder", "")
+        "backup" => { let old = p.backup.clone(); s.edit_value(id, "Backup folder", old) }
+        "videos" => { let old = p.video_folder.clone(); s.edit_value(id, "Video folder", old) }
+        "day" => { let n = p.day_start; s.edit_value(id, "Start of day, hour from 0 to 23", "$n") }
+        _ => {}
+    }
+}
+
+pub fn State.accept_entry(mut s: State) {
+    if s.dialog != .Entry { return }
+    let value = s.query.trim()
+    let key = s.editing.clone()
+    let folder = if !s.scope.is_empty() { s.scope.clone() } else { s.folder.clone() }
+    if value.contains("\t") { s.input_error = "Remove tab characters"; return }
+    match key {
+        "host" | "offline" => { s.request_roots(value, key == "offline"); return }
+        "theme" => {
+            if !std.path.is_abs(value) { s.input_error = "Enter the complete local filename"; return }
+            if s.in_preferences() { s.preferences.theme_file = value; s.back_to_preferences(); return }
+            s.dialog = .None
+            s.pending += 1
+            s.ops.push(.ThemeFile(value))
+            s.say("Checking the Zed theme…", .Quiet)
+            return
+        }
+        "rename" => { s.prepare_rename(value); return }
+        "move" | "rename-folder" | "move-folder" => {
+            if key == "rename-folder" {
+                if !valid_name(value) { s.input_error = "Enter a folder name without a slash"; return }
+            } else if !std.path.is_abs(value) { s.input_error = "Enter an absolute destination path"; return }
+            let files: Vec<str> = if key == "move" { s.file_targets() } else { [folder.clone()] }
+            if files.is_empty() { return }
+            let args: Vec<str> = if key == "move" { [key.clone(), value.clone()] } else { [key.clone(), folder, value.clone()] }
+            if key == "move" { for f in files { args.push(f.clone()) } }
+            s.confirm_files(key, files)
+            s.planned_args = args
+            s.details = []
+            for f in files { s.details.push("$f → $value") }
+            return
+        }
+        "catalog" => {
+            if !std.path.is_abs(value) { s.input_error = "Enter the absolute path to a catalog file"; return }
+            s.dialog = .None
+            s.catalog_checked = false
+            s.say("Checking a private copy of the catalog…", .Quiet)
+            s.library_job(LibraryJob { kind: "catalog", args: ["catalog", value] })
+            return
+        }
+        "job" => {
+            if value.contains("/") || value.contains("\\") { s.input_error = "A job code cannot contain a slash"; return }
+            s.job_code = value
+        }
+        "gap" | "distance" | "naming" | "subfolder" | "backup" | "add-backup" | "videos" | "day" | "preset" => {
+            let before = s.preference_values()
+            let p = before.clone()
+            s.input_error = p.edit_value(key, value)
+            if !s.input_error.is_empty() { return }
+            if s.in_preferences() {
+                s.preferences.values = move p
+                if key == "preset" { s.open_choices("import"); s.preferences.page = "import" }
+                else { s.back_to_preferences() }
+            } else {
+                s.dialog = .None
+                if before != p { s.commit_preferences(before, p) }
+            }
+            return
+        }
+        _ => {}
+    }
+    s.dialog = .None
+    s.remember()
+}
+
+pub fn State.action(mut s: State, name: str, arg: str) {
+    match name {
+        "network" | "root" | "connect" | "offline" => s.network_action(name, arg)
+        "folder-dates" => {
+            s.begin_preferences(true)
+            let rows = s.choice_rows()
+            for k in 0..rows.len() { if rows[k].2 == "shoot-day" { s.choice = k; break } }
+        }
+        "choose" => {
+            if arg == "import" || arg == "groups" || arg == "eyes" || arg == "themes" {
+                s.begin_preferences_page(arg)
+                return
+            }
+            if arg == "presets" {
+                s.begin_preferences(true)
+                s.preference_command("choose:presets")
+                return
+            }
+            s.open_choices(if arg == "net-menu" { "network" } else { arg })
+            if arg == "cameras" && !s.indexed { s.index_library() }
+            if arg == "drives" {
+                s.drives = []
+                let args: Vec<str> = if s.has("card-roots") { ["drives", "--cards"] } else { ["drives"] }
+                s.library_job(LibraryJob { kind: "drives", args })
+            }
+        }
+        "size-side" | "size-info" => {
+            let side = name == "size-side"
+            s.resize_panel(side, if side { SIDE_W } else { INFO_W })
+            s.remember()
+        }
+        "panel" => {
+            if arg == "reset" { s.side_w = SIDE_W; s.info_w = INFO_W; s.reveal() }
+            else {
+                let side = arg.starts_with("side")
+                let width = s.panel_width(side)
+                s.resize_panel(side, width + if arg.ends_with("more") { 24.0 } else { -24.0 })
+            }
+            s.remember()
+        }
+        "edit" => s.edit_command(arg)
+        "apply-entry" => s.accept_entry()
+        "confirm" | "trash-now" => s.confirm_action()
+        "delete" => s.ask_trash(true)
+        "undo-move" => s.ask_undo_move()
+        "restore" => if s.filter == .Trash {
+            let files = s.file_targets()
+            s.trash_files(files, "restore")
+        }
+        "trash-destination" => if s.has("app-trash") {
+            s.app_trash = !s.app_trash
+            s.say(if s.app_trash { "Delete now uses in-app Trash" } else { "Delete now uses system Trash" }, .Quiet)
+            s.remember()
+        }
+        "catalog-import" | "catalog-history" => if s.catalog_checked && s.has("import-catalog") {
+            let path = s.catalog_path.clone()
+            if name == "catalog-history" && !s.has("import-catalog-history") { return }
+            s.confirm_files("import-catalog", [path.clone()])
+            if s.dialog == .Confirm {
+                s.planned_args = if name == "catalog-history" { ["import-catalog", "--with-history", path] } else { ["import-catalog", path] }
+            }
+        }
+        "camera" => {
+            s.camera = if s.camera == .Some(arg.clone()) { .None } else { .Some(arg.clone()) }
+            if s.filter == .Trash { s.filter = .All }
+            s.refresh_view()
+        }
+        "camera-clear" => { s.camera = .None; s.refresh_view() }
+        "scope" => { s.scope = arg.clone(); s.refresh_view() }
+        "index" => s.index_library()
+        "sort" => {
+            s.sort = arg.clone()
+            if !s.indexed && (arg == "time" || arg == "camera") { s.index_library() }
+            s.refresh_view()
+        }
+        "reverse" => { s.reversed = !s.reversed; s.refresh_view() }
+        "show-full" => { s.imported_only = false; s.refresh_view() }
+        "clear-filters" => s.clear_filters()
+        "copies-only" => if s.check_done(.Duplicates) { s.copies_only = !s.copies_only; s.refresh_view() }
+        "recent" => s.open_source(arg, false)
+        "forget-recent" => { s.recent = []; s.remember() }
+        "drive" => s.open_source(arg, true)
+        "card" => s.open_path(arg, true, true)
+        "history" => s.library_job(LibraryJob { kind: "history", args: ["history", "250"] })
+        "eye-scan" | "eye-view" => s.check_eyes_in_view()
+        "navigator" => { s.pan_x = 0.0; s.pan_y = 0.0 }
+        "eye-badges" => {
+            if !s.check_done(.Eyes) && s.checking.is_none() { s.check_eyes_in_view() } else { s.badges = !s.badges }
+            s.remember()
+        }
+        "eye-auto" => {
+            s.automatic_eyes = !s.automatic_eyes
+            s.remember()
+            if s.automatic_eyes && !s.check_done(.Eyes) && s.checking.is_none() { s.check(.Eyes) }
+        }
+        "eye-policy" => { s.better_only = arg == "better"; s.remember() }
+        "eye-reject" => s.request_eye_decision()
+        "sensitivity" => s.eye_sensitivity(arg)
+        "face" => {
+            let k = std.num.parse_u64(arg) ?? 0
+            s.eye_focus = if s.eye_focus == .Some(k) { .None } else { .Some(k) }
+            if s.mode != .Review { s.set_mode(.Review) }
+        }
+        "face-page" => { s.faces_page = std.num.parse_u64(arg) ?? 0 }
+        "group" => s.regroup(arg)
+        "resolve" => s.resolve()
+        "retry" => s.retry()
+        "retry-preview" => if s.active() is .Some(i) { s.ops.push(.RetryPreview(s.photos[i].path.clone())) }
+        "unreviewed" => {
+            if s.mode == .Compare { s.select_side(false) }
+            unreviewed(mut s, arg == "previous")
+        }
+        "histogram-log" => { s.log_scale = !s.log_scale; s.histogram = true; s.remember() }
+        "duplicate-keepers" | "duplicate-select" | "duplicate-trash" | "duplicate-keep" | "duplicate-rescan" => s.duplicates_action(name)
+        "pin" => if s.mode == .Compare && s.shown.len() > 1 {
+            if s.current() is .Some(i) {
+                s.left = .Some(s.photos[i].path.clone())
+                s.select_side(false)
+                s.other_view = (s.zoom, s.pan_x, s.pan_y)
+                s.step(if s.cursor + 1 < s.shown.len() { 1 } else { -1 }, false)
+            }
+        } else if s.current() is .Some(i) {
+            let path = s.photos[i].path.clone()
+            s.pin = if s.pin == .Some(path.clone()) { .None } else { .Some(path) }
+            s.say(if s.pin.is_some() { "Pinned ${s.photos[i].name} · C to compare" } else { "Pin cleared" }, .Quiet)
+        }
+        "reveal" => if s.active() is .Some(i) { s.ops.push(.Reveal(parent_of(s.photos[i].path))) }
+        "reveal-destination" => if !s.last_destination.is_empty() { s.ops.push(.Reveal(s.last_destination.clone())) }
+        "shoot-day" => { s.shoot_day = !s.shoot_day; s.remember() }
+        "restart-day" => { s.restart_day = !s.restart_day; s.remember() }
+        "collision-policy" => { s.skip_collisions = !s.skip_collisions; s.remember() }
+        "remove-backup" => {
+            let kept: Vec<str> = []
+            for path in s.other_backups { if path != arg { kept.push(path.clone()) } }
+            s.other_backups = move kept
+            s.remember()
+        }
+        "mark-imported" | "unmark-imported" | "drop-sources" | "check-photos" | "check-videos" | "import-preview" | "import-check" | "check-all" | "check-none" | "import-toggle" | "deep-check" | "cull-import" => s.import_action(name, arg)
+        _ => {}
+    }
+}
+
+/// Deterministic suggestions. A Pick outranks other flags and a higher rating breaks ties.
+/// Already-picked copies are never included implicitly in the disposal list.
+pub fn State.loaded_themes(mut s: State, themes: Vec<NamedTheme>, error: str) {
+    if !error.is_empty() || themes.is_empty() {
+        s.say(if error.is_empty() { "No themes in that family" } else { "Could not import theme · $error" }, .Bad)
+        return
+    }
+    let first = s.add_themes(themes)
+    if themes.len() == 1 {
+        s.theme = first
+        s.theme_from = .User
+        s.preferred_theme = ""
+        s.remember()
+        s.say("Using ${s.palette_name()}", .Good)
+    } else {
+        s.say("Imported ${themes.len()} themes · choose one in Preferences", .Good)
+        if s.dialog == .None && !s.quitting { s.begin_preferences_page("themes"); s.choice = first + 2 }
+    }
+}

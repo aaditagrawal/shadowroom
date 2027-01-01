@@ -1,0 +1,473 @@
+/// Work that leaves the UI thread: the engine CLI, folder listings and preview decoding.
+/// Previews run on a few readers; anything durable runs in order on one writer.
+namespace shadowroom.desktop
+
+@derive(Copy, Eq)
+pub enum Overlay { None, Clipping, Peaking }
+
+pub struct PreviewJob {
+    pub slot: str
+    pub path: str
+    pub edge: u64
+    pub overlay: Overlay
+    pub out: str
+}
+
+pub enum Job {
+    Preview(PreviewJob)
+    Op(Op)
+    Mounts(str)
+    ReloadThemes
+    Features
+}
+
+pub enum Done {
+    /// `bmp` is the preview re-encoded so the UI thread only has to swizzle it.
+    Preview { slot: str, width: u32, height: u32, bmp: Vec<u8>, bins: Vec<u32>, error: str }
+    Opened { folder: str, photos: Vec<Photo>, error: str, card: bool }
+    Cards { mounts: str, rows: Option<str> }
+    ReloadedThemes(Vec<NamedTheme>)
+    Browsed { folder: str, names: Vec<str>, error: str }
+    Stored(bool)
+    Marked { files: Vec<str>, parts: u64, error: str }
+    Checked { what: Check, gen: u64, rows: Vec<(str, u64, u64)>, boxes: Vec<(str, FaceBox)>, error: str }
+    Library { job: LibraryJob, text: str, error: str }
+    Network { job: NetJob, reply: NetReply }
+    Themes { themes: Vec<NamedTheme>, error: str }
+    Exported { files: u64, error: str }
+    Info { path: str, revision: u64, rows: Vec<(str, str)> }
+    Refreshed { roots: Vec<str>, card: bool, photos: Vec<Photo>, primary: u64, error: str }
+    Launched(str)
+    Features(Vec<str>)
+}
+
+/// Run the engine with `args`; `.Err` carries a message fit for the status bar.
+priv fn engine(program: str, args: Vec<str>) -> Result<str, str> needs { std.sys.Process } {
+    match move engine_said(program, args) { .Ok(both) => .Ok(both.0.clone()), .Err(e) => .Err(e.clone()) }
+}
+
+/// Standard output and standard error of a command that worked, or why it did not.
+priv fn engine_said(program: str, args: Vec<str>) -> Result<(str, str), str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let ran = try std.sys.run_bytes(cmd, 64_000_000)
+    let .Ok(out) = move ran else { return .Err("Could not start the engine ($program)") }
+    if out.truncated { return .Err("The engine returned too much output") }
+    if out.status == std.sys.Exit.Code(0) { return .Ok((std.text.from_utf8_slice(out.stdout) ?? "", (std.text.from_utf8_slice(out.stderr) ?? "").trim())) }
+    let said = (std.text.from_utf8_slice(out.stderr) ?? "").trim()
+    if said.is_empty() { return .Err("The engine stopped without a reason") }
+    .Err(said.lines()[0].clone())
+}
+
+/// Large selections go to the engine over stdin. The engine reads the full
+/// list before writing a report, and requires a complete last row.
+priv fn engine_with_rows(program: str, args: [str], input: str) -> Result<(str, str), str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let started: Option<std.sys.IoChild> = try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())
+    let .Some(child) = move started else { return .Err("Could not start the engine ($program)") }
+    child.write_all(std.bytes.of_str(input)) catch { _ => {
+        std.sys.IoChild.abort(move child)
+        return .Err("Could not send the complete selection to the engine")
+    } }
+    child.close_stdin()
+    let ended: Option<std.sys.Output> = try std.sys.IoChild.close(move child)
+    let .Some(out) = move ended else { return .Err("Could not read the engine response") }
+    if out.status == std.sys.Exit.Code(0) { return .Ok((out.stdout.clone(), out.stderr.trim())) }
+    let why = out.stderr.trim()
+    if why.is_empty() { return .Err("The engine stopped before finishing the selection") }
+    .Err(why.lines()[0].clone())
+}
+
+/// Parse `list` output. With `labels`, a LABEL column sits before the path.
+pub fn parse_list(text: str, labels: bool) -> Vec<Photo> {
+    let photos: Vec<Photo> = []
+    let columns: u64 = if labels { 4 } else { 3 }
+    for line in text.lines() {
+        let parts = line.split("\t")
+        if parts.len() != columns { continue }
+        let path = parts[columns - 1].clone()
+        if !path.starts_with("/") { continue }
+        let label: u64 = 0
+        if labels { for i in 0..6 { if LABELS[i] == parts[2] { label = i } } }
+        photos.push(Photo {
+            name: base_name(path)
+            rating: std.num.clamp(std.num.parse_i64(parts[0]) ?? 0, 0, 5)
+            flag: std.num.clamp(std.num.parse_i64(parts[1]) ?? 0, -1, 1)
+            label
+            path
+        })
+    }
+    photos.sort_by { a, b => a.name.cmp(b.name) }
+    photos
+}
+
+/// 256 counts each for red, green and blue.
+pub fn histogram_bins(pixels: [u8]) -> Vec<u32> {
+    let bins: Vec<u32> = []
+    for _ in 0..768 { bins.push(0) }
+    let i: u64 = 0
+    while i + 3 < pixels.len() {
+        bins[pixels[i].to_u64()] += 1
+        bins[256 + pixels[i + 1].to_u64()] += 1
+        bins[512 + pixels[i + 2].to_u64()] += 1
+        i += 4
+    }
+    bins
+}
+
+/// Mark crushed shadows blue and blown highlights in magenta stripes.
+pub fn mark_clipping(mut pixels: [u8], width: u64) {
+    let n = pixels.len() / 4
+    for p in 0..n {
+        let at = p * 4
+        let r = pixels[at]
+        let g = pixels[at + 1]
+        let b = pixels[at + 2]
+        let blown: u64 = (if r >= 254 { 1 } else { 0 }) + (if g >= 254 { 1 } else { 0 }) + (if b >= 254 { 1 } else { 0 })
+        let stripe = (p % width + p / width) % 8
+        if r <= 2 && g <= 2 && b <= 2 {
+            pixels[at] = 40
+            pixels[at + 1] = 90
+            pixels[at + 2] = 255
+        } else if (blown == 3 && stripe < 4) || (blown > 0 && stripe < 2) {
+            pixels[at] = 230
+            pixels[at + 1] = 40
+            pixels[at + 2] = 200
+        }
+    }
+}
+
+/// Paint abrupt luminance edges red.
+pub fn mark_peaking(mut pixels: [u8], width: u64) {
+    let n = pixels.len() / 4
+    let luma: Vec<i32> = Vec.with_capacity<i32>(n)
+    for p in 0..n {
+        let at = p * 4
+        luma.push((pixels[at].to_i32() * 54 + pixels[at + 1].to_i32() * 183 + pixels[at + 2].to_i32() * 19) / 256)
+    }
+    for p in 0..n {
+        if p % width + 1 >= width || p + width >= n { continue }
+        let dx = luma[p + 1] - luma[p]
+        let dy = luma[p + width] - luma[p]
+        if dx * dx + dy * dy > 1100 {
+            let at = p * 4
+            pixels[at] = 255
+            pixels[at + 1] = 48
+            pixels[at + 2] = 48
+        }
+    }
+}
+
+pub fn preview(program: str, job: PreviewJob) -> Done needs { std.sys.Process, std.sys.Fs } {
+    let failed = ""
+    match engine(program, ["preview", job.path.clone(), job.out.clone(), "${job.edge}"]) {
+        .Err(e) => { failed = e.clone() }
+        .Ok(_) => {}
+    }
+    if failed.is_empty() {
+        let made: Option<Done> = try {
+            let bytes = std.sys.Fs.read(job.out)?
+            let picture = image.decode(bytes, image.Caps.default())?
+            let bins = histogram_bins(picture.pixels)
+            let w = picture.w
+            let h = picture.h
+            match job.overlay {
+                .Clipping => mark_clipping(mut picture.pixels, w.to_u64())
+                .Peaking => mark_peaking(mut picture.pixels, w.to_u64())
+                .None => {}
+            }
+            let bmp = image.bmp_encode(picture)?
+            Done.Preview { slot: job.slot.clone(), width: w, height: h, bmp, bins, error: "" }
+        }
+        std.sys.Fs.remove(job.out) catch { _ => {} }
+        if move made is .Some(done) { return done }
+        failed = "The preview could not be read"
+    }
+    .Preview { slot: job.slot.clone(), width: 0, height: 0, bmp: [], bins: [], error: failed }
+}
+
+priv fn said(move r: Result<str, str>) -> str { match move r { .Ok(_) => "", .Err(e) => e } }
+
+priv fn run_op(program: str, move op: Op, config: str) -> Done needs { std.sys.Process, std.sys.Fs } {
+    match move op {
+        .RefreshSources { roots, card, grouped } => {
+            let seen = Set.new<str>()
+            let photos: Vec<Photo> = []
+            let primary: u64 = 0
+            for r in 0..roots.len() {
+                let args: Vec<str> = ["list"]
+                if r == 0 && card { args.push("--card") }
+                if grouped { args.push("--grouped") }
+                args.push("--labels")
+                args.push(roots[r].clone())
+                match move engine(program, args) {
+                    .Err(why) => {
+                        let error = "${base_name(roots[r])} · $why"
+                        return .Refreshed { roots, card, photos: [], primary: 0, error }
+                    }
+                    .Ok(text) => {
+                        for p in parse_list(text, true) {
+                            if seen.insert(p.path.clone()) { photos.push(p.clone()) }
+                        }
+                    }
+                }
+                if r == 0 { primary = photos.len() }
+            }
+            .Refreshed { roots, card, photos, primary, error: "" }
+        }
+        .OpenCard(folder) => {
+            // Never fall back to an unrestricted recursive scan of the mount.
+            match move engine(program, ["list", "--card", "--grouped", "--labels", folder.clone()]) {
+                .Ok(text) => .Opened { folder, photos: parse_list(text, true), error: "", card: true }
+                .Err(error) => .Opened { folder, photos: [], error, card: true }
+            }
+        }
+        .Open(folder) => {
+            // Labelled lists predate grouped RAW companions and in-app Trash.
+            let photos: Vec<Photo> = []
+            let error = ""
+            let capabilities = if engine(program, ["features"]) is .Ok(features) { features.lines() } else { [] }
+            let grouped = capabilities.contains("grouped-list")
+            let args: Vec<str> = if grouped { ["list", "--grouped", "--labels", folder.clone()] } else { ["list", "--labels", folder.clone()] }
+            match engine(program, args) {
+                .Ok(text) => { photos = parse_list(text, true) }
+                .Err(_) => match engine(program, ["list", folder.clone()]) {
+                    .Ok(text) => { photos = parse_list(text, false) }
+                    .Err(e) => { error = e.clone() }
+                }
+            }
+            if error.is_empty() && capabilities.contains("trash-list") {
+                let trash_args: Vec<str> = if grouped { ["list", "--grouped", "--labels", "--trash", folder.clone()] } else { ["list", "--labels", "--trash", folder.clone()] }
+                match move engine(program, trash_args) {
+                    .Ok(text) => {
+                        let listed = parse_list(text, true)
+                        for p in mut listed { p.trashed = true }
+                        for p in listed { photos.push(p.clone()) }
+                        photos.sort_by { a, b => a.name.cmp(b.name) }
+                    }
+                    .Err(e) => { error = e }
+                }
+            }
+            .Opened { folder, photos, error, card: false }
+        }
+        .Browse(folder) => {
+            let names: Vec<str> = []
+            let listed = try std.sys.Fs.list(folder)
+            let .Ok(entries) = move listed else {
+                return .Browsed { folder, names: [], error: "This folder cannot be read" }
+            }
+            for e in entries {
+                if e.kind is .Dir && !e.name.starts_with(".") { names.push(e.name.clone()) }
+            }
+            names.sort()
+            .Browsed { folder, names, error: "" }
+        }
+        .Save { path, rating, flag } => {
+            let error = said(engine(program, ["set", path.clone(), "$rating", "$flag"]))
+            .Marked { files: [path], parts: 3, error }
+        }
+        .SaveLabel { path, label } => {
+            let error = said(engine(program, ["label", path.clone(), label]))
+            .Marked { files: [path], parts: 4, error }
+        }
+        .Mark { rating, flag, label, files } => {
+            let parts = decision_parts(rating, flag, label)
+            let args: Vec<str> = ["mark", rating, flag, label]
+            for f in files { args.push(f.clone()) }
+            let error = said(engine(program, args))
+            .Marked { files, parts, error }
+        }
+        .Network(job) => .Network { job, reply: NetReply { error: "Network request sent to the wrong worker" } }
+        .Library(job) => {
+            let result = if job.input.is_empty() { engine_said(program, job.args) } else { engine_with_rows(program, job.args, job.input) }
+            if job.kind == "index" && result is .Ok(_) { result = engine_said(program, ["browse", job.folder.clone()]) }
+            match move result {
+                .Ok(both) => {
+                    job.summary = both.1.clone()
+                    .Library { job, text: both.0.clone(), error: "" }
+                }
+                .Err(error) => .Library { job, text: "", error }
+            }
+        }
+        .Check { what, gen, .. } => .Checked { what, gen, rows: [], boxes: [], error: "Not a job for this worker" }
+        .Export { folder, files, stream } => {
+            let args: Vec<str> = ["export", "--pairs", folder]
+            let error = ""
+            if stream {
+                args.push("--files-stdin")
+                args.push("${files.len()}")
+                if engine_with_rows(program, args, import_rows(files)) is .Err(why) { error = why.clone() }
+            } else {
+                for f in files { args.push(f.clone()) }
+                error = said(engine(program, args))
+            }
+            .Exported { files: files.len(), error }
+        }
+        .ThemeFile(path) => {
+            let result = try import_theme(parent_of(config), path)
+            match move result {
+                .Ok(themes) => .Themes { themes, error: "" }
+                .Err(e) => .Themes { themes: [], error: e.text.clone() }
+            }
+        }
+        .Settings(text) => {
+            let bytes = std.bytes.of_str(text)
+            .Stored((try std.sys.Fs.write_atomic(config, bytes)) is .Ok(_))
+        }
+        .Reveal(path) => {
+            let cmd = std.sys.command("/usr/bin/xdg-open")
+            std.sys.arg(mut cmd, path)
+            let options = std.sys.SpawnOptions.piped()
+            options.stdin = .Null
+            options.stdout = .Null
+            options.stderr = .Null
+            options.detached = true
+            let started: Option<std.sys.IoChild> = try std.sys.spawn_io(cmd, options)
+            let .Some(child) = move started else { return .Launched("File manager unavailable") }
+            let result = std.sys.IoChild.detach(move child)
+            match move result {
+                .Ok(_) => .Launched("")
+                .Err(e) => {
+                    let std.sys.IoDetachError { child: failed, .. } = move e
+                    std.sys.IoChild.abort(move failed)
+                    .Launched("Could not open the folder")
+                }
+            }
+        }
+        .Launch(path) => .Launched(said(engine(program, ["play", path])))
+        .Info { path, revision } => {
+            let rows: Vec<(str, str)> = []
+            if engine(program, ["info", path.clone()]) is .Ok(text) {
+                for line in text.lines() {
+                    let parts = line.split("\t")
+                    if parts.len() == 2 { rows.push((parts[0].clone(), parts[1].clone())) }
+                }
+            }
+            .Info { path, revision, rows }
+        }
+        .Copy(_) | .Paste | .RetryPreview(_) => .Stored(true)
+    }
+}
+
+/// Rows of `duplicates` and `groups` (GROUP, PATH) or `eyes` (CLOSED, FACES, CONFIDENCE, PATH).
+pub fn parse_check(what: Check, text: str) -> Vec<(str, u64, u64)> {
+    let rows: Vec<(str, u64, u64)> = []
+    for line in text.lines() {
+        let parts = line.split("\t")
+        let columns: u64 = if what == .Eyes { 4 } else if what == .Duplicates && parts.len() == 3 { 3 } else { 2 }
+        if parts.len() != columns || !parts[columns - 1].starts_with("/") { continue }
+        let amount: Option<u64> = try std.num.parse_u64(parts[0])
+        let .Some(count) = amount else { continue }
+        let faces: u64 = 0
+        if columns == 4 {
+            let total: Option<u64> = try std.num.parse_u64(parts[1])
+            let .Some(judged) = total else { continue }
+            if count > judged { continue }
+            faces = judged
+        } else if columns == 3 {
+            faces = std.num.parse_u64(parts[1]) catch { _ => continue }
+        }
+        rows.push((parts[columns - 1].clone(), count, faces))
+    }
+    rows
+}
+
+/// Reads are disposable. A folder change or a replacement check advances the generation.
+priv fn check_cancelled(gen: u64, mut current: u64, stop: std.sync.Channel<u64>) -> bool {
+    loop {
+        let .Ok(value) = stop.try_recv() else { break }
+        current = std.num.max(value, current)
+    }
+    stop.is_closed() || gen < current
+}
+
+/// Run read-only checks one at a time. Closing the revision channel stops the worker.
+pub fn checker(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>, stop: std.sync.Channel<u64>, program: str) needs { std.sys.Process } {
+    let current: u64 = 0
+    loop {
+        let next = try jobs.recv()
+        let .Ok(job) = move next else { return }
+        let .Op(op) = move job else { continue }
+        if op is .Library(request) {
+            let job = request.clone()
+            let .Some(answer) = stoppable(program, job.args.clone(), stop, job.generation, mut current) else { continue }
+            let error = if answer.1.is_empty() { "" } else { "Could not finish the check. Reconnect the source and library, then try again." }
+            let _ = done.send(.Library { job, text: answer.0.clone(), error })
+            continue
+        }
+        let .Check { what, gen, folder, files, options } = move op else { continue }
+        let args = check_args(what, folder, options)
+        for f in files { args.push(f.clone()) }
+        let .Some(answer) = stoppable(program, args, stop, gen, mut current) else { continue }
+        let boxes: Vec<(str, FaceBox)> = []
+        if what == .Eyes && options.boxes && !answer.0.is_empty() {
+            let face_args: Vec<str> = ["eyes", "--boxes", "--sensitivity", options.sensitivity.clone()]
+            for f in files { face_args.push(f.clone()) }
+            let .Some(faces) = stoppable(program, face_args, stop, gen, mut current) else { continue }
+            boxes = parse_boxes(faces.0)
+        }
+        let _ = done.send(.Checked { what, gen, rows: parse_check(what, answer.0), boxes, error: answer.1.clone() })
+    }
+}
+
+/// Standard output and an error, or None once stopped.
+priv fn stoppable(program: str, args: Vec<str>, stop: std.sync.Channel<u64>, gen: u64, mut current: u64) -> Option<(str, str)> needs { std.sys.Process } {
+    if check_cancelled(gen, mut current, stop) { return .None }
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    let started: Option<std.sys.IoChild> = try std.sys.spawn_io(cmd, options)
+    let .Some(child) = move started else { return .Some(("", "Could not start the engine ($program)")) }
+    child.close_stdin()
+    let out = std.bytes.Bytes.new()
+    loop {
+        if check_cancelled(gen, mut current, stop) {
+            std.sys.IoChild.abort(move child)
+            return .None
+        }
+        match try child.read_stdout_within(mut out, 100_000_000) {
+            .Ok(n) => if n == 0 { break }
+            .Err(e) => if !(e.kind is .TimedOut) {
+                std.sys.IoChild.abort(move child)
+                return .Some(("", "Could not read the check results"))
+            }
+        }
+        if out.len() > 64_000_000 {
+            std.sys.IoChild.abort(move child)
+            return .Some(("", "Check results exceeded the size limit"))
+        }
+    }
+    let ended: Option<std.sys.Exit> = try child.wait()
+    let ok = ended == .Some(std.sys.Exit.Code(0))
+    .Some((out.to_str() ?? "", if ok { "" } else { "the engine could not read every photo" }))
+}
+
+/// Take jobs until the queue closes.
+pub fn worker(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>, program: str, config: str) needs { std.sys.Process, std.sys.Fs } {
+    loop {
+        let next = try jobs.recv()
+        let .Ok(job) = move next else { return }
+        let result = match move job {
+            .Preview(p) => preview(program, p)
+            .Op(op) => run_op(program, move op, config)
+            .Mounts(previous) => discover_cards(program, move previous)
+            .ReloadThemes => Done.ReloadedThemes(saved_themes(parent_of(config)))
+            .Features => {
+                let text = engine(program, ["features"])
+                Done.Features(if text is .Ok(names) { names.lines() } else { [] })
+            }
+        }
+        let _ = done.send(move result)
+    }
+}
+pub fn check_args(what: Check, folder: str, options: CheckOptions) -> Vec<str> {
+    match what {
+        .Duplicates => if options.review_copies { ["duplicates", "--review", folder.clone()] } else { ["duplicates", folder.clone()] }
+        .Bursts => if options.group == "pairs" { ["groups", folder.clone(), "pairs"] } else {
+            ["groups", folder.clone(), options.group.clone(), "${options.gap}", "${options.distance}"]
+        }
+        .Eyes => ["eyes", "--sensitivity", options.sensitivity.clone()]
+    }
+}

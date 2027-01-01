@@ -1,0 +1,264 @@
+/// Review uses a separate, single texture for motion. Catalog and still photos
+/// keep the engine's normal preview cache, even when a decoder cannot start.
+namespace shadowroom.desktop
+
+pub fn is_video(path: str) -> bool {
+    match std.text.ascii_lower_str(std.path.extension(path) ?? "") {
+        "mp4" | "mov" | "m4v" | "mts" | "m2ts" | "m2t" | "avi" | "mxf" | "lrv" | "mkv" | "webm" | "mpg" | "mpeg" |
+        "mod" | "tod" | "wmv" | "3gp" | "3g2" | "braw" | "crm" | "r3d" | "insv" => true
+        _ => false
+    }
+}
+
+pub const CLIP_FPS: u64 = 24
+
+pub struct Player {
+    pub path: str = ""
+    pub serial: u64 = 0
+    pub playing: bool = false
+    pub request: bool = false
+    pub sample: bool = false
+    pub ended: bool = false
+    pub at_ms: u64 = 0
+    pub duration_ms: u64 = 0
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub notice: str = ""
+}
+
+pub struct ClipRequest {
+    pub serial: u64
+    pub path: str
+    pub start_ms: u64
+    pub one: bool
+}
+
+pub struct ClipFrame {
+    pub serial: u64
+    pub at_ms: u64 = 0
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub bmp: Vec<u8> = []
+    pub error: str = ""
+}
+
+pub fn video_time(ms: u64) -> str {
+    let minutes = ms / 60_000
+    let seconds = ms / 1000 % 60
+    "$minutes:${seconds / 10}${seconds % 10}.${ms % 1000 / 100}"
+}
+
+pub fn State.clip_visible(s: State) -> bool {
+    if s.net.active || (s.mode != .Review && !(s.mode == .Import && s.import_preview)) { return false }
+    if s.current() is .Some(i) { return is_video(s.photos[i].path) }
+    false
+}
+
+/// Moving to another photo invalidates both queued and already rendered frames.
+pub fn State.align_clip(mut s: State) {
+    let path = ""
+    let duration: u64 = 0
+    if !s.quitting && s.clip_visible() && s.current() is .Some(i) {
+        path = s.photos[i].path.clone()
+        duration = std.num.parse_u64(info(s.photos[i], "duration_ms")) ?? 0
+    }
+    if path != s.player.path {
+        let cancel = s.player.playing || s.player.sample
+        if !s.player.notice.is_empty() && s.notice == s.player.notice { s.say("", .Quiet) }
+        s.player = Player { path, serial: s.player.serial + 1, request: cancel }
+        s.dirty = true
+    }
+    s.player.duration_ms = std.num.min(duration, 86_400_000 * 365)
+}
+
+pub fn State.video_action(mut s: State, action: str) {
+    let .Some(i) = s.active() else { return }
+    if s.net.active || !is_video(s.photos[i].path) { return }
+    if action == "external" {
+        if !s.has("play") { s.say("This engine cannot open an external player", .Bad); return }
+        if s.player.playing { s.player.playing = false; s.player.serial += 1; s.player.request = true }
+        s.ops.push(.Launch(s.photos[i].path.clone()))
+        return
+    }
+    if s.mode == .Import {
+        if !s.import_preview { s.set_import_preview(true) }
+    } else if s.mode != .Review { s.set_mode(.Review) }
+    s.align_clip()
+    if s.player.path.is_empty() { return }
+    if action == "play" {
+        if s.player.ended { s.player.at_ms = 0 }
+        s.player.ended = false
+        s.player.playing = !s.player.playing
+        s.player.sample = false
+        s.player.serial += 1
+        s.player.request = true
+        s.say(if s.player.playing { "Playing video · muted" } else { "Video paused" }, .Quiet)
+        s.player.notice = s.notice.clone()
+    } else {
+        let at = s.player.at_ms
+        s.seek_clip(match action {
+            "back" => if at >= 5000 { at - 5000 } else { 0 }
+            "forward" => at + 5000
+            "frame" => at + 1000 / CLIP_FPS
+            "previous" => if at > 1000 / CLIP_FPS { at - 1000 / CLIP_FPS } else { 0 }
+            _ => 0
+        })
+    }
+}
+
+pub fn State.seek_clip(mut s: State, ms: u64) {
+    if s.player.path.is_empty() { return }
+    let length = s.player.duration_ms
+    let limit = if length > 100 { length - 100 } else if length > 0 { 0 } else { 86_400_000 * 365 }
+    s.player.at_ms = std.num.min(ms, limit)
+    s.player.ended = false
+    s.player.sample = !s.player.playing
+    s.player.request = true
+    s.player.serial += 1
+    s.dirty = true
+}
+
+pub fn State.take_clip_request(mut s: State) -> Option<ClipRequest> {
+    if !s.player.request { return .None }
+    s.player.request = false
+    .Some(ClipRequest {
+        serial: s.player.serial
+        path: if s.player.playing || s.player.sample { s.player.path.clone() } else { "" }
+        start_ms: s.player.at_ms
+        one: s.player.sample
+    })
+}
+
+/// Each BMP is self-delimiting. Reject corrupt dimensions or lengths before allocating a frame.
+pub fn clip_header(bytes: [u8]) -> Option<(u64, u64, u64)> {
+    if bytes.len() < 54 || bytes[0] != 'B' || bytes[1] != 'M' { return .None }
+    let n = std.bytes.load_u32_le(bytes, 2).to_u64()
+    let w = std.bytes.load_u32_le(bytes, 18).to_u64()
+    let h = std.bytes.load_u32_le(bytes, 22).to_u64()
+    if w == 0 || h == 0 || w > 1280 || h > 800 || n != 54 + (w * 3 + 3) / 4 * 4 * h { return .None }
+    .Some((n, w, h))
+}
+
+/// No shell, no playlists, network streams, external data references, audio or subtitle decoders.
+pub fn clip_args(request: ClipRequest) -> Vec<str> {
+    let ms = request.start_ms
+    let seek = "${ms / 1000}.${ms / 100 % 10}${ms / 10 % 10}${ms % 10}"
+    let args: Vec<str> = [
+        "-nostdin", "-v", "error", "-cpucount", "2", "-threads", "2", "-filter_threads", "1",
+        "-max_alloc", "67108864", "-max_pixels", "16777216", "-max_streams", "16",
+        "-probesize", "4194304", "-analyzeduration", "1000000", "-protocol_whitelist", "file",
+        "-format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,mpeg,mxf,asf,r3d",
+        "-codec_whitelist", "mpeg1video,mpeg2video,mpeg4,h263,h264,libopenh264,hevc,mjpeg,mjpegb,prores,dnxhd,vp8,vp9,av1,libdav1d,libaom-av1,vc1,wmv1,wmv2,wmv3,ffv1,rawvideo,dvvideo,jpeg2000",
+        "-ss", seek, "-i", request.path.clone(), "-map", "0:V:0", "-an", "-sn", "-dn",
+        "-vf", "fps=${CLIP_FPS},scale=w='min(iw,1280)':h='min(ih,800)':force_original_aspect_ratio=decrease:flags=fast_bilinear",
+        "-threads", "1", "-c:v", "bmp", "-pix_fmt", "bgr24", "-f", "image2pipe"
+    ]
+    if request.one { args.push("-frames:v"); args.push("1") }
+    args.push("pipe:1")
+    args
+}
+
+priv fn decode_clip(request: ClipRequest, jobs: std.sync.Channel<ClipRequest>, frames: std.sync.Channel<ClipFrame>) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let serial = request.serial
+    if !request.path.is_empty() && std.path.is_abs(request.path) && is_video(request.path) {
+        let file = try std.sys.Fs.lstat(request.path)
+        if !(file is .Ok(f) && f.kind == .File) {
+            let _ = frames.send(ClipFrame { serial, error: "Cannot play a missing file or link" })
+            return
+        }
+    } else { return }
+    let cmd = std.sys.command("/usr/bin/ffmpeg")
+    for a in clip_args(request) { std.sys.arg(mut cmd, a) }
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    let started: Option<std.sys.IoChild> = try std.sys.spawn_io(cmd, options)
+    let .Some(child) = move started else {
+        let _ = frames.send(ClipFrame { serial, error: "FFmpeg is unavailable. Try Open in Player." })
+        return
+    }
+    child.close_stdin()
+    let bytes = std.bytes.Bytes.new()
+    let count: u64 = 0
+    let zero = std.sys.Clock.now()
+    let progress = zero
+    let error = ""
+    loop {
+        if jobs.is_closed() || jobs.len() > 0 {
+            std.sys.IoChild.abort(move child)
+            return
+        }
+        let now = std.sys.Clock.now()
+        if now - progress > 8_000_000_000 { error = "Video playback timed out"; break }
+        if bytes.len() >= 54 {
+            let .Some((n, w, h)) = clip_header(bytes.view_of()) else { error = "Invalid video frame"; break }
+            if bytes.len() >= n {
+                if count == 0 { zero = now }
+                let target = zero + count * 1_000_000_000 / CLIP_FPS
+                if now < target {
+                    std.sys.Clock.sleep(std.time.millis(2))
+                    continue
+                }
+                // A slow presentation must not turn a long clip into a backlog of textures.
+                if count == 0 || (frames.len() < 1 && now - target < 100_000_000) {
+                    let bmp = std.bytes.Bytes.with_capacity(n)
+                    bmp.push_bytes(bytes.view_range(0, n))
+                    let _ = frames.send(ClipFrame { serial, width: w, height: h, at_ms: request.start_ms + count * 1000 / CLIP_FPS, bmp: std.bytes.Bytes.into_vec(move bmp) })
+                }
+                count += 1
+                bytes.consume(n)
+                progress = now
+                if request.one { std.sys.IoChild.abort(move child); return }
+                continue
+            }
+        }
+        match try child.read_stdout_within(mut bytes, 25_000_000) {
+            .Ok(n) => if n == 0 { break }
+            .Err(e) => if !(e.kind is .TimedOut) { error = "Could not read the video stream"; break }
+        }
+    }
+    if !error.is_empty() {
+        std.sys.IoChild.abort(move child)
+    } else {
+        let result: Option<std.sys.Exit> = try child.wait()
+        if count == 0 || result != .Some(std.sys.Exit.Code(0)) { error = "No playable frames at this position. Try Open in Player." }
+    }
+    let _ = frames.send(ClipFrame { serial, error })
+}
+
+pub fn video_worker(jobs: std.sync.Channel<ClipRequest>, frames: std.sync.Channel<ClipFrame>) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    loop {
+        let next = try jobs.recv()
+        let .Ok(request) = move next else { return }
+        if jobs.is_closed() { return }
+        if jobs.len() == 0 && !request.path.is_empty() { decode_clip(request, jobs, frames) }
+    }
+}
+
+pub fn update_video(mut s: State, mut native: bloodui.NativeWindow, jobs: std.sync.Channel<ClipRequest>, frames: std.sync.Channel<ClipFrame>) needs { ui.WindowHost } {
+    s.align_clip()
+    if s.take_clip_request() is .Some(request) { let _ = jobs.send(move request) }
+    let .Ok(frame) = move frames.try_recv() else { return }
+    if frame.serial != s.player.serial || s.player.path.is_empty() { return }
+    s.player.sample = false
+    if frame.bmp.is_empty() {
+        s.player.playing = false
+        s.player.ended = true
+        if frame.error.is_empty() { s.say("End of video · Space to replay", .Quiet) }
+        else if s.mode == .Import { s.say("You can still import this clip. ${frame.error}", .Bad) }
+        else { s.say(frame.error.clone(), .Bad) }
+        s.player.notice = s.notice.clone()
+        return
+    }
+    if (try native.register_image_bytes("playing-video", frame.bmp)) is .Ok(_) {
+        s.player.width = frame.width
+        s.player.height = frame.height
+        s.player.at_ms = frame.at_ms
+        s.dirty = true
+    } else {
+        s.player.playing = false
+        s.player.serial += 1
+        s.player.request = true
+        s.say("Could not display the video frame", .Bad)
+        s.player.notice = s.notice.clone()
+    }
+}

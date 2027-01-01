@@ -360,7 +360,7 @@ def exercise(binary, root, capture):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", default="target/dev-fast/shadowroom", type=Path)
+    parser.add_argument("--binary", default="scripts/blood-native/run", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--capture", action="store_true")
     args = parser.parse_args()

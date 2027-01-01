@@ -1,0 +1,260 @@
+/// The private door for automation: a loopback socket on a port of its own, and a key that only this
+/// user can read from `automation.json`. One task serves every connection, so nobody can hold up the
+/// window. A request goes to the window's thread as a `LiveAsk` and comes back as a `LiveReply`.
+namespace shadowroom.desktop
+
+pub struct LiveAsk { pub serial: u64, pub method: str, pub params: str, pub deadline: u64 }
+
+pub struct LiveReply { pub serial: u64, pub ok: bool, pub text: str }
+
+/// How the server is driven. Tests use shorter times.
+@derive(Copy)
+pub struct LiveTimes {
+    pub frame: u64 = 2_000_000_000
+    pub reply: u64 = 20_000_000_000
+}
+
+@derive(Copy, Eq)
+priv enum Stage { Reading, Waiting, Writing }
+
+priv linear struct Conn {
+    fd: std.os.Fd
+    serial: u64
+    stage: Stage
+    deadline: u64
+    held: std.bytes.Bytes
+    out: std.bytes.Bytes
+    sent: u64
+}
+
+priv const MOST_CONNECTIONS: u64 = 20
+priv const LISTENER: u64 = 0
+
+priv fn trouble(what: str, e: std.sys.IoError) -> Problem { Problem { text: "$what: ${e.kind.message()}" } }
+
+priv fn hex(bytes: [u8]) -> str {
+    let digits = std.bytes.of_str("0123456789abcdef")
+    let out = std.bytes.Bytes.new()
+    for b in bytes {
+        out.push_byte(digits[(b >> 4).to_u64()])
+        out.push_byte(digits[(b & 15).to_u64()])
+    }
+    out.to_str() ?? ""
+}
+
+priv fn random_hex(count: u64) -> str needs { std.sys.Random } fails { Problem } {
+    let bytes = std.sys.Random.bytes(count) catch { _ => fail Problem { text: "No random numbers" } }
+    hex(bytes)
+}
+
+/// Write the address and the key for this user only. Readers see the old file or the whole new one.
+priv fn write_manifest(path: str, port: u16, token: str) needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let text = "{\"version\":1,\"address\":\"127.0.0.1:$port\",\"token\":\"$token\",\"pid\":${std.sys.Process.pid()}}\n"
+    let file = std.sys.AtomicFile.create(path, 0o600) catch { e => fail trouble(path, e) }
+    let wrote = try file.write_all(std.bytes.of_str(text))
+    if wrote is .Err(e) {
+        file.abort()
+        fail trouble(path, e)
+    }
+    let kept = try std.sys.AtomicFile.commit_durable(move file, .Stable)
+    if !kept.is_ok() { fail Problem { text: "$path: could not be saved" } }
+}
+
+/// Keep a damaged manifest aside and refuse one that others could have written.
+priv fn clear_manifest(path: str) needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    if (try std.sys.Fs.lstat(path)) is .Err(_) { return }
+    check_private(path)?
+    let text = std.sys.Fs.read_text(path) catch { _ => "" }
+    if (try read_live_manifest(text)) is .Err(_) {
+        let aside = std.path.join(parent_of(path), "automation.invalid-${random_hex(8)?}.json")
+        std.sys.Fs.rename(path, aside) catch { e => fail trouble(path, e) }
+    }
+}
+
+/// Serve until something arrives in `stop`. Fails when another desktop already serves this user.
+pub fn live_serve(folder: str, times: LiveTimes, asks: std.sync.Channel<LiveAsk>, replies: std.sync.Channel<LiveReply>, stop: std.sync.Channel<bool>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } fails { Problem } {
+    let manifest = std.path.join(folder, LIVE_MANIFEST)
+    let lock_path = std.path.join(folder, "automation.lock")
+    if (try std.sys.Fs.lstat(lock_path)) is .Ok(_) { check_private(lock_path)? }
+    // The lock ends with the process, whatever happens to it.
+    let lock = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path), .ReadWriteCreateNoFollow, 0o600) catch { e => fail trouble(lock_path, e) }
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch { _ => fail Problem { text: "Another Shadowroom automation endpoint is already running" } }
+    clear_manifest(manifest)?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 }) catch { e => fail trouble("Local automation endpoint", e) }
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true) catch { e => fail trouble("Local automation endpoint", e) }
+    let port = std.sys.Net.local_port(listener) catch { e => fail trouble("Local automation endpoint", e) }
+    let token = random_hex(32)?
+    let poller = std.sys.Poll.open() catch { e => fail trouble("Local automation endpoint", e) }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable)) catch { e => fail trouble("Local automation endpoint", e) }
+    write_manifest(manifest, port, token)?
+    let conns: Vec<Conn> = Vec.new_linear<Conn>()
+    serve_loop(mut poller, listener, token, times, mut conns, asks, replies, stop)
+    std.Vec.drain_with(move conns) { move c =>
+        let Conn { fd, .. } = move c
+        std.sys.Net.close_quiet(move fd)
+    }
+    // The lock is still ours, so this is still our manifest.
+    std.sys.Fs.remove(manifest) catch { _ => {} }
+}
+
+priv fn drop_conn(mut poller: std.sys.Poller, mut conns: Vec<Conn>, at: u64) needs { std.sys.Net, std.sys.Poll } {
+    let taken = try conns.swap_remove(at)
+    let .Ok(c) = move taken else { return }
+    let Conn { fd, .. } = move c
+    let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn serve_loop(mut poller: std.sys.Poller, listener: std.os.Fd, token: str, times: LiveTimes, mut conns: Vec<Conn>, asks: std.sync.Channel<LiveAsk>, replies: std.sync.Channel<LiveReply>, stop: std.sync.Channel<bool>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let schemas = live_parsed() catch { _ => return }
+    let events: Vec<std.sys.PollEvent> = []
+    let serial: u64 = LISTENER
+    let stopping: Option<u64> = .None
+    loop {
+        let waiting = false
+        for i in 0..conns.len() { if conns[i].stage == .Waiting { waiting = true } }
+        let patience: u64 = if waiting { 4_000_000 } else { 100_000_000 }
+        let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(patience))
+        let now = std.sys.Clock.now()
+        for e in events {
+            if e.token.raw == LISTENER {
+                if stopping.is_some() { continue }
+                // A few at a time; the rest stay in the listener's own short queue.
+                for _ in 0..8 {
+                    let came = try std.sys.Net.accept_nonblocking(listener)
+                    let .Ok(fd) = move came else { break }
+                    if conns.len() >= MOST_CONNECTIONS {
+                        std.sys.Net.close_quiet(move fd)
+                        continue
+                    }
+                    serial += 1
+                    if !(try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: serial }, std.sys.Interest.of(.Readable))).is_ok() {
+                        std.sys.Net.close_quiet(move fd)
+                        continue
+                    }
+                    conns.push(Conn { fd: move fd, serial, stage: .Reading, deadline: now + times.frame, held: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), sent: 0 })
+                }
+                continue
+            }
+            let found: Option<u64> = .None
+            for i in 0..conns.len() { if conns[i].serial == e.token.raw { found = .Some(i) } }
+            let .Some(i) = found else { continue }
+            match conns[i].stage {
+                .Reading => match hear(mut conns[i], schemas, token, now, times) {
+                    .More => {}
+                    .Gone => drop_conn(mut poller, mut conns, i)
+                    .Answer(text) => answer(mut poller, mut conns[i], text, now, times)
+                    .Ask { method, params } => {
+                        // Not watched while it waits: a client may have closed its sending side already.
+                        let _ = try std.sys.Poll.deregister_fd(mut poller, conns[i].fd.borrow())
+                        conns[i].stage = .Waiting
+                        conns[i].deadline = now + times.reply
+                        if stopping.is_some() || !asks.send(LiveAsk { serial: conns[i].serial, method, params, deadline: now + times.reply }).is_ok() {
+                            answer(mut poller, mut conns[i], failure("Desktop app is closing"), now, times)
+                        }
+                    }
+                }
+                .Waiting => {}
+                .Writing => if !speak(mut conns[i]) { drop_conn(mut poller, mut conns, i) }
+            }
+        }
+        // Read first: answers sent before the stop are then sure to be taken below.
+        let ending = stopping.is_none() && !(stop.try_recv() is .Err(.Empty))
+        loop {
+            let next = replies.try_recv()
+            let .Ok(r) = move next else { break }
+            for i in 0..conns.len() {
+                if conns[i].serial != r.serial || conns[i].stage != .Waiting { continue }
+                let text = if r.ok { "{\"result\":${r.text}}" } else { failure(r.text) }
+                answer(mut poller, mut conns[i], text, now, times)
+            }
+        }
+        let i = conns.len()
+        while i > 0 {
+            i -= 1
+            if now < conns[i].deadline { continue }
+            match conns[i].stage {
+                .Reading => answer(mut poller, mut conns[i], failure("IPC frame deadline exceeded"), now, times)
+                .Waiting => answer(mut poller, mut conns[i], failure("Desktop did not acknowledge within ${times.reply / 1_000_000_000} seconds; inspect workspace state before retrying a mutation"), now, times)
+                .Writing => drop_conn(mut poller, mut conns, i)
+            }
+        }
+        if stopping is .Some(until) {
+            if conns.is_empty() || now >= until { return }
+        } else if ending {
+            // Answers that are ready went out above; whoever still waits is told why.
+            stopping = .Some(now + 1_000_000_000)
+            for i in 0..conns.len() {
+                if conns[i].stage == .Waiting { answer(mut poller, mut conns[i], failure("Desktop app is closing"), now, times) }
+            }
+        }
+    }
+}
+
+pub fn failure(text: str) -> str { "{\"error\":${quoted(text)}}" }
+
+priv enum Heard { More, Gone, Answer(str), Ask { method: str, params: str } }
+
+/// Read what has arrived, and take the request apart once its line is complete.
+priv fn hear(mut c: Conn, schemas: Vec<std.json.Value>, token: str, now: u64, times: LiveTimes) -> Heard needs { std.sys.Net } {
+    let start = c.held.len()
+    let ended = false
+    loop {
+        match try std.sys.Net.recv_upto(c.fd, mut c.held, 65536) {
+            .Ok(n) => if n == 0 { ended = true; break }
+            .Err(e) => if e.kind is .WouldBlock { break } else { return .Gone }
+        }
+        if c.held.len() > LIVE_REQUEST_LIMIT { break }
+    }
+    let end = start
+    while end < c.held.len() && c.held.byte(end) != '\n' { end += 1 }
+    if end > LIVE_REQUEST_LIMIT || (end == c.held.len() && end >= LIVE_REQUEST_LIMIT) { return .Answer(failure("JSON message exceeds $LIVE_REQUEST_LIMIT bytes")) }
+    if end == c.held.len() && !ended { return .More }
+    if end == 0 { return if ended { .Gone } else { .Answer(failure("Empty IPC request")) } }
+    if now >= c.deadline { return .Answer(failure("IPC frame deadline exceeded")) }
+    let line = std.text.from_utf8_slice(c.held.view_of()[0..end]) catch { _ => return .Answer(failure("Invalid IPC JSON")) }
+    match try admitted(line, schemas, token) {
+        .Ok(ask) => if ask.0 == "__ping" { .Answer("{\"result\":{\"alive\":true}}") } else { .Ask { method: ask.0.clone(), params: ask.1.clone() } }
+        .Err(e) => .Answer(failure(e.text))
+    }
+}
+
+/// The method and arguments of a request with the right key and arguments that fit.
+pub fn admitted(line: str, schemas: Vec<std.json.Value>, token: str) -> (str, str) fails { Problem } {
+    let request = std.json.Value.parse(line) catch { _ => fail Problem { text: "Invalid IPC JSON" } }
+    if !same_key(text_of(request, "token"), token) { fail Problem { text: "Authentication failed" } }
+    let method = text_of(request, "method")
+    if method == "__ping" { return (method, "{}") }
+    let .Some(schema) = live_schema(schemas, method) else { fail Problem { text: "Unknown desktop method: ${shortened(method, 200)}" } }
+    let params = request.get("params") catch { _ => std.json.object().finish() }
+    validate(params, schema, "arguments")?
+    live_check(method, params)?
+    (method, params.encode())
+}
+
+priv fn answer(mut poller: std.sys.Poller, mut c: Conn, text: str, now: u64, times: LiveTimes) needs { std.sys.Net, std.sys.Poll } {
+    let whole = if text.len() + 1 > LIVE_RESPONSE_LIMIT { failure("JSON response exceeds $LIVE_RESPONSE_LIMIT bytes; use smaller library pages") } else { text.clone() }
+    c.out = std.bytes.Bytes.new()
+    c.out.push_str(whole)
+    c.out.push_byte('\n')
+    c.sent = 0
+    c.stage = .Writing
+    c.deadline = now + times.frame
+    let _ = try std.sys.Poll.deregister_fd(mut poller, c.fd.borrow())
+    let _ = try std.sys.Poll.register_fd(mut poller, c.fd.borrow(), std.sys.Token { raw: c.serial }, std.sys.Interest.of(.Writable))
+}
+
+/// Send what fits. False once everything is out or the client is gone.
+priv fn speak(mut c: Conn) -> bool needs { std.sys.Net } {
+    while c.sent < c.out.len() {
+        match try std.sys.Net.send_from(c.fd, c.out, c.sent) {
+            .Ok(n) => { c.sent += n }
+            .Err(e) => return e.kind is .WouldBlock
+        }
+    }
+    let _ = try std.sys.Net.shutdown_write(c.fd)
+    false
+}

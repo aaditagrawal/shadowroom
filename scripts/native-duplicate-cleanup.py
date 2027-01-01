@@ -441,7 +441,7 @@ def exercise(binary, root, large, quit_during_move=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", default="target/release/shadowroom", type=Path)
+    parser.add_argument("--binary", default="scripts/blood-native/run", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument(
         "--large", action="store_true", help="Run both Trash modes with 2,262 photos"

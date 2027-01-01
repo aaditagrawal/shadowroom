@@ -1,0 +1,5 @@
+Package {
+    name: "shadowroom_launch"
+    entry: "main"
+    ffi: Ffi { symbols: ["access", "execv", "setenv", "umask"] }
+}

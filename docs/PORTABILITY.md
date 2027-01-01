@@ -1,5 +1,7 @@
 # Linux portability work
 
+> **Historical results for the Rust edition.** Measurements, paths and reproduction steps here refer to that version. See the [current build instructions](BUILD.md), [Blood components](BLOOD.md) and [Fedora distribution](FEDORA.md) for the current release.
+
 This describes the source checkout, not a new compatibility promise for published
 release artifacts. The full GPUI desktop retains its glibc 2.28 release target,
 Vulkan requirements, native color management and bundled codecs. A separate
@@ -95,7 +97,7 @@ lean builds. No sensor-rendering replacement has been claimed.
 
 ## Software frontend
 
-[tools/compat-desktop](../tools/compat-desktop/README.md) shares the catalog,
+tools/compat-desktop (formerly `tools/compat-desktop/README.md`) shares the catalog,
 indexer and bounded asynchronous media pipeline, but sends CPU-rendered pixels
 through x11rb's Rust connection. It uses no GPUI, Vulkan or libxcb.
 

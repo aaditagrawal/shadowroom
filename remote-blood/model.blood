@@ -1,0 +1,211 @@
+/// Photo records and their JSON, with the names and types of `src/model.rs`
+/// and `src/remote/protocol.rs`.
+namespace shadowroom.remote
+
+/// `code` is the wire error. A fatal fault ends the session.
+@derive(Eq, std.Show)
+pub struct Fault { pub code: str = "request_failed", pub text: str, pub fatal: bool = false }
+
+pub fn refused(text: str) -> Fault { Fault { text: text.clone() } }
+pub fn broken(text: str) -> Fault { Fault { code: "protocol", text: text.clone(), fatal: true } }
+pub fn io_fault(e: std.sys.IoError) -> Fault { refused(shadowroom.picture.io_text(e.path, e.kind)) }
+
+/// `companion` is "" when the photo has none.
+@derive(Eq)
+pub struct Key {
+    pub root: str
+    pub volume: str
+    pub path: str
+    pub size: u64
+    pub modified: i64
+    pub companion: str = ""
+    pub companion_size: u64 = 0
+    pub companion_modified: i64 = 0
+}
+
+/// Observed decisions only. Receiving these fields does not authorize the
+/// helper to alter any catalog on the desktop or to write a source sidecar.
+@derive(Eq)
+pub struct Decision {
+    pub rating: u64 = 0
+    pub flag: str = "None"
+    pub label: str = "None"
+    pub trashed: bool = false
+}
+
+pub struct Photo {
+    pub id: i64 = 0
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub captured: Option<i64> = .None
+    pub offset: str = ""
+    pub time_kind: str = ""
+    pub version: u64 = 0
+    pub camera: str = ""
+    pub lens: str = ""
+    pub iso: Option<i64> = .None
+    pub aperture: Option<f64> = .None
+    pub shutter: str = ""
+    pub focal: Option<f64> = .None
+    pub orientation: u64 = 1
+    pub dhash: Option<u64> = .None
+    pub decision: Decision = Decision {}
+    /// The size is only that of a RAW file's embedded preview. Not sent or stored.
+    pub guessed: bool = false
+}
+
+pub struct Record { pub key: Key, pub photo: Photo, pub revision: u64 = 0 }
+
+priv fn name(mut out: std.bytes.Bytes, key: str) {
+    let last = if out.len() > 0 { out.byte(out.len() - 1) } else { '{' }
+    if last != '{' { out.push_byte(',') }
+    std.json.push_str(mut out, key)
+    out.push_byte(':')
+}
+pub fn put_text(mut out: std.bytes.Bytes, key: str, value: str) { name(mut out, key); std.json.push_str(mut out, value) }
+pub fn put_u64(mut out: std.bytes.Bytes, key: str, value: u64) { name(mut out, key); out.push_u64(value) }
+pub fn put_i64(mut out: std.bytes.Bytes, key: str, value: i64) { name(mut out, key); out.push_i64(value) }
+/// `json` has to be valid JSON already.
+pub fn put_json(mut out: std.bytes.Bytes, key: str, json: str) { name(mut out, key); out.push_str(json) }
+priv fn put_path(mut out: std.bytes.Bytes, key: str, value: str) {
+    if value == "" { put_json(mut out, key, "null") } else { put_text(mut out, key, value) }
+}
+priv fn put_f64(mut out: std.bytes.Bytes, key: str, value: Option<f64>) {
+    let text = "null"
+    if value is .Some(x) { if x - x == 0.0 { text = std.json.Value.from_f64(x).encode() } }
+    put_json(mut out, key, text)
+}
+pub fn done(out: std.bytes.Bytes) -> str { out.to_str() ?? "" }
+
+pub fn Key.json(k: Key) -> str {
+    let o = std.bytes.Bytes.new()
+    o.push_byte('{')
+    put_text(mut o, "root_id", k.root)
+    put_text(mut o, "volume_id", k.volume)
+    put_text(mut o, "relative_path", k.path)
+    put_u64(mut o, "size_bytes", k.size)
+    put_i64(mut o, "modified_at", k.modified)
+    put_path(mut o, "companion_path", k.companion)
+    put_u64(mut o, "companion_size_bytes", k.companion_size)
+    put_i64(mut o, "companion_modified_at", k.companion_modified)
+    o.push_byte('}')
+    done(o)
+}
+
+/// The `Photo` of the desktop. Every path in it is relative to the root.
+pub fn Record.photo_json(r: Record) -> str {
+    r.photo_for("")
+}
+
+/// The agent's record is local to the server. A desktop-facing record must
+/// carry its remote source, even when its preview has a usable local path.
+fn Record.photo_for(r: Record, device: str) -> str {
+    let k = r.key; let p = r.photo
+    let o = std.bytes.Bytes.new()
+    o.push_byte('{')
+    if device == "" { put_json(mut o, "source", "{\"type\":\"local\"}") }
+    else {
+        let key = k.json()
+        put_json(mut o, "source", "{\"type\":\"remote\",\"device_id\":${std.json.encode<str>(device)},\"available\":true,${key[1..key.len()]}")
+    }
+    put_i64(mut o, "id", p.id)
+    put_text(mut o, "path", k.path)
+    put_text(mut o, "filename", std.path.file_name(k.path) ?? k.path.clone())
+    put_text(mut o, "folder", if k.path.contains("/") { std.path.parent(k.path) ?? "" } else { "" })
+    put_u64(mut o, "rating", p.decision.rating)
+    put_text(mut o, "flag", p.decision.flag)
+    put_text(mut o, "label", p.decision.label)
+    put_json(mut o, "trashed", "${p.decision.trashed}")
+    put_u64(mut o, "width", p.width)
+    put_u64(mut o, "height", p.height)
+    if p.captured is .Some(ms) { put_i64(mut o, "captured_at", ms) } else { put_json(mut o, "captured_at", "null") }
+    put_path(mut o, "captured_offset", p.offset)
+    put_text(mut o, "capture_time_kind", p.time_kind)
+    put_u64(mut o, "metadata_version", p.version)
+    put_text(mut o, "camera", p.camera)
+    put_text(mut o, "lens", p.lens)
+    if p.iso is .Some(n) { put_i64(mut o, "iso", n) } else { put_json(mut o, "iso", "null") }
+    put_f64(mut o, "aperture", p.aperture)
+    put_text(mut o, "shutter", p.shutter)
+    put_f64(mut o, "focal_length", p.focal)
+    put_u64(mut o, "orientation", p.orientation)
+    put_u64(mut o, "size_bytes", k.size)
+    put_i64(mut o, "modified_at", k.modified)
+    put_path(mut o, "companion_path", k.companion)
+    if p.dhash is .Some(n) { put_u64(mut o, "dhash", n) } else { put_json(mut o, "dhash", "null") }
+    put_u64(mut o, "companion_size_bytes", k.companion_size)
+    put_i64(mut o, "companion_modified_at", k.companion_modified)
+    o.push_byte('}')
+    done(o)
+}
+
+/// The fields of a record, without braces, so that a message can add its type.
+pub fn Record.fields(r: Record) -> str {
+    "\"key\":${r.key.json()},\"metadata\":${r.photo_json()},\"revision\":${r.revision}"
+}
+
+pub fn text_of(v: std.json.Value, key: str) -> str fails { Fault } {
+    if v.get_view(key) is .Some(x) { if x.as_str() is .Some(s) { return s } }
+    fail broken("Invalid frame JSON: ${key} must be text")
+}
+pub fn u64_of(v: std.json.Value, key: str) -> u64 fails { Fault } {
+    if v.get_view(key) is .Some(x) { if x.as_u64() is .Some(n) { return n } }
+    fail broken("Invalid frame JSON: ${key} must be a whole number")
+}
+pub fn i64_of(v: std.json.Value, key: str) -> i64 fails { Fault } {
+    if v.get_view(key) is .Some(x) { if x.as_i64() is .Some(n) { return n } }
+    fail broken("Invalid frame JSON: ${key} must be a whole number")
+}
+fn optional_text(v: std.json.Value, key: str) -> str fails { Fault } {
+    let .Some(x) = v.get_view(key) else { return "" }
+    if x.is_null() { return "" }
+    text_of(v, key)?
+}
+
+fn bool_of(v: std.json.Value, key: str) -> bool fails { Fault } {
+    if v.get_view(key) is .Some(x) { if x.as_bool() is .Some(b) { return b } }
+    fail broken("Invalid frame JSON: ${key} must be boolean")
+}
+
+fn read_decision(m: std.json.Value) -> Decision fails { Fault } {
+    let d = Decision {
+        rating: u64_of(m, "rating")?, flag: text_of(m, "flag")?, label: text_of(m, "label")?,
+        trashed: if m.get_view("trashed") is .Some(_) { bool_of(m, "trashed")? } else { false },
+    }
+    let flag = match d.flag { "None" | "Pick" | "Reject" => true, _ => false }
+    let label = match d.label { "None" | "Red" | "Yellow" | "Green" | "Blue" | "Purple" => true, _ => false }
+    if d.rating > 5 || !flag || !label {
+        fail broken("Invalid photo decision")
+    }
+    d
+}
+
+pub fn read_key(v: std.json.Value) -> Key fails { Fault } {
+    Key {
+        root: text_of(v, "root_id")?, volume: text_of(v, "volume_id")?, path: text_of(v, "relative_path")?,
+        size: u64_of(v, "size_bytes")?, modified: i64_of(v, "modified_at")?, companion: optional_text(v, "companion_path")?,
+        companion_size: u64_of(v, "companion_size_bytes")?, companion_modified: i64_of(v, "companion_modified_at")?,
+    }
+}
+
+priv fn maybe_f64(v: std.json.Value, key: str) -> Option<f64> { if v.get_view(key) is .Some(x) { x.as_f64() } else { .None } }
+priv fn maybe_i64(v: std.json.Value, key: str) -> Option<i64> { if v.get_view(key) is .Some(x) { x.as_i64() } else { .None } }
+
+/// A record of the manifest, also one that the Rust helper wrote.
+pub fn read_record(v: std.json.Value) -> Record fails { Fault } {
+    let .Some(k) = v.get_view("key") else { fail refused("Read remote revision manifest: a record has no key") }
+    let .Some(m) = v.get_view("metadata") else { fail refused("Read remote revision manifest: a record has no metadata") }
+    let dhash = if m.get_view("dhash") is .Some(x) { x.as_u64() } else { Option<u64>.None }
+    Record {
+        key: read_key(k)?,
+        photo: Photo {
+            id: i64_of(m, "id")?, width: u64_of(m, "width")?, height: u64_of(m, "height")?,
+            captured: maybe_i64(m, "captured_at"), offset: optional_text(m, "captured_offset")?,
+            time_kind: text_of(m, "capture_time_kind")?, version: u64_of(m, "metadata_version")?,
+            camera: text_of(m, "camera")?, lens: text_of(m, "lens")?, iso: maybe_i64(m, "iso"),
+            aperture: maybe_f64(m, "aperture"), shutter: text_of(m, "shutter")?, focal: maybe_f64(m, "focal_length"),
+            orientation: u64_of(m, "orientation")?, dhash, decision: read_decision(m)?,
+        },
+        revision: u64_of(v, "revision")?,
+    }
+}

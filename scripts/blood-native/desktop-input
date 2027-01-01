@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Extend the verified BloodUI event translator in a private copy. Its source
+# and package manifest in the user's checkout are never changed.
+set -euo pipefail
+dest=${1:?provide a private new folder}
+mkdir "$dest"
+cp "$BLOODUI_DIR"/*.blood "$dest/"
+cd "$dest"
+echo '259534c7841c513e7c80fc65d9537d5b4117b067fea5817f7e64e858cd9d7713  native_host.blood' | sha256sum -c -
+# The embedded string interpolation belongs to Blood.
+# shellcheck disable=SC2016
+sed -i '
+    /^priv fn native_key(code: i32, modifiers: Modifiers)/a\
+    if code >= 0xF710 && code <= 0xF71B { return .Some(Keystroke { key: "f${code - 63235}", modifiers }) }\
+    if code == 0xF735 { return .Some(Keystroke { key: "menu", modifiers }) }
+    /^pub fn translate_host_event(/a\
+    let button: MouseButton = if (ev.mods \& 65536) != 0 { .Right } else { .Left }
+    /ui.engine.EV_DOWN =>/s/button: \.Left/button/
+    /ui.engine.EV_UP =>/s/button: \.Left/button/
+    s/native.left_pressed = true/if down.button == .Left { native.left_pressed = true }/
+    /^            \.Mouse(\.Up(up)) => {/,/^            }/s/native.left_pressed = false/if up.button == .Left { native.left_pressed = false }/
+' native_host.blood
+test "$(grep -c 'modifiers, button }' native_host.blood)" -ge 2

@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# Build in an isolated, disposable stage. Publish only after all requested
+# components link and the resulting binaries resolve their runtime libraries.
+set -euo pipefail
+umask 077
+here=$(dirname "$(realpath "$0")")
+root=$(cd "$here/../.." && pwd)
+app=shadowroom
+mode=${1:-build}
+case "$mode" in
+    build|core|test|check|prepare) ;;
+    *) echo "Usage: $0 [build|core|test|check|prepare]" >&2; exit 2 ;;
+esac
+# shellcheck source=prepare
+source "$here/prepare"
+if [[ $mode == prepare ]]; then echo "$BLOODUI_DIR"; exit 0; fi
+base="$root/target/blood-native"
+mkdir -p "$base"
+exec 7>"$base/build.lock"
+flock 7
+work=$(mktemp -d "$cache/$app.XXXXXXXX")
+stage=$(mktemp -d "$base/.new.XXXXXXXX")
+trap 'rm -rf -- "$work" "$stage"' EXIT
+# Blood normally retains each workspace's objects by physical path. These
+# release workspaces are unique and temporary, so retain only fetched packages.
+store=${XDG_CACHE_HOME:-$HOME/.cache}/blood/v1
+export BLOOD_NATIVE_HOME=$cache
+export XDG_CACHE_HOME="$work/cache"
+mkdir -p "$XDG_CACHE_HOME/blood/v1"
+cp -a --reflink=auto "$store/pkgs" "$XDG_CACHE_HOME/blood/v1/"
+bash "$here/linux-input" "$work/input"
+export PHOTO_LINUX_OVERLAY="$work/input/overlay.json"
+bash "$here/desktop-input" "$work/bloodui"
+export BLOODUI_DIR="$work/bloodui"
+# All model caches, objects and compiler data go away on exit. Avoid growing
+# per-checkout build directories every time a worktree is created.
+export SHADOWROOM_ENGINE_STAGE="$work/engine" SHADOWROOM_BLOOD_STAGE="$work/desktop"
+export SHADOWROOM_MCP_STAGE="$work/mcp"
+# Use a consistent source snapshot throughout this build, including the
+# scripts themselves. The remaining kernel and font inputs are read-only.
+mkdir -p "$work/source"
+for component in desktop-blood engine-blood mcp-blood remote-blood; do
+    if [[ -f $root/$component/build.sh ]]; then
+        mkdir -p "$work/source/$component"
+        rsync -a --exclude='.blood/' --exclude='target/' --exclude='__pycache__/' "$root/$component/" "$work/source/$component/"
+    fi
+done
+for part in assets kernels; do
+    if [[ -d $root/$part ]]; then ln -s "$root/$part" "$work/source/$part"; fi
+done
+if [[ -z ${SHADOWROOM_SQLITE_DIR:-} ]]; then
+    export SHADOWROOM_SQLITE_DIR="$work/sqlite"
+    "$here/sqlite" "$cache" "$SHADOWROOM_SQLITE_DIR"
+fi
+mkdir "$work/launcher"
+cp "$here"/launcher/*.blood "$work/launcher/"
+root=$work/source
+export SHADOWROOM_REMOTE_STAGE="$work/remote"
+remote="$root/remote-blood/build.sh"
+desktop="$root/desktop-blood/build.sh"
+engine="$root/engine-blood/build.sh"
+mcp="$root/mcp-blood/build.sh"
+verify_deps() {
+    cmp "$here/desktop.lock" "$work/desktop/package.lock" || {
+        echo 'The desktop package graph differs from the reviewed lockfile.' >&2
+        exit 1
+    }
+}
+if [[ $mode == test || $mode == check ]]; then
+    export CCC_OVERRIDE_OPTIONS="+-Wl,-rpath,$renderer/lib"
+    cp -r "$here/renderer/adapter" "$work/adapter"
+    for package in launcher adapter; do
+        if [[ $mode == test ]]; then
+            (cd "$work/$package" && "$BLOOD" test --release --engine native)
+        else
+            (cd "$work/$package" && "$BLOOD" check)
+        fi
+    done
+    bash "$engine" "$mode"
+    bash "$desktop" "--$mode"
+    (cd "$root/mcp-blood" && "$BLOOD" check)
+    SHADOWROOM_REMOTE_VERB="$mode" bash "$remote" "$stage/$app-remote"
+    verify_deps
+    exit 0
+fi
+(cd "$work/launcher" && "$BLOOD" build --release -o "$stage/$app-launch")
+bash "$engine" "$stage/$app-engine"
+bash "$desktop" "$stage/$app"
+verify_deps
+cp --reflink=auto "$renderer/lib/libwebgpu_dawn.so" "$stage/"
+cp "$here/renderer"/LICENSE* "$stage/"
+cp "$root/assets/models"/LICENSE-*.txt "$stage/"
+if [[ $mode == build ]]; then
+    bash "$mcp" "$stage/$app-mcp"
+    bash "$remote" "$stage/$app-remote"
+    test -x "$stage/$app-mcp" && test -x "$stage/$app-remote" || exit 1
+fi
+deps=$(readelf -d "$stage/$app")
+[[ $deps == *libwebgpu_dawn.so* && $deps == *libatk-bridge-2.0.so* ]] || {
+    echo 'The required Dawn renderer or accessibility bridge is missing.' >&2; exit 1;
+}
+for file in "$stage/$app" "$stage/$app-launch" "$stage/$app-engine" "$stage/$app-mcp" "$stage/$app-remote" "$stage/libwebgpu_dawn.so"; do
+    [[ -f $file ]] || continue
+    links=$(ldd "$file")
+    if [[ $links == *'not found'* || $links == *libwgpu_native* || $links == *libgpui* ]]; then
+        echo "Unexpected dependency for $file" >&2
+        printf '%s\n' "$links" >&2
+        exit 1
+    fi
+    # Blood produces ordinary ELF files. Keep the dynamic symbol tables.
+    if [[ $file != *.so ]]; then strip --strip-unneeded "$file"; fi
+done
+if [[ $mode == build ]]; then
+    uv run --no-project python "$here/../audit-blood.py" --binaries "$stage" >/dev/null
+fi
+# Only ever replace this script's own generated programs. Keep previous builds
+# available to running sessions until their last mapped reference disappears.
+dest="$base/bin"
+mkdir -p "$dest"
+for item in "$stage"/*; do
+    if [[ -d $item ]]; then
+        mkdir -p "$dest/${item##*/}"
+        cp -a "$item/." "$dest/${item##*/}/"
+    else
+        mv -fT -- "$item" "$dest/${item##*/}"
+    fi
+done
+printf 'Built %s\n' "$dest/$app"
+du -sh "$dest"

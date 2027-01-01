@@ -1,0 +1,100 @@
+/// Card scope is an explicit part of a source, including refresh and copy.
+/// Never reopen the whole removable drive as the last local library.
+namespace shadowroom.desktop
+
+pub fn State.last_library(s: State) -> str {
+    if s.net.active { return s.net.last_local.clone() }
+    if !s.card_source { return s.folder.clone() }
+    for path in s.recent { if path != s.folder { return path.clone() } }
+    ""
+}
+
+pub fn State.reload_source(mut s: State) {
+    s.ops.push(if s.card_source { .OpenCard(s.folder.clone()) } else { .Open(s.folder.clone()) })
+}
+
+priv fn parse_drives(text: str, cards: bool) -> Vec<(str, str)> {
+    let result: Vec<(str, str)> = []
+    for row in text.lines() {
+        let parts = row.split("\t")
+        if parts.len() != 2 || !parts[0].starts_with("/") { continue }
+        if cards && parts[1].is_empty() { continue }
+        let label = if cards || parts[1].starts_with("/") { parts[1].clone() } else { parts[0].clone() }
+        result.push((parts[0].clone(), label))
+    }
+    result
+}
+
+/// Check the kernel's virtual mount table on a reader. Only run discovery
+/// when it changes, and never read the contents of a card until requested.
+priv fn discover_cards(program: str, move previous: str) -> Done needs { std.sys.Fs, std.sys.Process } {
+    let bytes = std.bytes.Bytes.new()
+    std.sys.Fs.read_into("/proc/self/mountinfo", mut bytes) catch { _ => return .Cards { mounts: previous, rows: .None } }
+    let mounts = std.text.from_utf8_lossy(bytes.view_of())
+    if mounts == previous { return .Cards { mounts, rows: .None } }
+    match move engine(program, ["drives", "--cards"]) {
+        .Ok(text) => .Cards { mounts, rows: .Some(text) }
+        .Err(_) => .Cards { mounts: previous, rows: .None }
+    }
+}
+
+pub fn State.detect_cards(mut s: State, text: str) {
+    let cards = parse_drives(text, true)
+    let added = ""
+    for item in cards {
+        if !s.detected_cards.contains(item) && s.folder != item.0 { added = base_name(item.0) }
+    }
+    s.detected_cards = move cards
+    if s.dialog == .Choices && s.choices == "drives" {
+        s.drives = s.detected_cards.clone()
+        s.dirty = true
+    }
+    if !added.is_empty() && !s.quitting && s.dialog == .None && !s.importing && !s.loading && s.pending == 0 && !s.net.active {
+        s.say("Card detected · $added · Ctrl+Shift+I to import", .Quiet)
+    }
+}
+
+priv fn State.source_roots(s: State) -> Vec<str> {
+    let roots: Vec<str> = [s.folder.clone()]
+    for extra in s.other_sources { roots.push(extra.clone()) }
+    roots
+}
+
+/// A rescan must never silently drop a second source or reset a curated batch.
+/// Only replace the in-memory view after every folder has been read.
+pub fn State.refresh_sources(mut s: State) {
+    if !s.adding.is_empty() || s.checking_import {
+        s.say("Wait for the current scan or plan before refreshing", .Quiet)
+        return
+    }
+    s.loading = true
+    s.ops.push(.RefreshSources { roots: s.source_roots(), card: s.card_source, grouped: s.has("grouped-list") })
+    s.say("Refreshing sources…", .Quiet)
+}
+
+pub fn State.receive_refresh(mut s: State, roots: Vec<str>, card: bool, move photos: Vec<Photo>, primary: u64, error: str) {
+    s.loading = false
+    if s.mode != .Import || card != s.card_source || roots != s.source_roots() || s.quitting { return }
+    if !error.is_empty() { s.say("Could not refresh $error · Checks kept", .Bad); return }
+    if s.decision_writes > 0 || !s.unsaved.is_empty() { s.say("Finish saving before refreshing", .Bad); return }
+    let previous = Map.new<str, bool>()
+    for p in s.photos { if !p.trashed { previous.insert(p.path.clone(), p.checked_in) } }
+    let added: u64 = 0
+    for p in mut photos {
+        if previous.lookup(p.path) is .Some(on) { p.checked_in = on }
+        else { p.checked_in = false; added += 1 }
+    }
+    let focus = if s.current() is .Some(i) { s.photos[i].path.clone() } else { "" }
+    let extra = s.other_sources.clone()
+    let preview = s.import_preview
+    let properties = s.import_properties
+    let root = s.folder.clone()
+    s.after_focus = focus.clone()
+    s.load_source(move root, move photos, card)
+    if !extra.is_empty() { s.primary_count = primary; s.other_sources = move extra }
+    if preview && s.current() is .Some(i) && s.photos[i].path == focus {
+        s.set_import_preview(true)
+        s.import_properties = properties
+    }
+    s.say(if added > 0 { "Refreshed · $added new item${plural(added)} left unchecked" } else { "Refreshed · Checks kept" }, .Good)
+}

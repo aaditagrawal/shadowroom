@@ -1,0 +1,218 @@
+/// Zed theme families as palettes of this desktop. Colors a theme leaves out come from the built-in
+/// theme of the same appearance.
+namespace shadowroom.desktop
+
+pub struct NamedTheme {
+    pub name: str
+    pub light: bool = false
+    pub theme: Theme
+}
+
+pub const THEME_LIMIT: u64 = 4_194_304
+priv const MOST_THEMES: u64 = 64
+
+/// JSON without comments and without commas before a closing bracket.
+pub fn plain_json(text: str) -> str fails { Problem } {
+    let from = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.new()
+    let quoted = false
+    let i: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
+    while i < from.len() {
+        let b = from[i]
+        let next: u8 = if i + 1 < from.len() { from[i + 1] } else { 0 }
+        if quoted {
+            out.push_byte(b)
+            if b == '\\' && i + 1 < from.len() { out.push_byte(next); i += 1 }
+            if b == '"' { quoted = false }
+        } else if b == '/' && next == '/' {
+            while i < from.len() && from[i] != '\n' { i += 1 }
+            continue
+        } else if b == '/' && next == '*' {
+            i += 2
+            while i + 1 < from.len() && !(from[i] == '*' && from[i + 1] == '/') { i += 1 }
+            if i + 1 >= from.len() { fail Problem { text: "Unterminated JSON block comment" } }
+            i += 2
+            out.push_byte(' ')
+            continue
+        } else {
+            if b == '}' || b == ']' {
+                // A comma right before this bracket is one too many.
+                let k = out.len()
+                while k > 0 && out.byte(k - 1) is ' ' | '\n' | '\r' | '\t' { k -= 1 }
+                if k > 0 && out.byte(k - 1) == ',' { out.truncate(k - 1) }
+            }
+            if b == '"' { quoted = true }
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() catch { _ => fail Problem { text: "The theme file is not UTF-8" } }
+}
+
+/// `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa` or `transparent`, as 0xRRGGBBAA.
+pub fn hex_color(text: str) -> Option<u32> {
+    let t = text.trim().clone()
+    if std.text.ascii_lower_str(t) == "transparent" { return .Some(0) }
+    let b = std.bytes.of_str(t)
+    if b.len() == 0 || b[0] != '#' { return .None }
+    let digits: Vec<u32> = []
+    for k in 1..b.len() {
+        let c = b[k]
+        if c >= '0' && c <= '9' { digits.push((c - '0').to_u32()) }
+        else if c >= 'a' && c <= 'f' { digits.push((c - 'a').to_u32() + 10) }
+        else if c >= 'A' && c <= 'F' { digits.push((c - 'A').to_u32() + 10) }
+        else { return .None }
+    }
+    let n = digits.len()
+    let out: u32 = 0
+    if n == 3 || n == 4 { for d in digits { out = (out << 8) | (d * 17) } }
+    else if n == 6 || n == 8 { for d in digits { out = (out << 4) | d } }
+    else { return .None }
+    .Some(if n == 3 || n == 6 { (out << 8) | 255 } else { out })
+}
+
+priv fn part(color: u32, shift: u32) -> f64 { ((color >> shift) & 255).to_f64() / 255.0 }
+
+priv fn linear(v: f64) -> f64 { if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) } }
+
+priv fn byte_of(v: f64) -> u32 { (std.num.clamp(v, 0.0, 1.0) * 255.0 + 0.5).to_u32() }
+
+/// The window blends in linear light, themes are made for blending in sRGB. This is the alpha that
+/// looks over `under` as the theme meant it, the same as gen_assets.py does for the built-in themes.
+pub fn blended(color: u32, under: u32) -> u32 {
+    let alpha = part(color, 0)
+    let want: f64 = 0.0
+    let base: f64 = 0.0
+    let top: f64 = 0.0
+    for shift in [24u32, 16, 8] {
+        let (over, back) = (part(color, shift), part(under, shift))
+        want += linear(over * alpha + back * (1.0 - alpha))
+        base += linear(back)
+        top += linear(over)
+    }
+    let apart = if top > base { top - base } else { base - top }
+    if alpha <= 0.0 || alpha >= 1.0 || apart < 0.000001 { return color }
+    (color & 0xFFFFFF00) | byte_of((want - base) / (top - base))
+}
+
+/// `share` of one opaque color over another, in sRGB.
+priv fn mixed(top: u32, base: u32, share: f64) -> u32 {
+    let out: u32 = 0
+    for shift in [24u32, 16, 8] { out = out | (byte_of(part(top, shift) * share + part(base, shift) * (1.0 - share)) << shift) }
+    out | 255
+}
+
+priv struct Zed { style: std.json.Value, under: u32 }
+
+priv fn Zed.given(z: Zed, key: str) -> Option<u32> { if z.style.get_view(key) is .Some(v) { hex_color(v.as_str() ?? "") } else { .None } }
+
+priv fn Zed.role(z: Zed, key: str, otherwise: bloodui.Rgba) -> bloodui.Rgba {
+    if z.given(key) is .Some(color) { bloodui.rgba(blended(color, z.under)) } else { otherwise }
+}
+
+/// A surface no Zed theme defines, made from two it does.
+priv fn Zed.made(z: Zed, key: str, top: str, base: str, share: f64, otherwise: bloodui.Rgba) -> bloodui.Rgba {
+    if z.given(key) is .Some(_) { return z.role(key, otherwise) }
+    let (a, b) = (z.given(top), z.given(base))
+    if a is .Some(x) { if b is .Some(y) { return bloodui.rgba(mixed(x, y, share)) } }
+    otherwise
+}
+
+priv fn palette_from(style: std.json.Value, light: bool) -> Theme {
+    let base = if light { theme_light() } else { theme_dark() }
+    let z = Zed { style: style.clone(), under: if light { 0xF1F2F4FF } else { 0x181818FF } }
+    z.under = z.given("panel.background") ?? z.under
+    Theme {
+        background: z.role("background", base.background)
+        panel: z.role("panel.background", base.panel)
+        title: z.role("title_bar.background", base.title)
+        toolbar: z.role("toolbar.background", base.toolbar)
+        status: z.role("status_bar.background", base.status)
+        elevated: z.role("elevated_surface.background", base.elevated)
+        element: z.role("element.background", base.element)
+        text: z.role("text", base.text)
+        muted: z.role("text.muted", base.muted)
+        accent: z.role("text.accent", base.accent)
+        icon: z.role("icon", base.icon)
+        icon_muted: z.role("icon.muted", base.icon_muted)
+        border: z.role("border", base.border)
+        hairline: z.role("border.variant", base.hairline)
+        hover: z.role("ghost_element.hover", base.hover)
+        selected: z.role("ghost_element.selected", base.selected)
+        error: z.role("error", base.error)
+        canvas: z.role("shadowroom.canvas", base.canvas)
+        well: z.made("shadowroom.well", "panel.background", "background", 0.4, base.well)
+        plate: z.role("shadowroom.histogram.background", base.plate)
+        grid: z.role("shadowroom.histogram.grid", base.grid)
+        control: z.made("shadowroom.control_border", "text.muted", "panel.background", 0.65, base.control)
+        pick: z.role("shadowroom.pick", base.pick)
+        reject: z.role("shadowroom.reject", base.reject)
+        rating: z.role("shadowroom.rating", base.rating)
+        red: z.role("shadowroom.label.red", base.red)
+        yellow: z.role("shadowroom.label.yellow", base.yellow)
+        green: z.role("shadowroom.label.green", base.green)
+        blue: z.role("shadowroom.label.blue", base.blue)
+        purple: z.role("shadowroom.label.purple", base.purple)
+        label_text: z.role("shadowroom.label.text", base.label_text)
+        rail: z.role("shadowroom.ledger.rail", base.rail)
+        reviewed: z.role("shadowroom.ledger.reviewed", base.reviewed)
+        focus: z.role("shadowroom.focus_ring", base.focus)
+        scrim: z.role("shadowroom.scrim.modal", base.scrim)
+    }
+}
+
+/// Every theme of a Zed family file, a list of themes, or a single theme.
+pub fn zed_themes(text: str) -> Vec<NamedTheme> fails { Problem } {
+    if text.len() > THEME_LIMIT { fail Problem { text: "Theme family exceeds 4 MB" } }
+    // Apart, so that `catch` does not take the reason from `plain_json`.
+    let plain = plain_json(text)?
+    let json = std.json.Value.parse(plain) catch { _ => fail Problem { text: "Invalid Zed theme JSON" } }
+    let entries: Vec<std.json.Value> = []
+    let list = json.get("themes") ?? json.clone()
+    if json.get_view("themes").is_some() && !list.is_array() { fail Problem { text: "Zed family 'themes' must be an array" } }
+    if list.is_array() { for i in 0..list.len() { entries.push(list.at(i) ?? std.json.Value.Null) } } else { entries.push(move list) }
+    if entries.is_empty() { fail Problem { text: "Theme family contains no themes" } }
+    if entries.len() > MOST_THEMES { fail Problem { text: "Theme family contains more than $MOST_THEMES themes" } }
+    let out: Vec<NamedTheme> = []
+    for entry in entries {
+        if !entry.is_object() { fail Problem { text: "Theme must be an object" } }
+        let name = text_of(entry, "name").trim().clone()
+        if name.is_empty() { fail Problem { text: "Theme requires a name" } }
+        if name.len() > 200 { fail Problem { text: "The theme name is too long" } }
+        for b in std.bytes.of_str(name) { if b < 32 || b == 127 { fail Problem { text: "The theme name contains control characters" } } }
+        for k in 0..4 { if theme_name(k) == name { fail Problem { text: "\"$name\" is the name of a built-in theme" } } }
+        let look = if has_arg(entry, "appearance") { text_of(entry, "appearance") } else { "dark" }
+        if look != "dark" && look != "light" { fail Problem { text: "Theme \"$name\" has invalid appearance \"${shortened(look, 40)}\"" } }
+        let .Some(style) = entry.get_view("style") else { fail Problem { text: "Theme requires a style object" } }
+        if !style.is_object() { fail Problem { text: "Theme requires a style object" } }
+        out.push(NamedTheme { name, light: look == "light", theme: palette_from(style, look == "light") })
+    }
+    out
+}
+
+pub fn State.palette(s: State) -> Theme {
+    if s.theme >= 4 && s.theme - 4 < s.themes.len() { s.themes[s.theme - 4].theme } else { theme_at(s.theme) }
+}
+
+pub fn State.palette_name(s: State) -> str {
+    if s.theme >= 4 && s.theme - 4 < s.themes.len() { s.themes[s.theme - 4].name.clone() } else { theme_name(s.theme) }
+}
+
+/// Whether the current theme is a light one.
+pub fn State.palette_light(s: State) -> bool {
+    if s.theme >= 4 && s.theme - 4 < s.themes.len() { s.themes[s.theme - 4].light } else { s.theme % 2 == 1 }
+}
+
+/// Offer more themes. One with a known name takes its place, so a chosen theme stays chosen.
+/// Returns the index of the first one for `State.theme`.
+pub fn State.add_themes(mut s: State, themes: Vec<NamedTheme>) -> u64 {
+    let first: Option<u64> = .None
+    for t in themes {
+        let place = s.themes.len()
+        for k in 0..s.themes.len() { if s.themes[k].name == t.name { place = k; break } }
+        if place < s.themes.len() { s.themes[place] = t.clone() } else { s.themes.push(t.clone()) }
+        if first.is_none() { first = .Some(place + 4) }
+    }
+    s.dirty = true
+    first ?? s.theme
+}

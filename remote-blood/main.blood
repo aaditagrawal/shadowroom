@@ -1,0 +1,175 @@
+/// `shadowroom-remote`: read-only photo access for the desktop over an SSH
+/// session that the desktop starts. The server has no listener and starts no program.
+namespace shadowroom.remote
+
+priv const VERSION: str = "0.2.26"
+priv const MIB: u64 = 1_048_576
+priv const HELP: str = "shadowroom-remote serve --stdio --root DIR [--root DIR]... [--state-dir DIR]\n    [--cache-budget-mb N] [--decode-budget-mb N] [--no-discover]\nshadowroom-remote probe --ssh HOST [--remote-cmd CMD] [--index ROOT] [--fetch-thumbs N --out DIR] [--cache-dir DIR]\nshadowroom-remote --version\n\nOnly the folders given with --root are served. Drives are never discovered.\n"
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let args = std.os.args()
+    provide { std.Unsafe } {
+        provide { std.os.Libc, shadowroom.picture.SystemCodecs, std.sys.Random.Live } {
+            try { start(args)?; 0 } catch { e => {
+                // A client that left is the ordinary end of a session.
+                if e.code == "closed" { 0 } else { std.sys.Stdio.eprintln("shadowroom-remote: ${e.text}"); 1 }
+            } }
+        }
+    }
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } fails { Fault } {
+    std.sys.Stdio.write_out(std.bytes.of_str(text)) catch { e => fail io_fault(e) }
+}
+
+priv fn megabytes(text: str, name: str, low: u64, high: u64) -> u64 fails { Fault } {
+    let n = std.num.parse_u64(text) catch { _ => fail refused("${name} must be a number from ${low} to ${high}") }
+    if n < low || n > high { fail refused("${name} must be between ${low} and ${high}") }
+    n * MIB
+}
+
+priv fn start(args: Vec<str>) needs { Sys, std.sys.Env, std.sys.Random, std.sys.Process } fails { Fault } {
+    let command = if args.len() > 0 { args[0].clone() } else { "" }
+    match command {
+        "--version" | "version" => { say("shadowroom-remote ${VERSION} protocol ${PROTOCOL}\n")?; return },
+        "--help" | "-h" | "help" => { say(HELP)?; say(CLIENT_HELP)?; return },
+        "client" => client(args)?,
+        "serve" => start_server(args)?,
+        "probe" => {
+            let o = ProbeOptions {}
+            let i: u64 = 1
+            while i < args.len() {
+                let value = if i + 1 < args.len() && !args[i + 1].starts_with("--") { args[i + 1].clone() } else { fail refused("Missing value for ${args[i]}") }
+                match args[i] {
+                    "--ssh" => { o.host = value },
+                    "--remote-cmd" => { o.command = value },
+                    "--index" => { o.index = value },
+                    "--out" => { o.out = value },
+                    "--cache-dir" => { o.cache = value },
+                    "--fetch-thumbs" => { o.thumbs = std.num.parse_u64(value) catch { _ => fail refused("--fetch-thumbs must be a number") } },
+                    _ => fail refused("Unknown argument: ${args[i]}"),
+                }
+                i += 2
+            }
+            if o.host == "" { fail refused("probe requires --ssh <alias>") }
+            if o.thumbs > 10_000 { fail refused("--fetch-thumbs must be at most 10000") }
+            probe(o)?
+        },
+        _ => { std.sys.Stdio.eprintln(HELP); fail refused(if command == "" { "Choose a command" } else { "Unknown command: ${command}" }) },
+    }
+}
+
+/// Everything from here on runs without access to processes.
+priv fn start_server(args: Vec<str>) needs { Sys, std.sys.Env, std.sys.Random } fails { Fault } {
+    let stdio = false; let quiet = false
+    let state = ""
+    let wanted: Vec<str> = []
+    let cache: u64 = 4096 * MIB
+    let budget: u64 = 2048 * MIB
+    let i: u64 = 1
+    while i < args.len() {
+        let name = args[i].clone()
+        match name {
+            "--stdio" => { stdio = true },
+            "--no-discover" => { quiet = true },
+            "--state-dir" | "--root" | "--cache-budget-mb" | "--decode-budget-mb" => {
+                i += 1
+                if i >= args.len() || args[i] == "" || args[i].starts_with("--") { fail refused("Missing value for ${name}") }
+                match name {
+                    "--state-dir" => { state = args[i].clone() },
+                    "--root" => wanted.push(args[i].clone()),
+                    "--cache-budget-mb" => { cache = megabytes(args[i], name, 0, 16_777_216)? },
+                    _ => { budget = megabytes(args[i], name, 64, 65_536)? },
+                }
+            },
+            _ => fail refused("Unknown argument: ${name}"),
+        }
+        i += 1
+    }
+    if !stdio { fail refused("serve requires --stdio") }
+    if wanted.len() == 0 { fail refused("Name at least one photo folder with --root. This helper never discovers drives.") }
+    if !quiet { std.sys.Stdio.eprintln("shadowroom-remote: serving only the folders given with --root") }
+
+    let paths: Vec<str> = []
+    for w in wanted {
+        let full = std.sys.Fs.resolve(w) catch { e => fail io_fault(e) }
+        let what = std.sys.Fs.stat(full) catch { e => fail io_fault(e) }
+        if what.kind != .Dir { fail refused("${w}: a root must be a directory") }
+        if full.contains("\u{FFFD}") { fail refused("Roots must be valid UTF-8") }
+        if !paths.contains(full) { paths.push(full) }
+    }
+    paths.sort()
+    if state == "" {
+        let data = if std.sys.Env.var_non_empty("XDG_DATA_HOME") is .Some(d) { if std.path.is_abs(d) { d } else { "" } } else { "" }
+        if data == "" {
+            let .Some(home) = std.sys.Env.var_non_empty("HOME") else { fail refused("No user data directory; use --state-dir") }
+            data = std.path.join(home, ".local/share")
+        }
+        state = std.path.join(data, "shadowroom-remote")
+    }
+    let here = std.sys.Fs.resolve(".") catch { e => fail io_fault(e) }
+    let folder = future_folder(state, here)?
+    for p in paths { if is_within(folder, p) { fail refused("Agent state must be outside photo roots") } }
+    let above = std.path.parent(folder) ?? "/"
+    std.sys.Fs.make_dir_all(above) catch { e => fail io_fault(e) }
+    private_folder(folder)?
+    let lock = std.sys.Fs.open(std.path.join(folder, "agent.lock"), .ReadWriteCreateNoFollow) catch { e => fail io_fault(e) }
+    defer std.sys.Fs.close_quiet(move lock)
+    hold(lock)?
+
+    let device = device_id(folder)?
+    let roots: Vec<Root> = []
+    for p in paths {
+        let v = volume_of(p)
+        let id = root_id(p, v)
+        for r in roots { if r.id == id { fail refused("Ambiguous duplicate root identity; configure distinct roots or filesystem UUIDs") } }
+        let r = Root { id: id.clone(), volume: v.id.clone(), kind: v.kind.clone(), folder: approve(p)?, label: std.path.file_name(p) ?? "", manifest: std.path.join(folder, "${id}.json") }
+        load_manifest(mut r)?
+        roots.push(move r)
+    }
+    let jpegs = std.path.join(folder, "jpeg-blood-v1")
+    private_folder(jpegs)?
+    let store = Cache { folder: jpegs, budget: cache }
+    trim(mut store)
+    let host = std.sys.Env.var_non_empty("HOSTNAME") ?? (std.sys.Env.hostname() ?? "unknown")
+    let s = Session { hello: hello(device, host), device, roots, cache: store, budget }
+    let result = try serve(mut s)
+    for r in s.roots { std.os.DirFd.from_raw(r.folder.raw).close_quiet() }
+    if result is .Err(e) { fail e }
+}
+
+priv fn private_folder(path: str) needs { Sys } fails { Fault } {
+    std.sys.Fs.create_dir_mode(path, 448) catch { e => if e.kind != .Exists { fail io_fault(e) } }
+    let s = std.sys.Fs.lstat(path) catch { e => fail io_fault(e) }
+    if s.kind != .Dir { fail refused("${path}: not a folder") }
+    if s.mode & 18 != 0 { fail refused("${path}: state directories must not be writable by other users") }
+}
+
+/// A new helper may start while the one before it is still leaving.
+priv fn hold(lock: std.os.Fd) needs { Sys } fails { Fault } {
+    let info = stat_of(lock)?
+    if info.kind != .File || info.nlink != 1 { fail refused("Unsafe agent state lock") }
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    loop {
+        let got = try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)
+        if got is .Ok(_) { return }
+        if got is .Err(e) { if e.kind != .WouldBlock { fail io_fault(e) } }
+        if std.sys.Clock.now() >= deadline { fail refused("Agent state directory is already in use; one stdio agent per state directory is supported") }
+        std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000 })
+    }
+}
+
+priv fn hello(device: str, host: str) -> str {
+    let o = std.bytes.Bytes.new()
+    o.push_byte('{')
+    put_text(mut o, "type", "hello")
+    put_u64(mut o, "protocol_version", PROTOCOL)
+    put_text(mut o, "app_version", VERSION)
+    put_text(mut o, "device_id", device)
+    put_text(mut o, "hostname", host)
+    put_text(mut o, "os", "linux")
+    put_text(mut o, "arch", "x86_64")
+    put_json(mut o, "capabilities", "[\"index\",\"analyze\",\"revision_sync\",\"jpeg_preview\",\"preview_renderer:${RENDERER}\",\"preview_jpeg_first_v4\",\"read_range\",\"cancel\",\"read_only\",\"flow_control_v1\"]")
+    o.push_byte('}')
+    done(o)
+}

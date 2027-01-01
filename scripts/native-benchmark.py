@@ -306,7 +306,7 @@ def exercise(args, root, report):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", default=str(pathlib.Path(__file__).resolve().parents[1] / "target/debug/shadowroom"))
+    parser.add_argument("--binary", default=str(pathlib.Path(__file__).resolve().parents[1] / "scripts/blood-native/run"))
     parser.add_argument("--count", type=int, default=10000)
     parser.add_argument("--samples", type=int, default=20)
     parser.add_argument("--import-poll-ms", type=int, default=50, help="Pause between catalog state probes, 2–500 ms")

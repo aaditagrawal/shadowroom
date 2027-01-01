@@ -1,0 +1,79 @@
+/// Manual skips are separate from verified copy receipts. Bind a mark to
+/// the complete media group so a replacement or a new sidecar cannot be
+/// silently skipped. Moving or renaming an otherwise unchanged group is fine.
+namespace shadowroom.engine
+
+priv fn member_stamp(files: [InputFile]) -> str {
+    let keys: Vec<str> = []
+    for f in files {
+        keys.push("${std.text.ascii_lower_str(f.suffix)}/${f.stamp.len}/${f.hash}")
+    }
+    keys.sort()
+    let hash = std.hash.Blake3.new()
+    for key in keys { hash.update(std.bytes.of_str("${key}\n")) }
+    std.enc.hex_str(hash.finish())
+}
+
+priv fn already_marked(db: shadowroom.sqlite.Database, files: [InputFile]) -> bool needs { shadowroom.sqlite.Native } fails { Problem } {
+    let lead = files[0]
+    let rows = read_column(db, "SELECT source FROM manual_imports WHERE hash=?1 AND size=CAST(?2 AS INTEGER) AND members=?3",
+        [lead.hash.clone(), "${lead.stamp.len}", member_stamp(files)])?
+    rows.len() > 0
+}
+
+/// Hash and validate the entire request before touching state. Preserve the
+/// request order for stdout, even when multiple selections share a group.
+priv fn mark_imported(files: [str], clear: bool) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, shadowroom.sqlite.Native } fails { Problem } {
+    let paths: Vec<str> = []
+    let selected = Set.new<str>()
+    let folders = Set.new<str>()
+    let media: Vec<str> = []
+    let state_dir = state_path()?
+    let state = std.sys.Fs.resolve(state_dir) catch { e => fail problem(e) }
+    for input in files {
+        let path = real_file(input)?
+        if !media_path(path) || skipped(leaf_of(path)) { fail Problem { text: "${path}: select a local photo or video" } }
+        if !selected.insert(path.clone()) { continue }
+        let folder = parent_of(path)
+        if is_within(path, state) { fail Problem { text: "Choose media outside the engine state folder" } }
+        if folders.insert(folder.clone()) {
+            for item in entries_in(folder)? { media.push(item.clone()) }
+        }
+        paths.push(path)
+    }
+    let batches: Vec<Vec<InputFile>> = []
+    let included = Set.new<str>()
+    for group in grouped_inputs(media, selected, true) {
+        let batch = prepared(group)?
+        for item in batch { let _ = included.insert(item.path.clone()) }
+        batches.push(move batch)
+    }
+    for path in paths {
+        if !included.contains(path) { fail Problem { text: "${path}: the file disappeared" } }
+    }
+    let gate = import_lock(state_folder()?)?
+    defer std.sys.Fs.close_quiet(move gate)
+    let db = open_store()?
+    defer db.close()
+    db.run("BEGIN IMMEDIATE") catch { e => fail db_problem(e) }
+    errdefer { db.rollback_on_error() }
+    db.run("CREATE TABLE IF NOT EXISTS manual_imports(hash TEXT NOT NULL,size INTEGER NOT NULL,members TEXT NOT NULL,source TEXT NOT NULL,marked INTEGER NOT NULL,PRIMARY KEY(hash,size,members)) WITHOUT ROWID") catch { e => fail db_problem(e) }
+    let now = std.sys.Clock.wall().ns / 1_000_000
+    for batch in batches {
+        for member in batch {
+            if !unchanged(member.stamp, stat_file(member.path)?) { fail Problem { text: "${member.path}: changed while checking the selection" } }
+        }
+        let lead = batch[0]
+        if clear {
+            write_row(db, "DELETE FROM manual_imports WHERE (hash=?1 AND size=CAST(?2 AS INTEGER) AND members=?3) OR source=?4",
+                [lead.hash.clone(), "${lead.stamp.len}", member_stamp(batch), lead.path.clone()])?
+        } else {
+            write_row(db, "INSERT OR IGNORE INTO manual_imports(hash,size,members,source,marked) VALUES(?1,?2,?3,?4,?5)",
+                [lead.hash.clone(), "${lead.stamp.len}", member_stamp(batch), lead.path.clone(), "${now}"])?
+        }
+    }
+    db.run("COMMIT") catch { e => fail db_problem(e) }
+    for path in paths { say("${path}\n")? }
+    0
+}

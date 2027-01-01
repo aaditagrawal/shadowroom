@@ -1,0 +1,255 @@
+/// Shared capture ordering, group counters and safe paths for import and rename.
+namespace shadowroom.engine
+
+pub struct ImportOptions {
+    pub folder: str = ""
+    pub name: str = "{original}"
+    pub job: str = ""
+    pub backups: Vec<str> = []
+    pub video: str = ""
+    pub only: Vec<str> = []
+    pub dry: bool = false
+    pub deep: bool = false
+    pub day_start: u64 = 3
+    pub shoot_day: bool = false
+    pub restart_day: bool = false
+    pub skip: bool = false
+    pub with_videos: bool = true
+}
+
+priv struct TimedGroup { group: MediaSet, meta: Meta, time: i64, day: str, inputs: Vec<PathStamp> }
+
+/// Capture times determine both filenames and sequence order. If the card
+/// changes while an importer waits for its turn, require a fresh scan.
+priv fn check_capture(shot: TimedGroup) needs { std.sys.Fs } fails { Problem } {
+    for item in shot.inputs {
+        if !unchanged(item.stamp, stat_file(item.path)?) {
+            fail Problem { text: "${item.path}: the file changed after capture metadata was read. Scan again." }
+        }
+    }
+}
+
+priv struct Sequence {
+    session: u64 = 1
+    stored: u64 = 1
+    daily: u64 = 1
+    letter: u64 = 0
+    today: str = "1970-01-01"
+}
+
+/// Keep the timeline and the name preview on the same clock. Do not
+/// decode pixels to find the capture date or trust a camera thumbnail.
+priv fn capture_meta(path: str, partner: str) -> Meta needs { std.sys.Fs, Codecs } fails { Problem } {
+    let meta = if kind_of(path) == .Video { video_meta(path) } else {
+        let block = file_start(path, 4_194_304)?
+        read_meta(path, block, block.len() == stat_file(path)?.len)
+    }
+    if kind_of(path) == .Raw && partner != "" {
+        if (try file_start(partner, 1_048_576)) is .Ok(block) {
+            fill_from_partner(mut meta, read_meta(partner, block, false))
+        }
+    }
+    if meta.taken == "" {
+        meta.taken_ms = stat_file(path)?.modified.ns / 1_000_000
+        meta.taken = time_text(meta.taken_ms)
+    }
+    if meta.taken_ms == 0 && meta.taken.len() >= 19 {
+        let parsed = std.time.parse_rfc3339("${meta.taken[0..10]}T${meta.taken[11..19]}Z") ?? std.time.Timestamp { ns: 0 }
+        meta.taken_ms = parsed.ns / 1_000_000
+    }
+    meta
+}
+
+/// A single optional background request for Import. Missing or unreadable
+/// items cannot prevent the rest of the card from appearing.
+priv fn timeline(folder: str, card: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, Codecs } fails { Problem } {
+    let found = scan_source(real_folder(folder)?, card) { k => k.is_photo() || k == .Video }?
+    warn_all(found.warnings)
+    let media = primary_media(found.files)
+    let pairs = pair_map(media)
+    let out = std.bytes.Bytes.new()
+    for path in media {
+        if kind_of(path) != .Raw && pairs.contains(path) { continue }
+        let .Ok(meta) = try capture_meta(path, pairs.lookup(path) ?? "") else { continue }
+        out.push_str("${meta.taken_ms}\t${meta.taken}\t${path}\n")
+    }
+    std.sys.Stdio.write_out(out) catch { e => fail problem(e) }
+    0
+}
+
+priv fn chronological(groups: Vec<MediaSet>, day_start: u64) -> Vec<TimedGroup> needs { std.sys.Fs, Codecs } fails { Problem } {
+    let shots: Vec<TimedGroup> = []
+    for group in groups {
+        let inputs: Vec<PathStamp> = []
+        for item in group.media { inputs.push(PathStamp { path: item.clone(), stamp: stat_file(item)? }) }
+        for item in group.sidecars { inputs.push(PathStamp { path: item.clone(), stamp: stat_file(item)? }) }
+        let path = group.lead
+        let partner = if group.media.len() > 1 { group.media[1].clone() } else { "" }
+        let meta = capture_meta(path, partner)?
+        let date = meta.taken[0..10].clone()
+        let hour = std.num.parse_u64(meta.taken[11..13]) ?? 0
+        let day = date.clone()
+        if hour < day_start {
+            let calendar = std.time.parse_date(date) catch { _ => fail Problem { text: "${path}: invalid capture date" } }
+            day = time_text((std.time.days_from_civil(calendar) - 1) * 86_400_000)[0..10].clone()
+        }
+        let time = meta.taken_ms
+        shots.push(TimedGroup { group: group.clone(), meta, time, day, inputs })
+    }
+    shots.sort_by { (a: TimedGroup, b: TimedGroup) -> Ordering =>
+        if a.time == b.time { a.group.lead.cmp(b.group.lead) } else { a.time.cmp(b.time) }
+    }
+    shots
+}
+
+priv const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+priv fn letters(index: u64) -> str {
+    let text = ""
+    let n = index
+    loop {
+        let k = n % 26
+        text = "${"abcdefghijklmnopqrstuvwxyz"[k..k + 1]}${text}"
+        if n < 26 { break }
+        n = n / 26 - 1
+    }
+    text
+}
+
+priv fn numbered(token: str, seq: Sequence) -> str fails { Problem } {
+    let parts = token.split(":")
+    let value = match parts[0] {
+        "seq" | "seq_session" => seq.session,
+        "seq_stored" => seq.stored,
+        "seq_day" => seq.daily,
+        _ => fail Problem { text: "Unknown template field {${token}}" },
+    }
+    let number = "${value}"
+    if parts.len() == 1 { return number }
+    if parts.len() != 2 || parts[1].len() > 2 { fail Problem { text: "Invalid sequence width in {${token}}" } }
+    let width = parse_number(parts[1], 1, 18, "The sequence width")?
+    while number.len() < width { number = "0${number}" }
+    number
+}
+
+priv fn import_date(token: str, today: str) -> str fails { Problem } {
+    let format = token[7..token.len()].clone()
+    if format == "" || format.contains("%") || format.contains("{") { fail Problem { text: "Invalid import date pattern" } }
+    let year = format.replace("YYYY", today[0..4]).replace("YY", today[2..4])
+    year.replace("MM", today[5..7]).replace("DD", today[8..10])
+}
+
+/// Sanitize each camera-supplied component before it joins a path.
+priv fn name_token(token: str, t: str, path: str, meta: Meta, job: str, seq: Sequence) -> str fails { Problem } {
+    let value = match token {
+        "YYYY" => t[0..4].clone(),
+        "YY" => t[2..4].clone(),
+        "MM" => t[5..7].clone(),
+        "MMM" => MONTHS[(std.num.parse_u64(t[5..7]) ?? 1) - 1].clone(),
+        "DD" => t[8..10].clone(),
+        "date" => "${t[0..4]}${t[5..7]}${t[8..10]}",
+        "hh" => t[11..13].clone(),
+        "mm" => t[14..16].clone(),
+        "ss" => t[17..19].clone(),
+        "subsec" => {
+            let digits = "${meta.subsecond}000"
+            if (std.num.parse_u64(meta.subsecond) ?? 0) == 0 { "000" } else { digits[0..3].clone() }
+        },
+        "time" => "${t[11..13]}${t[14..16]}${t[17..19]}",
+        "original" => stem(path),
+        "original_ext" => std.path.extension(path) ?? "",
+        "ext" => extension(path),
+        "camera" => meta.camera.clone(),
+        "make" => meta.make.clone(),
+        "serial" => meta.serial.clone(),
+        "lens" => meta.lens.clone(),
+        "iso" => if meta.iso > 0 { "${meta.iso}" } else { "" },
+        "job" => job.clone(),
+        "_job" => if job == "" { "" } else { "_${job}" },
+        "letter" => letters(seq.letter),
+        other => if other.starts_with("import:") { import_date(other, seq.today)? } else { numbered(other, seq)? },
+    }
+    value.replace("/", "_").replace("\\", "_")
+}
+
+priv fn expand_named(template: str, path: str, meta: Meta, job: str, seq: Sequence) -> str fails { Problem } {
+    if template.len() > 4096 || !plain_name(template) || template.contains("\\") || template.starts_with("/") {
+        fail Problem { text: "Choose a relative template without control characters" }
+    }
+    let out = ""
+    let rest = template.clone()
+    while rest.len() > 0 {
+        let open = std.text.find(rest, "{") ?? rest.len()
+        if rest[0..open].contains("}") { fail Problem { text: "The template has a } without a {" } }
+        out.push(rest[0..open])
+        if open == rest.len() { break }
+        let close = std.text.find_from(rest, "}", open) catch { _ => fail Problem { text: "The template has a { without a }" } }
+        let token = rest[open + 1..close].clone()
+        let t = meta.taken
+        if t.len() < 19 || !is_date(t) { fail Problem { text: "Missing or invalid capture date" } }
+        out.push(name_token(token, t, path, meta, job, seq)?)
+        if out.len() > 4096 { fail Problem { text: "The expanded name is too long" } }
+        rest = rest[close + 1..rest.len()].clone()
+    }
+    if !plain_name(out) { fail Problem { text: "The expanded name holds a control character" } }
+    out
+}
+
+priv fn name_component(name: str) fails { Problem } {
+    if name.trim() == "" || name.starts_with(".") || name.contains("/") || name.contains("\\") || !plain_name(name) || name.len() > 255 {
+        fail Problem { text: "${name}: choose a visible file or folder name without slashes" }
+    }
+}
+
+/// Resolve before creating anything. A template must not cross a symlink in
+/// an existing component, including one pointing elsewhere inside the root.
+priv fn below_folder(root: str, relative: str) -> str needs { std.sys.Fs } fails { Problem } {
+    if relative.starts_with("/") || relative.contains("\\") { fail Problem { text: "A folder template cannot leave its root" } }
+    let path = root.clone()
+    for part in relative.split("/") {
+        if part == "" { continue }
+        name_component(part)?
+        path = std.path.join(path, part)
+        let s = std.sys.Fs.lstat(path) catch { e => if e.kind == .NotFound { continue } else { fail problem(e) } }
+        if s.kind != .Dir { fail Problem { text: "${path}: expected a folder without links" } }
+    }
+    path
+}
+
+priv fn absolute_target(path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    if !std.path.is_abs(path) || !plain_name(path) { fail Problem { text: "The destination must be a plain absolute path" } }
+    for part in path.split("/") { if part == ".." { fail Problem { text: "The destination cannot contain .." } } }
+    let resolved = std.sys.Fs.resolve(path) catch { e => fail problem(e) }
+    if !plain_name(resolved) { fail Problem { text: "The destination resolves to an invalid folder path" } }
+    if there(resolved) { let _ = real_folder(resolved)? }
+    resolved
+}
+
+priv fn named_folder(root: str, shot: TimedGroup, o: ImportOptions, seq: Sequence) -> str needs { std.sys.Fs } fails { Problem } {
+    let meta = shot.meta.clone()
+    if o.shoot_day { meta.taken = "${shot.day}${meta.taken[10..meta.taken.len()]}" }
+    below_folder(root, expand_named(o.folder, shot.group.lead, meta, o.job, seq)?)?
+}
+
+priv fn member_suffix(path: str) -> str {
+    let base = owner_stem(path)
+    let name = leaf_of(path)
+    name[base.len()..name.len()].clone()
+}
+
+priv fn next_number(values: Map<str, u64>, day: str, second: i64, today: str) -> Sequence {
+    Sequence {
+        daily: (values.lookup("day/${day}") ?? 0) + 1,
+        stored: (values.lookup("stored") ?? 0) + 1,
+        session: (values.lookup("session") ?? 0) + 1,
+        letter: values.lookup("second/${second}") ?? 0,
+        today: today.clone(),
+    }
+}
+
+priv fn advance(mut values: Map<str, u64>, day: str, second: i64, seq: Sequence) {
+    values.insert("day/${day}", seq.daily)
+    values.insert("stored", seq.stored)
+    values.insert("session", seq.session)
+    values.insert("second/${second}", seq.letter + 1)
+}

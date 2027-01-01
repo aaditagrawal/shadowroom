@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Speak MCP over stdio to the actual window. Keep IPC and all input on a private display.
+set -euo pipefail
+umask 077
+here=$(dirname "$(realpath "$0")")
+root=$(cd "$here/../.." && pwd)
+app=shadowroom
+bin="$root/target/blood-native/bin"
+program="$root/desktop-blood/live_check.py"
+test -f "$program"
+for exe in "$app" "$app-engine" "$app-mcp" "$app-remote"; do test -x "$bin/$exe"; done
+scratch=$(mktemp -d "/tmp/${app:0:2}-ipc.XXXXXXXX")
+trap 'rm -rf -- "$scratch"' EXIT
+unset WAYLAND_DISPLAY WAYLAND_SOCKET DISPLAY DBUS_SESSION_BUS_ADDRESS AT_SPI_BUS_ADDRESS
+export XDG_RUNTIME_DIR="$scratch/run" TMPDIR="$scratch" GIO_USE_VFS=local GSETTINGS_BACKEND=memory
+export MAGICK_THREAD_LIMIT=1 LP_NUM_THREADS=2
+mkdir -p "$XDG_RUNTIME_DIR"
+if [[ -f /usr/share/vulkan/icd.d/lvp_icd.x86_64.json ]]; then
+    export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+fi
+cd "$root"
+trap 'tail -n 24 "$scratch/xvfb.log" >&2 || true' ERR
+timeout --kill-after=10 240 dbus-run-session -- xvfb-run -a -e "$scratch/xvfb.log" \
+    -s '-screen 0 1540x1020x24 -nolisten tcp -dpi 96' \
+    uv run --no-project python "$program" "$bin/$app" "$bin/$app-mcp" "$bin/$app-engine" "$bin/$app-remote"

@@ -1,0 +1,236 @@
+/// Camera data and decoders, all working on bytes in memory.
+namespace shadowroom.picture
+
+pub struct Meta {
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub orientation: u32 = 1
+    pub make: str = ""
+    pub camera: str = ""
+    pub lens: str = ""
+    pub serial: str = ""
+    pub shutter: str = ""
+    pub aperture: f64 = 0.0
+    pub focal: f64 = 0.0
+    pub iso: i64 = 0
+    /// Camera wall time, `YYYY-MM-DD hh:mm:ss`, or empty.
+    pub taken: str = ""
+    /// Milliseconds since 1970, 0 when unknown.
+    pub taken_ms: i64 = 0
+}
+
+priv fn caps() -> image.Caps { image.Caps { max_pixels: PIXEL_LIMIT } }
+
+priv fn decode_problem(path: str, e: image.Error) -> Problem {
+    let why = match e {
+        .Malformed => "damaged or incomplete image",
+        .Unsupported => "this image format or variant is not supported",
+        .PixelLimit { w, h } => "${w} × ${h} pixels is over the limit",
+    }
+    Problem { text: "${path}: ${why}" }
+}
+
+priv fn is_jpeg(d: [u8]) -> bool { d.len() > 3 && d[0] == 255 && d[1] == 0xd8 && d[2] == 255 }
+
+/// Finds the TIFF block that holds the camera data, wherever the format keeps it.
+priv fn exif_block(kind: Kind, d: [u8]) -> [u8] from { d } {
+    let n = d.len()
+    if n < 16 { return d[0..0] }
+    if is_jpeg(d) {
+        let at: [u64; 2] = [0, 0]
+        if shadowroom.ingest.jpeg_exif_at(d[2..n], mut at) != 1 { return d[0..0] }
+        let from = 2 + at[0]
+        return if from <= n && at[1] <= n - from { d[from..from + at[1]] } else { d[0..0] }
+    }
+    if kind == .Png {
+        let at: u64 = 8
+        while at + 12 <= n {
+            let size = std.bytes.load_u32_be(d, at).to_u64()
+            if size > n - at - 12 { break }
+            if d[at + 4..at + 8] == b"eXIf" { return d[at + 8..at + 8 + size] }
+            at += 12 + size
+        }
+        return d[0..0]
+    }
+    if kind == .Webp {
+        let at: u64 = 12
+        while at + 8 <= n {
+            let size = std.bytes.load_u32_le(d, at + 4).to_u64()
+            if size > n - at - 8 { break }
+            if d[at..at + 4] == b"EXIF" {
+                let body = d[at + 8..at + 8 + size]
+                return if size > 6 && body[0..4] == b"Exif" { body[6..size] } else { body }
+            }
+            at += 8 + size + (size & 1)
+        }
+        return d[0..0]
+    }
+    if kind == .Tiff || (d[0] == d[1] && (d[0] == 'I' || d[0] == 'M')) { return d }
+    // HEIF stores the block behind this marker. The item table can hold the same bytes, so a TIFF header has to follow.
+    if kind == .Heif {
+        let end = std.num.min<u64>(n, 4_000_000)
+        let from: u64 = 0
+        while from < end {
+            let at = std.bytes.find(d, from, end, b"Exif\0\0")
+            if at + 10 >= end { break }
+            let head = d[at + 6..at + 10]
+            if head == b"II*\0" || head == b"MM\0*" { return d[at + 6..n] }
+            from = at + 1
+        }
+    }
+    d[0..0]
+}
+
+priv fn text_at(d: [u8], spans: [u32], at: u64) -> str {
+    let from = spans[at].to_u64(); let size = spans[at + 1].to_u64()
+    if size == 0 || from > d.len() || size > d.len() - from { return "" }
+    clean(std.text.from_utf8_lossy(d[from..from + size]))
+}
+
+/// Camera text ends up in tab-separated lines.
+priv fn clean(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(text) { if b >= 32 && b != 127 { out.push_byte(b) } }
+    out.to_str() ?? ""
+}
+
+/// Fills the camera fields from a TIFF block.
+priv fn read_exif(d: [u8], mut meta: Meta) {
+    if d.len() < 8 { return }
+    let numbers: [i64; 9] = [0; 9]
+    let reals: [f64; 2] = [0.0; 2]
+    let spans: [u32; 16] = [0; 16]
+    let text: [u8; 64] = [0; 64]
+    if shadowroom.ingest.exif_fields(d, 3, mut numbers, mut reals, mut spans, mut text) != 1 { loose_exif(d, mut meta); return }
+    let has = numbers[0]
+    if has & 4 != 0 { meta.orientation = numbers[3].to_u32() }
+    if has & 8 != 0 { meta.iso = numbers[4] }
+    if has & 16 != 0 { meta.aperture = reals[0] }
+    if has & 32 != 0 { meta.focal = reals[1] }
+    if has & 64 != 0 { meta.taken_ms = numbers[5] }
+    if has & 128 != 0 { meta.width = numbers[6].to_u64(); meta.height = numbers[7].to_u64() }
+    else if has & 3 == 3 && meta.width == 0 { meta.width = numbers[1].to_u64(); meta.height = numbers[2].to_u64() }
+    meta.make = text_at(d, spans, 0)
+    meta.camera = text_at(d, spans, 2)
+    meta.lens = text_at(d, spans, 4)
+    meta.serial = text_at(d, spans, 6)
+    meta.shutter = text_at(d, spans, 8)
+    if meta.shutter == "" && numbers[8] > 0 { meta.shutter = std.text.from_utf8_lossy(text[0..numbers[8].to_u64()]) }
+    let date = text_at(d, spans, 10)
+    meta.taken = date_text(date)
+}
+
+/// `2026:01:31 23:59:58` with dashes, or nothing if it is no date.
+priv fn date_text(date: str) -> str {
+    if date.len() < 19 || !is_date(date) { return "" }
+    "${date[0..4]}-${date[5..7]}-${date[8..10]} ${date[11..19]}"
+}
+
+priv fn is_date(s: str) -> bool {
+    for i in 0..19u64 {
+        let b = s.byte(i)
+        let mark = i == 4 || i == 7 || i == 10 || i == 13 || i == 16
+        if !mark && (b < '0' || b > '9') { return false }
+        if mark && b >= 128 { return false }
+    }
+    let month = s[5..7]; let day = s[8..10]
+    month >= "01" && month <= "12" && day >= "01" && day <= "31"
+}
+
+/// Leave the capture data of the RAW authoritative even when only the
+/// preview has a camera name or an orientation tag.
+priv fn fill_from_preview(mut meta: Meta, inner: Meta) {
+    if meta.orientation == 0 { meta.orientation = inner.orientation }
+    if meta.camera == "" { meta.camera = inner.camera.clone() }
+    if meta.make == "" { meta.make = inner.make.clone() }
+    if meta.serial == "" { meta.serial = inner.serial.clone() }
+    if meta.lens == "" { meta.lens = inner.lens.clone() }
+    if meta.shutter == "" { meta.shutter = inner.shutter.clone() }
+    if meta.iso == 0 { meta.iso = inner.iso }
+    if meta.aperture == 0.0 { meta.aperture = inner.aperture }
+    if meta.focal == 0.0 { meta.focal = inner.focal }
+    if meta.taken == "" { meta.taken = inner.taken.clone(); meta.taken_ms = inner.taken_ms }
+}
+
+/// Reads size and camera data. `d` may be the start of the file if `whole` is false.
+pub fn read_meta(path: str, d: [u8], whole: bool) -> Meta {
+    let meta = Meta {}
+    let kind = kind_of(path)
+    if kind == .Video { return meta }
+    if kind != .Raw && kind != .Tiff {
+        if (try image.inspect(d, caps())) is .Ok(h) {
+            meta.width = h.w.to_u64()
+            meta.height = h.h.to_u64()
+        }
+    }
+    if kind == .Tiff && whole {
+        let facts: Vec<u64> = Vec.filled(22, 0)
+        if shadowroom.codecs.tiff_inspect(d, [0, d.len(), 0], d.len(), 0, mut facts) == 1 {
+            meta.width = facts[0]
+            meta.height = facts[1]
+        }
+    }
+    if kind == .Heif {
+        let facts: Vec<u64> = Vec.filled(9, 0)
+        // This size is the upright one.
+        if shadowroom.codecs.heif_inspect(d, 1, mut facts) == 1 {
+            read_exif(exif_block(kind, d), mut meta)
+            meta.width = facts[0]
+            meta.height = facts[1]
+            return meta
+        }
+    }
+    let width = meta.width; let height = meta.height
+    if kind == .Raw { meta.orientation = 0 }
+    read_exif(exif_block(kind, d), mut meta)
+    // Some RAW formats keep their camera data only in the preview.
+    if kind == .Raw && whole && (meta.camera == "" || meta.width == 0 || meta.orientation == 0) {
+        for e in shadowroom.decode.embedded(d, caps()) {
+            let inner = Meta { orientation: 0 }
+            read_exif(exif_block(.Jpeg, d[e.at..e.end]), mut inner)
+            if meta.width == 0 { meta.width = e.w; meta.height = e.h }
+            fill_from_preview(mut meta, inner)
+            if meta.camera != "" && meta.orientation != 0 { break }
+        }
+    }
+    if meta.orientation == 0 { meta.orientation = 1 }
+    // The pixels decide the size, not what an editor left in the camera data.
+    if width != 0 { meta.width = width; meta.height = height }
+    if meta.orientation >= 5 { let w = meta.width; meta.width = meta.height; meta.height = w }
+    meta
+}
+
+priv fn tiff_image(path: str, d: [u8]) -> image.Image fails { Problem } {
+    let refused = Problem { text: "${path}: this TIFF is damaged or uses an unsupported layout" }
+    let f: Vec<u64> = Vec.filled(22, 0)
+    if shadowroom.codecs.tiff_inspect(d, [0, d.len(), 0], d.len(), 0, mut f) != 1 { fail refused }
+    let w = f[0]; let h = f[1]; let depth = f[3]; let spp = f[5]
+    if w == 0 || h == 0 || w > 100_000 || h > 100_000 || w * h > PIXEL_LIMIT || f[6] > 2 { fail refused }
+    if depth != 8 && depth != 16 && depth != 32 { fail refused }
+    let colors: u64 = if f[6] == 2 { 3 } else { 1 }
+    if spp != colors && spp != colors + 1 { fail refused }
+    let samples: Vec<u8> = Vec.filled(w * h * spp * (depth / 8), 0)
+    if shadowroom.codecs.tiff_samples(d, mut samples) != 1 { fail refused }
+    let alpha: u32 = if spp == colors { 0 } else if f[8] & 8 != 0 { 2 } else { 1 }
+    let steps: Vec<f64> = []
+    if depth == 32 {
+        for k in 0..255u64 {
+            let code = (k.to_f64() + 0.5) / 255.0
+            steps.push(if code <= 0.04045 { code / 12.92 } else { std.f64.pow((code + 0.055) / 1.055, 2.4) })
+        }
+    }
+    let turn = if f[2] >= 1 && f[2] <= 8 { f[2].to_u32() } else { 1 }
+    let pixels: Vec<u8> = Vec.filled(w * h * 4, 0)
+    let done = shadowroom.codecs.tiff_rgba(samples, w.to_u32(), h.to_u32(), depth.to_u32(), colors.to_u32(), alpha,
+        if f[8] & 4 != 0 { 1 } else { 0 }, turn, [], [], [], steps, mut pixels)
+    if done != 1 { fail refused }
+    if turn >= 5 { image.Image { w: h.to_u32(), h: w.to_u32(), pixels } }
+    else { image.Image { w: w.to_u32(), h: h.to_u32(), pixels } }
+}
+
+priv fn tiff_profile(d: [u8]) -> Vec<u8> {
+    let f: Vec<u64> = Vec.filled(22, 0)
+    if shadowroom.codecs.tiff_inspect(d, [0, d.len(), 0], d.len(), 1, mut f) != 1 { return [] }
+    if f[12] > d.len() || f[10] > d.len() - f[12] { return [] }
+    d[f[12]..f[12] + f[10]].to_vec()
+}

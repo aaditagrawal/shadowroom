@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Isolated X11 and AT-SPI, plus entirely generated inputs in a private profile.
+set -euo pipefail
+umask 077
+here=$(dirname "$(realpath "$0")")
+desktop=$(realpath "${1:?pass the desktop executable and engine executable}")
+engine=$(realpath "${2:?pass the engine executable}")
+unset SHADOWROOM_TEST_REMOTE
+if [[ -n ${3:-} ]]; then
+    SHADOWROOM_TEST_REMOTE=$(realpath "$3")
+    export SHADOWROOM_TEST_REMOTE
+fi
+case ${SHADOWROOM_TEST_CASE:-default} in
+    all)
+        for scenario in default guided decisions input history properties drain eyes resilience files folders; do
+            printf 'Running %s\n' "$scenario"
+            SHADOWROOM_TEST_CASE="$scenario" "$here/ui-workflows" "$desktop" "$engine"
+        done
+        if [[ -n ${SHADOWROOM_TEST_REMOTE:-} ]]; then
+            printf 'Running network\n'
+            SHADOWROOM_TEST_CASE=network "$here/ui-workflows" "$desktop" "$engine" "$SHADOWROOM_TEST_REMOTE"
+        else
+            printf 'Network checks skipped because no remote executable was supplied.\n'
+        fi
+        exit 0 ;;
+    network) : "${SHADOWROOM_TEST_REMOTE:?network scenario requires a third argument for shadowroom-remote}" ;;
+    default|guided|decisions|input|history|properties|drain|eyes|resilience|files|folders) ;;
+    *) printf 'Unknown SHADOWROOM_TEST_CASE %s\n' "$SHADOWROOM_TEST_CASE" >&2; exit 2 ;;
+esac
+mkdir -p "$HOME/.cache/t3-tmp"
+work=$(mktemp -d "$HOME/.cache/t3-tmp/srui.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+unset AT_SPI_BUS_ADDRESS DBUS_SESSION_BUS_ADDRESS DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET
+export XDG_RUNTIME_DIR="$work/runtime" TMPDIR="$work/tmp"
+mkdir "$XDG_RUNTIME_DIR" "$TMPDIR"
+export NO_AT_BRIDGE=0 GIO_USE_VFS=local GSETTINGS_BACKEND=memory
+export MESA_VK_WSI_PRESENT_MODE=immediate LP_NUM_THREADS=2
+if [[ -f /usr/share/vulkan/icd.d/lvp_icd.x86_64.json ]]; then
+    export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+fi
+
+# Resolve the session address and positional parameters inside the isolated shell.
+# shellcheck disable=SC2016
+dbus-run-session -- xvfb-run -a -s '-screen 0 1540x1020x24 -nolisten tcp -dpi 96' bash -eu -c '
+    export AT_SPI_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS"
+    /usr/libexec/at-spi2-registryd >"$4/registry.log" 2>&1 &
+    registry=$!
+    trap "kill $registry 2>/dev/null || true" EXIT
+    gdbus wait --session --timeout=8 org.a11y.atspi.Registry
+    uv run --no-project --python /usr/bin/python3 python "$1/test_workflows.py" "$2" "$3" "$4"
+' workflow "$here" "$desktop" "$engine" "$work"

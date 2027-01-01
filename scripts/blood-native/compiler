@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Share one verified compiler across the desktop, engine and standalone tools.
+set -euo pipefail
+umask 077
+cache=${BLOOD_NATIVE_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/blood-photo}
+[[ $cache == /* ]] || { echo 'BLOOD_NATIVE_HOME must be absolute.' >&2; exit 2; }
+mkdir -p "$cache"
+sha=22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+tag=0.0.23
+export BLOOD_TOOLCHAIN=local BLOOD_TOOLCHAIN_AUTO=0
+export BLOOD=${BLOOD:-$cache/blood-$tag/blood}
+(
+    flock 8
+    stage=$(mktemp -d "$cache/compiler.XXXXXXXX")
+    trap 'rm -rf -- "$stage"' EXIT
+    if [[ $BLOOD == "$cache/blood-$tag/blood" && ! -x $BLOOD ]]; then
+        archive=${BLOOD_ARCHIVE:-$stage/compiler.tgz}
+        if [[ ! -f $archive ]]; then
+            curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 -o "$stage/compiler.tgz" \
+               "https://github.com/anomalyco/blood/releases/download/v$tag/blood-$tag-linux-x86_64.tar.gz"
+            archive=$stage/compiler.tgz
+        fi
+        echo "$sha  $archive" | sha256sum -c -
+        mkdir "$stage/compiler"
+        tar -xzf "$archive" -C "$stage/compiler" --no-same-owner
+        mv -T "$stage/compiler" "$cache/blood-$tag"
+    fi
+) 8>"$cache/compiler.lock"
+BLOOD=$(realpath "$(command -v "$BLOOD")")
+[[ $("$BLOOD" --version 2>&1) == "blood $tag "* ]] || { echo "Expected Blood $tag." >&2; exit 1; }
+PATH="$(dirname "$BLOOD"):$PATH"

@@ -1,0 +1,262 @@
+namespace photonic_dawn
+
+// Equivalent callback records in the pinned Dawn ABI. All five are passed by
+// value. Keep the padding after mode implicit to follow the target ABI.
+@repr(C) @derive(Copy)
+pub struct Callback {
+    next: u64 = 0
+    mode: u32 = 0
+    callback: u64 = 0
+    user1: u64 = 0
+    user2: u64 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct Instance {
+    next: u64 = 0
+    count: u64 = 0
+    features: u64 = 0
+    limits: u64 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct Options {
+    next: u64 = 0
+    level: u32 = 0
+    power: u32 = 0
+    fallback: u32 = 0
+    backend: u32 = 0
+    surface: u64 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct Device {
+    next: u64 = 0
+    label: u64 = 0
+    length: u64 = std.u64.MAX
+    count: u64 = 0
+    features: u64 = 0
+    limits: u64 = 0
+    queue_next: u64 = 0
+    queue_label: u64 = 0
+    queue_length: u64 = std.u64.MAX
+    lost: Callback = Callback {}
+    errors: [u64; 4] = [0; 4]
+}
+
+@repr(C) @derive(Copy)
+priv struct WaitInfo {
+    future: u64
+    completed: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct Surface {
+    next: u64
+    label: u64
+    length: u64
+}
+
+@repr(C) @derive(Copy)
+priv struct Window {
+    next: u64 = 0
+    kind: u32 = 6
+    display: u64
+    window: u64
+}
+
+priv extern service Gpu {
+    priv fn create(descriptor: Instance) -> u64 = "wgpuCreateInstance"
+    priv fn adapter(instance: u64, options: Options, move cb: Callback) -> u64 = "wgpuInstanceRequestAdapter"
+    priv fn request(adapter: u64, descriptor: Device, move cb: Callback) -> u64 = "wgpuAdapterRequestDevice"
+    priv fn get_adapter(device: u64) -> u64 = "wgpuDeviceGetAdapter"
+    priv fn get_instance(adapter: u64) -> u64 = "wgpuAdapterGetInstance"
+    priv fn drop_adapter(adapter: u64) = "wgpuAdapterRelease"
+    priv fn wait(instance: u64, count: u64, mut info: WaitInfo, timeout: u64) -> u32 = "wgpuInstanceWaitAny"
+    priv fn queue(device: u64) -> u64 = "wgpuDeviceGetQueue"
+    priv fn work(queue: u64, move cb: Callback) -> u64 = "wgpuQueueOnSubmittedWorkDone"
+    priv fn drop_queue(queue: u64) = "wgpuQueueRelease"
+    priv fn process(instance: u64) = "wgpuInstanceProcessEvents"
+    priv fn drop_instance(instance: u64) = "wgpuInstanceRelease"
+    priv fn pop(device: u64, move cb: Callback) -> u64 = "wgpuDevicePopErrorScope"
+    priv fn new_scope(size: u64, cb: Callback) -> u64 = "g_atomic_rc_box_dup"
+    priv fn retain_scope(slot: u64) -> u64 = "g_atomic_rc_box_acquire"
+    priv fn drop_scope(slot: u64) = "g_atomic_rc_box_release"
+    priv fn clear_scope(slot: u64, cb: Callback, size: u64) -> u64 = "memcpy"
+    priv fn surface(instance: u64, descriptor: Surface) -> u64 = "wgpuInstanceCreateSurface"
+    priv fn passthrough(instance: u64, descriptor: Option<std.ffi.Ptr<Surface>>) -> u64 = "wgpuInstanceCreateSurface"
+
+    priv fn getenv(name: std.ffi.CStr) -> u64 = "getenv"
+    priv fn compare(s: u64, value: std.ffi.CStr) -> i32 = "strcmp"
+    priv fn write(fd: i32, data: [u8]) -> i64 = "write"
+    priv fn xopen(name: u64) -> u64 = "XOpenDisplay"
+    priv fn quark(name: std.ffi.CStr) -> u32 = "g_quark_from_static_string"
+    priv fn lookup(key: std.ffi.CStr, id: u32) -> u64 = "g_dataset_id_get_data"
+    priv fn save(key: std.ffi.CStr, id: u32, value: u64, cleanup: u64) = "g_dataset_id_set_data_full"
+
+    priv fn feature_address(@ptr data: [u32]) -> u64 = "ph_dawn_address"
+    priv fn window_address(data: Window) -> u64 = "ph_dawn_address"
+    @c_symbol("ph_dawn_done")
+    priv fn done() -> std.ffi.CFn<fn(u32, move Message, u64, u64) -> ()>
+    @c_symbol("ph_dawn_lost")
+    priv fn lost() -> std.ffi.CFn<fn(u64, u32, move Message, u64, u64) -> ()>
+    @c_symbol("ph_dawn_scope")
+    priv fn scope() -> std.ffi.CFn<fn(u32, u32, move Message, u64, u64) -> ()>
+}
+
+priv extern service Report {
+    @indirect priv fn lost(fp: u64, device: u64, reason: u32, move message: Message, user1: u64, user2: u64)
+    @indirect priv fn scope(fp: u64, status: u32, kind: u32, move message: Message, user1: u64, user2: u64)
+}
+
+// Borrowed by Dawn only until createInstance/createSurface returns.
+@c_fn("ph_dawn_address")
+pub fn address(ptr: std.ffi.Ptr<u8>) -> u64 { ptr.raw() }
+
+priv fn keep<T>(_data: T) {}
+
+@export("bloodDawnCreateInstance")
+pub fn create_instance(desc: Option<std.ffi.Ptr<Instance>>) -> u64 {
+    provide { std.Unsafe } { provide { Gpu } {
+        let d = if desc is .Some(p) { p.read() } else { Instance {} }
+        // TimedWaitAny is required for blocking poll and error scopes.
+        let timed = [1u32]
+        defer keep(timed)
+        if d.count == 0 {
+            d.count = 1
+            d.features = Gpu.feature_address(timed)
+        }
+        Gpu.create(d)
+    } }
+}
+
+@export("bloodDawnRequestAdapter")
+pub fn request_adapter(instance: u64, opts: Option<std.ffi.Ptr<Options>>, move cb: Callback) -> u64 {
+    provide { std.Unsafe } { provide { Gpu } {
+        let o = if opts is .Some(p) { p.read() } else { Options {} }
+        let gpu = Gpu.getenv(c"BLOODUI_GPU")
+        if gpu != 0 && Gpu.compare(gpu, c"low") == 0 { o.power = 1 }
+        else if o.power == 0 { o.power = 2 }
+        Gpu.adapter(instance, o, move cb)
+    } }
+}
+
+priv fn instance_of(device: u64) -> u64 needs { Gpu } {
+    let adapter = Gpu.get_adapter(device)
+    let instance = Gpu.get_instance(adapter)
+    Gpu.drop_adapter(adapter)
+    instance
+}
+
+priv fn wait_for(instance: u64, future: u64) -> bool needs { Gpu } {
+    let info = WaitInfo { future: future }
+    Gpu.wait(instance, 1, mut info, 10000000000) == 1
+}
+
+@repr(C) @derive(Copy)
+pub struct Message { data: u64, length: u64 }
+
+@c_fn("ph_dawn_done")
+pub fn work_done(_status: u32, move _message: Message, _user1: u64, _user2: u64) {}
+
+@export("wgpuDevicePoll")
+pub fn device_poll(device: u64, wait: u32, _submission: u64) -> u32 {
+    provide { Gpu } {
+        let instance = instance_of(device)
+        let idle = true
+        if wait != 0 {
+            let queue = Gpu.queue(device)
+            let cb = Callback { mode: 1, callback: Gpu.done().raw() }
+            idle = wait_for(instance, Gpu.work(queue, move cb))
+            Gpu.drop_queue(queue)
+        }
+        Gpu.process(instance)
+        Gpu.drop_instance(instance)
+        if idle { 1u32 } else { 0u32 }
+    }
+}
+
+// WaitAnyOnly dispatches inside the wait. If that wait failed, cancellation
+// during teardown can still reach this relay, whose host pointers are then gone.
+@c_fn("ph_dawn_scope")
+pub fn scope_result(status: u32, kind: u32, move message: Message, slot: u64, _unused: u64) {
+    provide { std.Unsafe } { provide { Gpu, Report } {
+        let cb = std.ffi.Ptr.from_raw<Callback>(slot).read()
+        Gpu.drop_scope(slot)
+        if cb.callback != 0 { Report.scope(cb.callback, status, kind, move message, cb.user1, cb.user2) }
+    } }
+}
+
+// BloodUI lends stack addresses to this callback. Keep one reference for
+// the waiting thread and one for Dawn, including after a timeout.
+@export("bloodDawnPopErrorScope")
+pub fn pop_error_scope(device: u64, move cb: Callback) -> u64 {
+    provide { std.Unsafe } { provide { Gpu, Report } {
+        let instance = instance_of(device)
+        let slot = Gpu.new_scope(std.mem.size_of<Callback>(), cb)
+        let relay = Callback { next: cb.next, mode: 1, callback: Gpu.scope().raw(), user1: Gpu.retain_scope(slot) }
+        let future = Gpu.pop(device, move relay)
+        if !wait_for(instance, future) {
+            let _ = Gpu.clear_scope(slot, Callback {}, std.mem.size_of<Callback>())
+            if cb.callback != 0 { Report.scope(cb.callback, 3, 5, Message { data: 0, length: 0 }, cb.user1, cb.user2) }
+        }
+        Gpu.drop_scope(slot)
+        Gpu.drop_instance(instance)
+        future
+    } }
+}
+
+@c_fn("ph_dawn_lost")
+pub fn device_lost(device: u64, reason: u32, move message: Message, user: u64, callback: u64) {
+    // Release is normal. Forward actual device loss to the original callback.
+    if reason == 2 || reason == 3 { return }
+    provide { std.Unsafe } { provide { Report } { Report.lost(callback, device, reason, move message, user, 0) } }
+}
+
+@export("bloodDawnRequestDevice")
+pub fn request_device(adapter: u64, desc: Option<std.ffi.Ptr<Device>>, move cb: Callback) -> u64 {
+    provide { std.Unsafe } { provide { Gpu } {
+        let d = if desc is .Some(p) { p.read() } else { Device {} }
+        if d.lost.callback != 0 && d.lost.user2 == 0 {
+            d.lost.user2 = d.lost.callback
+            d.lost.callback = Gpu.lost().raw()
+        }
+        Gpu.request(adapter, d, move cb)
+    } }
+}
+
+// BloodUI creates surfaces on the UI thread. A single connection to DISPLAY
+// stays alive for all the surfaces that depend on it, including later windows.
+priv fn xdisplay() -> u64 needs { Gpu } {
+    let key = c"photonic.dawn.xlib"
+    let id = Gpu.quark(key)
+    let existing = Gpu.lookup(key, id)
+    if existing != 0 { return existing }
+    let display = Gpu.xopen(0)
+    if display != 0 { Gpu.save(key, id, display, 0) }
+    display
+}
+
+@export("bloodDawnCreateSurface")
+pub fn create_surface(instance: u64, desc: Option<std.ffi.Ptr<Surface>>) -> u64 {
+    provide { std.Unsafe } { provide { Gpu } {
+        if desc is .Some(p) {
+            let d = p.read()
+            if d.next != 0 {
+                let chain = std.ffi.Ptr.from_raw<u32>(d.next)
+                if chain.read_at(2) == 9 {
+                    let display = xdisplay()
+                    if display == 0 {
+                        let _ = Gpu.write(2, std.bytes.of_str("ui dawn: XOpenDisplay failed\n"))
+                        return 0
+                    }
+                    let source = Window { display: display, window: chain.read_at(6).to_u64() }
+                    defer keep(source)
+                    d.next = Gpu.window_address(source)
+                    return Gpu.surface(instance, d)
+                }
+            }
+        }
+        Gpu.passthrough(instance, desc)
+    } }
+}

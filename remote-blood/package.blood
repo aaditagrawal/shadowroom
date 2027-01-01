@@ -1,0 +1,12 @@
+/// Shadowroom's read-only remote photo helper, without Rust. `build.sh` adds
+/// the kernels from `../kernels`, then compiles a private copy.
+Package {
+    name: "shadowroom"
+    src: "."
+    entry: "shadowroom.remote.main"
+    deps: [Dep { name: "image", source: .Blood }]
+    ffi: Ffi {
+        symbols: ["@indirect", "dlopen", "dlsym", "dlclose", "memcpy"]
+        linux: Link { libs: ["m"] }
+    }
+}

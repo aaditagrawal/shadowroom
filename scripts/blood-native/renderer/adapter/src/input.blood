@@ -1,0 +1,178 @@
+namespace photonic_dawn
+
+// The host already handles F1..F12 and navigation. Extend its fallback
+// with the XKB keysyms for F13..F24 and Menu in BloodUI's named-key range.
+@export("bloodInputNamedKey")
+pub fn input_named_key(sym: u32) -> i32 {
+    if sym >= 0xffca && sym <= 0xffd5 { return 0xf710 + (sym - 0xffca).to_i32() }
+    if sym == 0xff67 { return 0xf735 }
+    0
+}
+
+// A release carries a key only. Lowercase the same ASCII chords as the
+// host's press path and reserve the named-key range for actual keysyms.
+priv fn input_release(named: i32, scalar: u32) -> i32 {
+    if named != 0 { return named }
+    if scalar < 32 || scalar == 127 || (scalar >= 0xd800 && scalar <= 0xdfff)
+        || (scalar >= 0xf700 && scalar <= 0xf8ff) || scalar > 0x10ffff { return 0 }
+    if scalar >= 65 && scalar <= 90 { return scalar.to_i32() + 32 }
+    scalar.to_i32()
+}
+
+priv fn input_wayland_repeat(active: bool, repeating: u32, released: u32) -> bool {
+    active && repeating != released
+}
+
+// Negative means "leave it to the host" (including wheel events). Bit 16
+// identifies a right click to the native BloodUI event translator.
+priv const INPUT_RIGHT: i32 = 1 << 16
+
+priv fn input_x11_pointer(button: u32) -> i32 {
+    if button == 1 { return 0 }
+    if button == 3 { return INPUT_RIGHT }
+    -1
+}
+
+priv fn input_wayland_pointer(button: u32, pressed: bool, mut left_down: bool) -> i32 {
+    if button == 0x110 {
+        left_down = pressed
+        return 0
+    }
+    if button == 0x111 { return INPUT_RIGHT }
+    -1
+}
+
+// These kinds and the positions of the three XCB fields are checked
+// against the window host at compile time. XCB owns the connection. Each
+// event returned by poll is freed exactly once by the host's normal loop.
+priv const INPUT_DOWN: u32 = 4
+priv const INPUT_UP: u32 = 5
+
+@repr(C) @derive(Copy)
+priv struct KeyHeader {
+    response: u8 = 0
+    detail: u8 = 0
+    sequence: u16 = 0
+    time: u32 = 0
+}
+
+priv extern service InputXcb {
+    priv fn poll(connection: u64) -> u64 = "xcb_poll_for_event"
+    priv fn header(mut dst: KeyHeader, event: u64, count: u64) -> u64 = "memcpy"
+}
+
+// XCB adds 0x80 to a synthetic response. Such a press must never
+// consume the preceding release, even when detail and time agree.
+priv fn input_pair(event: KeyHeader, key: u32, time: u32) -> bool {
+    time != 0 && event.response == 2 && key == event.detail.to_u32() && time == event.time
+}
+
+@export("bloodInputX11Next")
+pub fn input_x11_next(connection: u64, mut pending: u64) -> u64 {
+    if pending != 0 {
+        let event = pending
+        pending = 0
+        return event
+    }
+    provide { std.Unsafe } { provide { InputXcb } { InputXcb.poll(connection) } }
+}
+
+// Suppress only the release of an autorepeat pair. A peek takes the
+// next event off the queue. Hand its original pointer back on Next.
+pub fn input_x11_release(connection: u64, mut pending: u64, synthetic: bool, key: u32, time: u32) -> bool needs { InputXcb } {
+    if synthetic || pending != 0 { return true }
+    // The server can split the pair at an XCB read boundary. Read
+    // immediately available wire events as well as buffered ones. The
+    // nonblocking poll becomes the next iteration of the host loop.
+    pending = InputXcb.poll(connection)
+    if pending == 0 { return true }
+    let next = KeyHeader {}
+    let _ = InputXcb.header(mut next, pending, 8)
+    !input_pair(next, key, time)
+}
+
+pub fn input_key_up(named: i32, scalar: u32) -> i32 {
+    input_release(named, scalar)
+}
+
+pub fn input_wayland_release(key: u32, mut active: bool, repeating: u32) {
+    active = input_wayland_repeat(active, repeating, key)
+}
+
+priv fn pointer_kind(button: i32, pressed: bool, mut mods: u32) -> u32 {
+    if button < 0 { return 0 }
+    mods = mods | button.to_u32()
+    if pressed { INPUT_DOWN } else { INPUT_UP }
+}
+
+pub fn input_x11_button(button: u32, pressed: bool, mut mods: u32) -> u32 {
+    pointer_kind(input_x11_pointer(button), pressed, mut mods)
+}
+
+pub fn input_wayland_button(button: u32, pressed: bool, mut left: bool, mut mods: u32) -> u32 {
+    pointer_kind(input_wayland_pointer(button, pressed, mut left), pressed, mut mods)
+}
+
+test "native release preserves named keys and Unicode without emitting typed text" {
+    assert input_named_key(0xffc9) == 0
+    for key in 0..12u32 { assert input_named_key(0xffca + key) == 0xf710 + key.to_i32() }
+    assert input_named_key(0xffd6) == 0
+    assert input_named_key(0xff67) == 0xf735
+    assert input_release(0xf710, 0) == 0xf710
+    assert input_release(9, 9) == 9
+    assert input_release(0, 31) == 0
+    assert input_release(0, 32) == 32
+    assert input_release(0, 65) == 97
+    assert input_release(0, 90) == 122
+    assert input_release(0, 127) == 0 && input_release(127, 127) == 127
+    assert input_release(0, 0xd800) == 0 && input_release(0, 0xdfff) == 0
+    assert input_release(0, 0xe9) == 0xe9
+    assert input_release(0, 0xf700) == 0
+    assert input_release(0, 0xf8ff) == 0
+    assert input_release(0, 0x1f4f7) == 0x1f4f7
+    assert input_release(0, 0x110000) == 0
+}
+
+test "only releasing the active repeat stops it on Wayland" {
+    assert input_wayland_repeat(true, 38, 40)
+    assert !input_wayland_repeat(true, 38, 38)
+    assert !input_wayland_repeat(false, 38, 40)
+}
+
+test "right clicks and wheel events leave a left drag intact" {
+    assert input_x11_pointer(1) == 0
+    assert input_x11_pointer(2) == -1
+    assert input_x11_pointer(3) == 65536
+    assert input_x11_pointer(4) == -1
+    assert input_x11_pointer(5) == -1
+    let held = false
+    assert input_wayland_pointer(0x110, true, mut held) == 0 && held
+    assert input_wayland_pointer(0x111, true, mut held) == 65536 && held
+    assert input_wayland_pointer(0x111, false, mut held) == 65536 && held
+    assert input_wayland_pointer(0x112, false, mut held) == -1 && held
+    assert input_wayland_pointer(0x110, false, mut held) == 0 && !held
+}
+
+test "synthetic XCB events and non-key packets preserve each release and next event" {
+    let key = KeyHeader { response: 2, detail: 37, time: 70 }
+    assert input_pair(key, 37, 70)
+    assert !input_pair(KeyHeader { response: 130, ..key }, 37, 70)
+    assert !input_pair(KeyHeader { response: 3, ..key }, 37, 70)
+    assert !input_pair(key, 38, 70)
+    assert !input_pair(key, 37, 71)
+}
+
+test "right button presses preserve keyboard modifiers and wheel events stay with the host" {
+    let mods = 7u32
+    let left = false
+    assert input_x11_button(4, true, mut mods) == 0 && mods == 7
+    assert input_x11_button(3, true, mut mods) == INPUT_DOWN && mods == 65543
+    mods = 7
+    assert input_wayland_button(0x110, true, mut left, mut mods) == INPUT_DOWN && left && mods == 7
+    assert input_wayland_button(0x111, false, mut left, mut mods) == INPUT_UP && left && mods == 65543
+    let active = true
+    input_wayland_release(4, mut active, 3)
+    assert active
+    input_wayland_release(3, mut active, 3)
+    assert !active
+}

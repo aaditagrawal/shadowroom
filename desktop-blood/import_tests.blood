@@ -1,0 +1,243 @@
+namespace shadowroom.desktop
+
+priv fn source_state() -> State {
+    let s = State { width: 1200.0, height: 800.0, features: ["info", "import", "import-only", "play", "timeline"] }
+    s.set_mode(.Import)
+    s.load("/card", [
+        Photo { path: "/card/A.ORF", name: "A.ORF", info_ready: true, info: [
+            ("format", "RAW"), ("width", "6384"), ("height", "4256"), ("bytes", "700"),
+            ("companion", "/card/A.JPG"), ("companion_bytes", "2500000"), ("total_bytes", "2500800"),
+            ("sidecars", "1"), ("camera", "Atlas"), ("lens", "Prime"), ("make", "Example"),
+            ("taken", "2026-10-18 10:00:00"), ("offset", "+05:30"), ("shutter", "1/500 s"),
+            ("iso", "160"), ("focal", "50 mm"), ("aperture", "f/2")
+        ] }
+        Photo { path: "/card/B.MTS", name: "B.MTS", info_ready: true, info: [("format", "Video"), ("bytes", "43")] }
+        Photo { path: "/card/C.jpg", name: "C.jpg" }
+    ])
+    s
+}
+
+priv fn source_key(mut s: State, key: str) {
+    let k = bloodui.Keystroke.parse(key) catch { _ => bloodui.Keystroke { key: key.clone() } }
+    s.key(k, [])
+}
+
+priv fn source_label(c: Ctx, id: str) -> str {
+    for control in c.controls { if control.id == id { return control.label.clone() } }
+    ""
+}
+
+test "source metadata stays on the original, including its companion and sidecars" {
+    let s = source_state()
+    let rows = source_rows(s.photos[0], true)
+    assert rows.contains(("dimensions", "Dimensions", "6384 × 4256"))
+    assert rows.contains(("bytes", "Size", "700 B"))
+    assert rows.contains(("companion", "Paired with", "A.JPG"))
+    assert rows.contains(("companion-size", "Companion size", "2.5 MB"))
+    assert rows.contains(("sidecars", "Sidecars", "1"))
+    assert rows.contains(("total", "Total size", "2.5 MB"))
+    assert rows.contains(("taken", "Taken", "2026-10-18 10:00:00 +05:30"))
+    assert rows.contains(("exposure", "Exposure", "1/500 s · f/2 · ISO 160 · 50 mm"))
+    assert rows.contains(("camera", "Camera", "Atlas")) && rows.contains(("lens", "Lens", "Prime"))
+    assert source_folder("/run/media/A very long volume name/日本の撮影", 90.0).ends_with("日本の撮影")
+    for source in ["companion", "embedded"] {
+        let p = Photo { path: "/card/D.ORF", name: "D.ORF", info: [("width", "1280"), ("height", "960"), ("dimensions_source", source.clone())] }
+        let preview = source_rows(p, true)
+        assert preview.contains(("dimensions", "Preview pixels", "1280 × 960"))
+        assert !preview.contains(("dimensions", "Dimensions", "1280 × 960"))
+    }
+    assert source_rows(s.photos[2], true).contains(("metadata", "", "Reading properties…"))
+    s.photos[2].info_ready = true
+    assert source_rows(s.photos[2], true).contains(("metadata", "", "File metadata unavailable"))
+    assert source_size(0) == "0 B" && source_size(1280) == "1.3 kB" && source_size(2350100000) == "2.4 GB"
+}
+
+test "properties respond to width until I and stay separate from the review inspector" {
+    let s = source_state()
+    s.inspector = false
+    source_key(mut s, "i")
+    assert !s.properties_visible() && !s.inspector
+    source_key(mut s, "enter")
+    assert s.properties_visible() && s.preview_width() == 912.0
+    s.width = 656.0
+    assert s.properties_visible() && s.preview_width() == 416.0
+    s.width = 560.0
+    assert !s.properties_visible() && s.preview_width() == 560.0
+    source_key(mut s, "i")
+    assert s.properties_visible() && s.preview_width() == 320.0 && !s.inspector
+    s.zoom = 2.0
+    s.pan_x = 70.0
+    source_key(mut s, "i")
+    s.width = 1200.0
+    assert !s.properties_visible() && s.zoom == 2.0 && s.pan_x == 70.0
+    source_key(mut s, "right")
+    assert s.zoom == 0.0 && s.pan_x == 0.0 && !s.properties_visible()
+    source_key(mut s, "i")
+    let c = Ctx { th: theme_dark(), shelf: Shelf {}, controls: [] }
+    let _ = view(s, mut c)
+    assert source_label(c, "source-property:name") == "Original file, B.MTS"
+    assert source_label(c, "source-property:camera").is_empty()
+    assert source_label(c, "source-property:metadata") == "Video metadata unavailable"
+    for tex in mut c.shelf.texs { tex.load = .Failed }
+    let _ = view(s, mut c)
+    assert source_label(c, "source-unavailable").contains("You can still import this clip")
+    source_key(mut s, "space")
+    assert s.player.playing && s.import_counts() == (3, 3, 0)
+    source_key(mut s, "i")
+    assert !s.properties_visible() && s.player.playing
+    source_key(mut s, "escape")
+    s.align_clip()
+    assert !s.import_preview && !s.inspector && !s.player.playing && s.notice.is_empty()
+    source_key(mut s, "enter")
+    assert s.properties_visible()
+    s.pending = 1
+    source_key(mut s, "ctrl-q")
+    assert s.quitting && !s.can_exit()
+    finish(mut s)
+    assert s.can_exit()
+}
+
+test "the preview checks one source and media filters keep hidden checks" {
+    let s = source_state()
+    s.go(2, true)
+    source_key(mut s, "enter")
+    source_key(mut s, "space")
+    assert s.import_files() == ["/card/A.ORF", "/card/B.MTS"]
+    source_key(mut s, "enter")
+    s.run("filter:videos")
+    assert s.shown == [1] && s.import_counts() == (2, 3, 1)
+    s.run("clear-visible")
+    assert s.import_counts() == (1, 3, 1)
+    s.run("check-visible")
+    assert s.import_counts() == (2, 3, 1)
+    s.run("check-videos")
+    assert s.import_files() == ["/card/B.MTS"] && s.import_counts() == (1, 3, 0)
+    s.run("filter:all")
+    assert s.shown == [0, 1, 2] && s.import_files() == ["/card/B.MTS"]
+}
+
+test "time groups use visible file checks, a mixed row checks all, and stale scans cannot cross roots" {
+    let s = source_state()
+    s.card_source = true
+    s.request_times()
+    s.request_times()
+    assert s.ops.len() == 1 && s.pending == 0
+    let .Library(job) = s.ops[0].clone() else { assert false; return }
+    assert job.args == ["timeline", "--card", "/card"]
+    let stamps = "1200000\t2026-10-18 10:20:00\t/card/C.jpg\n0\t2026-10-18 10:00:00\t/card/A.ORF\n6000000\t2026-10-18 11:40:00\t/card/B.MTS\n"
+    s.library_result(job, stamps, "")
+    assert s.times.rows.len() == 3 && s.times.order == [0, 2, 1]
+    s.run("import-toggle:2")
+    let c = Ctx { th: theme_dark(), shelf: Shelf {}, controls: [] }
+    let _ = view(s, mut c)
+    assert source_label(c, "time-check:0") == "Day 2026-10-18, 2 of 3 checked, partially checked"
+    for control in c.controls {
+        if control.id == "time-check:0" || control.id == "time-check:1" {
+            assert control.mixed && !control.on && (node_flags(control, "", false) & 32) != 0
+        }
+    }
+    s.run("time-check:1")
+    assert s.import_counts() == (3, 3, 0)
+    s.run("time-check:1")
+    assert s.import_files() == ["/card/B.MTS"]
+    s.run("filter:photos")
+    s.run("time-check:0")
+    assert s.import_counts() == (3, 3, 1)
+    s.run("time-gap:15")
+    assert s.times.rows.len() == 3
+    s.run("time-check:0")
+    assert s.import_counts() == (1, 3, 1)
+    s.run("filter:all")
+    assert s.import_files() == ["/card/B.MTS"]
+    s.load("/other", [Photo { path: "/other/X.jpg", name: "X.jpg" }])
+    s.request_times()
+    s.library_result(job, stamps, "")
+    assert s.times.rows.is_empty() && s.times.loading
+    let .Library(current) = s.ops[s.ops.len() - 1].clone() else { assert false; return }
+    s.library_result(current, "", "No metadata")
+    assert !s.times.loading && s.times.rows.is_empty() && s.import_files() == ["/other/X.jpg"]
+}
+
+test "the optional shoot-day boundary applies without re-reading the card" {
+    let s = source_state()
+    s.day_start = 3
+    s.request_times()
+    let .Library(job) = s.ops[0].clone() else { assert false; return }
+    s.library_result(job, "0\t2024-02-29 23:59:00\t/card/A.ORF\n120000\t2024-03-01 00:01:00\t/card/B.MTS\n", "")
+    assert s.times.rows.len() == 4
+    s.shoot_day = true
+    s.request_times()
+    assert s.ops.len() == 1 && s.times.rows.len() == 2 && s.times.rows[0].label == "2024-02-29"
+    s.shoot_day = false
+    s.request_times()
+    assert s.ops.len() == 1 && s.times.rows.len() == 4
+}
+
+test "the thumbnail slider shares its value across grids, including keyboard and pointer limits" {
+    let s = source_state()
+    s.drag_thumbnail(36.0, 72.0)
+    assert s.thumb == 265.0
+    s.set_mode(.Catalog)
+    assert s.thumb == 265.0
+    s.focus = "thumbnail-size"
+    s.focus_visible = true
+    source_key(mut s, "right")
+    assert s.thumb == 275.0
+    source_key(mut s, "home")
+    assert s.thumb == MIN_THUMB
+    source_key(mut s, "end")
+    assert s.thumb == MAX_THUMB
+    source_key(mut s, "enter")
+    assert s.thumb == 205.0 && s.mode == .Catalog
+    s.drag_thumbnail(-20.0, 112.0)
+    assert s.thumb == MIN_THUMB
+    s.drag_thumbnail(220.0, 112.0)
+    assert s.thumb == MAX_THUMB
+}
+
+test "dragging the grid scrollbar tracks the grab point and never changes the selection" {
+    let photos: Vec<Photo> = []
+    for j in 0..300 { photos.push(Photo { path: "/card/$j.jpg", name: "$j.jpg" }) }
+    let s = State { width: 900.0, height: 470.0 }
+    s.load("/card", move photos)
+    for mode in [Mode.Catalog, Mode.Import] {
+        s.set_mode(mode)
+        s.go(0, false)
+        let bar = s.grid_scroll()
+        assert bar.thumb >= 28.0 && bar.limit > 0.0
+        let grab = bar.grab(7.0)
+        s.drag_grid(7.0, grab)
+        assert s.scroll == 0.0
+        s.drag_grid(s.center_height() + 200.0, grab)
+        assert s.scroll == bar.limit && s.cursor == 0 && s.import_files().len() == 300
+        s.focus = "grid-scroll"
+        s.focus_visible = true
+        source_key(mut s, "home")
+        assert s.scroll == 0.0 && s.cursor == 0
+        source_key(mut s, "pagedown")
+        assert s.scroll == s.center_height() && s.cursor == 0
+        s.drag_grid(-100.0, grab)
+        assert s.scroll == 0.0
+    }
+}
+
+test "a hidden bridge clip does not split a shoot and time-group checks change only visible shots" {
+    let s = source_state()
+    s.request_times()
+    let .Library(job) = s.ops[0].clone() else { assert false; return }
+    s.library_result(job, "0\t2026-09-01 10:00:00\t/card/A.ORF\n3600000\t2026-09-01 11:00:00\t/card/B.MTS\n7200000\t2026-09-01 12:00:00\t/card/C.jpg\n", "")
+    s.run("filter:photos")
+    assert s.times.rows.len() == 2 && s.times.rows[1].label == "10:00 – 12:00"
+    assert s.times.order == [0, 1]
+    s.run("time-check:1")
+    assert s.import_files().is_empty() && s.photos[1].checked_in
+    s.run("time-gap:30")
+    assert s.times.rows.len() == 3 && s.times.rows[1].label == "10:00" && s.times.rows[2].label == "12:00"
+    let other = State {}
+    let _ = other.apply_settings(s.settings_text())
+    assert other.times.gap == 30
+    s.run("filter:videos")
+    assert s.times.rows.len() == 2 && s.times.rows[1].label == "11:00"
+    s.run("filter:all")
+    assert s.times.rows.len() == 4 && s.import_files() == ["/card/B.MTS"]
+}

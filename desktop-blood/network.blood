@@ -1,0 +1,347 @@
+/// The helper owns device identity checks, the SSH transport and its private local cache.
+/// Only user-initiated commands may start a connection. A remote source is never a local file.
+namespace shadowroom.desktop
+
+pub struct Network {
+    pub active: bool = false
+    pub program: str = "shadowroom-remote"
+    pub cache: str = ""
+    pub last_local: str = ""
+    pub host: str = ""
+    pub root: str = ""
+    pub device: str = ""
+    pub title: str = ""
+    pub offline: bool = true
+    pub pending_host: str = ""
+    pub pending_device: str = ""
+    pub pending_offline: bool = true
+    pub choices: Vec<(str, str)> = []
+    pub hosts: Vec<str> = []
+    pub busy: bool = false
+    pub serial: u64 = 0
+    pub view: str = ""
+    pub count: u64 = 0
+    pub offset: u64 = 0
+}
+pub const NET_PAGE: u64 = 1000
+
+pub struct NetJob {
+    pub verb: str
+    pub interactive: bool = true
+    pub host: str
+    pub serial: u64
+    pub root: str = ""
+    pub title: str = ""
+    pub device: str = ""
+    pub path: str = ""
+    pub offline: bool = true
+    pub offset: u64 = 0
+    pub original: str = ""
+    pub flags: Vec<str> = []
+    pub preview: Option<PreviewJob> = .None
+}
+
+pub struct NetReply {
+    pub error: str = ""
+    pub device: str = ""
+    pub choices: Vec<(str, str)> = []
+    pub photos: Vec<Photo> = []
+    pub count: u64 = 0
+    pub errors: u64 = 0
+}
+
+pub fn Network.current(n: Network, verb: str) -> NetJob {
+    NetJob { verb: verb.clone(), serial: n.serial, host: n.host.clone(), root: n.root.clone(),
+        title: n.title.clone(), device: n.device.clone(), offline: n.offline, offset: n.offset }
+}
+
+pub fn NetJob.prefix(job: NetJob) -> str { "remote://${job.serial}/${job.root}" }
+
+pub fn remote_relative(path: str) -> bool {
+    if path.is_empty() || path.len() > 4096 || path.starts_with("/") || path.contains("\\") { return false }
+    for ch in std.bytes.of_str(path) { if ch < 32 || ch == 127 { return false } }
+    for part in path.split("/") { if part.is_empty() || part == "." || part == ".." { return false } }
+    true
+}
+
+pub fn Network.relative(n: Network, path: str) -> str {
+    if !n.active || !path.starts_with("${n.view}/") { return "" }
+    let value = path[n.view.len() + 1..path.len()].clone()
+    if remote_relative(value) { value } else { "" }
+}
+
+pub fn NetJob.args(job: NetJob, cache: str) -> Vec<str> {
+    let args: Vec<str> = ["client", job.verb.clone(), "--config", job.host.clone(), "--cache", cache.clone()]
+    if job.offline && (job.verb == "roots" || job.verb == "preview") { args.push("--offline") }
+    if job.verb is "index" | "sync" | "list" {
+        args.push("--limit"); args.push("$NET_PAGE")
+        args.push("--offset"); args.push("${job.offset}")
+        if job.verb != "list" { args.push("--thumbs"); args.push("24") }
+    }
+    if job.preview is .Some(p) {
+        args.push("--kind"); args.push(if p.edge <= 480 { "Thumbnail" } else if p.edge <= 2048 { "Fit" } else { "Full" })
+    }
+    for flag in job.flags { args.push(flag.clone()) }
+    if job.verb != "roots" { args.push("--"); args.push(job.root.clone()) }
+    if job.verb == "preview" || job.verb == "decide" { args.push(job.path.clone()) }
+    args
+}
+
+priv fn net_text(j: std.json.Value, key: str) -> str {
+    if j.get_view(key) is .Some(v) { v.as_str() ?? "" } else { "" }
+}
+
+priv fn net_number(j: std.json.Value, key: str) -> Option<u64> {
+    if j.get_view(key) is .Some(v) { v.as_u64() } else { .None }
+}
+
+pub fn parse_network(job: NetJob, text: str) -> NetReply {
+    let error = NetReply { error: "Invalid or incomplete network catalog. The current folder is unchanged." }
+    let result = NetReply {}
+    let done = false
+    let seen: Set<str> = Set.new()
+    for line in text.lines() {
+        if done { return error }
+        let parsed: Option<std.json.Value> = try std.json.Value.parse(line)
+        let .Some(row) = move parsed else { return error }
+        if job.verb == "roots" {
+            let .Some(roots) = row.get_view("roots") else { return error }
+            result.device = net_text(row, "device_id")
+            if !roots.is_array() || roots.len() > 4096 || result.device.is_empty() { return error }
+            for k in 0..roots.len() {
+                let .Some(root) = roots.at_view(k) else { return error }
+                let id = net_text(root, "id")
+                let label = net_text(root, "label")
+                if !remote_relative(id) || id.contains("/") || !seen.insert(id.clone()) { return error }
+                let title = if label.is_empty() { id.clone() } else { label }
+                result.choices.push((id, title))
+            }
+            done = true
+        } else if net_text(row, "type") == "synced" {
+            let .Some(count) = net_number(row, "count") else { return error }
+            if net_number(row, "returned") != .Some(result.photos.len()) || count < result.photos.len() { return error }
+            result.count = count
+            result.errors = net_number(row, "errors") ?? 0
+            done = true
+        } else if net_text(row, "type") == "photo" {
+            let .Some(key) = row.get_view("key") else { return error }
+            let .Some(meta) = row.get_view("metadata") else { return error }
+            let .Some(source) = meta.get_view("source") else { return error }
+            let path = net_text(key, "relative_path")
+            if net_text(row, "device_id") != job.device || net_text(key, "root_id") != job.root ||
+                net_text(source, "type") != "remote" || net_text(meta, "path") != path ||
+                !remote_relative(path) || !seen.insert(path.clone()) || result.photos.len() >= NET_PAGE { return error }
+            let p = Photo { path: "${job.prefix()}/$path", name: base_name(path), info_asked: true }
+            p.camera = net_text(meta, "camera")
+            p.rating = std.num.min(net_number(meta, "rating") ?? 0, 5u64).to_i64()
+            p.flag = match net_text(meta, "flag") { "Pick" => 1, "Reject" => -1, _ => 0 }
+            let label = std.text.ascii_lower_str(net_text(meta, "label"))
+            for l in 1..6 { if LABELS[l] == label { p.label = l } }
+            if meta.get_view("trashed") is .Some(v) { p.trashed = v.as_bool() ?? false }
+            if net_number(meta, "captured_at") is .Some(ms) { p.taken = "$ms" }
+            p.info.push(("Source", job.title.clone()))
+            p.info.push(("Decisions", if net_text(row, "decision_origin") == "local" { "Saved here" } else { "From host" }))
+            for (key_name, shown) in [("width", "width"), ("height", "height"), ("size_bytes", "bytes"), ("camera", "camera"), ("lens", "lens"), ("iso", "iso"), ("aperture", "aperture"), ("shutter", "shutter"), ("focal_length", "focal")] {
+                if meta.get_view(key_name) is .Some(v) {
+                    let value = if v.is_number() { v.encode() } else { v.as_str() ?? "" }
+                    if !value.is_empty() { p.info.push((shown.clone(), value)) }
+                }
+            }
+            result.photos.push(move p)
+        } else { return error }
+    }
+    if !done { return error }
+    result
+}
+
+pub fn State.network_rows(s: State) -> Vec<(str, str, str)> {
+    let rows: Vec<(str, str, str)> = []
+    if s.net.busy { rows.push(("Cancel network request", "", "network:cancel")); return rows }
+    if s.choices == "roots" {
+        for k in 0..s.net.choices.len() {
+            let root = s.net.choices[k]
+            rows.push((root.1.clone(), if s.net.pending_offline { "Offline" } else { "Index" }, "root:$k"))
+        }
+        rows.push(("Choose another host…", "", "choose:network"))
+        return rows
+    }
+    if s.net.active {
+        if s.net.offset > 0 { rows.push(("Previous page of photos", "", "network:previous")) }
+        if s.net.offset + NET_PAGE < s.net.count { rows.push(("Next page of photos", "", "network:next")) }
+        rows.push(("Reload cached catalog", "Offline", "network:cached"))
+        rows.push(("Sync host changes", "SSH", "network:sync"))
+        rows.push(("Rescan remote folder", "SSH", "network:index"))
+        rows.push(("Disconnect and return to local photos", "", "network:close"))
+    }
+    rows.push(("Open network configuration…", "SSH", "edit:host"))
+    rows.push(("Open cached configuration…", "Offline", "edit:offline"))
+    for k in 0..s.net.hosts.len() {
+        rows.push(("Connect · ${s.net.hosts[k]}", "SSH", "connect:$k"))
+        rows.push(("Browse cache · ${s.net.hosts[k]}", "Offline", "offline:$k"))
+    }
+    if !s.net.hosts.is_empty() { rows.push(("Forget recent configurations", "", "network:forget")) }
+    rows
+}
+
+pub fn State.can_switch_remote(mut s: State) -> bool {
+    if s.net.busy || s.loading || s.importing || s.changing_files || s.decision_writes > 0 || !s.unsaved.is_empty() {
+        s.say("Finish changes and retry any unsaved decisions before switching libraries", .Bad)
+        return false
+    }
+    !s.quitting
+}
+
+pub fn State.request_roots(mut s: State, path: str, offline: bool) {
+    s.request_roots_for(path, offline, true)
+}
+
+pub fn State.request_roots_for(mut s: State, path: str, offline: bool, interactive: bool) {
+    if !s.can_switch_remote() { return }
+    if !std.path.is_abs(path) || path.contains("\n") || path.contains("\t") { s.input_error = "Enter an absolute local configuration path"; return }
+    s.net.serial += 1
+    s.net.busy = true
+    s.net.pending_host = path.clone()
+    s.net.pending_offline = offline
+    s.net.choices = []
+    if interactive { s.open_choices("network") }
+    s.say(if offline { "Reading cached roots…" } else { "Contacting the configured host…" }, .Quiet)
+    s.ops.push(.Network(NetJob { verb: "roots", interactive, host: path.clone(), serial: s.net.serial, offline }))
+}
+
+pub fn State.request_page(mut s: State, move job: NetJob) {
+    if !s.can_switch_remote() { return }
+    s.net.serial += 1
+    job.serial = s.net.serial
+    s.net.busy = true
+    s.loading = true
+    if job.interactive { s.dialog = .None }
+    s.say(if job.verb == "index" { "Indexing remote photos · Esc to cancel" } else if job.verb == "sync" { "Syncing remote photos · Esc to cancel" } else { "Reading saved metadata · Esc to cancel" }, .Quiet)
+    s.ops.push(.Network(move job))
+}
+
+pub fn State.cancel_network(mut s: State) {
+    if !s.net.busy { return }
+    s.net.busy = false
+    s.loading = false
+    s.net.serial += 1
+    s.dialog = .None
+    s.focus_visible = false
+    s.say("Network request cancelled", .Quiet)
+}
+
+pub fn State.network_action(mut s: State, name: str, arg: str) {
+    if name == "network" {
+        if arg == "cancel" { s.cancel_network(); return }
+        if arg == "forget" { s.net.hosts = []; s.remember(); return }
+        if !s.net.active || !s.can_switch_remote() { return }
+        if arg == "close" {
+            if s.net.last_local.is_empty() { s.load("", []) }
+            else { let local = s.net.last_local.clone(); s.open_source(local, false) }
+            return
+        }
+        let job = s.net.current(if arg == "sync" || arg == "index" { arg.clone() } else { "list" })
+        if arg == "previous" { job.offset = if job.offset >= NET_PAGE { job.offset - NET_PAGE } else { 0 } }
+        if arg == "next" { job.offset += NET_PAGE }
+        if arg == "cached" { job.offline = true }
+        if arg == "index" || arg == "sync" { job.offline = false }
+        s.request_page(move job)
+        return
+    }
+    let k = std.num.parse_u64(arg) ?? std.u64.MAX
+    if name == "root" {
+        if k >= s.net.choices.len() { return }
+        let (root, title) = s.net.choices[k].clone()
+        s.request_page(NetJob { verb: if s.net.pending_offline { "list" } else { "index" }, serial: 0,
+            host: s.net.pending_host.clone(), device: s.net.pending_device.clone(), root, title, offline: s.net.pending_offline })
+    } else if k < s.net.hosts.len() {
+        let path = s.net.hosts[k].clone()
+        s.request_roots(path, name == "offline")
+    }
+}
+
+pub fn State.network_result(mut s: State, job: NetJob, move reply: NetReply) {
+    if job.serial != s.net.serial || !s.net.busy { return }
+    s.net.busy = false
+    s.loading = false
+    s.dirty = true
+    if s.quitting { return }
+    if !reply.error.is_empty() {
+        if job.interactive && s.dialog == .Choices && s.choices == "network" { s.dialog = .None }
+        s.say("Network · ${reply.error}", .Bad)
+        return
+    }
+    if job.verb == "roots" {
+        s.net.pending_device = reply.device
+        s.net.choices = move reply.choices
+        let hosts: Vec<str> = [job.host.clone()]
+        for path in s.net.hosts { if path != job.host && hosts.len() < 8 { hosts.push(path.clone()) } }
+        s.net.hosts = move hosts
+        s.remember()
+        if s.net.choices.is_empty() {
+            if job.interactive { s.dialog = .None }
+            s.say("This host has no available roots", .Quiet)
+        } else {
+            if job.interactive { s.open_choices("roots") }
+            s.say("Choose a network folder", .Quiet)
+        }
+        return
+    }
+    if !s.unsaved.is_empty() || s.decision_writes > 0 { s.say("Wait for decision saves before switching catalogs", .Bad); return }
+    if !s.net.active { s.net.last_local = s.last_library() }
+    s.set_mode(.Catalog)
+    s.net.active = true
+    s.net.host = job.host.clone()
+    s.net.root = job.root.clone()
+    s.net.device = job.device.clone()
+    s.net.offline = job.offline
+    s.net.title = job.title.clone()
+    s.net.view = job.prefix()
+    s.net.count = reply.count
+    s.net.offset = job.offset
+    let view = s.net.view.clone()
+    s.load(view, move reply.photos)
+    s.indexed = true
+    s.clear_filters()
+    let mode = if s.net.offline { "Offline" } else { "Network" }
+    let count = s.photos.len()
+    let suffix = if reply.count > count { " of ${reply.count} · network menu for pages" } else { "" }
+    let errors = if reply.errors > 0 { " · ${reply.errors} warnings" } else { "" }
+    s.say("$mode · ${s.net.title} · $count$suffix · decisions saved locally$errors", .Good)
+}
+
+pub fn State.save_remote(mut s: State, i: u64) {
+    let path = s.photos[i].path.clone()
+    let job = s.net.current("decide")
+    job.path = s.net.relative(path)
+    job.original = path
+    let flag = if s.photos[i].flag < 0 { "reject" } else if s.photos[i].flag > 0 { "pick" } else { "none" }
+    job.flags = ["--rating", "${s.photos[i].rating}", "--flag", flag, "--label", LABELS[s.photos[i].label].clone()]
+    s.pending += 1
+    s.decision_writes += 1
+    s.ops.push(.Network(move job))
+}
+/// A remote record is a locator, never a filesystem path. Local photo commands
+/// cannot consume it, even if invoked via a shortcut while the menu is hidden.
+pub fn State.network_blocks(mut s: State, name: str, arg: str) -> bool {
+    if name == "refresh" {
+        s.network_action("network", if s.net.offline { "cached" } else { "sync" })
+        return true
+    }
+    let blocked = match name {
+        "mode" => arg == "import"
+        "choose" => arg is "drives" | "import" | "eyes" | "groups" | "duplicates"
+        "edit" => arg is "rename" | "rename-folder" | "move" | "move-folder" | "catalog"
+        "trash" | "restore" | "delete" | "export" | "export-photo" | "export-catalog-picks" | "export-xmp" | "export-all" | "export-picks" | "reveal" |
+        "check" | "index" | "import-source" | "add-source" | "undo-move" | "drive" | "cull-import" => true
+        _ => false
+    }
+    if blocked { s.say("Network originals are read-only. Open a local folder for this action.", .Quiet) }
+    blocked
+}
+
+pub fn State.network_preview(s: State, move preview_job: PreviewJob) -> NetJob {
+    let job = s.net.current("preview")
+    job.path = s.net.relative(preview_job.path)
+    job.preview = .Some(move preview_job)
+    job
+}

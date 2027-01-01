@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Read by build. The pinned compiler, BloodUI and native headers are shared
+# by the two apps and by worktrees. Application sources stay in the checkout.
+set -euo pipefail
+umask 077
+here=$(dirname "$(realpath "${BASH_SOURCE[0]}")")
+# shellcheck source=compiler
+source "$here/compiler"
+commit=150b63f09a00503fe28c4d69764e4e62eab9f5c6
+export BLOODUI_DIR=${BLOODUI_DIR:-$cache/BloodUI-$commit}
+export TOOLCHAIN=${TOOLCHAIN:-$HOME/.local/share/chillifries-toolchain}
+if [[ -d $TOOLCHAIN/bin ]]; then export PATH="$TOOLCHAIN/bin:$PATH"; fi
+key=$(cd "$here/renderer"; sha256sum build cc wgpu.h abi.h adapter/package.blood adapter/src/*.blood | sha256sum | cut -c1-16)
+renderer="$cache/dawn-$key"
+(
+    flock 8
+    stage=$(mktemp -d "$cache/prepare.XXXXXXXX")
+    trap 'rm -rf -- "$stage"' EXIT
+    if [[ $BLOODUI_DIR == "$cache/BloodUI-$commit" && ! -d $BLOODUI_DIR ]]; then
+        git init -q "$stage/BloodUI"
+        git -C "$stage/BloodUI" fetch -q --depth=1 --no-tags https://github.com/Mail-0/BloodUI.git "$commit"
+        git -C "$stage/BloodUI" checkout -q --detach "$commit"
+        mv -T "$stage/BloodUI" "$BLOODUI_DIR"
+    fi
+    if [[ ! -f $renderer/lib/libwebgpu_dawn.so ]]; then
+        "$here/renderer/build" "$stage/renderer" "$cache"
+        mv -T "$stage/renderer" "$renderer"
+    fi
+) 8>"$cache/prepare.lock"
+[[ $(git -C "$BLOODUI_DIR" rev-parse HEAD) == "$commit" ]] || { echo "Expected BloodUI $commit." >&2; exit 1; }
+[[ -z $(git -C "$BLOODUI_DIR" status --porcelain --untracked-files=all -- '*.blood' 'package.lock') ]] || {
+    echo 'Use a clean BloodUI dependency checkout.' >&2; exit 1;
+}
+# Resolve the real application workspace, including the pinned BloodUI member.
+# Keep downloads in the shared store. Every compile below runs offline.
+(
+    flock 8
+    stage=$(mktemp -d "$cache/manifests.XXXXXXXX")
+    trap 'rm -rf -- "$stage"' EXIT
+    mkdir "$stage/desktop" "$stage/bloodui"
+    cp "$here/../../desktop-blood/package.blood" "$stage/desktop/"
+    sed '/^    batches: \[/,/^    \]/d' "$BLOODUI_DIR/package.blood" >"$stage/bloodui/package.blood"
+    cp "$here/desktop.lock" "$stage/package.lock"
+    printf '%s\n' 'Workspace { members: ["bloodui", "desktop"] }' >"$stage/workspace.blood"
+    cd "$stage"
+    # A frozen fetch cannot fill an empty package store. Let the first one
+    # download, then require the same reviewed lockfile and a frozen recheck.
+    if ! "$BLOOD" pkg fetch --frozen 2>/dev/null; then
+        "$BLOOD" pkg fetch
+        cmp "$here/desktop.lock" package.lock
+        "$BLOOD" pkg fetch --frozen
+    fi
+    cmp "$here/desktop.lock" package.lock
+) 8>"$cache/dependencies.lock"
+export BLOOD_OFFLINE=1
+export BLOOD_CC="$renderer/bin/cc" PATH
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    "$BLOOD" --version
+    printf 'BloodUI %s\nRenderer %s\n' "$commit" "$renderer"
+fi

@@ -1,0 +1,204 @@
+/// A naming preset contains the two templates only. Destination folders, backups and
+/// the shoot's job code do not change when switching between naming conventions.
+namespace shadowroom.desktop
+
+@derive(Eq)
+pub struct NamePreset {
+    pub name: str
+    pub stem: str
+    pub folder: str
+}
+
+priv fn builtins() -> Vec<NamePreset> {
+    [
+        NamePreset { name: "Original by day", stem: "{original}", folder: "{YYYY}/{YYYY}-{MM}-{DD}" }
+        NamePreset { name: "Original in root", stem: "{original}", folder: "" }
+        NamePreset { name: "Date + sequence", stem: "{date}_{seq_day:4}", folder: "{YYYY}/{MM}" }
+        NamePreset { name: "Shoot + original", stem: "{original}{_job}", folder: "{date}{_job}" }
+    ]
+}
+
+pub fn PreferenceValues.current_preset(p: PreferenceValues, name: str) -> NamePreset {
+    NamePreset { name: name.clone(), stem: p.naming.clone(), folder: if p.dated { p.targets_folder.clone() } else { "" } }
+}
+
+pub fn add_preset(mut saved: Vec<NamePreset>, preset: NamePreset) -> str {
+    if !valid_name(preset.name) || preset.name.len() > 64 || preset.name == "Custom" { return "Choose a short preset name without slashes" }
+    if saved.len() >= 32 { return "Remove an unused preset first" }
+    let folder = preset.folder
+    if !valid_name(preset.stem) || folder.len() > 4096 || folder.contains("\\") || folder.contains("\t") ||
+        folder.contains("\n") || folder.contains("\r") || std.path.is_abs(folder) || folder.split("/").contains("..") { return "Check the two templates first" }
+    for item in builtins() {
+        if item.name == preset.name { return "A built-in preset already has that name" }
+        if item.stem == preset.stem && item.folder == folder { return "Already available as ${item.name}" }
+    }
+    for item in saved {
+        if item.name == preset.name { return "A saved preset already has that name" }
+        if item.stem == preset.stem && item.folder == folder { return "Already saved as ${item.name}" }
+    }
+    saved.push(preset.clone())
+    ""
+}
+
+priv fn PreferenceValues.all_presets(p: PreferenceValues) -> Vec<NamePreset> {
+    let list = builtins()
+    for item in p.presets { list.push(item.clone()) }
+    list
+}
+
+pub fn PreferenceValues.active_preset(p: PreferenceValues) -> Option<u64> {
+    let current = p.current_preset("")
+    let list = p.all_presets()
+    for n in 0..list.len() {
+        if list[n].stem == current.stem && list[n].folder == current.folder { return .Some(n) }
+    }
+    .None
+}
+
+pub fn PreferenceValues.preset_name(p: PreferenceValues) -> str {
+    if p.active_preset() is .Some(n) { p.all_presets()[n].name.clone() } else { "Custom" }
+}
+
+pub fn PreferenceValues.preset_rows(p: PreferenceValues) -> Vec<(str, str, str)> {
+    let rows: Vec<(str, str, str)> = []
+    let list = p.all_presets()
+    let active = p.active_preset()
+    for n in 0..list.len() {
+        let mark = if active == .Some(n) { "Selected · " } else { "" }
+        let path = if list[n].folder.is_empty() { list[n].stem.clone() } else { "${list[n].folder}/${list[n].stem}" }
+        rows.push(("$mark${list[n].name}", path, "preset:$n"))
+    }
+    if active.is_none() { rows.push(("Name this preset…", "Custom", "edit:preset")) }
+    if active is .Some(k) && k >= builtins().len() { rows.push(("Remove this preset", list[k].name.clone(), "forget-preset")) }
+    rows
+}
+
+pub fn PreferenceValues.choose_preset(mut p: PreferenceValues, n: u64) -> bool {
+    let list = p.all_presets()
+    if n >= list.len() { return false }
+    p.naming = list[n].stem.clone()
+    p.dated = !list[n].folder.is_empty()
+    p.targets_folder = if p.dated { list[n].folder.clone() } else { "{YYYY}/{YYYY}-{MM}-{DD}" }
+    true
+}
+
+pub fn PreferenceValues.forget_preset(mut p: PreferenceValues) {
+    let .Some(n) = p.active_preset() else { return }
+    let first = builtins().len()
+    if n < first { return }
+    let kept: Vec<NamePreset> = []
+    for k in 0..p.presets.len() { if first + k != n { kept.push(p.presets[k].clone()) } }
+    p.presets = move kept
+}
+
+/// One reference for both insertion and the illustrative example. Capture date uses
+/// the native engine's compact {date} form. The real files are resolved by Check Import.
+pub const TEMPLATE_TOKENS: [(str, str, str); 27] = [
+    ("{original}", "Original filename without extension", "IMG_0123")
+    ("{job}", "Job code", "Trip")
+    ("{_job}", "Underscore and job if present", "_Trip")
+    ("{date}", "Capture date", "20261002")
+    ("{time}", "Capture time", "143005")
+    ("{seq:4}", "Sequence within this import", "0001")
+    ("{seq_session:4}", "Sequence within this import", "0001")
+    ("{seq_day:3}", "Sequence for this shoot day", "001")
+    ("{seq_stored:5}", "Catalog sequence", "00001")
+    ("{letter}", "Same-second suffix", "a")
+    ("{YYYY}", "Year", "2026")
+    ("{YY}", "Short year", "26")
+    ("{MM}", "Month", "10")
+    ("{MMM}", "Month name", "Oct")
+    ("{DD}", "Day", "02")
+    ("{hh}", "Hour", "14")
+    ("{mm}", "Minute", "30")
+    ("{ss}", "Second", "05")
+    ("{subsec}", "Milliseconds", "240")
+    ("{import:YYYY-MM-DD}", "Import date", "2026-10-03")
+    ("{camera}", "Camera model", "EOS")
+    ("{make}", "Camera maker", "Canon")
+    ("{serial}", "Camera serial number", "73521")
+    ("{lens}", "Lens", "50mm")
+    ("{iso}", "ISO speed", "400")
+    ("{original_ext}", "Original extension", "CR3")
+    ("{ext}", "Lowercase extension", "cr3")
+]
+
+pub fn token_rows() -> Vec<(str, str, str)> {
+    let rows: Vec<(str, str, str)> = []
+    for (token, meaning, example) in TEMPLATE_TOKENS {
+        rows.push(("$token   $meaning", example.clone(), "insert-token:$token"))
+    }
+    rows
+}
+
+pub fn State.template_field(s: State) -> bool {
+    s.dialog == .Entry && (s.editing == "naming" || s.editing == "subfolder")
+}
+
+pub fn State.open_tokens(mut s: State) {
+    if !s.template_field() { return }
+    s.token_return = .Some(s.capture_input())
+    s.open_choices("tokens")
+}
+
+pub fn State.leave_tokens(mut s: State, id: str) {
+    let .Some(prior) = s.token_return.clone() else { return }
+    s.token_return = .None
+    s.restore_input(prior)
+    if id.starts_with("insert-token:") { s.insert_token(id[13..id.len()]) }
+}
+
+pub fn State.insert_token(mut s: State, token: str) {
+    if !s.template_field() { return }
+    for row in TEMPLATE_TOKENS {
+        if token == row.0 { s.insert_text(token); return }
+    }
+}
+
+priv fn sample_token(token: str, job: str) -> Option<str> {
+    if token == "{job}" { return .Some(job.clone()) }
+    if token == "{_job}" { return .Some("_$job") }
+    for row in TEMPLATE_TOKENS { if row.0 == token { return .Some(row.2.clone()) } }
+    let key = token[1..token.len() - 1].clone()
+    if key.starts_with("import:") && key.len() > 7 {
+        let fmt = key[7..key.len()].clone()
+        if fmt.contains("{") || fmt.contains("%") { return .None }
+        return .Some(fmt.replace("YYYY", "2026").replace("YY", "26").replace("MM", "10").replace("DD", "03"))
+    }
+    let parts = key.split(":")
+    if parts[0] != "seq" && parts[0] != "seq_session" && parts[0] != "seq_day" && parts[0] != "seq_stored" { return .None }
+    if parts.len() == 1 { return .Some("1") }
+    if parts.len() != 2 || parts[1].len() > 2 { return .None }
+    let width = std.num.parse_u64(parts[1]) ?? 0
+    if width == 0 || width > 18 { return .None }
+    .Some("000000000000000001"[18 - width..18].clone())
+}
+
+pub fn sample_template(text: str, job: str) -> Option<str> {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let first = std.text.find_from(text, "{", at) ?? text.len()
+        if text[at..first].contains("}") { return .None }
+        out.push(text[at..first])
+        if first == text.len() { break }
+        let last = std.text.find_from(text, "}", first) ?? text.len()
+        if last == text.len() || last == first + 1 { return .None }
+        let .Some(value) = sample_token(text[first..last + 1], job) else { return .None }
+        out.push(value)
+        if out.len() > 4096 { return .None }
+        at = last + 1
+    }
+    .Some(out)
+}
+
+pub fn State.example_path(s: State) -> str {
+    let p = s.preference_values()
+    let stem = if s.template_field() && s.editing == "naming" { s.query.clone() } else { p.naming.clone() }
+    let folder = if s.template_field() && s.editing == "subfolder" { s.query.clone() } else if p.dated { p.targets_folder.clone() } else { "" }
+    let job = if s.job_code.is_empty() { "Trip" } else { s.job_code.clone() }
+    let .Some(name) = sample_template(stem, job) else { return "Check the tokens in the name template" }
+    let .Some(path) = sample_template(folder, job) else { return "Check the tokens in the folder template" }
+    if name.is_empty() { return "Enter a filename without the extension" }
+    if path.is_empty() { "Example · $name.CR3" } else { "Example · $path/$name.CR3" }
+}

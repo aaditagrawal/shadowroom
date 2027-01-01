@@ -1,0 +1,22 @@
+/// Only in-memory decoders are available to the remote server. It never opens
+/// a path through a codec, starts a media process or loads the eye models.
+namespace shadowroom.picture
+
+pub bundle Codecs = { shadowroom.decode.Native, shadowroom.decode.Sensor }
+pub bundle SystemCodecs = { shadowroom.decode.Native, shadowroom.decode.Sensor.Live }
+
+priv fn system_decode(path: str, kind: Kind, data: [u8], inspect: bool) -> image.Image needs { Codecs } fails { Problem } {
+    try {
+        match kind {
+            .Heif => shadowroom.decode.heif(data, PIXEL_LIMIT)?,
+            .Jxl => shadowroom.decode.jxl(data, PIXEL_LIMIT, inspect)?,
+            .Raw => shadowroom.decode.Sensor.read(data, inspect)?,
+            _ => fail shadowroom.decode.Failure.Unsupported,
+        }
+    } catch {
+        shadowroom.decode.Failure.Missing => fail Problem { text: "${path}: no ${kind.name()} decoder is installed for this file" },
+        shadowroom.decode.Failure.MissingPlugin => fail Problem { text: "${path}: libheif has no decoder for this image. HEIC usually requires an HEVC plugin." },
+        shadowroom.decode.Failure.Unsupported => fail Problem { text: "${path}: the decoder does not support this ${kind.name()} file" },
+        shadowroom.decode.Failure.Damaged => fail Problem { text: "${path}: damaged, incomplete or unsupported ${kind.name()} file" },
+    }
+}

@@ -1,0 +1,188 @@
+/// Engine runs that automation asks for. They have tasks of their own, so a long copy or scan holds
+/// up neither the window's work nor each other, and each one can be stopped.
+namespace shadowroom.desktop
+
+pub struct LiveRun {
+    pub serial: u64
+    /// "" is the engine.
+    pub program: str = ""
+    pub args: Vec<str>
+    pub input: str = ""
+    /// Add size and modification time to each row that ends in a path.
+    pub sizes: bool = false
+    /// This path has to be a mounted card or drive.
+    pub mounted: str = ""
+}
+
+pub struct LiveRan {
+    pub serial: u64
+    /// False for a report on the way.
+    pub done: bool = true
+    pub lines: u64 = 0
+    pub out: str = ""
+    pub said: str = ""
+    pub error: str = ""
+    pub stopped: bool = false
+    pub themes: Vec<NamedTheme> = []
+    pub kept: Option<LiveKept> = .None
+}
+
+/// Everything a worker is told, in one queue, so an order always follows the run it is for.
+pub enum LiveOrder { Run(LiveRun), Stop(u64), Pause(u64), Resume(u64), File { serial: u64, work: LiveFile }, Close }
+
+priv const MOST_OUTPUT: u64 = 67_108_864
+
+priv struct Lane {
+    waiting: Vec<LiveRun> = []
+    closed: bool = false
+    config: str
+}
+
+/// Take runs one at a time until the queue closes.
+pub fn live_worker(orders: std.sync.Channel<LiveOrder>, ran: std.sync.Channel<LiveRan>, engine: str, config: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let lane = Lane { config: config.clone() }
+    while !lane.closed {
+        if lane.waiting.is_empty() {
+            let next = try orders.recv()
+            let .Ok(order) = move next else { return }
+            let _ = lane.take(move order, 0, ran)
+            continue
+        }
+        let taken = try lane.waiting.remove(0)
+        let .Ok(job) = move taken else { return }
+        let serial = job.serial
+        if job.mounted != "" {
+            let checked = mounted_at(engine, job.mounted)
+            if checked != "" {
+                let _ = ran.send(LiveRan { serial, error: checked })
+                continue
+            }
+        }
+        let result = live_run(if job.program == "" { engine } else { job.program }, job, ran, orders, mut lane)
+        if job.sizes && result.error == "" { result.out = with_sizes(result.out) }
+        let _ = ran.send(move result)
+    }
+}
+
+/// True when the run `now` has to end.
+priv fn Lane.take(mut lane: Lane, move order: LiveOrder, now: u64, ran: std.sync.Channel<LiveRan>) -> bool needs { std.sys.Fs } {
+    match move order {
+        .Run(job) => { lane.waiting.push(job) }
+        // Small files do not wait for a long run.
+        .File { serial, work } => {
+            let done = try file_order(lane.config, work)
+            let _ = ran.send(match move done { .Ok(themes) => LiveRan { serial, themes }, .Err(e) => LiveRan { serial, error: e.text } })
+        }
+        .Stop(n) => {
+            if n == now { return true }
+            let kept: Vec<LiveRun> = []
+            for job in std.mem.take(mut lane.waiting) {
+                if job.serial != n { kept.push(job.clone()); continue }
+                let _ = ran.send(LiveRan { serial: n, stopped: true, error: "Cancelled before it started" })
+            }
+            lane.waiting = move kept
+        }
+        .Close => {
+            lane.closed = true
+            return true
+        }
+        _ => {}
+    }
+    false
+}
+
+priv fn said_by(bytes: [u8]) -> str {
+    let text = std.text.from_utf8_lossy(bytes).trim().clone()
+    shortened(text, 4000)
+}
+
+priv fn live_run(program: str, job: LiveRun, ran: std.sync.Channel<LiveRan>, orders: std.sync.Channel<LiveOrder>, mut lane: Lane) -> LiveRan needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let serial = job.serial
+    let cmd = std.sys.command(program)
+    for a in job.args { std.sys.arg(mut cmd, a) }
+    let started: Option<std.sys.IoChild> = try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())
+    let .Some(child) = move started else { return LiveRan { serial, error: "Could not start ${base_name(program)}" } }
+    if !job.input.is_empty() {
+        child.write_all(std.bytes.of_str(job.input)) catch { _ => {
+            std.sys.IoChild.abort(move child)
+            return LiveRan { serial, error: "Could not send the complete selection to the engine" }
+        } }
+    }
+    child.close_stdin()
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let lines: u64 = 0
+    let counted: u64 = 0
+    let told = std.sys.Clock.now()
+    let open = true
+    while open {
+        loop {
+            let next = orders.try_recv()
+            let .Ok(order) = move next else { break }
+            if order is .Pause(n) { if n == serial { hold(child.pid(), "-STOP") } }
+            if order is .Resume(n) { if n == serial { hold(child.pid(), "-CONT") } }
+            let ends = lane.take(move order, serial, ran)
+            if ends {
+                std.sys.IoChild.abort(move child)
+                return LiveRan { serial, stopped: true, lines, out: out.to_str() ?? "", said: said_by(err), error: "Cancelled" }
+            }
+        }
+        match try child.read_stdout_within(mut out, 60_000_000) {
+            .Ok(n) => if n == 0 { open = false }
+            .Err(e) => if !(e.kind is .TimedOut) { open = false }
+        }
+        // Warnings must not fill their pipe and stop the engine.
+        while (try child.read_stderr_within(mut err, 0)) is .Ok(n) { if n == 0 { break } }
+        while counted < out.len() {
+            if out.byte(counted) == '\n' { lines += 1 }
+            counted += 1
+        }
+        if out.len() > MOST_OUTPUT || err.len() > MOST_OUTPUT {
+            std.sys.IoChild.abort(move child)
+            return LiveRan { serial, lines, error: "The answer is too large; choose a smaller folder" }
+        }
+        let now = std.sys.Clock.now()
+        if lines > 0 && now - told > 200_000_000 {
+            told = now
+            let _ = ran.send(LiveRan { serial, done: false, lines })
+        }
+    }
+    while (try child.read_stderr_within(mut err, 2_000_000_000)) is .Ok(n) { if n == 0 { break } }
+    let ended: Option<std.sys.Exit> = try child.wait()
+    let text = said_by(err)
+    let error = if ended == .Some(std.sys.Exit.Code(0)) { "" } else if text == "" { "${base_name(program)} stopped without a reason" } else { text.clone() }
+    let .Ok(all) = try out.to_str() else { return LiveRan { serial, lines, error: "The answer is not UTF-8" } }
+    LiveRan { serial, lines, out: all, said: text, error }
+}
+
+/// Pause or resume a copy. The process is our own child and has not been waited for.
+priv fn hold(pid: u32, how: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/kill")
+    std.sys.arg(mut cmd, how)
+    std.sys.arg(mut cmd, "$pid")
+    let _ = try std.sys.run_bytes(cmd, 4096)
+}
+
+priv fn mounted_at(engine: str, path: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    let real = std.sys.Fs.resolve(path) catch { e => return "$path: ${e.kind.message()}" }
+    let cmd = std.sys.command(engine)
+    std.sys.arg(mut cmd, "drives")
+    let listed = try std.sys.run_bytes(cmd, 1_048_576)
+    let .Ok(r) = move listed else { return "Could not look for drives" }
+    for line in (std.text.from_utf8_slice(r.stdout) ?? "").lines() {
+        if line.split("\t")[0] == real { return "" }
+    }
+    "Eject unsupported: path is not a discovered removable volume mount root"
+}
+
+priv fn with_sizes(text: str) -> str needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    for line in text.lines() {
+        let parts = line.split("\t")
+        let path = parts[parts.len() - 1]
+        if !path.starts_with("/") { continue }
+        let now = try std.sys.Fs.stat(path)
+        if now is .Ok(s) { out.push_str("$line\t${s.len}\t${s.modified.ns / 1_000_000}\n") } else { out.push_str("$line\t0\t0\n") }
+    }
+    out.to_str() ?? ""
+}

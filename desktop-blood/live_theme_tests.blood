@@ -1,0 +1,45 @@
+/// Theme families written for Zed, and what this desktop makes of them.
+namespace shadowroom.desktop
+
+test "a Zed family with comments and spare commas becomes palettes" {
+    let family = "\u{feff}{ // two themes\n \"name\": \"Pair\", \"themes\": [\n {\"name\":\"Pair Night\",\"appearance\":\"dark\",\"style\":{\"background\":\"#101112\",\"panel.background\":\"#202122ff\",\"text\":\"#eee\",\"text.muted\":\"#808080\",\"error\":null,\"players\":[],}},\n /* and */ {\"name\":\"Pair // Day\",\"appearance\":\"light\",\"style\":{\"text\":\"rgb(1,2,3)\"}},\n ], }"
+    let themes = zed_themes(family)?
+    assert themes.len() == 2 && themes[0].name == "Pair Night" && !themes[0].light && themes[1].name == "Pair // Day" && themes[1].light
+    let night = themes[0].theme
+    assert night.background == bloodui.rgba(0x101112FF) && night.text == bloodui.rgba(0xEEEEEEFF)
+    // Left out, null or in another notation: the built-in theme of that appearance.
+    assert night.error == theme_dark().error && night.pick == theme_dark().pick && themes[1].theme.text == theme_light().text
+    // 40 % of the panel over the background, and 65 % of the muted text over the panel.
+    assert night.well == bloodui.rgba(0x161718FF) && night.control == bloodui.rgba(0x5E5F5FFF)
+}
+
+test "the built-in palette comes out of its own Zed colors" {
+    // From src/theme.rs, with the alpha that gen_assets.py wrote into palettes.blood.
+    let text = "{\"name\":\"Same\",\"style\":{\"panel.background\":\"#181818\",\"ghost_element.hover\":\"#ffffff08\",\"shadowroom.scrim.modal\":\"#00000099\"}}"
+    let made = zed_themes(text)?[0].theme
+    assert made.panel == theme_dark().panel && made.hover == theme_dark().hover
+    assert blended(0x12345600, 0xFFFFFFFF) == 0x12345600 && blended(0x123456FF, 0xFFFFFFFF) == 0x123456FF
+}
+
+test "damaged theme files are refused with the reason" {
+    let cases: Vec<(str, str)> = [
+        ("nonsense", "Invalid Zed theme JSON")
+        ("{ /* never closed", "Unterminated JSON block comment")
+        ("{\"themes\":{}}", "must be an array")
+        ("[]", "contains no themes")
+        ("[7]", "must be an object")
+        ("{\"style\":{}}", "requires a name")
+        ("{\"name\":\"A\",\"appearance\":\"dusk\",\"style\":{}}", "invalid appearance \"dusk\"")
+        ("{\"name\":\"A\"}", "requires a style object")
+        ("{\"name\":\"Shadowroom Dark\",\"style\":{}}", "built-in theme")
+        ("{\"name\":\"A\\u0009B\",\"style\":{}}", "control characters")
+    ]
+    for c in cases {
+        match try zed_themes(c.0) {
+            .Ok(_) => fail Problem { text: "${c.0} was accepted" }
+            .Err(e) => if !e.text.contains(c.1) { fail Problem { text: "${c.0} is refused with ${e.text}" } }
+        }
+    }
+    let colors: Vec<(str, Option<u32>)> = [("#abc", .Some(0xAABBCCFF)), ("#abcd", .Some(0xAABBCCDD)), (" #0102037f ", .Some(0x0102037F)), ("Transparent", .Some(0)), ("#12", .None), ("#12345g", .None), ("red", .None), ("", .None)]
+    for c in colors { assert hex_color(c.0) == c.1 }
+}

@@ -1,0 +1,144 @@
+/// Selection and caret positions are UTF-8 byte offsets. Movement uses grapheme boundaries.
+namespace shadowroom.desktop
+
+pub fn State.typing(s: State) -> bool { s.dialog is .Palette | .Search | .Folder | .Export | .Entry }
+
+pub fn State.caret_at(s: State) -> u64 {
+    s.query.floor_char_boundary(std.num.min(s.caret, s.query.len()))
+}
+
+pub fn State.selected_text(s: State) -> (u64, u64) {
+    let here = s.caret_at()
+    let other = s.query.floor_char_boundary(std.num.min(s.selection ?? here, s.query.len()))
+    (std.num.min(here, other), std.num.max(here, other))
+}
+
+pub fn State.insert_text(mut s: State, value: str) {
+    if !s.typing() { return }
+    let (lo, hi) = s.selected_text()
+    let lines = value.lines()
+    let text = if lines.is_empty() { "" } else { lines[0].clone() }
+    let room = 4096 - std.num.min(4096u64, s.query.len() - (hi - lo))
+    let n = text.floor_char_boundary(std.num.min(room, text.len()))
+    let replaced = "${s.query[0..lo]}${text[0..n]}${s.query[hi..s.query.len()]}"
+    s.reset_caret()
+    s.query = move replaced
+    s.caret = lo + n
+    s.selection = .None
+    s.input_error = ""
+    s.choice = 0
+    s.focus_visible = false
+    s.dirty = true
+}
+
+pub fn State.edit_key(mut s: State, k: bloodui.Keystroke) -> bool {
+    let ctrl = k.modifiers.control || k.modifiers.platform
+    let at = s.caret_at()
+    let (lo, hi) = s.selected_text()
+    let len = s.query.len()
+    if ctrl {
+        match k.key {
+            "v" => { s.ops.push(.Paste); return true }
+            "a" => { s.selection = .Some(0); s.caret = len; return true }
+            "c" | "x" => {
+                if lo != hi {
+                    s.ops.push(.Copy(s.query[lo..hi].clone()))
+                    if k.key == "x" { s.insert_text("") }
+                }
+                return true
+            }
+            _ => {}
+        }
+    }
+    let left = if at > 0 { std.text.prev_grapheme(s.query, at) } else { 0 }
+    let right = if at < len { std.text.next_grapheme(s.query, at) } else { len }
+    match k.key {
+        "left" | "right" | "home" | "end" => {
+            if k.modifiers.shift {
+                if s.selection.is_none() { s.selection = .Some(at) }
+            } else { s.selection = .None }
+            s.caret = match k.key {
+                "left" => if ctrl { 0 } else if !k.modifiers.shift && lo != hi { lo } else { left }
+                "right" => if ctrl { len } else if !k.modifiers.shift && lo != hi { hi } else { right }
+                "home" => 0
+                _ => len
+            }
+            s.focus_visible = false
+            return true
+        }
+        "backspace" | "delete" => {
+            if len == 0 && k.key == "backspace" && (s.dialog is .Folder | .Export) {
+                let up = parent_of(s.place)
+                s.run("browse:$up")
+                return true
+            }
+            if lo == hi {
+                s.selection = .Some(if k.key == "delete" { if ctrl { len } else { right } } else if ctrl { 0 } else { left })
+            }
+            s.insert_text("")
+            return true
+        }
+        _ => {}
+    }
+    if !ctrl && !k.modifiers.alt && k.key_char is .Some(text) { s.insert_text(text); return true }
+    false
+}
+
+/// The native host supplies monotonic nanoseconds. A fresh edit always shows the caret
+/// immediately. Reduced motion keeps it solid and an unfocused window does no blink work.
+pub fn State.reset_caret(mut s: State) {
+    s.blink_after = 0
+    s.caret_hidden = false
+}
+
+pub fn State.tick_caret(mut s: State, now: u64, focused: bool) {
+    if !s.typing() || !focused || s.system.reduced_motion || (s.focus_visible && s.focus != "field") {
+        if s.caret_hidden { s.dirty = true }
+        s.reset_caret()
+        return
+    }
+    if s.blink_after == 0 { s.blink_after = now + 560_000_000 }
+    else if now >= s.blink_after {
+        s.caret_hidden = !s.caret_hidden
+        s.blink_after = now + 560_000_000
+        s.dirty = true
+    }
+}
+
+/// Keep hit testing and the visible slice in step, even with a long Unicode path.
+pub fn State.field_start(s: State) -> u64 {
+    let room = std.num.max(4.0, (std.num.min(s.width - 32.0, 560.0) - 58.0) / 7.2).to_u64()
+    let first = s.caret_at()
+    let left: u64 = 0
+    while first > 0 && left < room {
+        let before = std.text.prev_grapheme(s.query, first)
+        left += std.text.str_width_range(s.query, before, first)
+        first = before
+    }
+    first
+}
+
+pub fn State.point_in_field(mut s: State, x: f32, extend: bool, twice: bool) {
+    if !s.typing() { return }
+    let at = s.field_start()
+    let left: f32 = 9.0
+    while at < s.query.len() {
+        let next = std.text.next_grapheme(s.query, at)
+        let w = std.text.str_width_range(s.query, at, next).to_f32() * 7.2
+        if x < left + w / 2.0 { break }
+        left += w
+        at = next
+    }
+    if twice {
+        s.selection = .Some(0)
+        s.caret = s.query.len()
+    } else {
+        if extend { if s.selection.is_none() { s.selection = .Some(s.caret_at()) } }
+        else { s.selection = .None }
+        s.caret = at
+    }
+    s.focus = "field"
+    s.focus_visible = false
+    s.reset_caret()
+    s.dirty = true
+}

@@ -1,0 +1,114 @@
+/// Optional Rust ingest migration. Only read the isolated SQLite snapshot.
+/// Never open a path obtained from a receipt. Import rechecks the full BLAKE3
+/// and the selected library boundary before treating any receipt as a match.
+namespace shadowroom.engine
+
+priv fn merge_history(db: shadowroom.sqlite.Database, copy: str, rows: [Restored]) -> str
+    needs { shadowroom.sqlite.Native } fails { shadowroom.sqlite.Error } {
+    let source = shadowroom.sqlite.Database.open(copy, true)?
+    defer source.close()
+    source.run("PRAGMA trusted_schema=OFF")?
+    source.run("PRAGMA query_only=ON")?
+    db.run("BEGIN IMMEDIATE")?
+    errdefer { db.rollback_on_error() }
+    let added = adopt_decisions(db, rows)?
+    let files = merge_receipts(source, db)?
+    let scopes = merge_counters(source, db)?
+    db.run("COMMIT")?
+    "decisions\t${rows.len()}\nadded\t${added}\nkept\t${rows.len() - added}\nhistory\t${files}\nsequences\t${scopes}\n"
+}
+
+priv fn legacy_table(db: shadowroom.sqlite.Database, table: str) -> bool needs { shadowroom.sqlite.Native } fails { shadowroom.sqlite.Error } {
+    let s = db.prepare("SELECT type='table' AND sql NOT LIKE 'CREATE VIRTUAL%' FROM sqlite_master WHERE name=?1")?
+    defer s.finish()
+    s.bind_text(db, 1, table)?
+    if !s.next(db)? { return false }
+    if s.int(0) != 1 { fail shadowroom.sqlite.Error { code: 26, message: "Expected a regular ${table} table" } }
+    true
+}
+
+priv fn receipt_path(path: str) -> bool {
+    path.len() <= 8192 && std.path.is_abs(path) && plain_name(path) && std.path.normalize(path) == path
+        && (media_path(path) || kind_of(path) == .Sidecar)
+}
+
+priv fn receipt_hash(hash: str) -> bool {
+    if hash.len() != 64 { return false }
+    for b in std.bytes.of_str(hash) {
+        if !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f') { return false }
+    }
+    true
+}
+
+/// Each Rust file record includes a list of destinations. Only its first
+/// destination is a primary. Selection marks have no verified destinations.
+priv fn merge_receipts(source: shadowroom.sqlite.Database, db: shadowroom.sqlite.Database) -> u64
+    needs { shadowroom.sqlite.Native } fails { shadowroom.sqlite.Error } {
+    if !legacy_table(source, "ingest_log")? { return 0 }
+    let sql = r#"SELECT json_extract(f.value,'$.source'), json_extract(f.value,'$.destinations[0]'),
+        json_extract(f.value,'$.size'), json_extract(f.value,'$.blake3'), l.imported_at, l.job_id
+        FROM ingest_log l, json_each(CASE WHEN length(l.data)<=4194304 AND json_valid(l.data)
+            THEN CASE WHEN json_type(l.data,'$.files')='array' AND coalesce(json_extract(l.data,'$.marked'),0)=0
+            THEN l.data END END, '$.files') f
+        WHERE f.type='object' AND typeof(l.imported_at)='integer' AND l.imported_at>=0
+            AND json_type(f.value,'$.size')='integer' AND json_type(f.value,'$.source')='text'
+            AND json_type(f.value,'$.blake3')='text' AND json_type(f.value,'$.destinations[0]')='text'
+        ORDER BY l.imported_at DESC"#
+    let records = source.prepare(sql)?
+    defer records.finish()
+    let put = db.prepare("INSERT INTO imports(hash,size,path) SELECT ?1,?2,?3 WHERE NOT EXISTS (SELECT 1 FROM imports WHERE path=?3)")?
+    defer put.finish()
+    let log = db.prepare("INSERT OR IGNORE INTO import_log(path,source,completed,job,hash) VALUES(?1,?2,?3,?4,?5)")?
+    defer log.finish()
+    let inserted: u64 = 0
+    while records.next(source)? {
+        let from = records.text(0); let to = records.text(1)
+        let size = records.int(2); let hash = records.text(3)
+        let job = records.text(5)
+        if !receipt_path(from) || !receipt_path(to) || from == to || extension(from) != extension(to)
+            || size < 0 || !receipt_hash(hash) || !plain_name(job) || job.len() > 1024 { continue }
+        put.again()
+        put.bind_text(db, 1, hash)?
+        put.bind_int(db, 2, size)?
+        put.bind_text(db, 3, to)?
+        let _ = put.next(db)?
+        if number(db, "SELECT changes()")? != 1 { continue }
+        log.again()
+        log.bind_text(db, 1, to)?
+        log.bind_text(db, 2, from)?
+        log.bind_int(db, 3, records.int(4))?
+        log.bind_text(db, 4, job)?
+        log.bind_text(db, 5, hash)?
+        let _ = log.next(db)?
+        inserted += 1
+    }
+    inserted
+}
+
+/// Repeating a migration may raise a counter, never add it twice or move it
+/// backward. Rust stores capture days as day:YYYY-MM-DD.
+priv fn merge_counters(source: shadowroom.sqlite.Database, db: shadowroom.sqlite.Database) -> u64
+    needs { shadowroom.sqlite.Native } fails { shadowroom.sqlite.Error } {
+    if !legacy_table(source, "ingest_sequences")? { return 0 }
+    let counters = source.prepare("SELECT key,value FROM ingest_sequences WHERE typeof(value)='integer' AND value BETWEEN 1 AND 999999999999999999 AND length(key)<=14")?
+    defer counters.finish()
+    let put = db.prepare("INSERT INTO sequences(scope,value) VALUES(?1,?2) ON CONFLICT(scope) DO UPDATE SET value=excluded.value WHERE excluded.value>sequences.value")?
+    defer put.finish()
+    let changed: u64 = 0
+    while counters.next(source)? {
+        let key = counters.text(0)
+        let scope = "stored"
+        if key != "stored" {
+            if !key.starts_with("day:") || key.len() != 14 { continue }
+            let day = key[4..14]
+            if (try std.time.parse_date(day)) is .Err(_) { continue }
+            scope = "day/${day}"
+        }
+        put.again()
+        put.bind_text(db, 1, scope)?
+        put.bind_int(db, 2, counters.int(1))?
+        let _ = put.next(db)?
+        if number(db, "SELECT changes()")? == 1 { changed += 1 }
+    }
+    changed
+}

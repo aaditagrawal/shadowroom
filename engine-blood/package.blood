@@ -1,0 +1,20 @@
+/// Shadowroom's backend and command line, without Rust. `build.sh` adds the
+/// kernels from `../kernels` and SQLite, then compiles a private copy.
+Package {
+    name: "shadowroom"
+    src: "."
+    entry: "shadowroom.engine.main"
+    deps: [Dep { name: "image", source: .Blood }]
+    ffi: Ffi {
+        symbols: ["sqlite3_*", "memcpy", "strnlen", "getuid", "geteuid", "lstat", "renameat2", "renamex_np",
+                  "@indirect", "dlopen", "dlsym", "dlclose", "open", "close", "access", "fstat", "pread",
+                  "pipe2", "fork", "setrlimit", "sigemptyset", "sigprocmask", "signal", "fcntl", "chdir", "dup2",
+                  "close_range", "execve", "_exit", "poll", "read", "waitpid", "kill", "clock_gettime", "atan2f", "cosf", "expf", "hypotf", "sinf"]
+        common: Link {
+            c_sources: ["sqlite/vendor/sqlite3.c"]
+            include_dirs: ["sqlite/vendor", "."]
+            c_flags: ["-DSQLITE_THREADSAFE=1", "-DSQLITE_DEFAULT_FOREIGN_KEYS=1", "-DHAVE_USLEEP=1", "-DHAVE_ISNAN", "-DHAVE_LOCALTIME_R", "-DSQLITE_OMIT_LOAD_EXTENSION"]
+        }
+        linux: Link { libs: ["m"] }
+    }
+}

@@ -1,0 +1,109 @@
+/// The few small files that automation keeps beside the settings: hosts, imported themes, and where
+/// the user was. All of them are private to the user and replaced as a whole.
+namespace shadowroom.desktop
+
+pub enum LiveFile {
+    /// Read, check and keep the Zed theme family at this path.
+    Theme(str)
+    /// The list of hosts, and the helper's file of the one that was added or, with "", removed.
+    Hosts { list: str, id: str, config: str }
+    /// View, filter and photo to come back to.
+    View(str)
+}
+
+/// What was kept, read once at the start.
+pub struct LiveKept {
+    /// The configuration folder without links.
+    pub folder: str = ""
+    pub hosts: str = ""
+    pub view: str = ""
+    pub themes: Vec<NamedTheme> = []
+}
+
+const HOST_LIST: str = "remote-hosts.json"
+const VIEW_FILE: str = "view.json"
+
+priv fn file_trouble(path: str, e: std.sys.IoError) -> Problem { Problem { text: "$path: ${e.kind.message()}" } }
+
+/// A folder that only its owner can use. A link or a shared folder is refused.
+priv fn private_folder(path: str) needs { std.sys.Fs } fails { Problem } {
+    if (try std.sys.Fs.lstat(path)) is .Err(_) { std.sys.Fs.create_dir_mode(path, 0o700) catch { e => fail file_trouble(path, e) } }
+    let s = std.sys.Fs.lstat(path) catch { e => fail file_trouble(path, e) }
+    if s.kind != .Dir { fail Problem { text: "$path: must be a folder" } }
+    if s.mode & 0o022 != 0 { fail Problem { text: "$path: others must not be able to write there" } }
+}
+
+pub fn keep_file(path: str, text: str) needs { std.sys.Fs } fails { Problem } {
+    let file = std.sys.AtomicFile.create(path, 0o600) catch { e => fail file_trouble(path, e) }
+    let wrote = try file.write_all(std.bytes.of_str(text))
+    if wrote is .Err(e) {
+        file.abort()
+        fail file_trouble(path, e)
+    }
+    let kept = try std.sys.AtomicFile.commit_durable(move file, .Stable)
+    if !kept.is_ok() { fail Problem { text: "$path: could not be saved" } }
+}
+
+priv fn read_small(path: str, most: u64) -> str needs { std.sys.Fs } fails { Problem } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, most) catch { e => fail file_trouble(path, e) }
+    bytes.to_str() catch { _ => fail Problem { text: "$path: not UTF-8" } }
+}
+
+/// Read a Zed theme family, check it, and keep a copy under the hash of its text.
+pub fn import_theme(config_dir: str, path: str) -> Vec<NamedTheme> needs { std.sys.Fs } fails { Problem } {
+    let s = std.sys.Fs.stat(path) catch { e => fail file_trouble(path, e) }
+    if s.kind != .File { fail Problem { text: "$path: must be a regular file" } }
+    if s.len > THEME_LIMIT { fail Problem { text: "Theme family exceeds 4 MB" } }
+    let text = read_small(path, THEME_LIMIT)?
+    let themes = zed_themes(text)?
+    let folder = std.path.join(config_dir, "themes")
+    private_folder(folder)?
+    let hash = std.hash.Blake3.new()
+    hash.update(std.bytes.of_str(text))
+    let name = std.enc.hex_str(hash.finish())
+    keep_file(std.path.join(folder, "imported-${name[0..16]}.json"), text)?
+    themes
+}
+
+/// Every theme that was imported before. A damaged file is left alone and skipped.
+pub fn saved_themes(config_dir: str) -> Vec<NamedTheme> needs { std.sys.Fs } {
+    let folder = std.path.join(config_dir, "themes")
+    let names: Vec<str> = []
+    for f in std.sys.Fs.list(folder) ?? [] { if f.name.starts_with("imported-") && f.name.ends_with(".json") { names.push(f.name.clone()) } }
+    names.sort()
+    let out: Vec<NamedTheme> = []
+    for name in names {
+        let read = try read_small(std.path.join(folder, name), THEME_LIMIT)
+        let .Ok(text) = move read else { continue }
+        let known = try zed_themes(text)
+        if known is .Ok(themes) { for t in themes { if out.len() < 256 { out.push(t.clone()) } } }
+    }
+    out
+}
+
+pub fn read_kept(config_dir: str) -> LiveKept needs { std.sys.Fs } {
+    LiveKept {
+        folder: std.sys.Fs.resolve(config_dir) ?? config_dir.clone()
+        hosts: read_small(std.path.join(config_dir, HOST_LIST), 1_048_576) catch { _ => "" }
+        view: read_small(std.path.join(config_dir, VIEW_FILE), 65_536) catch { _ => "" }
+        themes: saved_themes(config_dir)
+    }
+}
+
+/// Do one order. Themes that were read come back.
+pub fn file_order(config_dir: str, work: LiveFile) -> Vec<NamedTheme> needs { std.sys.Fs } fails { Problem } {
+    match work {
+        .Theme(path) => return import_theme(config_dir, path)?
+        .View(text) => keep_file(std.path.join(config_dir, VIEW_FILE), text)?
+        .Hosts { list, id, config } => {
+            let folder = std.path.join(config_dir, "hosts")
+            private_folder(folder)?
+            let place = std.path.join(folder, "$id.json")
+            // The list decides what exists, so a file is there before it is listed and gone after.
+            if config != "" { keep_file(place, config)? }
+            keep_file(std.path.join(config_dir, HOST_LIST), list)?
+            if config == "" { std.sys.Fs.remove(place) catch { e => if !(e.kind is .NotFound) { fail file_trouble(place, e) } } }
+        }
+    }
+    []
+}

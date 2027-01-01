@@ -1,0 +1,970 @@
+namespace shadowroom.desktop
+
+priv fn shoot() -> State {
+    let s = State {}
+    s.features = ["label", "export", "trash", "info", "duplicates", "groups", "eyes", "eye-boxes", "mark",
+        "index", "browse", "cameras", "app-trash", "restore", "trash-list", "related", "delete", "catalog",
+        "import-catalog", "rename", "rename-batch", "move", "rename-folder", "move-folder", "undo-move", "xmp",
+        "play", "video", "video-info", "import", "import-plan", "import-only", "backup", "sequence", "import-history", "drives"]
+    s.load("/shoot", [
+        Photo { path: "/shoot/A/01.jpg", name: "01.jpg", camera: "Alpha" }
+        Photo { path: "/shoot/A/02.jpg", name: "02.jpg", camera: "Beta", flag: 1 }
+        Photo { path: "/shoot/AB/03.jpg", name: "03.jpg", camera: "Alpha", rating: 4 }
+        Photo { path: "/shoot/B/04.MP4", name: "04.MP4", info: [("duration_ms", "8200")] }
+        Photo { path: "/shoot/B/05.jpg", name: "05.jpg", trashed: true }
+    ])
+    s
+}
+
+priv fn send_key(mut s: State, key: str) {
+    let parsed: Option<bloodui.Keystroke> = try bloodui.Keystroke.parse(key)
+    let k = parsed ?? bloodui.Keystroke { key: key.clone() }
+    s.key(k, [])
+}
+
+priv fn latest_job(s: State) -> LibraryJob {
+    let i = s.ops.len()
+    while i > 0 {
+        i -= 1
+        if s.ops[i] is .Library(job) { return job.clone() }
+    }
+    LibraryJob { kind: "absent", args: [] }
+}
+
+test "folders respect component boundaries and cameras compose with decisions" {
+    let s = shoot()
+    assert s.shown == [0, 1, 2, 3]
+    assert s.count(.All) == 4 && s.count(.Trash) == 1
+    s.run("scope:/shoot/A")
+    assert s.shown == [0, 1] && s.cameras().len() == 2
+    s.run("filter:picks")
+    s.run("camera:Alpha")
+    assert s.shown.is_empty() && s.filter == .Picks
+    s.run("camera:Alpha")
+    assert s.shown == [1] && s.camera.is_none()
+    s.run("filter:all")
+    assert s.shown == [0, 1] && s.scope == "/shoot/A"
+    s.run("clear-filters")
+    s.run("camera:")
+    assert s.shown == [3]
+    s.run("clear-filters")
+    s.run("filter:videos")
+    assert s.shown == [3]
+}
+
+test "catalog metadata indexes by full path and preserves newer decisions" {
+    let s = shoot()
+    s.run("choose:cameras")
+    let job = latest_job(s)
+    assert job.kind == "index" && job.durable && s.pending == 1
+    s.library_result(job, "2\t0\tred\t2026-01-02\tGamma\t20x30\t/shoot/A/01.jpg\n0\t-1\tnone\t2026-01-01\tBeta\t30x40\t/shoot/A/02.jpg\ninvalid\n", "")
+    assert s.photos[0].camera == "Gamma" && s.photos[0].label == 1 && s.photos[0].rating == 2
+    assert s.photos[1].flag == 1
+    assert s.indexed && !s.indexing
+    s.run("camera:Gamma")
+    assert s.shown == [0] && s.dialog == .None
+    s.run("clear-filters")
+    s.run("sort:stars")
+    assert s.shown[0] == 2 && s.current() == .Some(0)
+    s.run("reverse")
+    assert s.shown[s.shown.len() - 1] == 2 && s.current() == .Some(0)
+}
+
+test "group controls send the chosen mode gap and distance and invalidate old groups" {
+    let s = shoot()
+    s.group_gap = 440
+    s.group_distance = 6
+    s.run("group:time")
+    let old = s.gen
+    assert s.checking == .Some(.Bursts)
+    assert check_args(.Bursts, "/shoot", s.check_options()) == ["groups", "/shoot", "time", "440", "6"]
+    s.run("group:visual")
+    s.checked_step(.Bursts, old, [("/shoot/A/01.jpg", 2, 0), ("/shoot/A/02.jpg", 2, 0)], "")
+    assert s.photos[0].burst == 0 && !s.check_done(.Bursts)
+    let now = s.gen
+    s.checked_step(.Bursts, now, [("/shoot/A/01.jpg", 1, 0), ("/shoot/A/02.jpg", 1, 0)], "")
+    s.run("check:bursts")
+    assert s.shown == [0, 1]
+    s.run("group:off")
+    assert s.photos[0].burst == 0 && s.shown.len() == 4
+}
+
+test "eye checks skip videos and trash and retain bounded normalized face boxes" {
+    let s = shoot()
+    s.run("sensitivity:high")
+    assert s.check_options().sensitivity == "high"
+    let sent = false
+    for op in s.ops { if op is .Check { files, options, .. } {
+        sent = files.len() == 3 && options.boxes && !files.contains("/shoot/B/04.MP4") && !files.contains("/shoot/B/05.jpg")
+    } }
+    assert sent
+    let boxes = parse_boxes("100\t500\t1000\t2500\t1\t91\t/shoot/A/01.jpg\n9500\t500\t900\t200\t0\t4\t/shoot/A/02.jpg\n10000\t10\t2\t3\t0\t0\t/bad\nbad\n")
+    assert boxes.len() == 2 && boxes[1].1.width == 500
+    let gen = s.gen
+    s.add_boxes(gen, boxes)
+    s.checked_step(.Eyes, gen, [("/shoot/A/01.jpg", 1, 1), ("/shoot/A/02.jpg", 0, 1), ("/shoot/AB/03.jpg", 0, 0)], "")
+    assert s.photos[0].outlines.len() == 1 && s.photos[0].judged && !s.photos[3].judged
+    assert s.eyes_failed == 0 && s.photos[0].flag == 0
+    s.run("face:0")
+    assert s.mode == .Review && s.eye_focus == .Some(0)
+    s.step(1, false)
+    assert s.eye_focus.is_none()
+}
+
+test "blink decisions wait for confirmation and protect picks and unmatched groups" {
+    let s = shoot()
+    s.checked[1] = true
+    s.checked[2] = true
+    for i in 0..3 {
+        s.photos[i].judged = true
+        s.photos[i].faces = 1
+        s.photos[i].burst = if i == 2 { 2 } else { 1 }
+        s.photos[i].closed = if i == 1 { 0 } else { 1 }
+    }
+    s.run("eye-reject")
+    assert s.dialog == .Confirm && s.plan == ["/shoot/A/01.jpg"] && s.photos[0].flag == 0
+    s.run("confirm")
+    assert s.photos[0].flag == -1 && s.photos[1].flag == 1 && s.photos[2].flag == 0
+    s.run("undo")
+    assert s.photos[0].flag == 0
+    s.run("eye-policy:always")
+    s.photos[1].closed = 1
+    s.run("eye-reject")
+    assert s.plan.len() == 2
+    s.run("confirm")
+    assert s.photos[0].flag == -1 && s.photos[1].flag == 1 && s.photos[2].flag == -1
+    s.run("undo")
+    assert s.photos[0].flag == 0 && s.photos[2].flag == 0
+}
+
+test "Trash is cancel by default and cannot proceed while file counts are pending" {
+    let s = shoot()
+    send_key(mut s, "delete")
+    let first = latest_job(s)
+    assert s.dialog == .Trash && s.focus == "close" && first.kind == "related" && !first.durable
+    s.run("trash-now")
+    assert s.pending == 0 && s.dialog == .Trash
+    send_key(mut s, "enter")
+    assert s.dialog == .None && s.pending == 0
+    send_key(mut s, "shift-delete")
+    assert s.intent == "delete"
+    s.library_result(first, "media\t/shoot/A/01.jpg\n", "")
+    assert s.planning && s.pending == 0
+    let job = latest_job(s)
+    s.library_result(job, "media\t/shoot/A/01.jpg\nshared\t/shoot/A/01.xmp\n", "")
+    assert s.details.len() == 2 && s.details[1].starts_with("Stays")
+    send_key(mut s, "enter")
+    assert s.pending == 0 && s.dialog == .None
+}
+
+test "confirmed physical deletion is explicit and drains before quitting" {
+    let s = shoot()
+    send_key(mut s, "shift-delete")
+    let plan = latest_job(s)
+    s.library_result(plan, "media\t/shoot/A/01.jpg\n", "")
+    let c = Ctx { th: theme_dark(), shelf: Shelf {}, controls: [] }
+    let _ = view(s, mut c)
+    s.key(bloodui.Keystroke { key: "tab" }, c.controls)
+    assert s.focus == "trash-now"
+    s.key(bloodui.Keystroke { key: "enter" }, c.controls)
+    let job = latest_job(s)
+    assert job.durable && job.args == ["delete", "--permanent", "/shoot/A/01.jpg"]
+    assert s.changing_files && s.pending == 1
+    s.request_quit()
+    s.ops = []
+    assert !s.can_exit()
+    s.library_result(job, "", "")
+    assert s.photos.len() == 4 && !s.changing_files
+    s.pending = 0
+    assert s.can_exit()
+}
+
+test "app trash can be restored and replayed without changing a decision" {
+    let s = shoot()
+    s.go(1, false)
+    s.app_trash = true
+    s.run("trash")
+    let plan = latest_job(s)
+    s.library_result(plan, "media\t/shoot/A/02.jpg\n", "")
+    s.run("trash-now")
+    let job = latest_job(s)
+    assert job.args == ["trash", "--app", "/shoot/A/02.jpg"]
+    s.library_result(job, "", "")
+    assert s.photos[1].trashed && s.photos[1].flag == 1 && s.count(.Trash) == 2
+    s.run("undo")
+    let restore = latest_job(s)
+    assert restore.args == ["restore", "/shoot/A/02.jpg"]
+    s.library_result(restore, "", "")
+    assert !s.photos[1].trashed && s.photos[1].flag == 1 && s.redo.len() == 1
+    s.run("redo")
+    let again = latest_job(s)
+    s.library_result(again, "", "")
+    s.run("filter:trash")
+    assert s.shown == [1, 4]
+    s.run("restore")
+    assert latest_job(s).kind == "restore"
+}
+
+test "renaming validates a basename and batch rename previews without writing" {
+    let s = shoot()
+    send_key(mut s, "shift-f2")
+    assert s.dialog == .Entry && s.editing == "rename"
+    s.fill("../unsafe")
+    send_key(mut s, "enter")
+    assert s.dialog == .Entry && !s.input_error.is_empty() && s.pending == 0
+    s.fill("Evening.jpg")
+    send_key(mut s, "enter")
+    assert s.dialog == .Confirm && s.pending == 0
+    s.run("confirm")
+    assert latest_job(s).args == ["rename", "/shoot/A/01.jpg", "Evening.jpg"]
+    let t = shoot()
+    t.go(1, true)
+    t.run("edit:rename")
+    t.fill("{date}_{seq:3}")
+    send_key(mut t, "enter")
+    let plan = latest_job(t)
+    assert !plan.durable && plan.args.contains("--dry-run") && t.planning
+    t.library_result(plan, "/shoot/A/01.jpg\t/shoot/A/one.jpg\n/shoot/A/02.jpg\t/shoot/A/two.jpg\n", "")
+    assert t.details.len() == 2 && !t.planning
+    t.run("confirm")
+    assert latest_job(t).kind == "rename-batch" && !latest_job(t).args.contains("--dry-run")
+}
+
+test "selected imports send only checked files and verify the plan before writing" {
+    let s = shoot()
+    s.set_mode(.Import)
+    send_key(mut s, "shift-right")
+    send_key(mut s, "space")
+    assert s.import_files() == ["/shoot/AB/03.jpg", "/shoot/B/04.MP4"]
+    assert s.selected_count() == 2
+    s.backup = "/backup"
+    s.day_start = 3
+    s.video_folder = "Clips"
+    s.naming = "{job}_{seq_day:4}"
+    s.job_code = "Trip"
+    s.prepare_import("/library")
+    let job = latest_job(s)
+    assert job.kind == "import-plan" && job.args.contains("--backup") && job.args.contains("--only")
+    assert job.args.contains("--video-folder") && job.args.contains("--day-start") && !job.args.contains("/shoot/A/02.jpg")
+    assert !job.durable && s.pending == 0
+    s.library_result(job, "NEW\t/shoot/AB/03.jpg\t/library/Trip_0001.jpg\nSEEN\t/shoot/B/04.MP4\t/library/Clips/movie.mp4\n", "")
+    assert !s.photos[3].checked_in
+    s.run("confirm")
+    let sent = latest_job(s)
+    assert sent.kind == "import" && !sent.args.contains("--dry-run") && s.pending == 1 && s.importing
+    send_key(mut s, "ctrl-q")
+    assert s.quitting && !s.can_exit()
+}
+
+test "the video worker has one disposable generation and never replaces a still" {
+    let s = shoot()
+    s.go(3, false)
+    send_key(mut s, "v")
+    assert s.mode == .Review && s.player.playing
+    let serial = s.player.serial
+    let .Some(request) = s.take_clip_request() else { assert false; return }
+    assert request.path == "/shoot/B/04.MP4" && !request.one
+    assert clip_args(request).contains("image2pipe")
+    send_key(mut s, "shift-right")
+    assert s.player.at_ms == 5000 && s.player.serial != serial
+    send_key(mut s, "space")
+    assert !s.player.playing
+    s.seek_clip(40000)
+    assert s.player.at_ms == 8100 && s.player.sample
+    let prior = s.player.serial
+    s.step(-1, false)
+    s.align_clip()
+    assert s.player.path == "" && !s.player.playing && s.player.serial != prior
+    send_key(mut s, "space")
+    assert s.zoom == 1.0 && s.player.path == ""
+    assert !is_video("still.jpg") && is_video("recording.MOV")
+}
+
+test "the clip stream accepts complete BMP headers with bounded 24-bit rows only" {
+    let bytes = std.bytes.Bytes.zeroed(54)
+    bytes.set(0, 'B')
+    bytes.set(1, 'M')
+    bytes.put_u32_le(2, 78)
+    bytes.put_u32_le(18, 3)
+    bytes.put_u32_le(22, 2)
+    assert clip_header(bytes.view_of()).is_some()
+    bytes.put_u32_le(18, 40000)
+    assert clip_header(bytes.view_of()).is_none()
+    assert clip_header([]).is_none()
+    assert video_time(71234) == "1:11.2"
+}
+
+test "Unicode editing uses whole graphemes and shortcuts cannot rate through an entry" {
+    let s = shoot()
+    s.run("edit:job")
+    s.fill("Aé東")
+    send_key(mut s, "left")
+    send_key(mut s, "backspace")
+    assert s.query == "A東" && s.caret == 1
+    send_key(mut s, "shift-right")
+    s.insert_text("👋")
+    assert s.query == "A👋"
+    send_key(mut s, "ctrl-a")
+    send_key(mut s, "4")
+    assert s.query == "4" && s.photos[0].rating == 0
+    send_key(mut s, "ctrl-q")
+    assert s.quitting && s.query == "4"
+}
+
+test "menus have reachable action paths and Enter cancels every file confirmation" {
+    let s = shoot()
+    send_key(mut s, "shift-f10")
+    assert s.dialog == .Choices && s.choices == "photo"
+    send_key(mut s, "p")
+    assert s.dialog == .None && s.photos[0].flag == 1
+    for mode in [Mode.Import, Mode.Catalog, Mode.Review, Mode.Compare, Mode.Survey] {
+        for dialog in [Dialog.Choices, Dialog.Entry, Dialog.Confirm, Dialog.Report, Dialog.Trash, Dialog.Unsaved] {
+            for spec in ["ctrl-q", "cmd-q"] {
+                let a = shoot()
+                a.set_mode(mode)
+                a.open_dialog(dialog)
+                a.focus_visible = true
+                a.focus = "confirm"
+                a.query = "keep"
+                send_key(mut a, spec)
+                assert a.quitting && a.pending == 0 && a.query == "keep"
+            }
+        }
+    }
+}
+
+test "all workflow controls and feature-dependent menus have unique accessible IDs" {
+    let s = shoot()
+    for which in ["photo", "library", "folders", "recent", "cameras", "groups", "eyes", "filters", "drives", "import", "labels", "ratings", "duplicates", "themes", "preferences", "network"] {
+        s.open_choices(which)
+        assert !s.rows().is_empty()
+        let seen: Set<str> = Set.new()
+        for row in s.rows() { assert !row.0.is_empty() && seen.insert(row.2.clone()) }
+    }
+    for mode in [Mode.Catalog, Mode.Import, Mode.Review, Mode.Compare, Mode.Survey] {
+        s.dialog = .None
+        s.set_mode(mode)
+        let c = Ctx { th: theme_dark(), shelf: Shelf {}, controls: [] }
+        let _ = view(s, mut c)
+        let seen: Set<str> = Set.new()
+        for x in c.controls { assert !x.label.is_empty() && seen.insert(x.id.clone()) }
+    }
+}
+
+test "new culling and import preferences persist with bounded numeric fields" {
+    let s = shoot()
+    s.app_trash = true
+    s.sensitivity = "low"
+    s.automatic_eyes = true
+    s.group_mode = "time"
+    s.group_gap = 3200
+    s.group_distance = 4
+    s.naming = "{job}_{seq:4}"
+    s.backup = "/backups"
+    let t = State {}
+    assert t.apply_settings(s.settings_text()) == "/shoot"
+    assert t.app_trash && t.automatic_eyes && t.sensitivity == "low" && t.group_mode == "time"
+    assert t.group_gap == 3200 && t.group_distance == 4 && t.naming == s.naming && t.backup == "/backups"
+    let _ = t.apply_settings("day\t40\ndistance\t111\ngap\t0\n")
+    assert t.day_start == 23 && t.group_distance == 64 && t.group_gap == 1
+}
+test "separate decision saves only settle the fields they write" {
+    let s = shoot()
+    s.decide(.Rating(5))
+    s.decide(.Label(4))
+    assert s.decision_writes == 2 && s.pending == 2
+    let files: Vec<str> = ["/shoot/A/01.jpg"]
+    s.saved_decisions(files, 3, "unavailable")
+    s.saved_decisions(files, 4, "")
+    assert s.unsaved == files && s.decision_writes == 0
+    assert !s.file_change_allowed()
+    s.saved_decisions(files, decision_parts("-", "1", "-"), "")
+    assert s.unsaved == files
+    s.saved_decisions(files, decision_parts("4", "-", "-"), "")
+    assert s.unsaved.is_empty() && s.file_change_allowed()
+    s.saved_decisions(files, 4, "failed")
+    s.saved_decisions(files, 3, "")
+    assert s.unsaved == files
+    s.retry()
+    assert s.unsaved.is_empty() && s.decision_writes == 2
+    assert !s.file_change_allowed()
+    s.saved_decisions(files, 3, "")
+    s.saved_decisions(files, 4, "failed")
+    assert s.unsaved == files
+    s.saved_decisions(files, decision_parts("-", "-", "none"), "")
+    assert s.unsaved.is_empty() && s.file_change_allowed()
+}
+
+test "a failed batch keeps each unresolved path when a later batch overlaps" {
+    let s = shoot()
+    let a = s.photos[0].path.clone()
+    let b = s.photos[1].path.clone()
+    let c = s.photos[2].path.clone()
+    s.saved_decisions([a.clone(), b.clone()], 4, "disk full")
+    s.saved_decisions([a.clone(), b.clone()], 1, "disk full")
+    s.saved_decisions([b, c], 7, "")
+    assert s.unsaved == [a.clone()]
+    s.saved_decisions([a.clone()], 4, "")
+    assert s.unsaved == [a.clone()]
+    s.saved_decisions([a.clone()], 1, "")
+    assert s.unsaved.is_empty()
+    s.unsaved.push("/gone/photo.jpg")
+    s.retry()
+    assert s.unsaved == ["/gone/photo.jpg"] && s.pending == 0
+    s.loading = true
+    s.decide(.Flag(1))
+    assert s.photos[0].flag == 0 && s.ops.is_empty()
+}
+test "physical undo is bound to a path from the most recent local move" {
+    let s = shoot()
+    s.features.push("undo-move-expect")
+    s.rename_file("/shoot/A/01.jpg", "Rain.jpg")
+    s.library_result(latest_job(s), "/shoot/A/01.jpg\t/shoot/A/Rain.jpg\n/shoot/A/01.xmp\t/shoot/A/Rain.xmp\n", "")
+    assert s.loading && s.moved_paths.len() == 2
+    s.load("/shoot", [Photo { path: "/shoot/00.jpg", name: "00.jpg" }, Photo { path: "/shoot/A/Rain.jpg", name: "Rain.jpg" }])
+    assert s.current() == .Some(1)
+    s.run("undo")
+    assert s.dialog == .Confirm && s.intent == "undo-move" && s.focus == "close"
+    send_key(mut s, "enter")
+    assert !s.changing_files && s.dialog == .None && s.moved_paths.len() == 2
+    s.run("undo-move")
+    s.run("confirm")
+    let job = latest_job(s)
+    assert job.durable && job.args == ["undo-move", "--expect", "/shoot/A/Rain.jpg"]
+    s.library_result(job, "", "another window moved a file")
+    assert s.moved_paths.is_empty() && !s.changing_files && s.tone == .Bad
+    let old = shoot()
+    old.rename_file("/shoot/A/01.jpg", "Rain.jpg")
+    old.library_result(latest_job(old), "/shoot/A/01.jpg\t/shoot/A/Rain.jpg\n", "")
+    assert old.moved_paths.is_empty()
+}
+
+test "a folder move changes the open root and an unrelated load clears its undo" {
+    let s = shoot()
+    s.features.push("undo-move-expect")
+    s.run("edit:rename-folder")
+    s.fill("Evening")
+    s.run("apply-entry")
+    s.run("confirm")
+    let job = latest_job(s)
+    assert job.args == ["rename-folder", "/shoot", "Evening"]
+    s.library_result(job, "/shoot\t/Evening\n", "")
+    assert s.folder == "/Evening" && s.after_focus == "/Evening/A/01.jpg"
+    s.load("/Evening", [])
+    assert s.moved_paths.len() == 1 && !s.recent.contains("/shoot")
+    s.load("/other", [])
+    assert s.moved_paths.is_empty()
+}
+test "additional source folders are temporary, unique and keep independent checks" {
+    let s = shoot()
+    s.features.push("grouped-list")
+    s.set_mode(.Import)
+    s.run("check-none")
+    s.run("add-source")
+    assert s.source_add && s.dialog == .Folder
+    s.fill("/card two")
+    s.run("use-folder")
+    let job = latest_job(s)
+    assert job.args == ["list", "--grouped", "--labels", "/card two"] && s.adding == "/card two"
+    s.library_result(job, "0\t0\tnone\t/shoot/A/01.jpg\n0\t0\tnone\t/card two/new.mp4\n0\t0\tnone\t/card two/new.jpg\n", "")
+    assert s.shown.len() == 6 && s.import_files() == ["/card two/new.jpg", "/card two/new.mp4"]
+    s.run("check-videos")
+    assert s.import_files() == ["/shoot/B/04.MP4", "/card two/new.mp4"]
+    let args = s.import_args("/dest", s.import_files(), true)
+    assert args[4] == "--source" && args[5] == "/card two" && args[args.len() - 3] == "--only"
+    s.run("check-photos")
+    assert s.import_files().len() == 4
+    s.set_mode(.Catalog)
+    assert s.shown.len() == 4 && s.photos.len() == 5 && s.other_sources.is_empty()
+    s.library_result(job, "0\t0\tnone\t/card two/late.jpg\n", "")
+    assert s.photos.len() == 5
+}
+
+test "multiple backup destinations and day and collision controls survive settings" {
+    let s = shoot()
+    s.backup = "/second"
+    s.run("edit:add-backup")
+    s.fill("/second")
+    s.run("apply-entry")
+    assert s.dialog == .Entry && !s.input_error.is_empty()
+    s.fill("/third")
+    s.run("apply-entry")
+    s.run("shoot-day")
+    s.run("restart-day")
+    s.run("collision-policy")
+    let other = shoot()
+    let _ = other.apply_settings(s.settings_text())
+    let args = other.import_args("/dest", other.import_files(), false)
+    assert args.contains("--shoot-day") && args.contains("--restart-day") && args.contains("--collision") && args.contains("skip")
+    assert args.contains("/second") && args.contains("/third")
+    other.run("remove-backup:/third")
+    assert other.other_backups.is_empty() && other.backup == "/second"
+}
+test "panel resizing preserves a usable center and keyboard focus reveals clipped controls" {
+    let s = shoot()
+    s.width = 1000.0
+    s.height = 450.0
+    s.resize_panel(true, 490.0)
+    s.resize_panel(false, 500.0)
+    assert s.center_width() >= 416.0
+    s.side_limit = 300.0
+    s.info_limit = 240.0
+    s.scroll_panel(true, 600.0)
+    assert s.side_scroll == 300.0
+    let rows: Vec<Control> = [
+        Control { id: "start", label: "Start", role: .Button, area: 1, panel_y: 0.0 }
+        Control { id: "bottom", label: "Bottom", role: .Button, area: 1, panel_y: 580.0 }
+        Control { id: "size-side", label: "Library panel width", role: .Slider, area: 1 }
+    ]
+    let tab = bloodui.Keystroke { key: "tab" }
+    s.key(tab, rows)
+    assert s.focus == "start" && s.side_scroll == 0.0
+    s.key(tab, rows)
+    assert s.focus == "bottom" && s.side_scroll >= 235.0
+    s.key(tab, rows)
+    s.key(bloodui.Keystroke { key: "home" }, rows)
+    assert s.side_width() == panel_min(true)
+    s.key(bloodui.Keystroke { key: "right" }, rows)
+    assert s.side_width() == panel_min(true) + 12.0
+    s.key(bloodui.Keystroke { key: "enter" }, rows)
+    assert s.side_width() == SIDE_W
+    s.width = 1400.0
+    s.run("panel:info-more")
+    assert s.panel_width(false) == INFO_W + 24.0
+    let other = State {}
+    let _ = other.apply_settings(s.settings_text())
+    assert other.info_w == INFO_W + 24.0 && other.side_w == SIDE_W
+    other.run("panel:reset")
+    assert other.info_w == INFO_W && other.side_w == SIDE_W
+    other.focus_mode = true
+    other.set_mode(.Import)
+    assert !other.focus_mode
+}
+priv fn last_net(s: State) -> NetJob {
+    let n = s.ops.len()
+    while n > 0 {
+        n -= 1
+        if s.ops[n] is .Network(job) { return job.clone() }
+    }
+    NetJob { verb: "", host: "", serial: 0 }
+}
+
+test "network catalogs require explicit consent and complete source-bound metadata" {
+    let s = shoot()
+    s.run("edit:offline")
+    s.fill("/secure/host.json")
+    send_key(mut s, "enter")
+    let roots = last_net(s)
+    assert roots.args("/cache") == ["client", "roots", "--config", "/secure/host.json", "--cache", "/cache", "--offline"]
+    let reply = parse_network(roots, r#"{"device_id":"camera","roots":[{"id":"one","label":"Archive"}]}"#)
+    assert reply.choices.len() == 1 && reply.device == "camera"
+    s.network_result(roots, move reply)
+    assert s.dialog == .Choices && s.choices == "roots"
+    s.run("root:0")
+    let page = last_net(s)
+    assert page.verb == "list" && page.root == "one" && page.offline && page.device == "camera"
+    let line = r#"{"type":"photo","device_id":"camera","key":{"root_id":"one","relative_path":"Room/shot.jpg"},"metadata":{"source":{"type":"remote"},"path":"Room/shot.jpg","rating":3,"flag":"Pick","label":"Blue","width":4000,"height":2900,"camera":"Alpha"}}"#
+    let end = r#"{"type":"synced","returned":1,"count":1,"errors":0}"#
+    assert !parse_network(page, line).error.is_empty()
+    let wrong = page.clone()
+    wrong.device = "different"
+    assert !parse_network(wrong, "$line\n$end\n").error.is_empty()
+    let snapshot = parse_network(page, "$line\n$end\n")
+    assert snapshot.error.is_empty() && snapshot.photos.len() == 1
+    s.network_result(page, move snapshot)
+    assert s.net.active && s.photos[0].flag == 1 && s.photos[0].label == 4 && s.photos[0].camera == "Alpha"
+    assert s.folder.starts_with("remote://") && !s.recent.contains(s.folder)
+    assert !s.has("delete") && !s.has("export") && !s.has("mark")
+    for action in ["trash", "delete", "edit:rename", "reveal", "export", "mode:import", "index"] {
+        s.run(action)
+        assert s.mode == .Catalog && s.dialog == .None && !s.changing_files
+    }
+    s.decide(.Rating(5))
+    let write = last_net(s)
+    assert write.verb == "decide" && write.path == "Room/shot.jpg" && write.original == s.photos[0].path && s.decision_writes == 1
+    assert write.args("/cache") == ["client", "decide", "--config", "/secure/host.json", "--cache", "/cache",
+        "--rating", "5", "--flag", "pick", "--label", "blue", "--", "one", "Room/shot.jpg"]
+    s.saved_decisions([write.original.clone()], 7, "")
+    s.run("undo")
+    assert s.photos[0].rating == 3 && last_net(s).flags.contains("3")
+    let restored = State {}
+    assert restored.apply_settings(s.settings_text()) == "/shoot"
+    assert !restored.net.active && restored.net.hosts == ["/secure/host.json"] && restored.ops.is_empty()
+}
+
+test "cancelled network replies are ignored and local paths never become remote keys" {
+    let s = shoot()
+    s.request_roots_for("/secure/host.json", false, false)
+    let job = last_net(s)
+    assert s.net.busy && s.dialog == .None && !job.offline && !job.interactive
+    send_key(mut s, "escape")
+    s.network_result(job, NetReply { device: "unexpected", choices: [("id", "Old")] })
+    assert !s.net.busy && s.dialog == .None && s.folder == "/shoot" && s.net.choices.is_empty()
+    s.net.active = true
+    s.net.view = "remote://1/one"
+    for path in ["", "file", "/local", "remote://1/one/../x", "remote://1/one/sub//file", "remote://1/one2/other"] {
+        assert s.net.relative(path).is_empty()
+    }
+    assert s.net.relative("remote://1/one/--option.jpg") == "--option.jpg"
+    let preview_job = s.network_preview(PreviewJob { slot: "a", path: "remote://1/one/--option.jpg", edge: 2048, overlay: .None, out: "/tmp/unused.png" })
+    let args = preview_job.args("/cache")
+    assert args.contains("--offline") && args.contains("Fit") && args[args.len() - 3] == "--"
+}
+test "better blink alternatives protect equal counts and missing faces within a selection" {
+    let s = shoot()
+    let choices: Set<str> = Set.new()
+    for i in 0..3 {
+        let _ = choices.insert(s.photos[i].path.clone())
+        s.photos[i].judged = true
+        s.photos[i].burst = 1
+        s.photos[i].faces = 3
+        s.photos[i].closed = if i == 0 { 2 } else { 1 }
+    }
+    assert s.blink_candidates(choices, true) == ["/shoot/A/01.jpg"]
+    // A clearer alternative still needs at least as many judged faces.
+    s.photos[1].faces = 2
+    s.photos[2].flag = -1
+    assert s.blink_candidates(choices, true).is_empty()
+    s.photos[1].faces = 3
+    s.photos[1].closed = 2
+    assert s.blink_candidates(choices, true).is_empty()
+    s.photos[1].closed = 0
+    s.photos[1].burst = 2
+    assert s.blink_candidates(choices, true).is_empty()
+    assert s.blink_candidates(choices, false) == ["/shoot/A/01.jpg"]
+    let subset: Set<str> = Set.new()
+    let _ = subset.insert(s.photos[0].path.clone())
+    s.photos[1].burst = 1
+    assert s.blink_candidates(subset, true).is_empty()
+    s.set_mode(.Import)
+    s.run("eye-reject")
+    assert s.dialog == .None && !s.eye_action && s.ops.is_empty()
+}
+
+test "eye checks in the filtered view exclude hidden files and late failures disarm rejection" {
+    let s = shoot()
+    s.run("camera:Beta")
+    s.run("eye-badges")
+    assert s.badges && s.eye_partial && s.checking == .Some(.Eyes)
+    let .Check { files, .. } = s.ops[0] else { assert false; return }
+    assert files == ["/shoot/A/02.jpg"]
+    s.checked_step(.Eyes, s.gen, [("/shoot/A/02.jpg", 0, 3)], "")
+    assert s.checked[2] && s.photos[1].judged && !s.photos[0].judged
+    s.run("eye-badges")
+    assert !s.badges && s.photos[1].judged
+    s.run("clear-filters")
+    s.run("eye-reject")
+    assert s.checking == .Some(.Eyes) && !s.eye_partial
+    s.checked_step(.Eyes, s.gen, [("/shoot/A/01.jpg", 1, 1), ("/shoot/A/02.jpg", 0, 1)], "")
+    assert s.checking == .Some(.Bursts) && s.eye_action
+    s.checked_step(.Bursts, s.gen, [], "failed")
+    assert !s.eye_action && s.dialog == .None && s.eye_targets.is_empty()
+}
+
+test "a review filmstrip can narrow a catalog batch without losing other frames" {
+    let s = shoot()
+    s.go(2, true)
+    s.set_mode(.Review)
+    assert s.limited && s.shown == [0, 1, 2]
+    s.go(0, false)
+    s.go(1, true)
+    assert s.selected_count() == 2
+    s.refilter(s.current())
+    assert s.shown == [0, 1, 2] && s.selected_count() == 2
+    s.run("eye-reject")
+    assert s.eye_targets == ["/shoot/A/01.jpg", "/shoot/A/02.jpg"]
+    s.set_mode(.Catalog)
+    assert s.shown == [0, 1, 2, 3] && !s.limited
+}
+
+test "imported palette names survive reordered theme families and manual overrides" {
+    let warm = NamedTheme { name: "Orchard", light: true, theme: theme_light() }
+    let dark = NamedTheme { name: "Coal", theme: theme_dark() }
+    let s = shoot()
+    s.run("edit:theme")
+    s.fill("relative.json")
+    s.run("apply-entry")
+    assert s.dialog == .Entry && !s.input_error.is_empty()
+    s.fill("/themes/studio.jsonc")
+    s.run("apply-entry")
+    assert s.pending == 1 && s.dialog == .None && s.ops[0] is .ThemeFile(_)
+    s.loaded_themes([warm.clone(), dark.clone()], "")
+    assert s.dialog == .Choices && s.choices == "themes" && s.rows()[s.choice].0 == "Orchard"
+    send_key(mut s, "enter")
+    assert s.unsaved_preferences() && s.palette_name() != "Orchard"
+    s.run("pref-done")
+    assert s.palette_name() == "Orchard" && s.palette_light()
+    let other = State {}
+    let _ = other.apply_settings(s.settings_text())
+    let _ = other.add_themes([dark.clone(), warm.clone()])
+    other.apply_theme_preference()
+    assert other.theme == 5 && other.palette_name() == "Orchard"
+    other.run("theme:system")
+    assert !other.settings_text().contains("imported-theme")
+    other.loaded_themes([dark], "")
+    assert !other.palette_light() && other.palette_name() == "Coal"
+    other.loaded_themes([], "Invalid file")
+    assert other.tone == .Bad && other.palette_name() == "Coal"
+    other.height = 380.0
+    other.run("preferences")
+    assert other.dialog == .Choices && other.choices == "preferences"
+}
+
+test "duplicates can be intersected with flag filters without erasing groups" {
+    let s = shoot()
+    s.photos[0].copies = 3
+    s.photos[1].copies = 3
+    s.checked[0] = true
+    s.run("copies-only")
+    assert s.shown == [0, 1]
+    s.run("filter:picks")
+    assert s.shown == [1]
+    s.run("clear-filters")
+    assert !s.copies_only && s.shown == [0, 1, 2, 3] && s.photos[0].copies == 3
+}
+test "manual import marks respect checked paths and confirmation with no copies" {
+    let s = shoot()
+    s.features.push("mark-imported")
+    s.set_mode(.Import)
+    s.run("check-none")
+    s.run("import-check")
+    s.run("mark-imported")
+    assert s.dialog == .Confirm && s.plan == ["/shoot/A/01.jpg"]
+    send_key(mut s, "enter")
+    assert s.dialog == .None && s.pending == 0 && !s.changing_files
+    s.run("mark-imported")
+    s.run("confirm")
+    let job = latest_job(s)
+    assert job.durable && s.pending == 1 && s.changing_files && job.args == ["mark-imported", "/shoot/A/01.jpg"]
+    s.library_result(job, "/shoot/A/01.jpg\n", "")
+    assert s.import_files().is_empty() && !s.changing_files
+    s.run("import-check")
+    s.run("unmark-imported")
+    s.run("confirm")
+    let clear = latest_job(s)
+    assert clear.args == ["unmark-imported", "/shoot/A/01.jpg"]
+    s.library_result(clear, "", "Read failed")
+    assert s.tone == .Bad && !s.changing_files && s.import_files().len() == 1
+}
+
+test "deep check reuses the plan for copying and backup repairs need no new primary" {
+    let s = shoot()
+    s.features.push("deep-check")
+    s.set_mode(.Import)
+    s.day_start = 0
+    send_key(mut s, "d")
+    assert s.dialog == .Export && s.deep_check
+    s.prepare_import("/library")
+    let plan = latest_job(s)
+    assert plan.args.contains("--deep-check") && plan.args.contains("--day-start") && plan.args.contains("0")
+    s.library_result(plan, "SEEN\t/shoot/A/01.jpg\t/library/other.jpg\n", "")
+    assert s.input_error.is_empty()
+    s.run("confirm")
+    let job = latest_job(s)
+    assert job.durable && job.args.contains("--deep-check") && !job.args.contains("--dry-run")
+    let t = shoot()
+    t.set_mode(.Import)
+    t.backup = "/backup"
+    t.prepare_import("/library")
+    let repair = latest_job(t)
+    repair.summary = "0 new, 1 backup files, 1 already imported, 0 failed"
+    t.library_result(repair, "SEEN\t/shoot/A/01.jpg\t/library/01.jpg\n", "")
+    assert t.input_error.is_empty() && t.details[0].contains("1 backup files")
+    t.run("confirm")
+    assert latest_job(t).args.contains("--backup") && !latest_job(t).args.contains("--deep-check")
+}
+
+test "actions in Import use source checks and search clears the duplicate restriction" {
+    let s = shoot()
+    s.copies_only = true
+    s.run("show:1")
+    assert !s.copies_only && s.active() == .Some(1)
+    s.set_mode(.Import)
+    send_key(mut s, "shift-f10")
+    assert s.dialog == .Choices && s.choices == "photo"
+    let found = false
+    for row in s.choice_rows() {
+        assert row.2 != "delete" && row.2 != "trash" && row.2 != "edit:rename"
+        if row.2 == "import-check" { found = true }
+    }
+    assert found
+    send_key(mut s, "space")
+    assert !s.photos[1].checked_in
+}
+test "linked and independent Compare transforms follow focus and swapped photos" {
+    let s = shoot()
+    s.go(1, false)
+    send_key(mut s, "c")
+    assert s.mode == .Compare && s.compare_sync && !s.on_left
+    s.run("zoom-to:200")
+    s.pan_x = 24.0
+    assert s.pane_view(true) == (2.0, 24.0, 0.0)
+    send_key(mut s, "shift-c")
+    assert !s.compare_sync
+    send_key(mut s, "tab")
+    assert s.on_left && s.pan_x == 24.0
+    s.run("zoom-to:400")
+    s.pan_x = -32.0
+    s.pan_y = 12.0
+    assert s.pane_view(false) == (2.0, 24.0, 0.0)
+    s.run("side:right")
+    assert !s.on_left && s.zoom == 2.0 && s.pan_x == 24.0
+    s.run("swap")
+    assert s.pane_view(false) == (4.0, -32.0, 12.0)
+    assert s.pane_view(true) == (2.0, 24.0, 0.0)
+    s.run("compare-sync")
+    assert s.compare_sync && s.pane_view(true) == s.pane_view(false)
+    s.run("mode:review")
+    assert s.zoom == 0.0 && s.pan_x == 0.0 && s.pan_y == 0.0
+}
+test "the secondary button targets the pointed frame without losing a selected batch" {
+    let s = shoot()
+    s.go(1, true)
+    s.context_actions("photo:0")
+    assert s.dialog == .Choices && s.choices == "photo" && s.cursor == 0 && s.selected_count() == 2
+    s.run("close")
+    s.context_actions("photo:2")
+    assert s.dialog == .Choices && s.cursor == 2 && s.selected_count() == 1
+    s.run("close")
+    s.context_actions("trash")
+    assert s.dialog == .None && s.plan.is_empty()
+    s.set_mode(.Compare)
+    s.context_actions("side:left")
+    assert s.dialog == .Choices && s.on_left
+    s.run("close")
+    s.open_dialog(.Search)
+    s.context_actions("side:right")
+    assert s.dialog == .Search && s.on_left
+}
+test "keyboard navigation returns Space to the photo after an import toolbar action" {
+    let s = shoot()
+    s.set_mode(.Import)
+    s.run("check-none")
+    s.focus_visible = true
+    s.focus = "check-none"
+    send_key(mut s, "right")
+    send_key(mut s, "space")
+    assert !s.focus_visible && s.import_files() == ["/shoot/A/02.jpg"]
+}
+
+test "Open in Review from photo actions keeps the selected batch" {
+    let s = shoot()
+    s.go(1, true)
+    s.context_actions("photo:0")
+    let items = s.choice_rows()
+    assert items[0].0 == "Open in Review"
+    s.run(items[0].2)
+    assert s.mode == .Review && s.limited && s.shown == [0, 1] && s.cursor == 0
+}
+test "a scroll zoom keeps the hovered detail stable within the image edges" {
+    assert anchored_pan(0.0, 1600.0, 800.0, 125.0, 0.5, 1.0) == -125.0
+    assert anchored_pan(-125.0, 1600.0, 800.0, 125.0, 1.0, 0.5) == 0.0
+    assert anchored_pan(0.0, 800.0, 800.0, 400.0, 1.0, 2.0) == -400.0
+    assert anchored_pan(90.0, 0.0, 640.0, 420.0, 1.0, 2.0) == 0.0
+}
+
+test "palette navigation skips reviewed photos and histogram scale survives restart" {
+    let s = shoot()
+    s.run("unreviewed:next")
+    assert s.active() == .Some(3)
+    s.run("unreviewed:previous")
+    assert s.active() == .Some(0)
+    s.run("histogram-log")
+    assert s.log_scale && s.histogram
+    let t = State {}
+    let _ = t.apply_settings(s.settings_text())
+    assert t.log_scale
+    s.run("retry-preview")
+    assert s.ops[s.ops.len() - 1] is .RetryPreview(_)
+}
+test "a malformed detector row cannot become an open-eyed alternative" {
+    let results = parse_check(.Eyes, "unknown\t1\t90\t/a.jpg\n0\tunknown\t90\t/b.jpg\n2\t1\t90\t/c.jpg\n1\t1\t90\t/d.jpg\n")
+    assert results.len() == 1 && results[0].0 == "/d.jpg"
+    let s = shoot()
+    s.check(.Eyes)
+    s.checked_step(.Eyes, s.gen, [], "")
+    assert !s.check_done(.Eyes) && s.tone == .Bad && s.checking.is_none()
+}
+
+test "retry feedback reports success only after the last decision write" {
+    let s = shoot()
+    let path = s.photos[0].path.clone()
+    s.saved_decisions([path.clone()], 1, "disk busy")
+    s.run("retry")
+    assert s.decision_writes == 2 && s.notice == "Retrying unsaved decisions…"
+    s.saved_decisions([path.clone()], 3, "")
+    assert s.decision_writes == 1 && s.notice == "Retrying unsaved decisions…"
+    s.saved_decisions([path], 4, "")
+    assert s.decision_writes == 0 && s.notice == "Decisions saved" && s.unsaved.is_empty()
+}
+
+test "export one keeps the pointed photo, while batch export includes selected rejects" {
+    let s = shoot()
+    s.features.push("files-stdin")
+    s.photos[0].flag = -1
+    s.go(1, true)
+    s.context_actions("photo:0")
+    assert s.selected_count() == 2 && s.current() == .Some(0)
+    let actions = Set.new<str>()
+    for row in s.rows() { let _ = actions.insert(row.2.clone()) }
+    assert actions.contains("export-photo") && actions.contains("export")
+    s.run("export-photo")
+    assert s.export_snapshot == ["/shoot/A/01.jpg"]
+    s.run("close")
+    s.run("export")
+    assert s.export_snapshot == ["/shoot/A/01.jpg", "/shoot/A/02.jpg"]
+    s.go(2, false)
+    s.fill("/dest")
+    s.run("use-folder")
+    assert s.pending == 1 && s.export_snapshot.is_empty()
+    let .Export { folder, files, stream } = s.ops[s.ops.len() - 1] else { assert false; return }
+    assert folder == "/dest" && files == ["/shoot/A/01.jpg", "/shoot/A/02.jpg"] && stream
+    assert s.photos[0].flag == -1 && s.photos[1].flag == 1 && s.photos[2].rating == 4
+}
+
+test "catalog picks ignore the current filter and never include Trash" {
+    let s = shoot()
+    s.photos[2].flag = 1
+    s.photos[4].flag = 1
+    s.run("scope:/shoot/A")
+    s.run("export-picks")
+    assert s.export_snapshot == ["/shoot/A/02.jpg"]
+    s.run("close")
+    s.run("export-catalog-picks")
+    assert s.export_snapshot == ["/shoot/A/02.jpg", "/shoot/AB/03.jpg"]
+    s.run("close")
+    s.run("mode:review")
+    s.go(1, true)
+    s.features.push("files-stdin")
+    s.run("export-xmp")
+    s.fill("/deliver")
+    s.run("use-folder")
+    let job = latest_job(s)
+    assert job.durable && job.args == ["xmp", "/deliver", "--files-stdin", "2"]
+    assert job.input == "/shoot/A/01.jpg\n/shoot/A/02.jpg\n"
+}
+
+test "a Review export selection cannot broaden a file operation" {
+    let s = shoot()
+    s.set_mode(.Review)
+    s.go(1, true)
+    assert s.export_files(0).len() == 2
+    assert s.file_targets() == ["/shoot/A/02.jpg"]
+    s.run("trash")
+    assert s.plan == ["/shoot/A/02.jpg"]
+}
+
+test "accepting a destination releases field focus for immediate Review" {
+    let s = shoot()
+    s.go(1, true)
+    s.run("export")
+    s.focus_visible = true
+    s.focus = "field"
+    s.fill("/deliver")
+    send_key(mut s, "ctrl-enter")
+    assert s.dialog == .None && !s.focus_visible && s.focus.is_empty()
+    send_key(mut s, "enter")
+    send_key(mut s, "left")
+    assert s.mode == .Review && s.limited && s.shown.len() == 2
+    assert s.export_files(0) == ["/shoot/A/01.jpg", "/shoot/A/02.jpg"]
+}

@@ -1,0 +1,1607 @@
+/// Application state and every command that changes it. Nothing here touches files, processes or
+/// the window: a command that needs one pushes an `Op`, and `main.blood` runs it on a worker.
+namespace shadowroom.desktop
+
+@derive(Copy, Eq)
+pub enum Mode { Import, Catalog, Review, Compare, Survey }
+
+@derive(Copy, Eq)
+pub enum Filter { All, Picks, Unreviewed, Rejects, Stars, Label, Duplicates, Bursts, Unresolved, Eyes, Trash, Videos, Photos }
+
+/// Checks the user can ask for. They only add hints; no check ever changes a decision or a file.
+@derive(Copy, Eq)
+pub enum Check { Duplicates, Bursts, Eyes }
+
+@derive(Copy, Eq)
+pub enum Dialog { None, Folder, Export, Help, Palette, Search, Trash, Preferences, Ratings, Unsaved, Choices, Entry, Confirm, Report }
+
+pub struct Photo {
+    pub path: str
+    pub name: str
+    pub rating: i64 = 0
+    pub flag: i64 = 0
+    /// Index into `LABELS`; 0 is no label.
+    pub label: u64 = 0
+    pub picked: bool = false
+    pub trashed: bool = false
+    pub camera: str = ""
+    pub taken: str = ""
+    pub checked_in: bool = true
+    pub judged: bool = false
+    pub outlines: Vec<FaceBox> = []
+    /// Group of files with equal content, and of frames from one burst; 0 is none.
+    pub copies: u64 = 0
+    /// Equal when both the original media and associated edits match.
+    pub copy_signature: u64 = 0
+    pub burst: u64 = 0
+    /// Faces whose eyes may be closed, of the faces found.
+    pub closed: u64 = 0
+    pub faces: u64 = 0
+    pub info: Vec<(str, str)> = []
+    pub info_asked: bool = false
+    pub info_ready: bool = false
+}
+
+pub const LABELS: [str; 6] = ["none", "red", "yellow", "green", "blue", "purple"]
+
+/// One photo's decision before and after a command, for undo and redo.
+pub struct Change {
+    pub path: str
+    pub before: (i64, i64, u64)
+    pub after: (i64, i64, u64)
+    pub trash: i64 = 0
+    pub return_to: str = ""
+}
+
+pub enum Op {
+    Open(str)
+    OpenCard(str)
+    RefreshSources { roots: Vec<str>, card: bool, grouped: bool }
+    Browse(str)
+    Save { path: str, rating: i64, flag: i64 }
+    SaveLabel { path: str, label: str }
+    /// One decision for many files, saved for all of them or none. "-" keeps a value.
+    Mark { rating: str, flag: str, label: str, files: Vec<str> }
+    /// Read-only check of `files`, or of the whole folder. `gen` ties the answer to one opened folder.
+    Check { what: Check, gen: u64, folder: str, files: Vec<str>, options: CheckOptions }
+    Library(LibraryJob)
+    Network(NetJob)
+    ThemeFile(str)
+    Export { folder: str, files: Vec<str>, stream: bool }
+    Settings(str)
+    Info { path: str, revision: u64 }
+    Launch(str)
+    Reveal(str)
+    RetryPreview(str)
+    Copy(str)
+    Paste
+}
+
+@derive(Copy, Eq)
+pub enum Tone { Quiet, Good, Bad }
+
+/// Who picked the theme. The default is the dark room, or its high contrast version when the system asks.
+@derive(Copy, Eq)
+pub enum Chooser { Default, System, User }
+
+/// What the desktop asks for: text size in percent, more contrast, dark windows.
+@derive(Copy, Eq)
+pub struct System {
+    pub text: u64 = 100
+    pub contrast: bool = false
+    pub dark: bool = true
+    pub reduced_motion: bool = false
+}
+
+pub struct State {
+    pub net: Network = Network {}
+    pub photos: Vec<Photo> = []
+    /// Indices into `photos` for the current filter, in display order.
+    pub shown: Vec<u64> = []
+    pub cursor: u64 = 0
+    pub going_back: bool = false
+    pub anchor: u64 = 0
+    pub limited: bool = false
+    pub limited_paths: Set<str> = Set.new()
+    pub folder: str = ""
+    pub loading: bool = false
+    pub filter: Filter = .All
+    pub copies_only: bool = false
+    pub duplicate_scope: str = ""
+    pub duplicate_keepers: Map<u64, str> = Map.new()
+    pub duplicate_input: str = ""
+    /// Folder and camera narrow the decision filters independently.
+    pub scope: str = ""
+    pub camera: Option<str> = .None
+    pub indexed: bool = false
+    pub indexing: bool = false
+    pub recent: Vec<str> = []
+    pub app_trash: bool = false
+    pub changing_files: bool = false
+    /// (old path, new path) of the last physical change made in this folder, for guarded undo.
+    pub moved_paths: Vec<(str, str)> = []
+    pub after_focus: str = ""
+    pub important_count: u64 = 0
+    pub choices: str = ""
+    pub preferences: PreferenceEditor = PreferenceEditor {}
+    pub token_return: Option<PriorInput> = .None
+    pub presets: Vec<NamePreset> = []
+    pub editing: str = ""
+    pub input_error: str = ""
+    pub panel_title: str = ""
+    pub details: Vec<str> = []
+    pub intent: str = ""
+    pub plan: Vec<str> = []
+    pub plan_token: u64 = 0
+    pub planning: bool = false
+    pub planned_args: Vec<str> = []
+    pub catalog_path: str = ""
+    pub catalog_checked: bool = false
+    pub drives: Vec<(str, str)> = []
+    pub card_source: bool = false
+    /// A different card may reuse the exact same mount point and names.
+    pub source_revision: u64 = 0
+    pub folder_changed: bool = false
+    pub detected_cards: Vec<(str, str)> = []
+    pub sort: str = "name"
+    pub reversed: bool = false
+    pub film_at: Option<u64> = .None
+    pub pin: Option<str> = .None
+    pub job_code: str = ""
+    pub naming: str = "{original}"
+    pub targets_folder: str = "{YYYY}/{YYYY}-{MM}-{DD}"
+    pub backup: str = ""
+    pub other_backups: Vec<str> = []
+    pub video_folder: str = ""
+    pub shoot_day: bool = false
+    pub restart_day: bool = false
+    pub skip_collisions: bool = false
+    pub source_add: bool = false
+    pub adding: str = ""
+    pub other_sources: Vec<str> = []
+    pub primary_count: u64 = 0
+    pub day_start: u64 = 3
+    pub source_picker: bool = false
+    pub imported: Vec<str> = []
+    pub import_root: str = ""
+    pub imported_only: bool = false
+    pub import_previewing: bool = false
+    pub checking_import: bool = false
+    pub deep_check: bool = false
+    pub new_only: bool = false
+    pub copies: CopyReport = CopyReport {}
+    pub importing: bool = false
+    pub last_destination: str = ""
+    pub export_xmp: bool = false
+    pub group_mode: str = "burst"
+    pub open_bursts: Set<u64> = Set.new()
+    pub group_gap: u64 = 2000
+    pub group_distance: u64 = 8
+    pub sensitivity: str = "medium"
+    pub badges: bool = true
+    pub automatic_eyes: bool = false
+    pub better_only: bool = true
+    pub eye_focus: Option<u64> = .None
+    pub faces_page: u64 = 0
+    pub eye_targets: Vec<str> = []
+    pub eye_action: bool = false
+    pub eye_better: bool = true
+    pub eye_scope: Set<str> = Set.new()
+    pub eye_partial: bool = false
+    pub label_filter: u64 = 0
+    pub min_rating: i64 = 0
+    pub mode: Mode = .Catalog
+    pub left: Option<str> = .None
+    pub on_left: bool = false
+    pub compare_sync: bool = true
+    /// Zoom and offsets of the other pane when the two panes are unlinked.
+    pub other_view: (f32, f32, f32) = centered_view()
+    pub sidebar: bool = true
+    pub inspector: bool = true
+    pub info_tab: bool = false
+    pub side_w: f32 = SIDE_W
+    pub info_w: f32 = INFO_W
+    pub side_scroll: f32 = 0.0
+    pub info_scroll: f32 = 0.0
+    pub side_limit: f32 = 0.0
+    pub info_limit: f32 = 0.0
+    pub histogram: bool = true
+    pub log_scale: bool = false
+    pub peaking: bool = false
+    pub clipping: bool = false
+    pub focus_mode: bool = false
+    pub auto_advance: bool = false
+    /// Theme on screen; `theme_from` says who chose it.
+    pub theme: u64 = 0
+    pub themes: Vec<NamedTheme> = []
+    pub preferred_theme: str = ""
+    pub theme_from: Chooser = .Default
+    /// Percent; the whole interface scales with it.
+    pub text_size: u64 = 100
+    pub text_chosen: bool = false
+    pub system: System = System {}
+    pub thumb: f32 = 205.0
+    pub scroll: f32 = 0.0
+    /// 0 is Fit; otherwise source pixels to layout pixels.
+    pub zoom: f32 = 0.0
+    pub pan_x: f32 = 0.0
+    pub pan_y: f32 = 0.0
+    pub width: f32 = 1440.0
+    pub height: f32 = 900.0
+    pub dialog: Dialog = .None
+    pub query: str = ""
+    pub caret: u64 = std.u64.MAX
+    pub caret_hidden: bool = false
+    pub blink_after: u64 = 0
+    pub selection: Option<u64> = .None
+    pub choice: u64 = 0
+    pub place: str = ""
+    pub entries: Vec<str> = []
+    pub entries_error: str = ""
+    pub focus: str = ""
+    pub focus_visible: bool = false
+    pub notice: str = ""
+    pub tone: Tone = .Quiet
+    pub undo: Vec<Vec<Change>> = []
+    pub redo: Vec<Vec<Change>> = []
+    pub ops: Vec<Op> = []
+    /// Durable work handed to the writer and not finished yet.
+    pub pending: u64 = 0
+    pub unsaved: Vec<str> = []
+    /// Failure bits for a photo are independent. A label write cannot settle a failed rating.
+    pub failed_parts: Map<str, u64> = Map.new()
+    pub decision_writes: u64 = 0
+    pub quitting: bool = false
+    pub quit_anyway: bool = false
+    /// 0 selection, 1 view picks, 2 checked import, 3 active photo, 4 catalog picks.
+    pub export_scope: u64 = 0
+    pub export_snapshot: Vec<str> = []
+    /// Import into folders named after the day each photo was taken.
+    pub dated: bool = true
+    /// Said once the folder being opened is on screen, such as an import's result.
+    pub after_open: str = ""
+    /// Counts opened folders, so an answer about an earlier one is dropped.
+    pub gen: u64 = 0
+    /// Check in progress, and finished ones, in `Check` order.
+    pub player: Player = Player {}
+    pub import_preview: bool = false
+    /// Until explicitly toggled, Properties follows the space available in this preview.
+    pub import_properties: Option<bool> = .None
+    pub times: ImportTimes = ImportTimes {}
+    pub checking: Option<Check> = .None
+    pub checked: [bool; 3] = [false; 3]
+    /// Next photo for the closed eyes check, and photos it could not read.
+    pub eyes_at: u64 = 0
+    pub eyes_end: u64 = 0
+    pub eyes_asked: u64 = 0
+    pub eyes_failed: u64 = 0
+    pub eyes_read: u64 = 0
+    pub features: Vec<str> = []
+    pub dirty: bool = true
+}
+
+pub fn base_name(path: str) -> str {
+    let parts = path.split("/")
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        if !parts[i].is_empty() { return parts[i].clone() }
+    }
+    path.clone()
+}
+
+/// Ctrl+Q or Cmd+Q, with or without Caps Lock. Checked before any view sees a key.
+pub fn is_quit(k: bloodui.Keystroke) -> bool {
+    (k.modifiers.control || k.modifiers.platform) && !k.modifiers.alt && (k.key == "q" || k.key == "Q")
+}
+
+pub fn State.say(mut s: State, move text: str, tone: Tone) {
+    s.notice = move text
+    s.tone = tone
+    s.dirty = true
+}
+
+pub fn State.has(s: State, feature: str) -> bool {
+    if s.net.active { return feature == "label" || feature == "index" }
+    s.features.contains(feature)
+}
+
+pub fn State.current(s: State) -> Option<u64> { s.shown.get_cloned(s.cursor) }
+
+/// The photo that decisions, the inspector and zoom apply to.
+pub fn State.active(s: State) -> Option<u64> {
+    if s.mode == .Compare && s.on_left {
+        if s.left_index() is .Some(i) { return .Some(i) }
+    }
+    s.current()
+}
+
+pub fn State.index_of(s: State, path: str) -> Option<u64> {
+    for i in 0..s.photos.len() { if s.photos[i].path == path { return .Some(i) } }
+    .None
+}
+
+pub fn State.left_index(s: State) -> Option<u64> {
+    let .Some(path) = s.left else { return .None }
+    s.index_of(path)
+}
+
+pub fn State.selected_count(s: State) -> u64 {
+    let n: u64 = 0
+    for i in s.shown { if s.photos[i].picked { n += 1 } }
+    n
+}
+
+/// Photos a decision applies to: a Catalog multi-selection, otherwise the active photo.
+pub fn State.targets(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if (s.mode is .Catalog | .Import) && s.selected_count() > 1 {
+        for i in s.shown { if s.photos[i].picked { out.push(i) } }
+        return out
+    }
+    if s.active() is .Some(i) { out.push(i) }
+    out
+}
+
+pub fn State.count(s: State, filter: Filter) -> u64 {
+    let n: u64 = 0
+    if filter == .Unresolved { return s.open_bursts.len() }
+    for p in s.photos { if s.in_scope(p) && matches_filter(p, filter, s.label_filter) { n += 1 } }
+    n
+}
+
+pub fn State.reviewed(s: State) -> u64 {
+    let n: u64 = 0
+    for i in s.shown { if s.photos[i].flag != 0 || s.photos[i].rating > 0 { n += 1 } }
+    n
+}
+
+priv fn matches_filter(p: Photo, filter: Filter, label: u64) -> bool {
+    if p.trashed != (filter == .Trash) { return false }
+    match filter {
+        .All | .Trash => true
+        .Videos => is_video(p.path)
+        .Photos => !is_video(p.path)
+        .Picks => p.flag > 0
+        .Unreviewed => p.flag == 0 && p.rating == 0
+        .Rejects => p.flag < 0
+        .Stars => p.rating >= 3
+        .Label => p.label == label
+        .Duplicates => p.copies > 0
+        .Bursts | .Unresolved => p.burst > 0
+        .Eyes => p.closed > 0
+    }
+}
+
+/// Rebuild `shown`, keeping the cursor on `keep` when it is still there and otherwise near its place.
+pub fn State.refilter(mut s: State, keep: Option<u64>) {
+    if s.duplicate_scope != s.scope { s.reset_duplicates() }
+    s.update_open_bursts()
+    let shown: Vec<u64> = []
+    let place: Option<u64> = .None
+    let verified: Set<str> = Set.new()
+    if s.imported_only { for path in s.imported { let _ = verified.insert(path.clone()) } }
+    for i in 0..s.photos.len() {
+        let p = s.photos.get_view(i)
+        let .Some(photo) = p else { continue }
+        if s.copies_only && photo.copies == 0 { continue }
+        if s.filter == .Unresolved && !s.open_bursts.contains(photo.burst) { continue }
+        if s.mode == .Import && s.new_only && !s.is_new(photo.path) { continue }
+        if !s.in_scope(photo) || !matches_filter(photo, s.filter, s.label_filter) { continue }
+        if s.filter != .Trash && (photo.rating < s.min_rating || (s.camera is .Some(model) && model != photo.camera)) { continue }
+        if s.imported_only && !verified.contains(photo.path) { continue }
+        if s.limited && (if s.limited_paths.is_empty() { !photo.picked } else { !s.limited_paths.contains(photo.path) }) { continue }
+        if keep == .Some(i) { place = .Some(shown.len()) }
+        shown.push(i)
+    }
+    // Groups stand together; `photos` is already in name order within each.
+    if s.filter is .Duplicates | .Bursts | .Unresolved {
+        let by_copies = s.filter == .Duplicates
+        let grouped: Vec<(u64, u64)> = []
+        for i in shown { grouped.push((if by_copies { s.photos[i].copies } else { s.photos[i].burst }, i)) }
+        grouped.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+        shown = []
+        for k in 0..grouped.len() {
+            if keep == .Some(grouped[k].1) { place = .Some(k) }
+            shown.push(grouped[k].1)
+        }
+    }
+    if s.sort != "name" && s.filter != .Duplicates && s.filter != .Bursts && s.filter != .Unresolved {
+        let sorted: Vec<(str, u64)> = []
+        for i in shown {
+            let key = match s.sort {
+                "time" => s.photos[i].taken.clone()
+                "camera" => s.photos[i].camera.clone()
+                "path" => s.photos[i].path.clone()
+                "stars" => "${5 - s.photos[i].rating}"
+                _ => s.photos[i].name.clone()
+            }
+            sorted.push((key, i))
+        }
+        sorted.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+        shown = []
+        for row in sorted { shown.push(row.1) }
+    }
+    if s.reversed { shown.reverse() }
+    if keep is .Some(i) { for k in 0..shown.len() { if shown[k] == i { place = .Some(k); break } } }
+    s.film_at = .None
+    s.shown = move shown
+    if s.mode == .Import { s.group_times() }
+    let last = if s.shown.is_empty() { 0 } else { s.shown.len() - 1 }
+    s.cursor = place ?? std.num.min(s.cursor, last)
+    s.anchor = std.num.min(s.anchor, last)
+    s.dirty = true
+}
+
+pub fn State.load(mut s: State, move folder: str, move photos: Vec<Photo>) {
+    s.load_source(move folder, move photos, false)
+}
+
+pub fn State.load_source(mut s: State, move folder: str, move photos: Vec<Photo>, card: bool) {
+    s.reset_copies()
+    s.source_revision += 1
+    s.folder_changed = false
+    s.going_back = false
+    s.card_source = card
+    if s.net.active && folder != s.net.view {
+        s.net.active = false
+        s.net.busy = false
+        s.net.view = ""
+        s.net.serial += 1
+    }
+    if s.folder != folder { s.moved_paths = [] }
+    s.scope = ""
+    s.duplicate_scope = ""
+    s.duplicate_keepers = Map.new()
+    s.copies_only = false
+    s.camera = .None
+    s.indexed = false
+    s.indexing = false
+    s.imported_only = false
+    s.pin = .None
+    s.import_preview = false
+    s.import_properties = .None
+    s.reset_times()
+    s.source_add = false
+    s.side_scroll = 0.0
+    s.info_scroll = 0.0
+    s.adding = ""
+    s.other_sources = []
+    s.primary_count = 0
+    s.eye_focus = .None
+    s.eye_action = false
+    s.eye_targets = []
+    s.eye_scope = Set.new()
+    s.eye_partial = false
+    s.limited_paths = Set.new()
+    s.reset_plan()
+    if !folder.is_empty() && !s.net.active && !card {
+        let recent: Vec<str> = [folder.clone()]
+        for f in s.recent { if f != folder && recent.len() < 12 { recent.push(f.clone()) } }
+        s.recent = move recent
+    }
+    s.folder = move folder
+    s.photos = move photos
+    s.loading = false
+    s.gen += 1
+    s.checking = .None
+    s.checked = [false; 3]
+    if s.filter is .Duplicates | .Bursts | .Unresolved | .Eyes | .Trash { s.filter = .All }
+    s.limited = false
+    s.left = .None
+    s.on_left = false
+    s.other_view = (0.0, 0.0, 0.0)
+    s.undo = []
+    s.redo = []
+    s.cursor = 0
+    s.anchor = 0
+    s.scroll = 0.0
+    let focus = std.mem.take(mut s.after_focus)
+    if !focus.is_empty() { s.refilter(s.index_of(focus)); s.reveal() } else { s.refilter(.None) }
+    s.pick_only()
+    let n = s.count(.All)
+    s.say(if n == 0 { "No photos in this folder" } else { "" }, .Quiet)
+}
+
+pub fn State.pick_only(mut s: State) {
+    if s.limited { return }
+    for p in mut s.photos { p.picked = false }
+    if s.current() is .Some(i) { s.photos[i].picked = true }
+}
+
+pub fn State.center_width(s: State) -> f32 {
+    let w = s.width
+    if s.times_visible() { w -= s.times_width() }
+    if s.side_visible() { w -= s.side_width() }
+    if s.info_visible() { w -= s.panel_width(false) }
+    std.num.max(w, 200.0)
+}
+
+pub fn State.side_visible(s: State) -> bool {
+    s.sidebar && !s.focus_mode && s.mode != .Import && (s.mode == .Catalog || s.width >= 1100.0) && s.width >= 760.0
+}
+
+pub fn State.info_visible(s: State) -> bool {
+    s.inspector && !s.focus_mode && s.mode != .Import && s.width >= 960.0
+}
+
+pub const SIDE_W: f32 = 224.0
+pub const INFO_W: f32 = 288.0
+pub const BAR_H: f32 = 45.0
+pub const STATUS_H: f32 = 29.0
+pub const FILM_H: f32 = 96.0
+
+pub fn State.center_height(s: State) -> f32 {
+    if s.mode == .Import { return std.num.max(s.height - BAR_H - STATUS_H - 96.0, 80.0) }
+    let h = s.height - BAR_H * 3.0 - STATUS_H + if s.focus_mode { BAR_H } else { 0.0 }
+    if s.mode == .Catalog { h -= 16.0 } else if s.film_visible() { h -= FILM_H } else { h -= 16.0 }
+    std.num.max(h, 80.0)
+}
+
+pub fn State.film_visible(s: State) -> bool { s.height >= 600.0 }
+
+@derive(Copy)
+pub struct Grid {
+    pub cols: u64
+    pub cell_w: f32
+    pub cell_h: f32
+    pub well_h: f32
+    pub pitch: f32
+    pub rows: u64
+}
+
+pub fn State.grid(s: State) -> Grid {
+    let inner = s.center_width() - 32.0
+    let want = s.thumb + 10.0
+    let cols = std.num.max(1u64, ((inner + 12.0) / (want + 12.0)).to_u64())
+    let cell_w = (inner + 12.0) / cols.to_f32() - 12.0
+    let well_h = (cell_w - 10.0) * 0.78
+    let cell_h = well_h + 40.0
+    Grid { cols, cell_w, cell_h, well_h, pitch: cell_h + 16.0, rows: (s.shown.len() + cols - 1) / cols }
+}
+
+pub fn State.max_scroll(s: State) -> f32 {
+    let g = s.grid()
+    std.num.max(0.0, g.rows.to_f32() * g.pitch + 24.0 - s.center_height())
+}
+
+pub fn State.scroll_by(mut s: State, dy: f32) {
+    s.scroll = std.num.clamp(s.scroll + dy, 0.0, s.max_scroll())
+    s.dirty = true
+}
+
+pub fn State.reveal(mut s: State) {
+    let g = s.grid()
+    let top = (s.cursor / g.cols).to_f32() * g.pitch
+    // In a short window a tile can exceed the viewport. Keep its top and
+    // check box reachable, including the first row after Home or a resize.
+    let height = s.center_height()
+    let bottom = top + g.cell_h + 24.0
+    if top < s.scroll || bottom - top > height { s.scroll = top }
+    else if bottom > s.scroll + height { s.scroll = bottom - height }
+    s.scroll = std.num.clamp(s.scroll, 0.0, s.max_scroll())
+}
+
+pub fn State.go(mut s: State, to: u64, extend: bool) {
+    if s.shown.is_empty() { return }
+    let next = std.num.min(to, s.shown.len() - 1)
+    if next != s.cursor { s.going_back = next < s.cursor }
+    if s.import_preview && next != s.cursor { s.reset_source_view() }
+    s.cursor = next
+    s.eye_focus = .None
+    s.faces_page = 0
+    s.film_at = .None
+    if (s.mode is .Catalog | .Import | .Review) && extend {
+        let lo = std.num.min(s.cursor, s.anchor)
+        let hi = std.num.max(s.cursor, s.anchor)
+        for p in mut s.photos { p.picked = false }
+        for at in lo..(hi + 1) {
+            let i = s.shown[at]
+            s.photos[i].picked = true
+        }
+    } else {
+        s.anchor = s.cursor
+        s.pick_only()
+    }
+    s.reveal()
+    s.dirty = true
+}
+
+pub fn State.step(mut s: State, by: i64, extend: bool) {
+    if s.shown.is_empty() { return }
+    let last = (s.shown.len() - 1).to_i64()
+    let from = s.cursor.to_i64()
+    let to = std.num.clamp(from + by, 0, last)
+    if s.mode == .Compare && s.left_index() is .Some(left) {
+        // The pinned left photo is never also the right one.
+        if s.shown[to.to_u64()] == left {
+            let past = to + (if by < 0 { -1 } else { 1 })
+            to = if past < 0 || past > last { from } else { past }
+        }
+    }
+    if to == from && by != 0 {
+        s.say(if by < 0 { "First photo" } else { "Last photo" }, .Quiet)
+        return
+    }
+    if s.notice == "First photo" || s.notice == "Last photo" { s.notice = "" }
+    s.go(to.to_u64(), extend)
+}
+
+pub fn State.set_mode(mut s: State, mode: Mode) {
+    if s.mode == mode { return }
+    let from = s.mode
+    if from == .Import {
+        let limited_to_new = s.new_only
+        s.reset_copies()
+        s.drop_sources()
+        s.reset_times()
+        if limited_to_new { s.refilter(s.current()) }
+    }
+    let keep = s.active()
+    if mode == .Catalog && s.limited {
+        s.limited = false
+        s.refilter(keep)
+    } else if from == .Catalog && (mode == .Review || mode == .Survey) && s.selected_count() > 1 {
+        s.limited_paths = Set.new()
+        for i in s.shown { if s.photos[i].picked { let _ = s.limited_paths.insert(s.photos[i].path.clone()) } }
+        s.limited = true
+        s.refilter(keep)
+    }
+    if mode == .Import {
+        s.focus_mode = false
+        s.copies_only = false
+        s.limited = false
+        s.filter = .All
+        s.scope = ""
+        s.camera = .None
+        s.min_rating = 0
+        s.imported_only = false
+        s.refilter(keep)
+        s.pick_only()
+    }
+    if mode == .Compare {
+        // Two selected photos open as left and right; otherwise the next photo joins the current one.
+        let chosen: Vec<u64> = []
+        for at in 0..s.shown.len() { if s.photos[s.shown[at]].picked { chosen.push(at) } }
+        let left_at = s.cursor
+        let right_at = if s.cursor + 1 < s.shown.len() { s.cursor + 1 } else if s.cursor > 0 { s.cursor - 1 } else { 0 }
+        if chosen.len() == 2 && !s.limited {
+            left_at = if chosen[1] == s.cursor { chosen[0] } else { chosen[1] }
+            right_at = s.cursor
+        } else if s.pin is .Some(path) {
+            for k in 0..s.shown.len() {
+                if s.photos[s.shown[k]].path == path && k != s.cursor { left_at = k; right_at = s.cursor; break }
+            }
+        }
+        s.pin = .None
+        if left_at < s.shown.len() { s.left = .Some(s.photos[s.shown[left_at]].path.clone()) }
+        s.on_left = false
+        s.mode = mode
+        s.go(right_at, false)
+    }
+    if from == .Compare {
+        if keep is .Some(i) {
+            for at in 0..s.shown.len() { if s.shown[at] == i { s.cursor = at } }
+        }
+        s.left = .None
+        s.on_left = false
+    }
+    s.mode = mode
+    s.import_preview = false
+    s.import_properties = .None
+    s.other_view = (0.0, 0.0, 0.0)
+    s.zoom = 0.0
+    s.pan_x = 0.0
+    s.pan_y = 0.0
+    s.reveal()
+    s.dirty = true
+}
+
+/// Frames Survey shows, as positions in `shown`: the frozen selection, else up to nine neighbours.
+pub fn State.survey(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let n = s.shown.len()
+    if !s.limited && s.current() is .Some(i) && s.photos[i].burst != 0 {
+        let group = s.photos[i].burst
+        let group_frames: Vec<u64> = []
+        for at in 0..n { if s.photos[s.shown[at]].burst == group { group_frames.push(at) } }
+        if group_frames.len() > 12 {
+            let active: u64 = 0
+            for at in 0..group_frames.len() { if group_frames[at] == s.cursor { active = at; break } }
+            let start = std.num.min(if active > 5 { active - 5 } else { 0 }, group_frames.len() - 12)
+            for at in start..(start + 12) { out.push(group_frames[at]) }
+            return out
+        }
+        if group_frames.len() > 1 { return group_frames }
+    }
+    if s.limited && n <= 12 {
+        for at in 0..n { out.push(at) }
+        return out
+    }
+    let first = if s.cursor > 4 { s.cursor - 4 } else { 0 }
+    if n >= 9 && first + 9 > n { first = n - 9 }
+    for at in first..std.num.min(n, first + 9) { out.push(at) }
+    out
+}
+
+pub fn State.queue_save(mut s: State, i: u64, old: (i64, i64, u64)) {
+    if s.net.active { s.save_remote(i); return }
+    let path = s.photos[i].path.clone()
+    let (rating, flag, label) = old
+    if s.photos[i].rating != rating || s.photos[i].flag != flag {
+        s.pending += 1
+        s.decision_writes += 1
+        s.ops.push(.Save { path: path.clone(), rating: s.photos[i].rating, flag: s.photos[i].flag })
+    }
+    if s.photos[i].label != label {
+        s.pending += 1
+        s.decision_writes += 1
+        s.ops.push(.SaveLabel { path, label: LABELS[s.photos[i].label].clone() })
+    }
+}
+
+/// Queue the saves for changes made together. Several photos go out as one all-or-nothing batch
+/// for each distinct result, so a decision on a selection is one batch.
+pub fn State.save_all(mut s: State, changes: Vec<Change>) {
+    if changes.len() < 2 || !s.has("mark") {
+        for c in changes { if s.index_of(c.path) is .Some(i) { s.queue_save(i, c.before) } }
+        return
+    }
+    let groups: Vec<((str, str, str), Vec<str>)> = []
+    let known: Map<str, u64> = Map.new()
+    for c in changes {
+        let rating = if c.before.0 == c.after.0 { "-" } else { "${c.after.0}" }
+        let flag = if c.before.1 == c.after.1 { "-" } else { "${c.after.1}" }
+        let label = if c.before.2 == c.after.2 { "-" } else { LABELS[c.after.2].clone() }
+        let key = "$rating|$flag|$label"
+        // Long lists are cut below the system's limit for one command line.
+        if known.lookup(key) is .Some(k) {
+            if groups[k].1.len() < MARK_LIMIT {
+                groups[k].1.push(c.path.clone())
+                continue
+            }
+        }
+        known.insert(move key, groups.len())
+        groups.push(((move rating, move flag, move label), [c.path.clone()]))
+    }
+    for g in groups {
+        s.pending += 1
+        s.decision_writes += 1
+        s.ops.push(.Mark { rating: g.0.0.clone(), flag: g.0.1.clone(), label: g.0.2.clone(), files: g.1.clone() })
+    }
+}
+
+/// Files in one batch. 400 of the longest possible paths still fit in a command line.
+const MARK_LIMIT: u64 = 400
+
+/// Bits 1, 2 and 4 are rating, flag and label. "-" leaves that field as it was.
+pub fn decision_parts(rating: str, flag: str, label: str) -> u64 {
+    let mask: u64 = 0
+    if rating != "-" { mask += 1 }
+    if flag != "-" { mask += 2 }
+    if label != "-" { mask += 4 }
+    mask
+}
+
+pub fn State.saved_decisions(mut s: State, files: Vec<str>, parts: u64, error: str) {
+    if s.decision_writes > 0 { s.decision_writes -= 1 }
+    if error.is_empty() && s.unsaved.is_empty() {
+        if s.decision_writes == 0 && s.notice == "Retrying unsaved decisions…" { s.say("Decisions saved", .Good) }
+        return
+    }
+    let settled: Set<str> = Set.new()
+    for path in files {
+        let was = s.failed_parts.lookup(path) ?? 0
+        let now = if error.is_empty() { was & (7 ^ parts) } else { was | parts }
+        if now == 0 {
+            let _ = s.failed_parts.remove(path)
+            let _ = settled.insert(path.clone())
+        } else {
+            s.failed_parts.insert(path.clone(), now)
+            if was == 0 { s.unsaved.push(path.clone()) }
+        }
+    }
+    if error.is_empty() {
+        let left: Vec<str> = []
+        for path in s.unsaved { if !settled.contains(path) { left.push(path.clone()) } }
+        s.unsaved = move left
+        if s.unsaved.is_empty() && s.notice.starts_with("Could not save ") { s.say("Decisions saved", .Good) }
+    } else {
+        let subject = if files.len() == 1 { base_name(files[0]) } else { "${files.len()} photos" }
+        s.say("Could not save $subject: $error", .Bad)
+    }
+}
+
+/// Queue every decision that failed to save again.
+pub fn State.retry(mut s: State) {
+    if s.unsaved.is_empty() { return }
+    s.say("Retrying unsaved decisions…", .Quiet)
+    for path in std.mem.take(mut s.unsaved) {
+        let .Some(i) = s.index_of(path) else { s.unsaved.push(path.clone()); continue }
+        let _ = s.failed_parts.remove(path)
+        if s.net.active { s.save_remote(i); continue }
+        s.pending += 1
+        s.decision_writes += 1
+        s.ops.push(.Save { path: path.clone(), rating: s.photos[i].rating, flag: s.photos[i].flag })
+        if s.has("label") {
+            s.pending += 1
+            s.decision_writes += 1
+            s.ops.push(.SaveLabel { path: path.clone(), label: LABELS[s.photos[i].label].clone() })
+        }
+    }
+    if !s.unsaved.is_empty() { s.say("Some unsaved photos are missing from this folder", .Bad) }
+}
+
+pub enum Decision { Flag(i64), Rating(i64), Label(u64), Reset }
+
+pub fn State.decide(mut s: State, what: Decision) {
+    if s.loading || s.filter == .Trash || s.changing_files || s.mode == .Import { return }
+    let targets = s.targets()
+    if targets.is_empty() { return }
+    let changes: Vec<Change> = []
+    let clear_label = false
+    if what is .Label(want) {
+        clear_label = true
+        for i in targets { if s.photos[i].label != want { clear_label = false } }
+    }
+    for i in targets {
+        let old = (s.photos[i].rating, s.photos[i].flag, s.photos[i].label)
+        match what {
+            .Flag(f) => { s.photos[i].flag = f }
+            .Rating(r) => { s.photos[i].rating = r }
+            .Label(l) => { s.photos[i].label = if clear_label { 0 } else { l } }
+            .Reset => {
+                s.photos[i].flag = 0
+                s.photos[i].rating = 0
+            }
+        }
+        let now = (s.photos[i].rating, s.photos[i].flag, s.photos[i].label)
+        if now.0 == old.0 && now.1 == old.1 && now.2 == old.2 { continue }
+        changes.push(Change { path: s.photos[i].path.clone(), before: old, after: now })
+    }
+    s.save_all(changes)
+    let word = decision_words(what, clear_label)
+    let n = targets.len()
+    let subject = if n == 1 { s.photos[targets[0]].name.clone() } else { "$n photos" }
+    s.say("$subject · $word", .Good)
+    if !changes.is_empty() {
+        s.undo.push(move changes)
+        s.redo = []
+    }
+    let was = s.cursor
+    let keep = s.current()
+    s.refilter(keep)
+    let stayed = s.current() == keep
+    let advances = what is .Flag(_) | .Rating(_)
+    if stayed && advances && s.auto_advance && n == 1 && s.mode != .Catalog && !(s.mode == .Compare && s.on_left) {
+        if was + 1 < s.shown.len() { s.step(1, false) } else { s.say("$subject · $word · Last photo", .Good) }
+    } else if !stayed {
+        s.pick_only()
+        s.reveal()
+    }
+}
+
+priv fn decision_words(what: Decision, cleared: bool) -> str {
+    match what {
+        .Flag(f) => if f > 0 { "Picked" } else if f < 0 { "Rejected" } else { "Flag cleared" }
+        .Rating(r) => if r == 0 { "Rating cleared" } else if r == 1 { "1 star" } else { "$r stars" }
+        .Label(l) => if cleared || l == 0 { "Label cleared" } else { "${label_name(l)} label" }
+        .Reset => "Rating and flag reset"
+    }
+}
+
+pub fn label_name(l: u64) -> str {
+    match l { 1 => "Red", 2 => "Yellow", 3 => "Green", 4 => "Blue", 5 => "Purple", _ => "None" }
+}
+
+priv fn State.replay(mut s: State, back: bool) {
+    if s.changing_files || s.loading || s.mode == .Import { return }
+    let n_history = if back { s.undo.len() } else { s.redo.len() }
+    if back && n_history == 0 && !s.moved_paths.is_empty() {
+        s.ask_undo_move()
+        return
+    }
+    if n_history > 0 {
+        let history = if back { s.undo[n_history - 1].clone() } else { s.redo[n_history - 1].clone() }
+        if !history.is_empty() && history[0].trash != 0 {
+            let to_trash = (history[0].trash > 0) != back
+            let files: Vec<str> = []
+            for c in history { files.push(c.path.clone()) }
+            s.send_trash(files, if to_trash { "app-trash" } else { "restore" }, if back { -1 } else { 1 })
+            return
+        }
+    }
+    let taken = if back { (try s.undo.pop()).ok() } else { (try s.redo.pop()).ok() }
+    let .Some(changes) = move taken else {
+        s.say(if back { "Nothing to undo" } else { "Nothing to redo" }, .Quiet)
+        return
+    }
+    let focus: Option<u64> = .None
+    let saves: Vec<Change> = []
+    for c in changes {
+        let .Some(i) = s.index_of(c.path) else { continue }
+        let old = (s.photos[i].rating, s.photos[i].flag, s.photos[i].label)
+        let to = if back { c.before } else { c.after }
+        s.photos[i].rating = to.0
+        s.photos[i].flag = to.1
+        s.photos[i].label = to.2
+        saves.push(Change { path: c.path.clone(), before: old, after: to })
+        focus = .Some(i)
+    }
+    s.save_all(saves)
+    let winner = !changes.is_empty() && !changes[0].return_to.is_empty()
+    if winner { focus = s.index_of(changes[0].return_to) }
+    let n = changes.len()
+    s.say(if back { "Undid $n change${plural(n)}" } else { "Redid $n change${plural(n)}" }, .Good)
+    if back { s.redo.push(move changes) } else { s.undo.push(move changes) }
+    s.refilter(focus)
+    if winner { s.pick_only(); s.anchor = s.cursor }
+    s.reveal()
+}
+
+pub fn plural(n: u64) -> str { if n == 1 { "" } else { "s" } }
+
+/// Files an export covers; see `State.export_scope`.
+pub fn State.export_files(s: State, scope: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if scope == 2 {
+        for i in s.shown { out.push(s.photos[i].path.clone()) }
+    } else if scope == 1 {
+        for i in s.shown { if !s.photos[i].trashed && s.photos[i].flag > 0 { out.push(s.photos[i].path.clone()) } }
+    } else if scope == 4 {
+        for p in s.photos { if !p.trashed && p.flag > 0 { out.push(p.path.clone()) } }
+    } else if scope == 3 {
+        if s.active() is .Some(i) && !s.photos[i].trashed { out.push(s.photos[i].path.clone()) }
+    } else if s.mode != .Compare && s.selected_count() > 1 {
+        for i in s.shown { if s.photos[i].picked && !s.photos[i].trashed { out.push(s.photos[i].path.clone()) } }
+    } else {
+        for i in s.targets() { if !s.photos[i].trashed { out.push(s.photos[i].path.clone()) } }
+    }
+    out
+}
+
+/// Longest text an outside program may put in a field.
+const FIELD_LIMIT: u64 = 4096
+
+/// Replace the open field's text, as select all and paste would. Only the first line counts.
+pub fn State.fill(mut s: State, text: str) {
+    if !s.typing() { return }
+    let lines = text.lines()
+    let line = if lines.is_empty() { "" } else { lines[0].clone() }
+    if line.len() > FIELD_LIMIT { line = line[0..line.floor_char_boundary(FIELD_LIMIT)].clone() }
+    s.reset_caret()
+    s.query = move line
+    s.caret = s.query.len()
+    s.selection = .None
+    s.input_error = ""
+    s.choice = 0
+    s.dirty = true
+}
+
+/// Take over the desktop's preferences wherever the user has not chosen.
+pub fn State.follow(mut s: State, system: System) {
+    s.system = system
+    s.dirty = true
+    if !s.text_chosen { s.text_size = std.num.clamp(system.text, 100, 150) }
+    let plus: u64 = if system.contrast { 2 } else { 0 }
+    match s.theme_from {
+        .Default => { s.theme = plus }
+        .System => { s.theme = plus + if system.dark { 0 } else { 1 } }
+        .User => {}
+    }
+}
+
+pub fn State.settings_text(s: State) -> str {
+    let auto: u64 = if s.auto_advance { 1 } else { 0 }
+    let side: u64 = if s.sidebar { 1 } else { 0 }
+    let info: u64 = if s.inspector { 1 } else { 0 }
+    let hist: u64 = if s.histogram { 1 } else { 0 }
+    let thumb = s.thumb.to_u64()
+    let theme = match s.theme_from { .User => if s.theme < 4 { "${s.theme}" } else { "0" }, .System => "system", .Default => "default" }
+    let text = if s.text_chosen { "${s.text_size}" } else { "system" }
+    let local = s.last_library()
+    let out = "folder\t$local\ntheme\t$theme\nauto\t$auto\nsidebar\t$side\ninspector\t$info\nhistogram\t$hist\nthumb\t$thumb\ntext\t$text\n"
+    let preferred = if s.theme_from == .User && s.theme >= 4 && s.theme - 4 < s.themes.len() { s.themes[s.theme - 4].name.clone() } else { s.preferred_theme.clone() }
+    if !preferred.is_empty() && !preferred.contains("\n") && !preferred.contains("\r") && !preferred.contains("\t") { out.push("imported-theme\t$preferred\n") }
+    out.push("import-gap\t${s.times.gap}\n")
+    out.push("side-width\t${s.side_w.to_u64()}\ninfo-width\t${s.info_w.to_u64()}\n")
+    for (name, on) in [("histogram-log", s.log_scale), ("app-trash", s.app_trash), ("dated", s.dated), ("badges", s.badges), ("auto-eyes", s.automatic_eyes), ("better", s.better_only), ("shoot-day", s.shoot_day), ("restart-day", s.restart_day), ("skip-collisions", s.skip_collisions)] {
+        let value = if on { "1" } else { "0" }
+        out.push("$name\t$value\n")
+    }
+    out.push("group\t${s.group_mode}\ngap\t${s.group_gap}\ndistance\t${s.group_distance}\nsensitivity\t${s.sensitivity}\nday\t${s.day_start}\n")
+    for (key, value) in [("naming", s.naming.clone()), ("subfolder", s.targets_folder.clone()), ("backup", s.backup.clone()), ("videos", s.video_folder.clone())] {
+        if !value.contains("\n") && !value.contains("\t") { out.push("$key\t$value\n") }
+    }
+    for p in s.presets { out.push("naming-preset\t${p.name}\t${p.stem}\t${p.folder}\n") }
+    for path in s.net.hosts { if !path.contains("\t") && !path.contains("\n") { out.push("network-host\t$path\n") } }
+    for path in s.other_backups { if !path.contains("\t") && !path.contains("\n") { out.push("other-backup\t$path\n") } }
+    for path in s.recent { if !path.contains("\t") && !path.contains("\n") { out.push("recent\t$path\n") } }
+    out
+}
+
+pub fn State.apply_settings(mut s: State, text: str) -> str {
+    let folder = ""
+    for line in text.lines() {
+        let parts = line.split("\t")
+        if parts.len() == 4 && parts[0] == "naming-preset" {
+            let _ = add_preset(mut s.presets, NamePreset { name: parts[1].clone(), stem: parts[2].clone(), folder: parts[3].clone() })
+        }
+        if parts.len() != 2 { continue }
+        let on = parts[1] == "1"
+        match parts[0] {
+            "folder" => { folder = parts[1].clone() }
+            "theme" => if parts[1] == "system" { s.theme_from = .System } else if parts[1] != "default" {
+                s.theme = std.num.min(std.num.parse_u64(parts[1]) ?? 0, 3)
+                s.theme_from = .User
+            }
+            "imported-theme" => { s.preferred_theme = parts[1].clone() }
+            "auto" => { s.auto_advance = on }
+            "text" => if parts[1] != "system" {
+                s.text_size = std.num.clamp(std.num.parse_u64(parts[1]) ?? 100, 100, 150)
+                s.text_chosen = true
+            }
+            "app-trash" => { s.app_trash = on }
+            "dated" => { s.dated = on }
+            "shoot-day" => { s.shoot_day = on }
+            "restart-day" => { s.restart_day = on }
+            "skip-collisions" => { s.skip_collisions = on }
+            "network-host" => if std.path.is_abs(parts[1]) && s.net.hosts.len() < 8 && !s.net.hosts.contains(parts[1]) { s.net.hosts.push(parts[1].clone()) }
+            "other-backup" => if std.path.is_abs(parts[1]) && s.backup != parts[1] && !s.other_backups.contains(parts[1]) { s.other_backups.push(parts[1].clone()) }
+            "badges" => { s.badges = on }
+            "auto-eyes" => { s.automatic_eyes = on }
+            "better" => { s.better_only = on }
+            "group" => if parts[1] == "burst" || parts[1] == "time" || parts[1] == "visual" || parts[1] == "off" || parts[1] == "pairs" { s.group_mode = parts[1].clone() }
+            "gap" => { s.group_gap = std.num.clamp(std.num.parse_u64(parts[1]) ?? 2000, 1, 3600000) }
+            "distance" => { s.group_distance = std.num.min(std.num.parse_u64(parts[1]) ?? 8, 64) }
+            "sensitivity" => if parts[1] == "low" || parts[1] == "medium" || parts[1] == "high" { s.sensitivity = parts[1].clone() }
+            "import-gap" => {
+                let minutes = std.num.parse_u64(parts[1]) ?? 60
+                if minutes is 15 | 30 | 60 | 120 { s.times.gap = minutes }
+            }
+            "day" => { s.day_start = std.num.min(23u64, std.num.parse_u64(parts[1]) ?? 0) }
+            "naming" => if valid_name(parts[1]) { s.naming = parts[1].clone() }
+            "subfolder" => if !std.path.is_abs(parts[1]) && !parts[1].split("/").contains("..") { s.targets_folder = parts[1].clone() }
+            "backup" => if std.path.is_abs(parts[1]) { s.backup = parts[1].clone() }
+            "videos" => if !parts[1].split("/").contains("..") { s.video_folder = parts[1].clone() }
+            "recent" => if std.path.is_abs(parts[1]) && s.recent.len() < 12 && !s.recent.contains(parts[1]) { s.recent.push(parts[1].clone()) }
+            "side-width" => { s.side_w = std.num.clamp((std.num.parse_u64(parts[1]) ?? 224).to_f32(), panel_min(true), 400.0) }
+            "info-width" => { s.info_w = std.num.clamp((std.num.parse_u64(parts[1]) ?? 288).to_f32(), INFO_W, 480.0) }
+            "sidebar" => { s.sidebar = on }
+            "inspector" => { s.inspector = on }
+            "histogram" => { s.histogram = on }
+            "histogram-log" => { s.log_scale = on }
+            "thumb" => { s.thumb = std.num.clamp((std.num.parse_u64(parts[1]) ?? 205).to_f32(), MIN_THUMB, MAX_THUMB) }
+            _ => {}
+        }
+    }
+    s.apply_theme_preference()
+    folder
+}
+
+pub fn State.apply_theme_preference(mut s: State) {
+    if s.preferred_theme.is_empty() { return }
+    for i in 0..s.themes.len() {
+        if s.themes[i].name == s.preferred_theme {
+            s.theme = 4 + i
+            s.theme_from = .User
+            s.preferred_theme = ""
+            s.dirty = true
+            return
+        }
+    }
+}
+
+pub fn State.remember(mut s: State) {
+    let text = s.settings_text()
+    s.pending += 1
+    s.ops.push(.Settings(move text))
+}
+
+pub fn State.open_dialog(mut s: State, dialog: Dialog) {
+    s.reset_caret()
+    s.copies.visible = false
+    s.dialog = dialog
+    s.query = ""
+    s.caret = std.u64.MAX
+    s.selection = .None
+    s.entries_error = ""
+    s.input_error = ""
+    s.choice = 0
+    s.focus = ""
+    s.focus_visible = false
+    s.dirty = true
+    if dialog == .Folder || dialog == .Export {
+        if s.place.is_empty() { s.place = if s.folder.is_empty() || s.net.active { "/" } else { s.folder.clone() } }
+        s.entries = []
+        s.ops.push(.Browse(s.place.clone()))
+    }
+}
+
+/// A focused path field or confirmation button is gone once the destination
+/// has been accepted. Send the next Enter or Space back to the photo.
+pub fn State.leave_picker(mut s: State) {
+    s.dialog = .None
+    s.focus = ""
+    s.focus_visible = false
+    s.reset_caret()
+    s.selection = .None
+}
+
+pub fn State.request_quit(mut s: State) {
+    if s.token_return.is_some() { s.leave_tokens("close") }
+    if s.in_preferences() { s.finish_preferences(false) }
+    if !s.quitting && (s.net.active || s.net.busy) {
+        // Stop network reads ahead of any queued local decisions. Durable jobs ignore cancellation.
+        if s.net.busy { s.cancel_network() } else { s.net.serial += 1 }
+    }
+    s.quitting = true
+    s.dirty = true
+    if !s.unsaved.is_empty() && s.pending == 0 {
+        s.open_dialog(.Unsaved)
+    } else if s.pending > 0 {
+        s.say("Finishing saves, imports and exports · Esc to stay", .Quiet)
+    }
+}
+
+/// True once nothing durable is still running and no decision was lost without the user's word.
+pub fn State.can_exit(s: State) -> bool {
+    s.quitting && s.pending == 0 && s.ops.is_empty() && (s.unsaved.is_empty() || s.quit_anyway)
+}
+
+priv fn centered_view() -> (f32, f32, f32) { (0.0, 0.0, 0.0) }
+
+pub fn State.pane_view(s: State, left: bool) -> (f32, f32, f32) {
+    if s.mode == .Compare && !s.compare_sync && left != s.on_left { return s.other_view }
+    (s.zoom, s.pan_x, s.pan_y)
+}
+
+priv fn State.exchange_views(mut s: State) {
+    if s.mode != .Compare || s.compare_sync { return }
+    let (zoom, x, y) = s.other_view
+    s.other_view = (s.zoom, s.pan_x, s.pan_y)
+    s.zoom = zoom
+    s.pan_x = x
+    s.pan_y = y
+}
+
+pub fn State.select_side(mut s: State, left: bool) {
+    if s.on_left == left { return }
+    s.exchange_views()
+    s.on_left = left
+    s.dirty = true
+}
+
+priv fn State.set_zoom(mut s: State, z: f32) {
+    s.zoom = if z <= 0.0 { 0.0 } else { std.num.clamp(z, 0.125, 8.0) }
+    if s.zoom == 0.0 {
+        s.pan_x = 0.0
+        s.pan_y = 0.0
+    }
+    s.dirty = true
+}
+
+/// Parent of an absolute folder; `/` is its own parent.
+pub fn parent_of(path: str) -> str {
+    let up = std.path.parent(path) ?? "/"
+    if up.is_empty() { "/" } else { up }
+}
+
+/// Palette rows: label, keys, command.
+pub fn commands(s: State) -> Vec<(str, str, str)> {
+    let all: Vec<(str, str, str)> = [
+        ("Open Folder…", "Ctrl+O", "open-folder")
+        ("Import…", "M", "mode:import")
+        ("Catalog", "G", "mode:catalog")
+        ("Review", "L", "mode:review")
+        ("Compare", "C", "mode:compare")
+        ("Survey", "S", "mode:survey")
+        ("Pick", "P", "flag:1")
+        ("Reject", "X", "flag:-1")
+        ("Clear Flag", "U", "flag:0")
+        ("Reset Rating and Flag", "R", "reset")
+        ("Undo", "Ctrl+Z", "undo")
+        ("Redo", "Ctrl+Shift+Z", "redo")
+        ("Find Photo…", "Ctrl+F", "search")
+        ("Select All", "Ctrl+A", "select-all")
+        ("Toggle 100% Zoom", "Z", "zoom")
+        ("Toggle Sidebar", "Ctrl+B", "sidebar")
+        ("Toggle Inspector", "I", "inspector")
+        ("Toggle Histogram", "H", "histogram")
+        ("Toggle Focus Peaking", "F", "peaking")
+        ("Toggle Clipping Overlay", "J", "clipping")
+        ("Toggle Focus Mode", "Ctrl+.", "focus-mode")
+        ("Toggle Automatic Advance", "Shift+A", "auto")
+        ("Switch Light / Dark Theme", "", "theme")
+        ("Theme: High Contrast Dark", "", "theme:2")
+        ("Theme: High Contrast Light", "", "theme:3")
+        ("Theme: Follow System", "", "theme:system")
+        ("Text Size: Follow System", "", "text-size:system")
+        ("Text Size 100%", "", "text-size:100")
+        ("Text Size 125%", "", "text-size:125")
+        ("Text Size 150%", "", "text-size:150")
+        ("Preferences…", "Ctrl+,", "preferences")
+        ("Copy File Path", "Ctrl+C", "copy")
+        ("Keyboard Shortcuts", "F1", "help")
+        ("Quit Shadowroom", "Ctrl+Q", "quit")
+    ]
+    if s.has("export") {
+        all.push(("Export Selection…", "Ctrl+E", "export"))
+        all.push(("Export Photo…", "", "export-photo"))
+        all.push(("Export Picks…", "Ctrl+Shift+E", "export-picks"))
+        if s.mode != .Import { all.push(("Export All Catalog Picks…", "", "export-catalog-picks")) }
+    }
+    if s.active() is .Some(i) && is_video(s.photos[i].path) {
+        all.push(("Play / Pause Video", "V", "video:play"))
+        all.push(("Restart Video", "", "video:restart"))
+        all.push(("Seek Back 5 Seconds", "", "video:back"))
+        all.push(("Seek Forward 5 Seconds", "", "video:forward"))
+        if s.has("play") { all.push(("Open in Player", "", "video:external")) }
+    }
+    if s.has("duplicates") { all.push((s.check_name(.Duplicates), "", "check:duplicates")) }
+    if s.has("groups") {
+        all.push((s.check_name(.Bursts), "", "check:bursts"))
+        all.push(("Previous Burst", "[", "burst:previous"))
+        all.push(("Next Burst", "]", "burst:next"))
+        if s.checked[1] { all.push(("Unresolved Bursts", "${s.open_bursts.len()}", "filter:unresolved")) }
+    }
+    if s.has("eyes") { all.push((s.check_name(.Eyes), "", "check:eyes")) }
+    if s.has("trash") && s.filter != .Trash { all.push(("Move to Trash…", "Delete", "trash")) }
+    for row in s.more_commands() { all.push(row.clone()) }
+    all
+}
+
+priv fn lower(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(text) { out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b }) }
+    out.to_str() ?? ""
+}
+
+priv fn State.search_location(s: State, path: str, kind: str) -> str {
+    let parent = parent_of(path)
+    if parent == s.folder || parent == "/" { return kind.clone() }
+    let location = if !s.folder.is_empty() && s.folder != "/" && inside(s.folder, parent) {
+        parent[(s.folder.len() + 1)..parent.len()].clone()
+    } else { parent.clone() }
+    "$kind in $location"
+}
+
+/// Rows of the open list dialog: label, keys, command.
+pub fn State.rows(s: State) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    let q = lower(s.query)
+    match s.dialog {
+        .Choices => { return s.choice_rows() }
+        .Palette => for row in commands(s) {
+            if lower(row.0).contains(q) { out.push(row.clone()) }
+        }
+        .Folder | .Export => {
+            if s.place != "/" { out.push(("..", "", "browse:${parent_of(s.place)}")) }
+            for name in s.entries {
+                if lower(name).contains(q) { out.push((name.clone(), "", "browse:${std.path.join(s.place, name)}")) }
+            }
+        }
+        .Ratings => {
+            out.push(("All ratings", "", "min:0"))
+            for r in 1..6 { out.push((if r == 5 { "5 stars" } else { "$r star${plural(r)} and up" }, "", "min:$r")) }
+        }
+        _ => {}
+    }
+    let palette = s.dialog == .Palette && q.len() >= 2
+    let search = s.dialog == .Search && !q.is_empty()
+    if search || palette {
+        // Match the actual file name first. Show enough parent context to
+        // distinguish identical camera names in two cards or shoot folders.
+        let found: u64 = 0
+        for i in 0..s.photos.len() {
+            if found == (if palette { 8 } else { 50 }) { break }
+            if !s.photos[i].trashed && lower(s.photos[i].name).contains(q) {
+                let path = s.photos[i].path.clone()
+                let kind = if is_video(path) { "Video" } else { "Photo" }
+                out.push((s.photos[i].name.clone(), s.search_location(path, kind), "show:$i"))
+                found += 1
+            }
+        }
+        if q.len() >= 2 {
+            let shown: u64 = 0
+            for f in s.folders() {
+                if shown == (if palette { 8 } else { 50 }) { break }
+                let name = base_name(f.0)
+                if lower(name).contains(q) || (q.contains("/") && lower(f.0).contains(q)) {
+                    out.push((name, s.search_location(f.0, "Folder"), "scope:${f.0}"))
+                    shown += 1
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Run one command by its id. Buttons, keys, the palette and assistive technology all come here.
+pub fn State.run(mut s: State, id: str) {
+    s.dirty = true
+    if s.quitting && s.dialog != .Unsaved && id != "close" && id != "dialog-close" { return }
+    if s.token_return.is_some() && id != "quit" { s.leave_tokens(id); return }
+    if id == "choose:tokens" { s.open_tokens(); return }
+    if s.in_preferences() && id != "quit" && id != "field" {
+        s.preference_command(id)
+        return
+    }
+    if (s.dialog is .Choices | .Palette | .Search) && id != "close" && id != "dialog-close" && id != "field" {
+        s.dialog = .None
+        s.focus_visible = false
+        s.focus = ""
+    }
+    let cut = id.find(":") ?? id.len()
+    let name = id[0..cut].clone()
+    let arg = if cut < id.len() { id[(cut + 1)..id.len()].clone() } else { "" }
+    let n = std.num.parse_i64(arg) ?? 0
+    if s.net.active && s.network_blocks(name, arg) { return }
+    match name {
+        "video" => s.video_action(arg)
+        "import-new" | "copy-again" | "copy-choose" | "copy-cancel" | "copy-uncheck" | "copy-undo" | "copy-jump" | "copy-path" | "copy-skips" =>
+            s.copy_report_action(name, std.num.parse_u64(arg) ?? 0)
+        "import-properties" | "import-prev" | "import-next" | "check-visible" | "clear-visible" => s.import_action(name, arg)
+        "time-panel" | "time-check" | "time-gap" => s.time_action(name, arg)
+        "flag" => s.decide(.Flag(n))
+        "rate" => s.decide(.Rating(n))
+        "label" => if s.has("label") { s.decide(.Label(n.to_u64())) }
+        "reset" => s.decide(.Reset)
+        "undo" => if s.mode == .Import && s.copies.restore.len() > 0 { s.undo_copy_checks() } else { s.replay(true) }
+        "redo" => s.replay(false)
+        "mode" => s.set_mode(match arg {
+            "import" => .Import
+            "review" => .Review
+            "compare" => .Compare
+            "survey" => .Survey
+            _ => .Catalog
+        })
+        "filter" => {
+            if s.import_preview { s.set_import_preview(false) }
+            let keep = s.current()
+            s.limited = false
+            s.filter = match arg {
+                "picks" => .Picks
+                "unreviewed" => .Unreviewed
+                "unresolved" => .Unresolved
+                "rejects" => .Rejects
+                "stars" => .Stars
+                "trash" => .Trash
+                "videos" => .Videos
+                "photos" => .Photos
+                _ => .All
+            }
+            if s.filter == .All || s.filter == .Trash { s.copies_only = false; s.camera = .None; s.min_rating = 0; s.imported_only = false }
+            if s.filter == .Trash { s.set_mode(.Catalog) }
+            s.refilter(keep)
+            s.pick_only()
+            s.reveal()
+        }
+        "check" => match arg {
+            "duplicates" => s.check(.Duplicates)
+            "bursts" => s.check(.Bursts)
+            _ => s.check(.Eyes)
+        }
+        "burst" => s.next_burst(arg == "previous")
+        "filter-label" => {
+            s.limited = false
+            s.label_filter = n.to_u64()
+            s.filter = .Label
+            s.refilter(s.current())
+            s.pick_only()
+            s.reveal()
+        }
+        "ratings" => s.open_dialog(.Ratings)
+        "min" => {
+            s.min_rating = n
+            s.dialog = .None
+            s.refilter(s.current())
+            s.pick_only()
+            s.reveal()
+        }
+        "photo" | "frame" => {
+            if s.mode == .Compare { s.select_side(false) }
+            s.go(n.to_u64(), false)
+        }
+        "extend" => s.go(n.to_u64(), true)
+        "toggle" => if n.to_u64() < s.shown.len() {
+            let i = s.shown[n.to_u64()]
+            let on = !s.photos[i].picked
+            if on || s.selected_count() > 1 { s.photos[i].picked = on }
+            if on {
+                s.cursor = n.to_u64()
+                s.anchor = s.cursor
+            }
+        }
+        "review" => {
+            s.limited = false
+            s.go(n.to_u64(), false)
+            s.set_mode(.Review)
+        }
+        "show" => {
+            s.dialog = .None
+            s.new_only = false
+            s.limited = false
+            s.filter = .All
+            s.min_rating = 0
+            s.scope = ""
+            s.copies_only = false
+            s.imported_only = false
+            s.camera = .None
+            s.refilter(.Some(n.to_u64()))
+            s.pick_only()
+            s.reveal()
+        }
+        "select-all" => if s.mode is .Catalog | .Import {
+            let all = s.shown.clone()
+            for i in all { s.photos[i].picked = true }
+        }
+        "side" => s.select_side(arg == "left")
+        "compare-sync" => {
+            s.other_view = (s.zoom, s.pan_x, s.pan_y)
+            s.compare_sync = !s.compare_sync
+            s.say(if s.compare_sync { "Compare panes linked · zoom and pan together" } else { "Compare panes unlinked · Tab changes the active side" }, .Quiet)
+        }
+        "swap" => {
+            let right = s.current()
+            let left = s.left_index()
+            if right is .Some(r) && left is .Some(l) {
+                for at in 0..s.shown.len() {
+                    if s.shown[at] == l {
+                        s.left = .Some(s.photos[r].path.clone())
+                        s.cursor = at
+                        s.exchange_views()
+                        s.reveal()
+                        return
+                    }
+                }
+                s.say("Show the reference in this filter before swapping sides", .Quiet)
+            }
+        }
+        "sidebar" => {
+            s.sidebar = !s.sidebar
+            s.remember()
+        }
+        "inspector" => {
+            s.inspector = !s.inspector
+            s.remember()
+        }
+        "histogram" => {
+            s.histogram = !s.histogram
+            s.remember()
+        }
+        "info-tab" => { s.info_tab = arg == "info"; s.info_scroll = 0.0 }
+        "log" => { s.log_scale = arg == "1"; s.remember() }
+        "peaking" => { s.peaking = !s.peaking }
+        "clipping" => { s.clipping = !s.clipping }
+        "focus-mode" => if s.mode != .Import { s.focus_mode = !s.focus_mode }
+        "auto" => {
+            s.auto_advance = !s.auto_advance
+            s.say(if s.auto_advance { "Automatic advance on" } else { "Automatic advance off" }, .Quiet)
+            s.remember()
+        }
+        "zoom" => s.set_zoom(if s.zoom == 0.0 { 1.0 } else { 0.0 })
+        "zoom-to" => s.set_zoom(n.to_f32() / 100.0)
+        "zoom-in" => s.set_zoom((if s.zoom == 0.0 { 0.5 } else { s.zoom }) * 1.25)
+        "zoom-out" => s.set_zoom((if s.zoom == 0.0 { 0.5 } else { s.zoom }) / 1.25)
+        "bigger" | "smaller" => {
+            s.thumbnail_size(s.thumb * (if name == "bigger" { 1.15 } else { 0.87 }))
+            s.remember()
+        }
+        "theme" => {
+            s.preferred_theme = ""
+            if arg == "system" {
+                s.theme_from = .System
+                let system = s.system
+                s.follow(system)
+            } else {
+                if arg.is_empty() {
+                    if s.theme >= 4 && s.theme - 4 < s.themes.len() { s.theme = if s.themes[s.theme - 4].light { 0 } else { 1 } }
+                    else { s.theme = s.theme ^ 1 }
+                } else { s.theme = std.num.min(n.to_u64(), 3 + s.themes.len()) }
+                s.theme_from = .User
+            }
+            s.remember()
+        }
+        "text-size" => {
+            s.text_chosen = arg != "system"
+            if s.text_chosen { s.text_size = std.num.clamp(n.to_u64(), 100, 150) }
+            let system = s.system
+            s.follow(system)
+            s.remember()
+        }
+        "import-dated" => { s.dated = !s.dated; s.remember() }
+        "open-folder" | "start-folder" | "import-source" | "add-source" => {
+            s.source_add = name == "add-source" && !s.folder.is_empty() && s.has("import-only")
+            s.source_picker = name == "import-source" || name == "add-source" || s.mode == .Import
+            if s.source_picker { s.set_mode(.Import) }
+            s.open_dialog(.Folder)
+        }
+        "export" | "export-picks" | "export-all" | "export-xmp" | "export-photo" | "export-catalog-picks" => {
+            s.deep_check = false
+            s.export_xmp = name == "export-xmp"
+            let scope: u64 = match name {
+                "export-picks" => 1
+                "export-all" => 2
+                "export-photo" => 3
+                "export-catalog-picks" => 4
+                _ => 0
+            }
+            let files = if scope == 2 { s.import_files() } else { s.export_files(scope) }
+            if !s.has("export") && !(scope == 2 && s.has("import")) && !s.export_xmp {
+                s.say("This engine build cannot export yet", .Bad)
+            } else if files.is_empty() {
+                s.say(if scope == 1 { "No picks in this view" } else if scope == 4 { "No picks in this catalog" } else { "No photo to export" }, .Quiet)
+            } else {
+                s.open_dialog(.Export)
+                s.query = ""
+                s.export_scope = scope
+                if scope != 2 { s.export_snapshot = move files }
+            }
+        }
+        "browse" => {
+            s.place = arg.clone()
+            s.query = ""
+            s.selection = .None
+            s.caret = std.u64.MAX
+            s.choice = 0
+            s.entries = []
+            s.ops.push(.Browse(s.place.clone()))
+        }
+        "use-folder" => {
+            let place = if s.query.starts_with("/") { s.query.clone() } else { s.place.clone() }
+            if s.dialog == .Export {
+                if s.export_scope == 2 && s.has("import") { s.prepare_import(place); return }
+                let files = if s.export_scope == 2 { s.import_files() } else if !s.export_snapshot.is_empty() { std.mem.take(mut s.export_snapshot) } else { s.export_files(s.export_scope) }
+                if files.is_empty() { s.input_error = "No files are selected"; return }
+                s.last_destination = place.clone()
+                s.say("Exporting ${files.len()} photo${plural(files.len())}…", .Quiet)
+                if s.export_xmp {
+                    s.file_list_job("xmp", ["xmp", place], move files)
+                } else {
+                    s.pending += 1
+                    let stream = s.has("files-stdin")
+                    s.ops.push(.Export { folder: move place, files: move files, stream })
+                }
+                s.leave_picker()
+            } else {
+                let importing = s.source_picker
+                if s.source_add { s.add_source(place) } else { s.open_source(place, importing) }
+            }
+        }
+        "refresh" | "source-refresh" => if !s.folder.is_empty() && s.file_change_allowed() {
+            if s.mode == .Import { s.refresh_sources() }
+            else { s.loading = true; s.reload_source() }
+        }
+        "trash" => s.ask_trash(false)
+        "copy" => if s.active() is .Some(i) {
+            s.ops.push(.Copy(s.photos[i].path.clone()))
+            s.say("File path copied", .Good)
+        }
+        "help" | "getting-started" => s.open_dialog(.Help)
+        "palette" => s.open_dialog(.Palette)
+        "search" => s.open_dialog(.Search)
+        "preferences" => s.begin_preferences(s.mode == .Import)
+        "import-settings" => s.begin_preferences(true)
+        "insert-token" => s.insert_token(arg)
+        "close" | "dialog-close" => {
+            if s.copies.visible && s.copies.skipped_only { s.run("copy-skips"); return }
+            s.copies.visible = false
+            if s.dialog == .Export { s.deep_check = false; s.export_snapshot = [] }
+            if s.dialog == .Unsaved { s.retry() }
+            if s.net.busy && s.dialog == .Choices && s.choices == "network" { s.cancel_network() }
+            if s.dialog is .Confirm | .Trash { s.reset_plan() }
+            s.dialog = .None
+            s.focus_visible = false
+            s.quitting = false
+            s.focus = ""
+        }
+        "dismiss" => { s.notice = "" }
+        "quit" => s.request_quit()
+        "quit-anyway" => {
+            s.quit_anyway = true
+            s.quitting = true
+        }
+        _ => s.action(name, arg)
+    }
+}

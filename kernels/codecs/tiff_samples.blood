@@ -87,8 +87,10 @@ priv fn unpack(source: [u8], compression: u64, mut table: LzwTable, mut inflated
 priv fn unpack_deflate(source: [u8], mut held: Vec<u8>, mut out: [u8]) -> bool {
     held.clear()
     let options = std.compress.deflate.Options { max_out: out.len() + 1, max_blocks: std.u64.MAX }
-    let end = try { std.compress.deflate.inflate_zlib_prefix_into(source, options, mut held)? } catch { _ => return false }
-    match end { .Complete { .. } => {}, _ => return false }
+    match try std.compress.deflate.inflate_zlib_prefix_into(source, options, mut held) {
+        .Ok(.Complete { .. }) => {},
+        _ => return false,
+    }
     if held.len() != out.len() { return false }
     copy(held, mut out, 0)
     true

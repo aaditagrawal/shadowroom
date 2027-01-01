@@ -1,0 +1,284 @@
+/// Exact duplicate review is read-only. Cleanup is a separate, two-step
+/// request. A keeper is required for every copy, including in a large batch.
+namespace shadowroom.engine
+
+priv struct DuplicateIndex {
+    pairs: Map<str, str>
+    siblings: Map<str, Vec<str>>
+}
+
+priv struct DuplicateAsset {
+    media: str
+    contents: str
+    files: Vec<Member>
+    shared: Vec<str>
+}
+
+priv struct DuplicateChoice { keep: str, copy: str, signature: u64 }
+
+priv fn duplicate_index(files: [str]) -> DuplicateIndex needs { std.sys.Fs } fails { Problem } {
+    let folders = Set.new<str>()
+    let entries: Vec<str> = []
+    for path in files {
+        let folder = parent_of(path)
+        if !folders.insert(folder.clone()) { continue }
+        for p in entries_in(folder)? { entries.push(p.clone()) }
+    }
+    DuplicateIndex { pairs: pair_map(entries), siblings: files_by_stem(entries) }
+}
+
+priv fn member_digest(path: str, role: str, mut files: Vec<Member>) -> str needs { std.sys.Fs } fails { Problem } {
+    let stamp = std.sys.Fs.lstat(path) catch { e => fail problem(e) }
+    if stamp.kind != .File { fail Problem { text: "${path}: duplicate cleanup requires a regular file without links" } }
+    let digest = hash_file(path)?
+    files.push(Member { path: path.clone(), role: role.clone(), stamp })
+    digest
+}
+
+/// Media equality includes the RAW companion. A second comparison includes
+/// edits, audio notes and video proxies, so a scan can show an exact match
+/// without making an independently edited copy eligible for bulk removal.
+priv fn duplicate_media(path: str, index: DuplicateIndex, mut files: Vec<Member>) -> str needs { std.sys.Fs } fails { Problem } {
+    let media = ""
+    if index.pairs.lookup(path) is .Some(other) {
+        if kind_of(path) != .Raw { fail Problem { text: "${path}: the RAW pair changed. Scan for duplicates again." } }
+        media.push(member_digest(other, "pair", mut files)?)
+    }
+    media.push(member_digest(path, "media", mut files)?)
+    media
+}
+
+priv fn duplicate_edits(path: str, index: DuplicateIndex, mut files: Vec<Member>) -> (str, Vec<str>) needs { std.sys.Fs } fails { Problem } {
+    let selected = Set.new<str>()
+    let _ = selected.insert(path.clone())
+    let group = media_set(path, selected, index.pairs, index.siblings.lookup(media_key(path)) ?? [])?
+    if group.lead != path { fail Problem { text: "${path}: the RAW pair changed. Scan for duplicates again." } }
+    let edits: Vec<str> = []
+    for sidecar in group.sidecars {
+        let digest = member_digest(sidecar, "sidecar", mut files)?
+        edits.push("${std.text.lower(member_suffix(sidecar))}=${digest}")
+    }
+    edits.sort()
+    let contents = ""
+    for edit in edits { contents.push("\n${edit}") }
+    (contents, group.shared.clone())
+}
+
+priv fn duplicate_asset(path: str, index: DuplicateIndex, review: bool, strict: bool) -> DuplicateAsset
+    needs { std.sys.Fs } fails { Problem } {
+    let files: Vec<Member> = []
+    let shared: Vec<str> = []
+    let edits: Option<str> = .None
+    if review {
+        let result = try duplicate_edits(path, index, mut files)
+        match move result {
+            .Ok((text, stays)) => { edits = .Some(move text); shared = move stays },
+            .Err(e) => {
+                if strict { fail e }
+                // A broken or linked sidecar must not hide a media match.
+                // A missing edit signature disables bulk removal for it.
+                files = []
+            },
+        }
+    }
+    let media = duplicate_media(path, index, mut files)?
+    for file in files { check_member(file)? }
+    let contents = if edits is .Some(details) { "${media}${details}" } else { "" }
+    DuplicateAsset { media, contents, files, shared }
+}
+
+/// The short code is for matching rows in the desktop. The engine always
+/// checks full BLAKE3 digests and current file identities before any move.
+priv fn duplicate_signature(asset: DuplicateAsset) -> u64 {
+    if asset.contents.is_empty() { return 0 }
+    std.bytes.load_u64_le(std.hash.blake3(std.bytes.of_str(asset.contents)), 0) | 1
+}
+
+/// Eliminate large same-length files that differ near the beginning, middle
+/// or end. Equal samples never establish a duplicate.
+priv fn sample_key(path: str, size: u64) -> str needs { std.sys.Fs } fails { Problem } {
+    let chunk: u64 = 16_384
+    if size <= 3 * chunk { return "${size}" }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { e => fail problem(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let parts = std.bytes.Bytes.with_capacity(3 * chunk)
+    for start in [0u64, (size - chunk) / 2, size - chunk] {
+        let n = std.sys.Fs.read_at(fd, start, chunk, mut parts) catch { e => fail problem(e) }
+        if n != chunk { fail Problem { text: "${path}: changed during duplicate check" } }
+    }
+    "${size}/${std.enc.hex_str(std.hash.blake3(parts.view_of()))}"
+}
+
+priv fn duplicates(folder: str, review: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, shadowroom.sqlite.Native } fails { Problem } {
+    let found = visible_scan(folder, false)?
+    warn_all(found.warnings)
+    let index = duplicate_index(found.files)?
+    let visible = Set.new<str>()
+    for f in found.files { let _ = visible.insert(f.clone()) }
+    let sizes = Map.new<str, u64>()
+    let candidates: Vec<(str, u64, str)> = []
+    for f in found.files {
+        let size = stat_file(f)?.len
+        let key = "${size}"
+        if index.pairs.lookup(f) is .Some(pair) {
+            if kind_of(f) != .Raw || !visible.contains(pair) { continue }
+            key.push("/${stat_file(pair)?.len}")
+        }
+        sizes.insert(key.clone(), (sizes.lookup(key) ?? 0) + 1)
+        candidates.push((f.clone(), size, move key))
+    }
+    let samples = Map.new<str, u64>()
+    let possible: Vec<(str, str)> = []
+    for item in candidates {
+        if (sizes.lookup(item.2) ?? 0) < 2 { continue }
+        let key = sample_key(item.0, item.1)?
+        samples.insert(key.clone(), (samples.lookup(key) ?? 0) + 1)
+        possible.push((item.0.clone(), move key))
+    }
+    let groups = Map.new<str, Vec<(str, u64)>>()
+    let order: Vec<str> = []
+    for item in possible {
+        if (samples.lookup(item.1) ?? 0) < 2 { continue }
+        let asset = duplicate_asset(item.0, index, review, false) catch { e => { std.sys.Stdio.eprintln(e.text); continue } }
+        let members = groups.remove(asset.media) ?? []
+        if members.is_empty() { order.push(asset.media.clone()) }
+        members.push((item.0.clone(), duplicate_signature(asset)))
+        groups.insert(asset.media.clone(), move members)
+    }
+    let out = std.bytes.Bytes.new()
+    let n: u64 = 0
+    for key in order {
+        let members = groups.remove(key) ?? []
+        if members.len() < 2 { continue }
+        n += 1
+        for member in members {
+            if review { out.push_str("${n}\t${member.1}\t${member.0}\n") }
+            else { out.push_str("${n}\t${member.0}\n") }
+        }
+    }
+    std.sys.Stdio.write_out(out) catch { e => fail problem(e) }
+    0
+}
+
+/// The full selection travels over stdin instead of argv. A large shoot can
+/// easily exceed the operating system's command-line size limit.
+priv fn duplicate_choices(root: str) -> Vec<DuplicateChoice> needs { std.sys.Stdio, std.sys.Fs } fails { Problem } {
+    let input = std.sys.Stdio.read_all_bytes(67_108_864) catch { e => fail problem(e) }
+    let text = std.text.from_utf8_slice(input.view_of()) catch { _ => fail Problem { text: "Invalid duplicate list" } }
+    let invalid = Problem { text: "Review the duplicate copies again. Every copy needs a separate keeper in the scanned folder." }
+    if text.is_empty() || !text.ends_with("\n") { fail invalid }
+    let choices: Vec<DuplicateChoice> = []
+    let copies = Set.new<str>()
+    let keepers = Set.new<str>()
+    let folders = Map.new<str, str>()
+    for line in text.lines() {
+        let cols = line.split("\t")
+        if cols.len() != 3 { fail invalid }
+        let signature = std.num.parse_u64(cols[0]) catch { _ => fail invalid }
+        if signature == 0 || cols[1] == cols[2] || copies.contains(cols[1]) || keepers.contains(cols[2]) ||
+            !copies.insert(cols[2].clone()) { fail invalid }
+        let _ = keepers.insert(cols[1].clone())
+        for path in [cols[1].clone(), cols[2].clone()] {
+            if !is_within(path, root) || !media_path(path) || real_file_in(path, mut folders)? != path { fail invalid }
+        }
+        choices.push(DuplicateChoice { signature, keep: cols[1].clone(), copy: cols[2].clone() })
+    }
+    if choices.is_empty() { fail invalid }
+    choices
+}
+
+/// A guard binds the confirmation to both sides, including sidecars and the
+/// inode, length and nanosecond timestamps of every file in the operation.
+priv fn duplicate_guard(assets: [DuplicateAsset], choices: [DuplicateChoice], active: Map<str, Decision>) -> str {
+    let hash = std.hash.Blake3.new()
+    for row in choices {
+        hash.update(std.bytes.of_str("${row.signature}\t${row.keep}\t${row.copy}\n"))
+    }
+    for asset in assets {
+        hash.update(std.bytes.of_str(asset.contents))
+        for path in asset.shared { hash.update(std.bytes.of_str("\nshared\t${path}\n")) }
+        for member in asset.files {
+            let s = member.stamp
+            let d = active.lookup(member.path) ?? Decision {}
+            hash.update(std.bytes.of_str("\n${member.role}\t${member.path}\t${s.dev}/${s.inode}/${s.len}/${s.modified.ns}/${s.changed.ns}\n"))
+            hash.update(std.bytes.of_str("${d.rating}/${d.flag}/${d.label}\n"))
+        }
+    }
+    std.enc.hex_str(hash.finish())
+}
+
+priv fn duplicate_cleanup(root: str, action: str, expected: str) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, shadowroom.sqlite.Native } fails { Problem } {
+    let choices = duplicate_choices(root)?
+    let paths: Vec<str> = []
+    let slots = Map.new<str, u64>()
+    for row in choices {
+        for path in [row.keep.clone(), row.copy.clone()] {
+            if slots.contains(path) { continue }
+            slots.insert(path.clone(), paths.len())
+            paths.push(path.clone())
+        }
+    }
+    let index = duplicate_index(paths)?
+    let db = open_store()?
+    defer db.close()
+    let active = decisions_under(db, root)?
+    let assets: Vec<DuplicateAsset> = []
+    let occupied = Set.new<str>()
+    for path in paths {
+        let asset = duplicate_asset(path, index, true, true)?
+        for m in asset.files {
+            if !occupied.insert(m.path.clone()) || (active.lookup(m.path) ?? Decision {}).trashed != 0 {
+                fail Problem { text: "${m.path}: the selection overlaps or includes Trash. Scan again." }
+            }
+        }
+        assets.push(move asset)
+    }
+    let copies: Vec<str> = []
+    for row in choices {
+        let keep = slots.lookup(row.keep) ?? 0
+        let copy = slots.lookup(row.copy) ?? 0
+        if assets[keep].contents != assets[copy].contents || duplicate_signature(assets[keep]) != row.signature {
+            fail Problem { text: "${row.copy}: the files or edits differ. Scan for duplicates again." }
+        }
+        copies.push(row.copy.clone())
+    }
+    for asset in assets { for file in asset.files { check_member(file)? } }
+    let guard = duplicate_guard(assets, choices, active)
+    if action == "--plan" {
+        let report = std.bytes.Bytes.new()
+        report.push_str("guard\t${guard}\n")
+        let shown = Set.new<str>()
+        for row in choices {
+            if shown.insert(row.keep.clone()) { report.push_str("keep\t${row.keep}\n") }
+            let i = slots.lookup(row.copy) ?? 0
+            for p in assets[i].shared { report.push_str("shared\t${p}\n") }
+            for m in assets[i].files { report.push_str("${m.role}\t${m.path}\n") }
+        }
+        std.sys.Stdio.write_out(report) catch { e => fail problem(e) }
+        return 0
+    }
+    if guard != expected { fail Problem { text: "A keeper or copy changed after review. Scan for duplicates again." } }
+    if action == "--app-trash" { return app_trash(copies, true)? }
+    if action != "--trash" { fail Problem { text: "Choose system or in-app Trash" } }
+    for row in choices {
+        let keep = slots.lookup(row.keep) ?? 0
+        let copy = slots.lookup(row.copy) ?? 0
+        for member in assets[copy].files {
+            let guards = assets[keep].files.clone()
+            guards.push(member.clone())
+            trash_checked(member.path, true, guards)?
+        }
+    }
+    0
+}
+
+priv fn duplicate_command(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, shadowroom.sqlite.Native } fails { Problem } {
+    if args.len() == 2 && !args[1].starts_with("--") { return duplicates(args[1], false)? }
+    if args.len() == 3 && args[1] == "--review" { return duplicates(args[2], true)? }
+    if args.len() == 3 && args[1] == "--plan" { return duplicate_cleanup(real_folder(args[2])?, args[1], "")? }
+    if args.len() == 4 && (args[1] == "--trash" || args[1] == "--app-trash") {
+        return duplicate_cleanup(real_folder(args[2])?, args[1], args[3])?
+    }
+    fail Problem { text: "Usage: shadowroom-engine duplicates [--review] FOLDER" }
+}

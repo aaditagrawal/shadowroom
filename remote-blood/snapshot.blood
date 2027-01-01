@@ -1,0 +1,170 @@
+/// One atomic, checksummed catalog per configured device, root and volume.
+/// A disconnected or invalid stream only changes this process's private copy.
+namespace shadowroom.remote
+
+priv const SNAPSHOT_BYTES: u64 = 268_435_456
+priv const SNAPSHOT_ITEMS: u64 = 250_000
+
+struct Snapshot {
+    device: str
+    root: str
+    volume: str
+    revision: u64 = 0
+    history: str = ""
+    rows: Map<str, Record> = Map.new<str, Record>()
+}
+
+fn Snapshot.path(s: Snapshot, cache: str, scope: str) -> str {
+    let identity = std.json.encode<Vec<str>>([scope.clone(), s.device.clone(), s.root.clone(), s.volume.clone()])
+    std.path.join(cache, "photos-${digest(std.bytes.of_str(identity))}.catalog")
+}
+
+fn Snapshot.sorted(s: Snapshot) -> Vec<str> {
+    let paths = s.rows.keys_view().to_vec()
+    paths.sort()
+    paths
+}
+
+fn save_checked(path: str, bytes: [u8]) needs { Sys } fails { Fault } {
+    let file = std.sys.AtomicFile.create(path, 384) catch { e => fail io_fault(e) }
+    let checksum = digest(bytes)
+    file.write_all(std.bytes.of_str("${checksum}\n")) catch { e => { std.sys.AtomicFile.abort(move file); fail io_fault(e) } }
+    file.write_all(bytes) catch { e => { std.sys.AtomicFile.abort(move file); fail io_fault(e) } }
+    std.sys.AtomicFile.commit_with(move file, .Some(.Stable)) catch { e => fail io_fault(e) }
+}
+
+fn cache_read(path: str, limit: u64) -> Option<std.bytes.Bytes> needs { Sys } fails { Fault } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { err => {
+        if err.kind == .NotFound { return .None }
+        fail io_fault(err)
+    } }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = stat_of(fd)?
+    if st.kind != .File || st.nlink != 1 || st.mode & 63 != 0 || st.len > limit { fail refused("Invalid or oversized client cache entry") }
+    let bytes = read_part(fd, 0, st.len)?
+    if bytes.len() != st.len || stat_of(fd)? != st { fail refused("Client cache entry changed during read") }
+    .Some(bytes)
+}
+
+fn load_checked(path: str, limit: u64) -> Option<std.bytes.Bytes> needs { Sys } fails { Fault } {
+    let .Some(file) = cache_read(path, limit + 65)? else { return .None }
+    let d = file.view_of()
+    if d.len() < 65 || d[64] != '\n' || d[0..64] != std.bytes.of_str(digest(d[65..d.len()])) { fail refused("Damaged client cache entry") }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(d[65..d.len()])
+    .Some(out)
+}
+
+fn Snapshot.save(s: Snapshot, path: str) needs { Sys } fails { Fault } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    put_u64(mut out, "version", 1)
+    put_text(mut out, "device_id", s.device)
+    put_text(mut out, "root", s.root)
+    put_text(mut out, "volume_id", s.volume)
+    put_u64(mut out, "revision", s.revision)
+    put_text(mut out, "history", s.history)
+    put_u64(mut out, "count", s.rows.len())
+    out.push_str("}\n")
+    for key in s.rows.keys_view() {
+        let .Some(row) = s.rows.get_view(key) else { fail refused("Missing cached photo") }
+        let fields = row.fields()
+        if fields.len() + 2 > MAX_HEADER || out.len() + fields.len() + 3 > SNAPSHOT_BYTES { fail refused("Photo catalog exceeds size limit") }
+        out.push_str("{${fields}}\n")
+    }
+    save_checked(path, out.view_of())?
+}
+
+fn check_key(key: Key, root: str, volume: str) fails { Fault } {
+    if key.root != root || key.volume != volume || !relative_name(key.path) { fail broken("Invalid photo identity or path") }
+    if key.companion != "" {
+        if !relative_name(key.companion) || key.path == key.companion { fail broken("Invalid companion path") }
+    } else if key.companion_size != 0 || key.companion_modified != 0 { fail broken("Unexpected companion fingerprint") }
+}
+
+fn checked_record(v: std.json.Value, root: str, volume: str) -> Record fails { Fault } {
+    let .Some(k) = v.get_view("key") else { fail broken("Photo without key") }
+    let .Some(m) = v.get_view("metadata") else { fail broken("Photo without metadata") }
+    unique_fields(k)?
+    unique_fields(m)?
+    let row = read_record(v)?
+    check_key(row.key, root, volume)?
+    if text_of(m, "path")? != row.key.path || u64_of(m, "size_bytes")? != row.key.size ||
+       i64_of(m, "modified_at")? != row.key.modified || optional_text(m, "companion_path")? != row.key.companion ||
+       u64_of(m, "companion_size_bytes")? != row.key.companion_size || i64_of(m, "companion_modified_at")? != row.key.companion_modified ||
+       row.photo.width > 4_294_967_295 || row.photo.height > 4_294_967_295 || row.photo.orientation > 8 {
+        fail broken("Photo metadata and key disagree")
+    }
+    row
+}
+
+fn Snapshot.load(mut s: Snapshot, path: str) -> bool needs { Sys } fails { Fault } {
+    let .Some(file) = load_checked(path, SNAPSHOT_BYTES)? else { return false }
+    let d = file.view_of()
+    let end = std.bytes.find_byte(d, 0, d.len(), '\n')
+    if end == d.len() || end > MAX_HEADER { fail refused("Missing catalog header") }
+    let header = parse_object(d[0..end])?
+    if u64_of(header, "version")? != 1 || text_of(header, "device_id")? != s.device ||
+       text_of(header, "root")? != s.root || text_of(header, "volume_id")? != s.volume {
+        fail refused("Catalog belongs to a different device, root or volume")
+    }
+    s.history = text_of(header, "history")?
+    s.revision = u64_of(header, "revision")?
+    let count = u64_of(header, "count")?
+    if count > SNAPSHOT_ITEMS || s.history.len() > 1024 { fail refused("Catalog exceeds limits") }
+    let at = end + 1
+    while at < d.len() {
+        let stop = std.bytes.find_byte(d, at, d.len(), '\n')
+        if stop == d.len() || stop - at > MAX_HEADER { fail refused("Invalid catalog record") }
+        let v = parse_object(d[at..stop])?
+        let row = checked_record(v, s.root, s.volume)?
+        if row.revision == 0 || row.revision > s.revision || s.rows.contains(row.key.path) || s.rows.len() >= count {
+            fail refused("Invalid catalog revision or duplicate record")
+        }
+        s.rows.insert(row.key.path.clone(), move row)
+        at = stop + 1
+    }
+    if s.rows.len() != count { fail refused("Incomplete photo catalog") }
+    true
+}
+
+/// Commit only a terminal, consistent revision. Deltas from a replaced history
+/// are never merged. A full sync obtains all rows, so old tombstones are safe.
+fn Snapshot.sync(mut s: Snapshot, mut c: Link, minimum: u64) needs { std.sys.Clock } fails { Fault } {
+    let deadline = request(mut c, "\"type\":\"photos\",\"root\":${std.json.encode<str>(s.root)},\"since_revision\":${s.revision}")?
+    let seen = Set.new<str>()
+    let newest = std.num.max(s.revision, minimum)
+    let before = c.received
+    loop {
+        let a = read_answer(mut c, deadline)?
+        let m = a.message
+        let kind = text_of(m, "type")?
+        if c.received - before > SNAPSHOT_BYTES { fail refused("Photo stream exceeds size limit") }
+        if a.last {
+            if kind != "synced" { fail broken("Missing sync summary") }
+            let revision = u64_of(m, "revision")?
+            let history = optional_text(m, "history")?
+            if history.len() > 1024 { fail broken("Invalid revision history") }
+            if s.revision > 0 && s.history != history {
+                fail refused("Remote history changed. Repeat sync with --full to replace the old snapshot.")
+            }
+            if revision < newest || (revision == s.revision && seen.len() != 0) { fail broken("Inconsistent terminal revision") }
+            s.revision = revision
+            s.history = history
+            return
+        }
+        if seen.len() >= SNAPSHOT_ITEMS { fail refused("Too many records in photo stream") }
+        if kind == "deleted" {
+            let path = text_of(m, "relative_path")?
+            if !relative_name(path) || !seen.insert(path.clone()) { fail broken("Invalid or repeated photo deletion") }
+            let _ = s.rows.remove(path)
+            continue
+        }
+        if kind != "photo" { fail broken("Unexpected sync response") }
+        let row = checked_record(m, s.root, s.volume)?
+        if row.revision <= s.revision || !seen.insert(row.key.path.clone()) { fail broken("Duplicate or stale photo record") }
+        newest = std.num.max(newest, row.revision)
+        s.rows.insert(row.key.path.clone(), move row)
+        if s.rows.len() > SNAPSHOT_ITEMS { fail refused("Too many records in photo catalog") }
+    }
+}

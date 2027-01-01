@@ -1,0 +1,514 @@
+/// Catalog and file operations. An operation carries a snapshot of its inputs.
+/// Previews and read-only reports use the readers, changes use the ordered writer.
+namespace shadowroom.desktop
+
+pub struct LibraryJob {
+    pub kind: str
+    pub args: Vec<str>
+    pub input: str = ""
+    pub files: Vec<str> = []
+    pub summary: str = ""
+    pub folder: str = ""
+    pub token: u64 = 0
+    pub generation: u64 = 0
+    pub durable: bool = false
+    pub replay: i64 = 0
+}
+
+pub fn State.in_scope(s: State, p: Photo) -> bool {
+    s.scope.is_empty() || s.scope == "/" || (p.path.starts_with(s.scope) && p.path.len() > s.scope.len() && p.path.byte(s.scope.len()) == '/')
+}
+
+pub fn State.refresh_view(mut s: State) {
+    let keep = s.current()
+    s.limited = false
+    s.refilter(keep)
+    s.pick_only()
+    s.reveal()
+}
+
+pub fn State.clear_filters(mut s: State) {
+    s.new_only = false
+    s.copies_only = false
+    s.scope = ""
+    s.camera = .None
+    s.filter = .All
+    s.min_rating = 0
+    s.imported_only = false
+    s.refresh_view()
+}
+
+pub fn State.reset_plan(mut s: State) {
+    s.plan_token += 1
+    s.intent = ""
+    s.important_count = 0
+    s.plan = []
+    s.details = []
+    s.planned_args = []
+    s.duplicate_input = ""
+    s.planning = false
+    s.input_error = ""
+}
+
+/// Carry one immutable list to the ordered writer. Older engines still
+/// receive individual arguments. Never retry an oversized list as "all".
+pub fn State.file_list_job(mut s: State, kind: str, move args: Vec<str>, move files: Vec<str>) {
+    let input = ""
+    if s.has("files-stdin") {
+        args.push("--files-stdin")
+        args.push("${files.len()}")
+        input = import_rows(files)
+    } else {
+        for file in files { args.push(file.clone()) }
+    }
+    s.library_job(LibraryJob { kind: kind.clone(), args, input, files, durable: true })
+}
+
+pub fn State.library_job(mut s: State, move job: LibraryJob) {
+    job.folder = s.folder.clone()
+    job.token = s.plan_token
+    if job.durable { s.pending += 1 }
+    s.ops.push(.Library(move job))
+    s.dirty = true
+}
+
+pub fn State.open_choices(mut s: State, name: str) {
+    s.open_dialog(.Choices)
+    s.choices = name.clone()
+}
+
+pub fn State.edit_value(mut s: State, key: str, title: str, text: str) {
+    s.open_dialog(.Entry)
+    s.editing = key.clone()
+    s.panel_title = title.clone()
+    s.fill(text)
+    if !s.query.is_empty() { s.selection = .Some(0) }
+}
+
+pub fn State.report(mut s: State, title: str, move lines: Vec<str>) {
+    s.open_dialog(.Report)
+    s.panel_title = title.clone()
+    s.details = move lines
+}
+
+pub fn State.cameras(s: State) -> Vec<(str, u64)> {
+    let counts: Map<str, u64> = Map.new()
+    for p in s.photos {
+        if !p.trashed && s.in_scope(p) {
+            counts.insert(p.camera.clone(), (counts.lookup(p.camera) ?? 0) + 1)
+        }
+    }
+    let rows: Vec<(str, u64)> = []
+    counts.for_each { name, n => rows.push((name.clone(), n)) }
+    rows.sort_by { a, b => a.0.cmp(b.0) }
+    rows
+}
+
+pub fn State.folders(s: State) -> Vec<(str, u64)> {
+    let counts: Map<str, u64> = Map.new()
+    for p in s.photos {
+        if p.trashed { continue }
+        let parent = parent_of(p.path)
+        let root = s.folder.clone()
+        for extra in s.other_sources { if inside(extra, p.path) { root = extra.clone(); break } }
+        while parent != root && parent != "/" && parent != "" {
+            counts.insert(parent.clone(), (counts.lookup(parent) ?? 0) + 1)
+            let next = parent_of(parent)
+            if next == parent { break }
+            parent = move next
+        }
+    }
+    let rows: Vec<(str, u64)> = []
+    counts.for_each { path, n => rows.push((path.clone(), n)) }
+    rows.sort_by { a, b => a.0.cmp(b.0) }
+    rows
+}
+
+pub fn State.index_library(mut s: State) {
+    if s.net.active { s.say("Use the network menu to refresh remote metadata", .Quiet); return }
+    if s.folder.is_empty() || s.indexing || s.loading || s.changing_files { return }
+    if !s.has("index") || !s.has("browse") {
+        s.say("Camera indexing needs an engine with index and browse", .Bad)
+        return
+    }
+    s.indexing = true
+    s.say("Indexing cameras and capture times…", .Quiet)
+    let folder = s.folder.clone()
+    s.library_job(LibraryJob { kind: "index", durable: true, args: ["index", folder] })
+}
+
+/// Browse results are keyed by full paths. Never replace a decision made while indexing.
+pub fn State.apply_metadata(mut s: State, rows: str) {
+    let places: Map<str, u64> = Map.new()
+    for i in 0..s.photos.len() { places.insert(s.photos[i].path.clone(), i) }
+    let count: u64 = 0
+    for line in rows.lines() {
+        let parts = line.split("\t")
+        if parts.len() != 7 { continue }
+        let .Some(i) = places.lookup(parts[6]) else { continue }
+        s.photos[i].camera = parts[4].clone()
+        s.photos[i].taken = parts[3].clone()
+        if s.pending <= 1 && s.photos[i].rating == 0 && s.photos[i].flag == 0 && s.photos[i].label == 0 && !s.unsaved.contains(parts[6]) {
+            s.photos[i].rating = std.num.clamp(std.num.parse_i64(parts[0]) ?? 0, 0, 5)
+            s.photos[i].flag = std.num.clamp(std.num.parse_i64(parts[1]) ?? 0, -1, 1)
+            for k in 0..LABELS.len() { if LABELS[k] == parts[2] { s.photos[i].label = k } }
+        }
+        count += 1
+    }
+    s.indexed = true
+    s.refilter(s.current())
+    s.reveal()
+    s.say("Indexed $count photo${plural(count)} · ${s.cameras().len()} camera categories", .Good)
+}
+
+pub fn State.open_source(mut s: State, path: str, importing: bool) {
+    s.open_path(path, importing, false)
+}
+
+pub fn State.open_path(mut s: State, path: str, importing: bool, card: bool) {
+    if s.net.busy || s.changing_files || s.loading || s.importing || s.quitting || !s.unsaved.is_empty() {
+        s.say("Finish file changes and retry any unsaved decisions before changing folders", .Bad)
+        return
+    }
+    if !std.path.is_abs(path) { s.say("Enter an absolute folder path", .Bad); return }
+    if importing { s.set_mode(.Import) } else { s.set_mode(.Catalog) }
+    s.leave_picker()
+    s.loading = true
+    s.say("Opening ${base_name(path)}…", .Quiet)
+    s.ops.push(if card { .OpenCard(path.clone()) } else { .Open(path.clone()) })
+}
+
+pub fn State.file_change_allowed(mut s: State) -> bool {
+    if s.net.active { s.say("Network libraries are read-only. Decisions are saved locally.", .Quiet); return false }
+    if s.loading || s.changing_files || s.importing || s.quitting {
+        s.say("Finish the current file operation first", .Quiet)
+        return false
+    }
+    if s.decision_writes > 0 { s.say("Wait for decision saves before changing files", .Quiet); return false }
+    if !s.unsaved.is_empty() { s.say("Retry unsaved decisions before changing files", .Bad); return false }
+    true
+}
+
+pub fn State.confirm_files(mut s: State, kind: str, files: Vec<str>) {
+    s.confirm_selection(kind, files, "")
+}
+
+pub fn State.confirm_selection(mut s: State, kind: str, files: Vec<str>, rows: str) {
+    if files.is_empty() || s.loading || s.changing_files || s.quitting { return }
+    if kind != "eyes" && !s.file_change_allowed() { return }
+    s.reset_plan()
+    s.open_dialog(if kind == "trash" || kind == "app-trash" || kind == "delete" { .Trash } else { .Confirm })
+    s.intent = kind.clone()
+    s.plan = files.clone()
+    s.details = files.clone()
+    s.focus = "close"
+    s.focus_visible = true
+    if s.dialog == .Trash {
+        let selected: Set<str> = Set.new()
+        for path in files { let _ = selected.insert(path.clone()) }
+        for p in s.photos { if (p.flag > 0 || p.rating >= 3) && selected.contains(p.path) { s.important_count += 1 } }
+    }
+    if s.dialog == .Trash && !rows.is_empty() {
+        s.duplicate_input = rows.clone()
+        s.planning = true
+        let root = s.duplicate_folder()
+        s.library_job(LibraryJob { kind: "duplicate-plan", args: ["duplicates", "--plan", root], input: rows.clone() })
+    } else if s.dialog == .Trash && s.has("related") {
+        let args: Vec<str> = ["related"]
+        for f in files { args.push(f.clone()) }
+        s.planning = true
+        s.library_job(LibraryJob { kind: "related", args })
+    }
+}
+
+pub fn State.ask_trash(mut s: State, permanent: bool) {
+    if s.mode == .Import { s.say("Source files stay in place during Import", .Quiet); return }
+    if s.filter == .Trash && !permanent { s.say("Use Restore or Shift+Delete in Trash", .Quiet); return }
+    let action = if permanent { "delete" } else if s.app_trash { "app-trash" } else { "trash" }
+    if !s.has(action) { s.say("This engine does not support that Trash destination", .Bad); return }
+    let files = s.file_targets()
+    s.confirm_files(action, files)
+}
+
+/// Only called on confirmed paths. A failed Trash action is never retried as deletion.
+pub fn State.trash_files(mut s: State, files: Vec<str>, action: str) {
+    s.send_trash(files, action, 0)
+}
+
+pub fn State.send_trash(mut s: State, files: Vec<str>, action: str, replay: i64) {
+    if files.is_empty() || !s.file_change_allowed() { return }
+    if !s.has(action) { s.say("This engine cannot perform that file operation", .Bad); return }
+    let args: Vec<str> = match action {
+        "app-trash" => ["trash", "--app"]
+        "restore" => ["restore"]
+        "delete" => ["delete", "--permanent"]
+        "trash" => if s.has("related") { ["trash", "--pairs"] } else { ["trash"] }
+        _ => { return }
+    }
+    for path in files { args.push(path.clone()) }
+    s.changing_files = true
+    s.say(if action == "restore" { "Restoring…" } else if action == "delete" { "Deleting…" } else { "Moving to Trash…" }, .Quiet)
+    s.library_job(LibraryJob { kind: action.clone(), args, files: files.clone(), durable: true, replay })
+}
+
+pub fn State.rename_file(mut s: State, path: str, name: str) {
+    if !s.file_change_allowed() || !s.has("rename") { return }
+    if !valid_name(name) { s.say("Enter a file name without a folder", .Bad); return }
+    s.changing_files = true
+    s.library_job(LibraryJob { kind: "rename", args: ["rename", path.clone(), name.clone()], files: [path.clone()], durable: true })
+}
+
+pub fn valid_name(value: str) -> bool {
+    !value.trim().is_empty() && !value.starts_with(".") && !value.contains("/") && !value.contains("\\") &&
+        !value.contains("\t") && !value.contains("\n") && !value.contains("\r") && value.len() <= 255
+}
+
+pub fn State.prepare_rename(mut s: State, name: str) {
+    let files = s.file_targets()
+    if files.is_empty() || !s.file_change_allowed() { return }
+    if !valid_name(name) { s.input_error = "Enter a name without a leading dot or folders"; return }
+    if files.len() == 1 && !name.contains("{") {
+        s.confirm_files("rename", files)
+        s.planned_args = ["rename", files[0].clone(), name.clone()]
+        s.details = ["${files[0]} → $name", "Paired files and their sidecars follow the new name."]
+        return
+    }
+    if !s.has("rename-batch") { s.input_error = "Batch rename requires a newer engine"; return }
+    let args: Vec<str> = ["rename-batch", "--name", name.clone(), "--job", s.job_code.clone()]
+    for f in files { args.push(f.clone()) }
+    s.confirm_files("rename-batch", files)
+    s.planned_args = args.clone()
+    let dry: Vec<str> = ["rename-batch", "--dry-run"]
+    for k in 1..args.len() { dry.push(args[k].clone()) }
+    s.planning = true
+    s.library_job(LibraryJob { kind: "rename-plan", args: dry })
+}
+
+pub fn State.confirm_action(mut s: State) {
+    if !(s.dialog is .Confirm | .Trash) || s.planning || !s.input_error.is_empty() || s.plan.is_empty() { return }
+    let action = s.intent.clone()
+    let files = s.plan.clone()
+    let args = s.planned_args.clone()
+    s.dialog = .None
+    s.focus = ""
+    s.focus_visible = false
+    match action {
+        "app-trash" | "trash" | "restore" | "delete" => {
+            if s.duplicate_input.is_empty() { s.trash_files(files, action) }
+            else if args.len() == 4 && args[0] == "duplicates" && s.file_change_allowed() {
+                s.changing_files = true
+                s.say("Rechecking keepers and moving extra copies to Trash…", .Quiet)
+                s.library_job(LibraryJob { kind: action.clone(), args, files, input: s.duplicate_input.clone(), durable: true })
+            }
+        }
+        "eyes" => s.reject_eyes()
+        "resolve" => s.confirm_winner(files)
+        "rename" => if args.len() == 3 { s.rename_file(args[1], args[2]) }
+        "rename-batch" | "move" | "move-folder" | "rename-folder" | "undo-move" | "import-catalog" => if s.file_change_allowed() {
+            s.changing_files = true
+            s.library_job(LibraryJob { kind: action.clone(), args, files, durable: true })
+        }
+        "mark-imported" | "unmark-imported" => if s.mode == .Import && s.has("mark-imported") && s.file_change_allowed() {
+            s.changing_files = true
+            s.say("Updating manual import marks…", .Quiet)
+            s.file_list_job(action, [action.clone()], move files)
+        }
+        "import" => s.start_import(args, files)
+        _ => {}
+    }
+    s.reset_plan()
+}
+
+priv fn State.finish_app_trash(mut s: State, job: LibraryJob) {
+    let removed = job.kind == "app-trash"
+    let changes: Vec<Change> = []
+    let known: Set<str> = Set.new()
+    for f in job.files { let _ = known.insert(f.clone()) }
+    for p in mut s.photos {
+        if !known.contains(p.path) || p.trashed == removed { continue }
+        p.trashed = removed
+        p.picked = false
+        let decision = (p.rating, p.flag, p.label)
+        changes.push(Change { path: p.path.clone(), before: decision, after: decision, trash: if removed { 1 } else { -1 } })
+    }
+    if job.replay < 0 {
+        if (try s.undo.pop()).ok() is .Some(prior) { s.redo.push(prior) }
+    } else if job.replay > 0 {
+        if (try s.redo.pop()).ok() is .Some(prior) { s.undo.push(prior) }
+    } else if !changes.is_empty() {
+        s.undo.push(move changes)
+        s.redo = []
+    }
+    if s.left_index() is .Some(i) && s.photos[i].trashed { s.left = .None; s.select_side(false) }
+    s.drop_lone(.Duplicates)
+    s.drop_lone(.Bursts)
+    s.refresh_view()
+    let n = job.files.len()
+    s.say(if removed { "Moved $n to in-app Trash · Ctrl+Z to restore" } else { "Restored $n from Trash" }, .Good)
+}
+
+pub fn State.library_result(mut s: State, job: LibraryJob, text: str, error: str) {
+    if job.kind is "copy-quick" | "copy-report" { s.copies_result(job, text, error); return }
+    s.dirty = true
+    if job.kind == "timeline" { s.time_result(job, text, error); return }
+    let write = job.durable && job.kind != "index" && job.kind != "xmp" && job.kind != "import"
+    if write { s.changing_files = false }
+    if job.kind == "index" { s.indexing = false }
+    if job.kind == "import" { s.importing = false }
+    if job.kind == "import-plan" { s.checking_import = false }
+    if job.kind == "related" || job.kind == "duplicate-plan" || job.kind == "rename-plan" || job.kind == "import-plan" {
+        if s.plan_token != job.token || !(s.dialog is .Confirm | .Trash) { return }
+        s.planning = false
+        s.details = []
+        if !error.is_empty() { s.input_error = error.clone(); return }
+        if job.kind == "import-plan" { s.receive_import_plan(text, job.summary); return }
+        if job.kind == "duplicate-plan" { s.receive_duplicate_plan(job, text); return }
+        for row in text.lines() {
+            let cols = row.split("\t")
+            if cols.len() != 2 { continue }
+            if job.kind == "rename-plan" { s.details.push("${cols[0]} → ${cols[1]}"); continue }
+            if !cols[1].starts_with("/") { continue }
+            let stays = cols[0] == "shared" || (s.intent == "app-trash" && cols[0] == "sidecar")
+            let label = if stays { "Stays" } else if cols[0] == "pair" { "Pair" } else if cols[0] == "sidecar" { "Sidecar" } else { "Media" }
+            s.details.push("$label · ${cols[1]}")
+        }
+        if s.details.is_empty() { s.input_error = "The engine returned no files to change" }
+        return
+    }
+    if job.kind == "mark-imported" || job.kind == "unmark-imported" {
+        if !error.is_empty() { s.say("Could not update manual import marks: $error", .Bad); return }
+        let marked = job.kind == "mark-imported"
+        let affected: Set<str> = Set.new()
+        for path in job.files { let _ = affected.insert(path.clone()) }
+        if job.folder == s.folder {
+            for p in mut s.photos { if affected.contains(p.path) { p.checked_in = !marked } }
+        }
+        let count = job.files.len()
+        s.say(if marked { "Marked $count as imported · no files copied" } else { "Cleared manual import marks for $count · verified copies kept" }, .Good)
+        return
+    }
+    if job.kind == "source" { s.source_result(job, text, error); return }
+    if job.kind == "import" { s.received_import(job, text, error); return }
+    if !error.is_empty() {
+        if job.kind == "undo-move" { s.moved_paths = [] }
+        if write && !s.quitting && !s.folder.is_empty() && s.unsaved.is_empty() {
+            // A physical operation may have changed only part of the set.
+            s.loading = true
+            s.after_open = "Could not finish ${job.kind}: $error"
+            s.reload_source()
+        }
+        s.say("Could not finish ${job.kind}: $error", .Bad)
+        if job.kind == "index" && s.dialog == .Choices && s.choices == "cameras" { s.entries_error = error.clone() }
+        return
+    }
+    if job.folder != s.folder && job.kind != "drives" && job.kind != "history" { return }
+    match job.kind {
+        "index" => s.apply_metadata(text)
+        "app-trash" | "restore" => s.finish_app_trash(job)
+        "trash" | "delete" => {
+            let kept: Vec<Photo> = []
+            let removed: Set<str> = Set.new()
+            for path in job.files { let _ = removed.insert(path.clone()) }
+            for p in std.mem.take(mut s.photos) { if !removed.contains(p.path) { kept.push(p.clone()) } }
+            s.moved_paths = []
+            s.photos = move kept
+            s.undo = []
+            s.redo = []
+            s.left = .None
+            s.select_side(false)
+            s.gen += 1
+            s.checking = .None
+            s.eye_action = false
+            s.drop_lone(.Duplicates)
+            s.drop_lone(.Bursts)
+            s.refresh_view()
+            let n = job.files.len()
+            s.say(if job.kind == "delete" { "Deleted $n permanently" } else { "Moved $n to the system Trash" }, .Good)
+        }
+        "rename" | "rename-batch" | "move" | "rename-folder" | "move-folder" | "undo-move" => s.finish_move(job, text)
+        "catalog" => {
+            s.catalog_checked = true
+            s.catalog_path = job.args[1].clone()
+            if !s.quitting && s.dialog == .None {
+                let lines: Vec<str> = [s.catalog_path.clone()]
+                for line in text.lines() { lines.push(std.text.replace(line, "\t", " · ")) }
+                s.report("Catalog check", move lines)
+            }
+        }
+        "import-catalog" => {
+            let lines = std.text.replace(text.trim(), "\t", " ")
+            let summary = std.text.replace(lines, "\n", " · ")
+            if !s.quitting && !s.folder.is_empty() {
+                s.after_open = summary
+                s.loading = true
+                s.reload_source()
+            } else { s.say(summary, .Good) }
+        }
+        "xmp" => s.say("Exported ${job.files.len()} decision sidecar(s)", .Good)
+        "drives" => {
+            s.drives = parse_drives(text, job.args.contains("--cards"))
+            if s.dialog == .Choices && s.choices == "drives" && s.drives.is_empty() { s.run("import-source") }
+        }
+        "history" => if !s.quitting && s.dialog == .None {
+            let lines: Vec<str> = []
+            for row in text.lines() {
+                let parts = row.split("\t")
+                if parts.len() == 5 { lines.push("${base_name(parts[3])} → ${parts[4]}") }
+            }
+            if lines.is_empty() { lines.push("No verified copies recorded yet") }
+            s.report("Import history", move lines)
+        }
+        _ => {}
+    }
+}
+pub fn State.ask_undo_move(mut s: State) {
+    if s.mode == .Import || s.moved_paths.is_empty() || !s.has("undo-move-expect") { return }
+    let files: Vec<str> = []
+    for pair in s.moved_paths { files.push(pair.1.clone()) }
+    s.confirm_files("undo-move", files)
+    if s.dialog != .Confirm { return }
+    // The engine validates the latest batch and file identities atomically.
+    // Never ask to undo an unspecified move made by another window.
+    s.planned_args = ["undo-move", "--expect", files[0].clone()]
+    s.details = []
+    for pair in s.moved_paths { s.details.push("${pair.1} → ${pair.0}") }
+}
+
+priv fn State.finish_move(mut s: State, job: LibraryJob, text: str) {
+    s.moved_paths = []
+    let destination = s.folder.clone()
+    let active = if s.active() is .Some(i) { s.photos[i].path.clone() } else { "" }
+    let n: u64 = 0
+    for line in text.lines() {
+        let pair = line.split("\t")
+        if pair.len() != 2 || !pair[0].starts_with("/") || !pair[1].starts_with("/") { continue }
+        n += 1
+        if pair[0] == s.folder { destination = pair[1].clone() }
+        if active == pair[0] {
+            s.after_focus = pair[1].clone()
+        } else if active.starts_with("${pair[0]}/") {
+            s.after_focus = "${pair[1]}${active[pair[0].len()..active.len()]}"
+        }
+        if job.kind != "undo-move" && s.has("undo-move-expect") {
+            s.moved_paths.push((pair[0].clone(), pair[1].clone()))
+        }
+    }
+    if destination != s.folder {
+        let keep: Vec<str> = []
+        for path in s.recent { if path != s.folder { keep.push(path.clone()) } }
+        s.recent = move keep
+        s.folder = destination.clone()
+        s.remember()
+    }
+    let hint = if s.moved_paths.is_empty() { "" } else { " · Ctrl+Z to undo" }
+    s.after_open = if job.kind == "undo-move" { "Restored $n path${plural(n)}" } else { "Changed $n path${plural(n)}$hint" }
+    if !s.quitting { s.loading = true; s.ops.push(.Open(destination)) }
+}
+
+/// File operations act only on the current item or a Catalog selection,
+/// including trashed items when restoring them. Export scopes are separate.
+pub fn State.file_targets(s: State) -> Vec<str> {
+    let files: Vec<str> = []
+    for i in s.targets() { files.push(s.photos[i].path.clone()) }
+    files
+}

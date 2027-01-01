@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Blood trusts third-party headers under its native compiler's own prefix.
+set -euo pipefail
+prefix=$(dirname "$(dirname "$(realpath -- "$0")")")
+root=${TOOLCHAIN:-$HOME/.local/share/chillifries-toolchain}/root/usr
+if [[ -x $root/bin/clang ]]; then
+    export LD_LIBRARY_PATH="$root/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    clang=$root/bin/clang
+else
+    clang=${CLANG:-clang}
+    root=/usr
+fi
+# Blood disallows ELF inline assembly from external packages. Link the
+# libraries explicitly instead of relying on the .deplibs assembler section.
+flags=(-U__ELF__ -DUI_LINUX_HAS_WGPU=1 -I"$prefix/include" -I"$prefix/include/freetype2" -I"$prefix/include/harfbuzz")
+link=yes
+for arg in "$@"; do
+    case $arg in
+        */linux/shell_linux.c) flags+=(-ivfsoverlay "${PHOTO_LINUX_OVERLAY:?missing photo Linux input overlay}") ;;
+        -c|-S|-E|-M|-MM|-fsyntax-only|-v|--version|-print*|'-###'|-dump*) link=no ;;
+    esac
+done
+if [[ $link == yes ]]; then
+    # shellcheck disable=SC2016
+    set -- '-Wl,-rpath,$ORIGIN' "$@" -L"$prefix/lib" -L"$root/lib64" -Wl,--as-needed \
+        -lwayland-client -lxkbcommon -lxcb -lxcb-randr -lwebgpu_dawn -lharfbuzz -lfontconfig -lfreetype \
+        -l:libatk-bridge-2.0.so.0 -l:libatk-1.0.so.0 -l:libgio-2.0.so.0 -l:libgobject-2.0.so.0 -l:libglib-2.0.so.0
+fi
+exec "$clang" "${flags[@]}" "$@"

@@ -1,0 +1,140 @@
+/// The automation door: who gets in, what is refused, and how it closes.
+namespace shadowroom.desktop
+
+const KEY: str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+
+priv fn sent(port: u16, text: str, finish: bool) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str(text))?
+    if finish { std.sys.Net.shutdown_write(fd)? }
+    let got = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(fd, mut got, 65536)? > 0 {}
+    got.to_str()?.trim().clone()
+}
+
+priv fn ask(token: str, method: str, params: str) -> str { "{\"token\":\"$token\",\"method\":\"$method\",\"params\":$params}\n" }
+
+/// The window's side for tests: answers `undo`, never answers `redo`.
+priv fn window(asks: std.sync.Channel<LiveAsk>, replies: std.sync.Channel<LiveReply>) {
+    loop {
+        let next = try asks.recv()
+        let .Ok(a) = move next else { return }
+        if a.method == "redo" { continue }
+        let _ = replies.send(LiveReply { serial: a.serial, ok: a.method != "quit", text: if a.method == "quit" { "not \"now\"" } else { "{\"heard\":\"${a.method}\",\"with\":${a.params}}" } })
+    }
+}
+
+test "requests need the key, a known method and arguments that fit" {
+    let tools = live_parsed()?
+    let good = admitted("{\"token\":\"$KEY\",\"method\":\"rate\",\"params\":{\"rating\":3}}", tools, KEY)?
+    assert good.0 == "rate" && good.1 == "{\"rating\":3}"
+    let cases: Vec<(str, str)> = [
+        ("nonsense", "Invalid IPC JSON")
+        ("{\"method\":\"undo\"}", "Authentication failed")
+        ("{\"token\":\"${KEY[0..63]}0\",\"method\":\"undo\"}", "Authentication failed")
+        ("{\"token\":\"$KEY\",\"method\":\"shell\"}", "Unknown desktop method")
+        ("{\"token\":\"$KEY\",\"method\":\"rate\"}", "missing rating")
+        ("{\"token\":\"$KEY\",\"method\":\"rate\",\"params\":{\"rating\":6}}", "allowed maximum 5")
+        ("{\"token\":\"$KEY\",\"method\":\"rate\",\"params\":{\"rating\":1,\"force\":true}}", "unknown field force")
+        ("{\"token\":\"$KEY\",\"method\":\"command\",\"params\":{\"name\":\"rm -rf\"}}", "unsupported value")
+        ("{\"token\":\"$KEY\",\"method\":\"select\",\"params\":{}}", "requires id")
+        ("{\"token\":\"$KEY\",\"method\":\"zoom\",\"params\":{\"mode\":\"custom\"}}", "percent required")
+        ("{\"token\":\"$KEY\",\"method\":\"zoom\",\"params\":{\"mode\":\"custom\",\"percent\":900}}", "allowed maximum 800")
+        ("{\"token\":\"$KEY\",\"method\":\"duplicates\",\"params\":{\"action\":\"status\",\"ids\":[1]}}", "only valid for action=scan")
+        ("{\"token\":\"$KEY\",\"method\":\"settings_set\",\"params\":{\"settings\":{\"text_size\":50}}}", "allowed alternatives")
+    ]
+    for c in cases {
+        match try admitted(c.0, tools, KEY) {
+            .Ok(_) => { assert c.1 == "it was let in" }
+            .Err(e) => { assert e.text.contains(c.1) }
+        }
+    }
+}
+
+test "manifests may only name this computer" {
+    let made = read_live_manifest("{\"version\":1,\"address\":\"127.0.0.1:4711\",\"token\":\"$KEY\",\"pid\":1}")?
+    assert made.0 == 4711 && made.1 == KEY
+    for bad in ["", "{}", "{\"version\":2,\"address\":\"127.0.0.1:1\",\"token\":\"$KEY\"}", "{\"version\":1,\"address\":\"10.0.0.1:1\",\"token\":\"$KEY\"}", "{\"version\":1,\"address\":\"127.0.0.1:0\",\"token\":\"$KEY\"}", "{\"version\":1,\"address\":\"127.0.0.1:99999\",\"token\":\"$KEY\"}", "{\"version\":1,\"address\":\"127.0.0.1:1\",\"token\":\"short\"}"] {
+        assert !(try read_live_manifest(bad)).is_ok()
+    }
+}
+
+/// Every way in, while the server runs.
+priv fn visit(folder: str, times: LiveTimes, asks: std.sync.Channel<LiveAsk>, replies: std.sync.Channel<LiveReply>, stop: std.sync.Channel<bool>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, Problem, std.tasks.Cancelled } {
+    let path = std.path.join(folder, LIVE_MANIFEST)
+    let text = ""
+    for _ in 0..200 {
+        text = std.sys.Fs.read_text(path) ?? ""
+        if text.contains("token") { break }
+        std.tasks.sleep(std.time.millis(10))?
+    }
+    check_private(path)?
+    let (port, token) = read_live_manifest(text)?
+    assert sent(port, ask(token, "__ping", "{}"), false)? == "{\"result\":{\"alive\":true}}"
+    assert sent(port, ask(token, "undo", "{}"), false)? == "{\"result\":{\"heard\":\"undo\",\"with\":{}}}"
+    // A last line without its newline counts once the client has finished sending.
+    assert sent(port, ask(token, "undo", "{}").trim(), true)?.contains("heard")
+    assert sent(port, ask(token, "quit", "{}"), false)? == "{\"error\":\"not \\\"now\\\"\"}"
+    assert sent(port, ask(KEY, "undo", "{}"), false)?.contains("Authentication failed")
+    assert sent(port, "{\"token\":", false)?.contains("deadline exceeded")
+    assert sent(port, ask(token, "redo", "{}"), false)?.contains("did not acknowledge")
+    // Only one desktop answers for a user, and a second one leaves the first alone.
+    let second = try live_serve(folder, times, asks, replies, stop)
+    assert second is .Err(e) && e.text.contains("already running")
+    assert sent(port, ask(token, "undo", "{}"), false)?.contains("heard")
+    true
+}
+
+test "the door opens, answers, times out and closes behind itself" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("shadowroom-door")?
+        defer { dir.close() ?? () }
+        let folder = dir.path().clone()
+        let path = std.path.join(folder, LIVE_MANIFEST)
+        // What a crash can leave behind is kept aside.
+        let half = std.sys.AtomicFile.create(path, 0o600)?
+        let wrote = try half.write_all(std.bytes.of_str("{\"version\":"))
+        let _ = try half.commit_durable(.Stable)
+        assert wrote.is_ok()
+        let asks: std.sync.Channel<LiveAsk> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move asks)
+        let replies: std.sync.Channel<LiveReply> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move replies)
+        let stop: std.sync.Channel<bool> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move stop)
+        let ends: std.sync.Channel<str> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move ends)
+        let times = LiveTimes { frame: 400_000_000, reply: 600_000_000 }
+        let went = false
+        scope {
+            let server = fork {
+                let ran = try live_serve(folder, times, asks, replies, stop)
+                let _ = ends.send(if ran is .Err(e) { e.text.clone() } else { "closed" })
+            }
+            let desk = fork { window(asks, replies) }
+            let visited: Option<bool> = try visit(folder, times, asks, replies, stop)
+            went = visited == .Some(true)
+            let _ = stop.send(true)
+            server.join_ok()
+            asks.close()
+            desk.join_ok()
+        }
+        assert went
+        assert ends.recv()? == "closed"
+        assert !std.sys.Fs.exists(path)?
+        let kept: u64 = 0
+        for e in std.sys.Fs.list(folder)? { if e.name.starts_with("automation.invalid-") { kept += 1 } }
+        assert kept == 1
+        // A manifest others can read is not trusted, and stays as it is.
+        std.sys.write_text(path, "{}")?
+        {
+            let fd = std.sys.Fs.open(path, .ReadWrite)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.set_file_mode(fd, 0o644)?
+        }
+        let open = try live_serve(folder, times, asks, replies, stop)
+        assert open is .Err(e) && e.text.contains("owner-only")
+        assert std.sys.Fs.read_text(path)? == "{}"
+    }
+}

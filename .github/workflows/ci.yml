@@ -15,36 +15,15 @@ concurrency:
   group: native-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
-env:
-  CARGO_TERM_COLOR: always
-  LCMS2_STATIC: '1'
-  RUST_VERSION: '1.99.1'
-  # rust-cache hashes installed toolchains; exclude unrelated hosted-image updates.
-  RUSTUP_HOME: ${{ github.workspace }}/.local/ci-rustup
-  CARGO_INCREMENTAL: '0'
-  CARGO_PROFILE_DEV_DEBUG: '0'
-  CARGO_PROFILE_TEST_DEBUG: '0'
-  RUST_TEST_THREADS: '2'
-
 jobs:
   preflight:
     name: Release preflight
-    runs-on: ubuntu-slim
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      actions: read
-    outputs:
-      dependency_key: ${{ steps.plan.outputs.dependency_key }}
-      fedora_compile_key: ${{ steps.plan.outputs.fedora_compile_key }}
-      codecs_key: ${{ steps.plan.outputs.codecs_key }}
-      reuse_run_id: ${{ steps.plan.outputs.reuse_run_id }}
-      native: ${{ steps.plan.outputs.native }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-          fetch-depth: 2
       - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
         with:
           version: '0.13.5'
@@ -54,428 +33,36 @@ jobs:
         with:
           bun-version: '1.4.3'
           no-cache: true
-      - name: Validate version, lockfiles and tag
-        run: bun scripts/release-metadata.ts
-      - name: Release metadata, COPR safety and ABI regression tests
+      - name: Validate the Blood manifests, locks and tag
+        run: uv run --no-project python scripts/release-metadata.py
+      - name: Check metadata, publisher safeguards, documentation and ABI helpers
         run: |
           uv run --no-project python -m unittest discover -s scripts/tests
           bun test scripts/tests
-      - name: Package script syntax
-        run: for script in scripts/*.sh; do bash -n "$script" || exit; done
-      - name: Documentation links
-        run: bun scripts/check-docs.ts
-      - name: Plan native checks and exact-commit artifact reuse
-        id: plan
-        env:
-          GH_TOKEN: ${{ github.token }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-          IS_DRAFT: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft || false }}
-        run: uv run --no-project python scripts/ci-plan.py
-
-  core:
-    name: Core / ${{ matrix.os }}
-    needs: preflight
-    if: needs.preflight.outputs.native == 'true' && needs.preflight.outputs.reuse_run_id == ''
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-15]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
-    env:
-      MEDIA_TESTS: 'color:: codecs:: heif:: jxl:: media:: raw_render:: tiff_media::'
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-          components: rustfmt
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: '1.4.3'
-          no-cache: true
-      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
-        # Scheduling concurrency is not a compiler input; retain the warm cache namespace.
-        env:
-          CARGO_BUILD_JOBS: '2'
-        with:
-          # v2: the macOS cache also holds the desktop's dependencies.
-          shared-key: core-v2-${{ matrix.os }}
-          # A cancelled build would save a partial cache under the final key, and
-          # GitHub never replaces it: every later run would then rebuild the rest.
-          cache-on-failure: false
-          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
-      - name: Validate version and tag
-        run: bun scripts/release-metadata.ts
-      - name: Formatting
-        run: cargo fmt --all -- --check
-      - name: Run core tests on every CPU, with Linux temporary files in memory
-        # Many tests wait for files rather than compute. macOS still covers a disk.
+          bun scripts/check-docs.ts
+      - name: Check build and launcher syntax
         run: |
-          echo "RUST_TEST_THREADS=$(getconf _NPROCESSORS_ONLN)" >> "$GITHUB_ENV"
-          if [ "$RUNNER_OS" = Linux ]; then
-            mkdir -p /dev/shm/tests
-            echo TMPDIR=/dev/shm/tests >> "$GITHUB_ENV"
-          fi
-      # Each test runs once per system, with the features that system ships. Only
-      # the media modules contain code that depends on features, so the other
-      # feature sets run just those (MEDIA_TESTS).
-      - name: Core, media and desktop tests
-        if: runner.os == 'macOS'
-        run: cargo test --locked --features runtime-shaders
-      - name: Cache Blood kernels
-        id: kernels
-        if: runner.os == 'Linux'
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
-        with:
-          path: .local/kernels/x86_64-unknown-linux-gnu
-          # The compiler is pinned by the script and release-inputs.json.
-          key: kernels-ubuntu-24.04-${{ hashFiles('kernels/**', 'scripts/build-kernels.sh', 'packaging/release-inputs.json') }}
-      - name: Build Blood kernels
-        if: runner.os == 'Linux' && steps.kernels.outputs.cache-hit != 'true'
-        run: |
-          bun scripts/fetch-release-inputs.ts --kind blood-linux-x86_64 --output .local/release-inputs
-          scripts/build-kernels.sh
-      # The Linux job below runs the desktop tests on its release build.
-      - name: Core and media tests with Blood kernels
-        if: runner.os == 'Linux'
-        run: cargo test --locked --no-default-features --features native-color,native-codecs,blood
-      - name: Media tests without Blood kernels, as in the Fedora package
-        # The same test program with the kernels switched off; nothing to compile.
-        if: runner.os == 'Linux'
-        env:
-          SHADOWROOM_BLOOD: '0'
-        run: cargo test --locked --no-default-features --features native-color,native-codecs,blood --lib -- $MEDIA_TESTS
-      - name: Media tests with experimental Rust backends
-        if: runner.os == 'Linux'
-        run: cargo test --locked --no-default-features --features rust-color,rust-heif --lib -- $MEDIA_TESTS
-      - name: Media tests and agent without optional backends, as in docs/NETWORK.md
-        if: runner.os == 'Linux'
-        run: cargo test --locked --no-default-features --lib --bin shadowroom-remote -- $MEDIA_TESTS
-      - name: CPU/X11 prototype
-        if: runner.os == 'Linux'
-        env:
-          CARGO_TARGET_DIR: ${{ github.workspace }}/target
-        run: |
-          cargo fmt --manifest-path tools/compat-desktop/Cargo.toml -- --check
-          cargo test --locked --manifest-path tools/compat-desktop/Cargo.toml
-
-  linux:
-    name: Linux x86_64 / glibc 2.28
-    needs: preflight
-    if: needs.preflight.outputs.native == 'true' && needs.preflight.outputs.reuse_run_id == ''
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    permissions:
-      contents: read
-      actions: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-      - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
-        with:
-          version: '0.13.5'
-          python-version: '3.12'
-          enable-cache: false
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: '1.4.3'
-          no-cache: true
-      - name: Prepare public EL8 build image
-        id: builder
-        uses: ./.github/actions/linux-builder
-        with:
-          flavor: el8
-      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
-        # Scheduling concurrency is not a compiler input; retain the warm cache namespace.
-        env:
-          CARGO_BUILD_JOBS: '2'
-        with:
-          shared-key: release-linux-el8-${{ steps.builder.outputs.packages }}-${{ hashFiles('packaging/linux/release.toml', 'packaging/linux/Containerfile', 'vendor/**', 'scripts/normalize-xattr-mtimes.ts') }}
-          workspaces: '. -> .local/ci-linux/target'
-          # A cancelled build would save a partial cache under the final key, and
-          # GitHub never replaces it: every later run would then rebuild the rest.
-          cache-on-failure: false
-          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
-      - name: Stabilize tracked xattr source timestamps
-        run: bun scripts/normalize-xattr-mtimes.ts
-      - name: Cache patched xattr dependency artifacts
-        # Key on the EL8 build inputs. A change to another job must not
-        # invalidate xattr and force GPUI to recompile.
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
-        with:
-          path: |
-            .local/ci-linux/target/release/deps/*xattr*
-            .local/ci-linux/target/release/.fingerprint/xattr-*
-            .local/ci-linux/target/release/build/xattr-*
-          key: xattr-v2-${{ steps.builder.outputs.packages }}-${{ runner.os }}-${{ runner.arch }}-el8-${{ env.RUST_VERSION }}-${{ needs.preflight.outputs.dependency_key }}-${{ hashFiles('packaging/linux/release.toml', 'vendor/**', 'packaging/linux/Containerfile', 'scripts/ci-linux-build.sh', 'scripts/normalize-xattr-mtimes.ts') }}
-      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
-        id: codecs
-        with:
-          path: .local/ci-linux/codecs
-          key: codecs-linux-x86_64-${{ steps.builder.outputs.packages }}-${{ needs.preflight.outputs.codecs_key }}
-      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
-        with:
-          path: .local/ci-linux-tools/debs/*.deb
-          key: linux-display-ubuntu-24.04-${{ hashFiles('scripts/ci-linux-tools.sh') }}
-      - name: Validate version and tag
-        id: release
-        run: bun scripts/release-metadata.ts
-      - name: Fetch verified public codec and AppImage sources
-        run: bun scripts/fetch-release-inputs.ts --output .local/release-inputs
-      - name: Cache Blood kernels
-        id: kernels
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
-        with:
-          path: .local/kernels/x86_64-unknown-linux-gnu
-          # The compiler is pinned by the script and release-inputs.json.
-          key: kernels-ubuntu-24.04-${{ hashFiles('kernels/**', 'scripts/build-kernels.sh', 'packaging/release-inputs.json') }}
-      - name: Build Blood kernels
-        if: steps.kernels.outputs.cache-hit != 'true'
-        run: |
-          bun scripts/fetch-release-inputs.ts --kind blood-linux-x86_64 --output .local/release-inputs
-          scripts/build-kernels.sh
-      - name: Build native desktop and codecs on EL8
-        # Packaging needs the display tools; the build does not wait for them.
-        run: |
-          scripts/ci-linux-tools.sh > .local/ci-linux-tools.log 2>&1 & tools=$!
-          scripts/ci-linux-build.sh
-          wait "$tools" || { cat .local/ci-linux-tools.log; exit 1; }
-      - name: Package Linux and AppImage
-        env:
-          CARGO_TARGET_DIR: ${{ github.workspace }}/.local/ci-linux/target
-          SOURCE_DATE_EPOCH: ${{ steps.release.outputs.source_date_epoch }}
-          RELEASE_VERSION: ${{ steps.release.outputs.version }}
-        run: |
-          desktop-file-validate packaging/linux/app.shadowroom.Shadowroom.desktop
-          scripts/package-linux.sh --no-build --heif-runtime .local/ci-linux/codecs --glibc-baseline 2.28
-          scripts/package-appimage.sh --package "dist/shadowroom-$RELEASE_VERSION-linux-x86_64" \
-            --runtime .local/release-inputs/runtime-x86_64 \
-            --runtime-sha256 2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d \
-            --runtime-metadata .local/release-inputs \
-            --output "dist/Shadowroom-$RELEASE_VERSION-x86_64.AppImage"
-          bun scripts/release-checksums.ts dist
-      - name: Actual AppImage native smoke without FUSE
-        env:
-          RELEASE_VERSION: ${{ steps.release.outputs.version }}
-          GPUI_X11_SCALE_FACTOR: '1'
-          LIBGL_ALWAYS_SOFTWARE: '1'
-        run: |
-          xvfb-run -a -s '-screen 0 1600x1000x24' dbus-run-session -- \
-            uv run --no-project python scripts/native-appimage-smoke.py \
-              --binary "dist/Shadowroom-$RELEASE_VERSION-x86_64.AppImage" \
-              --output .local/ci-appimage-smoke
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: shadowroom-linux-x86_64
-          compression-level: 0
-          path: |
-            dist/*.tar.gz
-            dist/*.AppImage
-            dist/*.sha256
-          if-no-files-found: error
-          retention-days: ${{ github.event_name == 'pull_request' && 1 || 7 }}
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: always()
-        with:
-          name: linux-native-evidence
-          path: |
-            .local/ci-appimage-smoke/report.json
-            .local/ci-appimage-smoke/failure.txt
-            .local/ci-appimage-smoke/native.stderr
-            .local/ci-appimage-smoke/native.stdout
-          if-no-files-found: ignore
-          retention-days: 7
-
-  macos:
-    name: macOS arm64 native package
-    needs: preflight
-    if: needs.preflight.outputs.native == 'true' && needs.preflight.outputs.reuse_run_id == ''
-    runs-on: macos-15
-    timeout-minutes: 90
-    env:
-      MACOSX_DEPLOYMENT_TARGET: '12.0'
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: '1.4.3'
-          no-cache: true
-      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
-        # Scheduling concurrency is not a compiler input; retain the warm cache namespace.
-        env:
-          CARGO_BUILD_JOBS: '2'
-        with:
-          shared-key: release-macos-arm64-${{ hashFiles('vendor/**', 'scripts/normalize-xattr-mtimes.ts') }}
-          # A cancelled build would save a partial cache under the final key, and
-          # GitHub never replaces it: every later run would then rebuild the rest.
-          cache-on-failure: false
-          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
-      - name: Stabilize tracked xattr source timestamps
-        run: bun scripts/normalize-xattr-mtimes.ts
-      - name: Cache patched xattr dependency artifacts
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
-        with:
-          path: |
-            target/release/deps/*xattr*
-            target/release/.fingerprint/xattr-*
-            target/release/build/xattr-*
-          # A version-only bump must not invalidate this dependency and its
-          # dependents on the macOS job that gates the Fedora release.
-          key: xattr-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-${{ env.MACOSX_DEPLOYMENT_TARGET }}-${{ needs.preflight.outputs.dependency_key }}-${{ hashFiles('vendor/**', 'scripts/normalize-xattr-mtimes.ts') }}
-      - name: Validate version and tag
-        run: bun scripts/release-metadata.ts
-      - name: Build native desktop and remote agent
-        # The core job runs the desktop tests. A second, fully optimized copy of
-        # the application just for them made this the slowest job.
-        # main and tags build what users get: the application as one codegen unit,
-        # which mostly uses one CPU. Other builds never ship, so they split it.
-        env:
-          SPLIT: ${{ github.ref != 'refs/heads/main' && github.ref_type != 'tag' && 'profile.release.package.shadowroom.codegen-units=8' || '' }}
-        run: cargo build ${SPLIT:+--config "$SPLIT"} --release --locked --features runtime-shaders --bins
-      - name: Package and verify macOS
-        run: |
-          scripts/package-macos.sh --no-build --runtime-shaders
-          dist/Shadowroom-*/Shadowroom.app/Contents/MacOS/shadowroom --help
-          dist/Shadowroom-*/Shadowroom.app/Contents/MacOS/shadowroom-remote --version
-          bun scripts/release-checksums.ts dist
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: shadowroom-macos-arm64
-          compression-level: 0
-          path: |
-            dist/*.zip
-            dist/*.sha256
-          if-no-files-found: error
-          retention-days: ${{ github.event_name == 'pull_request' && 1 || 7 }}
-
+          for file in scripts/*.sh desktop-blood/tests/ui-workflows *-blood/build.sh scripts/blood-native/{archive,build,compiler,desktop-input,launchers,linux-input,live,prepare,run,smoke,sqlite,test-launchers,verify,workflows,renderer/{build,cc}}; do
+            bash -n "$file" || exit 1
+          done
   fedora:
-    name: Fedora 44 x86_64 RPM
+    name: Build and exercise Blood on Fedora
     needs: preflight
-    if: needs.preflight.outputs.native == 'true' && needs.preflight.outputs.reuse_run_id == ''
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    permissions:
-      contents: read
-      actions: read
+    container:
+      image: registry.fedoraproject.org/fedora:45@sha256:0239a7c91e6869c5aca1a7f7753b66c91fa8aac3e1c6fd18b75c6eef88b17ef6
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-      - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
-        with:
-          version: '0.13.5'
-          python-version: '3.12'
-          enable-cache: false
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: '1.4.3'
-          no-cache: true
-      - name: Prepare Fedora build dependencies
-        id: builder
-        uses: ./.github/actions/linux-builder
-        with:
-          flavor: fedora44
-      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
-        # Scheduling concurrency is not a compiler input; retain the warm cache namespace.
-        env:
-          CARGO_BUILD_JOBS: '2'
-        with:
-          # rust-cache tracks Cargo inputs separately for partial dependency reuse.
-          shared-key: release-fedora44-${{ steps.builder.outputs.packages }}-${{ env.RUST_VERSION }}-${{ needs.preflight.outputs.fedora_compile_key }}
-          workspaces: '. -> .local/ci-rpm/target'
-          # A cancelled build would save a partial cache under the final key, and
-          # GitHub never replaces it: every later run would then rebuild the rest.
-          cache-on-failure: false
-          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
-      - name: Restore only the patched xattr dependency before the RPM rebuild
-        id: rpm-xattr
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
-        with:
-          path: |
-            .local/ci-rpm/target/release/deps/*xattr*
-            .local/ci-rpm/target/release/.fingerprint/xattr-*
-            .local/ci-rpm/target/release/build/xattr-*
-          key: xattr-v2-${{ steps.builder.outputs.packages }}-${{ runner.os }}-${{ runner.arch }}-fedora44-${{ env.RUST_VERSION }}-${{ needs.preflight.outputs.dependency_key }}-${{ needs.preflight.outputs.fedora_compile_key }}
-      - name: Source RPM tools
+      - name: Install the native toolchain, codecs and virtual display
         run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y rpm pigz
-      - name: Prepare immutable source RPM
-        run: |
-          bun scripts/release-metadata.ts
-          bash scripts/rpm-build-srpm.sh --output "$PWD/.local/ci-rpm/sources"
-      - name: Build and install Fedora RPM
-        env:
-          SHADOWROOM_CACHED_XATTR: ${{ steps.rpm-xattr.outputs.cache-hit }}
-        run: scripts/ci-fedora-build.sh
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: shadowroom-fedora44-x86_64
-          compression-level: 0
-          path: |
-            dist/*.rpm
-            dist/*.sha256
-          if-no-files-found: error
-          retention-days: ${{ github.event_name == 'pull_request' && 1 || 7 }}
-
-  source:
-    name: Public source bundle
-    needs: preflight
-    if: needs.preflight.outputs.native == 'true' && needs.preflight.outputs.reuse_run_id == ''
-    runs-on: ubuntu-slim
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: '1.4.3'
-          no-cache: true
-      - name: Source archive and checksum
-        run: |
-          bun scripts/release-metadata.ts
-          scripts/package-source.sh
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: shadowroom-source
-          compression-level: 0
-          path: |
-            dist/*-source.tar.gz
-            dist/*-source.tar.gz.sha256
-          if-no-files-found: error
-          retention-days: ${{ github.event_name == 'pull_request' && 1 || 7 }}
-
-  publish:
-    name: Publish verified GitHub release
-    needs: [preflight, core, linux, macos, fedora, source]
-    if: >-
-      always() && !cancelled() && needs.preflight.result == 'success' &&
-      github.ref_type == 'tag' && startsWith(github.ref_name, 'v') && github.event_name == 'push' &&
-      (needs.preflight.outputs.reuse_run_id != '' ||
-       (needs.core.result == 'success' && needs.linux.result == 'success' &&
-        needs.macos.result == 'success' && needs.fedora.result == 'success' && needs.source.result == 'success'))
-    runs-on: ubuntu-slim
-    timeout-minutes: 10
-    permissions:
-      contents: write
-      actions: read
-    steps:
+          dnf -y --setopt=install_weak_deps=0 install \
+            git-core tar patch xz gzip unzip rsync make util-linux binutils gcc gcc-c++ clang curl-minimal \
+            desktop-file-utils libX11-devel libxcb-devel wayland-devel libxkbcommon-devel \
+            freetype-devel harfbuzz-devel fontconfig-devel atk-devel at-spi2-atk-devel glib2-devel \
+            mesa-vulkan-drivers vulkan-loader libheif libjxl LibRaw libwebp ffmpeg-free \
+            dbus-daemon at-spi2-core gobject-introspection python3-gobject-base python3-pillow \
+            xorg-x11-server-Xvfb xorg-x11-xauth xkbcomp xdotool xmodmap xkeyboard-config \
+            ImageMagick diffutils dejavu-sans-fonts openssh-clients findutils procps-ng
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
@@ -484,44 +71,20 @@ jobs:
           version: '0.13.5'
           python-version: '3.12'
           enable-cache: false
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - name: Build the Blood launcher and applications and exercise all desktop workflows
+        run: |
+          # Root ignores file permissions, which the unreadable-folder and
+          # read-only state tests depend on. Build as an ordinary user.
+          useradd --create-home builder
+          chown -R builder: "$GITHUB_WORKSPACE"
+          runuser -u builder -- env -u GITHUB_OUTPUT HOME=/home/builder PATH="$PATH" UV_PYTHON=3.12 \
+            UV_PYTHON_INSTALL_DIR=/home/builder/python bash scripts/ci-fedora-build.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          bun-version: '1.4.3'
-          no-cache: true
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          pattern: shadowroom-*
-          path: dist
-          merge-multiple: true
-          run-id: ${{ needs.preflight.outputs.reuse_run_id || github.run_id }}
-          github-token: ${{ github.token }}
-      - name: Record and revalidate native build provenance
-        env:
-          GH_TOKEN: ${{ github.token }}
-          BUILD_RUN_ID: ${{ needs.preflight.outputs.reuse_run_id || github.run_id }}
-        run: uv run --no-project python scripts/ci-plan.py --receipt dist/BUILD-PROVENANCE.json
-      - name: Validate archives and publish release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: scripts/publish-github-release.sh
-
-  copr:
-    name: Publish Fedora COPR
-    needs: publish
-    # Native jobs are intentionally skipped when artifacts are promoted. Override
-    # the implicit success() check so those transitive skips do not skip COPR.
-    if: >-
-      always() && !cancelled() && needs.publish.result == 'success' &&
-      github.ref_type == 'tag' && startsWith(github.ref_name, 'v') &&
-      github.event_name == 'push' && vars.COPR_PROJECT == 'aaditagrawal/apps'
-    permissions:
-      contents: read
-      actions: read
-    uses: ./.github/workflows/copr.yml
-    with:
-      tag: ${{ github.ref_name }}
-      source_run_id: ${{ github.run_id }}
-    secrets:
-      COPR_CONFIG: ${{ secrets.COPR_CONFIG }}
+          name: shadowroom-blood-source
+          path: |
+            dist/shadowroom-blood-source.tar.xz
+            dist/shadowroom-blood-source.tar.xz.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7

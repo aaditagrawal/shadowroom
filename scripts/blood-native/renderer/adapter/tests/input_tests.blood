@@ -1,0 +1,68 @@
+namespace photonic_dawn
+
+// These stand-ins only link into native tests. A nonzero connection
+// points to a test-owned event, so Next must return the same allocation.
+@repr(C) @derive(Copy)
+pub struct InputPacket {
+    pub response: u8 = 2
+    pub detail: u8 = 38
+    pub sequence: u16 = 47
+    pub time: u32 = 700
+}
+
+priv extern service InputProbe {
+    @c_symbol("xcb_poll_for_event")
+    priv fn poll() -> std.ffi.CFn<fn(u64) -> u64>
+    @c_symbol("ph_dawn_input_address")
+    priv fn address_callback() -> std.ffi.CFn<fn(std.ffi.MutPtr<InputPacket>) -> u64>
+    @indirect priv fn address(cb: u64, mut record: InputPacket) -> u64
+}
+
+@c_fn("ph_dawn_input_address")
+pub fn probe_address(record: std.ffi.MutPtr<InputPacket>) -> u64 { record.raw() }
+
+@c_fn("xcb_poll_for_event")
+pub fn probe_next(connection: u64) -> u64 { connection }
+
+test "X11 delivers every queued event once and suppresses only the autorepeat release" {
+    provide { std.Unsafe } { provide { InputProbe, InputXcb } {
+        assert InputProbe.poll().raw() != 0
+        let event = InputPacket {}
+        let address = InputProbe.address(InputProbe.address_callback().raw(), mut event)
+        let pending = 0u64
+        assert !input_x11_release(address, mut pending, false, 38, 700)
+        assert pending == address
+        assert input_x11_next(address, mut pending) == address && pending == 0
+        assert input_x11_next(101, mut pending) == 101
+        assert input_x11_release(0, mut pending, false, 38, 700) && pending == 0
+        let untimed = InputPacket { time: 0 }
+        let zero = InputProbe.address(InputProbe.address_callback().raw(), mut untimed)
+        assert input_x11_release(zero, mut pending, false, 38, 0)
+        assert input_x11_next(0, mut pending) == zero && pending == 0
+        assert input_x11_release(address, mut pending, false, 38, 701)
+        assert input_x11_next(address, mut pending) == address
+        assert input_x11_release(0, mut pending, false, 38, 700) && pending == 0
+        assert input_x11_release(address, mut pending, true, 38, 700) && pending == 0
+        let other = InputPacket { response: 3 }
+        let next = InputProbe.address(InputProbe.address_callback().raw(), mut other)
+        assert input_x11_release(next, mut pending, false, 38, 700)
+        assert input_x11_next(next, mut pending) == next && pending == 0
+        assert input_key_up(0, 65) == 97
+    } }
+}
+
+test "Wayland keeps an unrelated repeat and left drag through a right click" {
+    let active = true
+    input_wayland_release(38, mut active, 42)
+    assert active
+    assert input_key_up(0, 65) == 97
+    input_wayland_release(42, mut active, 42)
+    assert !active
+    let left = true
+    let mods = 2u32
+    assert input_wayland_button(0x111, false, mut left, mut mods) == 5
+    assert mods == 65538 && left
+    mods = 1
+    assert input_x11_button(4, true, mut mods) == 0
+    assert input_x11_button(1, true, mut mods) == 4 && mods == 1
+}

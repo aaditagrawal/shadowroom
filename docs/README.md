@@ -1,5 +1,7 @@
 # Shadowroom documentation
 
+For the current Blood edition see the [changelog](../CHANGELOG.md), [feedback map](FEEDBACK.md), [application guide](../README.md), [build steps](BUILD.md), [Fedora packages](FEDORA.md) and [module map](BLOOD.md). The illustrated guide, design specifications and historical measurements below cover the earlier release series.
+
 ## Using Shadowroom
 
 **[Start with the illustrated user guide](guide/README.md)** to follow a shoot from six photos to two delivered picks.
@@ -34,7 +36,7 @@
 | Guide | Contents |
 | --- | --- |
 | [Build from source](BUILD.md) | Linux/macOS prerequisites, packages, and codecs |
-| [Blood kernels](BLOOD.md) | What is written in Blood, what stays in Rust, and how to build it |
+| [Blood application and kernels](BLOOD.md) | First-party packages, native integration, external libraries and verification |
 | [Linux portability](PORTABILITY.md) | Bundled features, Rust backends, software frontend, and ABI checks |
 | [darktable comparison](DARKTABLE.md) | Design reference for review, Trash, preferences and XMP |
 | [Catalog](CATALOG.md) | Schema, metadata, pairing, and indexing |

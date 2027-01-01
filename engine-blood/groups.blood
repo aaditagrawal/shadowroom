@@ -1,0 +1,229 @@
+/// Bursts and similar photos, and the cards that are plugged in.
+namespace shadowroom.engine
+
+priv struct Shot { folder: str, camera: str, time: i64, hash: u64, known: bool }
+
+/// Eight comparisons of neighbours in each of eight rows of a tiny grey picture.
+priv fn difference_hash(path: str, partner: str) -> u64 needs { std.sys.Fs, Codecs } fails { Problem } {
+    let picture = preview_with(path, 128, partner)?
+    let small = image.resample(picture, 9, 8, .Bilinear) catch { e => fail decode_problem(path, e) }
+    let hash: u64 = 0
+    for y in 0..8u64 {
+        let row: [u32; 9] = [0; 9]
+        for x in 0..9u64 {
+            let at = (y * 9 + x) * 4
+            row[x] = small.pixels[at].to_u32() * 299 + small.pixels[at + 1].to_u32() * 587 + small.pixels[at + 2].to_u32() * 114
+        }
+        for x in 0..8u64 { hash = hash << 1 | (if row[x] > row[x + 1] { 1u64 } else { 0u64 }) }
+    }
+    hash
+}
+
+priv fn shot_of(path: str, compare: bool, partner: str) -> Shot needs { std.sys.Fs, Codecs } fails { Problem } {
+    let meta = meta_with(path, partner)?
+    let time = if meta.taken_ms != 0 { meta.taken_ms } else { stat_file(path)?.modified.ns / 1_000_000 }
+    let domain = if meta.taken_ms == 0 { "mtime" } else if meta.offset == "" { "camera" } else { "utc" }
+    let camera = if kind_of(path) == .Video { "video" } else { "photo\t${meta.camera}" }
+    let shot = Shot { folder: parent_of(path), camera: "${domain}\t${camera}", time, hash: 0, known: false }
+    // A photo without a picture still belongs to its time.
+    if compare { if (try difference_hash(path, partner)) is .Ok(h) { shot.hash = h; shot.known = true } }
+    shot
+}
+
+/// Prints GROUP and PATH for photos that belong together: `time` for short
+/// gaps, `visual` for similar pictures, `burst` for both. Single photos are left out.
+pub fn groups(folder: str, mode: str, gap_ms: u64, distance: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, Codecs, std.tasks.Tasks, shadowroom.sqlite.Native } fails { Problem } {
+    let found = visible_scan(folder, false)?
+    warn_all(found.warnings)
+    if mode == "pairs" { return print_pairs(found.files)? }
+    found.files = primary_shots(found.files)
+    let kind: u32 = match mode { "time" => 1, "visual" => 2, "burst" => 3, _ => fail Problem { text: "The mode must be time, visual, burst or pairs" } }
+    let roots = group_roots(found.files, kind, gap_ms, distance)?
+    let n = roots.len()
+    let sizes: Vec<u64> = Vec.filled(n, 0)
+    for r in roots { sizes[r.to_u64()] += 1 }
+    let numbers: Vec<u64> = Vec.filled(n, 0)
+    let next: u64 = 0
+    let out = std.bytes.Bytes.new()
+    for i in 0..n {
+        let r = roots[i].to_u64()
+        if sizes[r] < 2 { continue }
+        if numbers[r] == 0 { next += 1; numbers[r] = next }
+        out.push_str("${numbers[r]}\t${found.files[i]}\n")
+    }
+    std.sys.Stdio.write_out(out) catch { e => fail problem(e) }
+    0
+}
+
+
+priv struct PendingShot { path: str, index: u64, partner: str, stamp: str }
+
+priv fn group_stamp(path: str, partner: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let s = stat_file(path)?
+    let other = partner_stamp(path, partner)?
+    "dhash-v2/${kind_of(path).name()}/${s.dev}/${s.inode}/${s.len}/${s.modified.ns}/${s.changed.ns}/${other}"
+}
+
+/// Keep the raw difference hash and timestamp, independent of user-selected
+/// gap, distance and grouping mode. The cache is bounded and reconstructible.
+/// The folder is always taken from the current scan, never from this cache.
+priv fn grouped_shots(files: [str], compare: bool) -> Vec<Shot>
+    needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, Codecs, shadowroom.sqlite.Native } fails { Problem } {
+    if files.len() == 0 { return [] }
+    let partners = preview_links(nearby_media(files, true)?)
+    let db = open_store()?
+    defer db.close()
+    db.run("CREATE TABLE IF NOT EXISTS group_cache(stamp TEXT PRIMARY KEY, camera TEXT NOT NULL, taken INTEGER NOT NULL, hash TEXT NOT NULL)") catch { e => fail db_problem(e) }
+    let shots: Vec<Shot> = []
+    let pending: Vec<PendingShot> = []
+    let get = db.prepare("SELECT camera,taken,hash FROM group_cache WHERE stamp=?1 AND length(camera)<=8192 AND length(hash)<=20") catch { e => fail db_problem(e) }
+    defer get.finish()
+    for i in 0..files.len() {
+        let f = files[i]
+        let partner = partners.lookup(f) ?? ""
+        let stamp = group_stamp(f, partner) ?? ""
+        if stamp != "" {
+            get.again()
+            get.bind_text(db, 1, stamp) catch { e => fail db_problem(e) }
+            if get.next(db) catch { e => fail db_problem(e) } {
+                let parsed: Option<u64> = try std.num.parse_u64(get.text(2))
+                if parsed is .Some(hash) {
+                    shots.push(Shot { folder: parent_of(f), camera: get.text(0), time: get.int(1), hash, known: true })
+                    continue
+                }
+            }
+        }
+        pending.push(PendingShot { path: f.clone(), index: i, partner, stamp })
+        shots.push(Shot { folder: f.clone(), camera: "", time: 0, hash: 0, known: false })
+    }
+    get.again()
+    if pending.len() == 0 { return shots }
+    let measured = std.tasks.par_map_dynamic(pending, 1) { item =>
+        (try shot_of(item.path, compare, item.partner)).ok()
+    }
+    let successful: Vec<u64> = []
+    for i in 0..pending.len() {
+        let item = pending[i]
+        if measured[i] is .Some(shot) {
+            if item.stamp == "" || (group_stamp(item.path, item.partner) ?? "") != item.stamp { continue }
+            shots[item.index] = shot.clone()
+            if shot.known { successful.push(i) }
+        }
+    }
+    if successful.len() > 0 {
+        try {
+            db.run("BEGIN IMMEDIATE")?
+            errdefer { db.rollback_on_error() }
+            let put = db.prepare("INSERT OR REPLACE INTO group_cache(stamp,camera,taken,hash) VALUES(?1,?2,?3,?4)")?
+            defer put.finish()
+            for i in successful {
+                let item = pending[i]
+                let shot = shots[item.index]
+                put.again()
+                put.bind_text(db, 1, item.stamp)?
+                put.bind_text(db, 2, shot.camera)?
+                put.bind_int(db, 3, shot.time)?
+                put.bind_text(db, 4, "${shot.hash}")?
+                let _ = put.next(db)?
+            }
+            db.run("DELETE FROM group_cache WHERE rowid <= (SELECT max(rowid)-100000 FROM group_cache)")?
+            db.run("COMMIT")?
+        } catch { e => fail db_problem(e) }
+    }
+    shots
+}
+
+
+/// For each photo the index of the first one of its group.
+priv fn group_roots(files: Vec<str>, kind: u32, gap_ms: u64, distance: u64) -> Vec<u32> needs { std.sys.Fs, std.sys.Env, Codecs, std.tasks.Tasks, shadowroom.sqlite.Native } fails { Problem } {
+    let shots = grouped_shots(files, kind != 1)?
+    let n = shots.len()
+    let order: Vec<u32> = []
+    for i in 0..n { order.push(i.to_u32()) }
+    // Photos of another folder or camera never share a group.
+    order.sort_by { (a: u32, b: u32) -> Ordering =>
+        let x = shots[a.to_u64()]; let y = shots[b.to_u64()]
+        let by = x.folder.cmp(y.folder)
+        if by != .Equal { by } else {
+            let by_camera = x.camera.cmp(y.camera)
+            if by_camera != .Equal { by_camera } else if x.time != y.time { x.time.cmp(y.time) } else { a.cmp(b) }
+        }
+    }
+    let runs: Vec<u32> = []
+    for i in 0..n {
+        let fresh = i == 0 || shots[order[i].to_u64()].folder != shots[order[i - 1].to_u64()].folder
+            || shots[order[i].to_u64()].camera != shots[order[i - 1].to_u64()].camera
+        if fresh { if i > 0 { runs.push(i.to_u32()) }; runs.push(i.to_u32()) }
+    }
+    if n > 0 { runs.push(n.to_u32()) }
+    let times: Vec<i64> = []; let hashes: Vec<u64> = []; let known: Vec<u8> = []; let roots: Vec<u32> = []
+    for i in 0..n {
+        times.push(shots[i].time); hashes.push(shots[i].hash)
+        known.push(if shots[i].known { 1 } else { 0 }); roots.push(i.to_u32())
+    }
+    if shadowroom.services.group(times, hashes, known, order, runs, kind, gap_ms, distance.to_u32(), 32, mut roots) == 0 {
+        fail Problem { text: "The photos could not be grouped" }
+    }
+    roots
+}
+
+/// Whether a block device sits on USB or in a slot with removable media.
+priv fn is_removable(node: str) -> bool needs { std.sys.Fs } {
+    if node.contains("/usb") { return true }
+    let parent = std.path.parent(node) ?? node.clone()
+    for p in [node.clone(), parent] {
+        let text = std.sys.Fs.read_text(std.path.join(p, "removable")) ?? ""
+        if text.trim() == "1" { return true }
+    }
+    // An unlocked encrypted card shows only its mapping.
+    let below = std.sys.Fs.list(std.path.join(node, "slaves")) ?? []
+    for b in below {
+        let .Ok(real) = try std.sys.Fs.resolve(std.path.join(std.path.join(node, "slaves"), b.name)) else { return false }
+        if real == node || !is_removable(real) { return false }
+    }
+    below.len() > 0
+}
+
+/// Prints PATH and its photo folder, if any, for each card or external drive.
+pub fn drives(cards: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { Problem } {
+    let table = std.bytes.Bytes.new()
+    std.sys.Fs.read_into("/proc/self/mountinfo", mut table) catch { e => fail problem(e) }
+    let text: Vec<u8> = Vec.filled(table.len(), 0)
+    let ends: Vec<u64> = Vec.filled(4096, 0)
+    let count: [u64; 1] = [0]
+    if shadowroom.ingest.mounts(table.view_of(), 1, mut text, mut ends, mut count) != 1 { fail Problem { text: "Cannot read the mounted drives" } }
+    let i: u64 = 0
+    let seen = Set.new<str>()
+    while i + 4 <= count[0] {
+        let device = std.text.from_utf8_lossy(text[ends[i]..ends[i + 1]])
+        let source = std.text.from_utf8_lossy(text[ends[i + 1]..ends[i + 2]])
+        let path = std.text.from_utf8_lossy(text[ends[i + 2]..ends[i + 3]])
+        i += 4
+        if !plain_name(path) || seen.contains(path) { continue }
+        // Btrfs mounts have a number of their own, so look the source up by name.
+        let name = leaf_of(std.sys.Fs.resolve(source) ?? source.clone())
+        let node = std.sys.Fs.resolve("/sys/dev/block/${device}") catch { _ =>
+            std.sys.Fs.resolve("/sys/class/block/${name}") catch { std.sys.IoError { .. } => continue } }
+        if !is_removable(node) { continue }
+        let _ = seen.insert(path.clone())
+        let .Ok(roots) = try card_roots(path) else { continue }
+        if cards {
+            if roots.is_empty() { continue }
+            let names: Vec<str> = []
+            for root in roots { names.push(leaf_of(root)) }
+            let folders = std.text.join(names, " · ")
+            say("${path}\t${folders}\n")?
+        } else {
+            let photos = if roots.len() == 1 { roots[0].clone() } else if roots.len() > 1 { path.clone() } else { "" }
+            if photos == "" {
+                for sub in ["Pictures", "Photos", "photos"] {
+                    let full = std.path.join(path, sub)
+                    let .Ok(s) = try std.sys.Fs.stat(full) else { continue }
+                    if s.kind == .Dir { photos = full; break }
+                }
+            }
+            say("${path}\t${photos}\n")?
+        }
+    }
+    0
+}
