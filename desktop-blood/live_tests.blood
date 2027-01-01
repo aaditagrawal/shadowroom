@@ -585,3 +585,18 @@ test "live import snapshots a checked subset across planning, copying and retry"
     let retry = d.runs(COPYING)[0].clone()
     assert retry.input == plan.input && retry.args == copy.args
 }
+
+priv fn waiting(shelf: Shelf) -> str {
+    let counts = std.json.Value.parse(cache_text(shelf)) catch { _ => std.json.Value.Null }
+    member(counts, "queued")
+}
+
+test "cache counts leave out requests from a view that is no longer drawn" {
+    let shelf = Shelf { frame: 1 }
+    let _ = shelf.want("/p/old.jpg", .Large, .None)
+    assert waiting(shelf) == "1"
+    shelf.frame = 2
+    let _ = shelf.want("/p/now.jpg", .Thumb, .None)
+    assert waiting(shelf) == "1"
+    assert shelf.next() == .Some(1u64)
+}

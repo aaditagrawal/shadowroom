@@ -872,7 +872,9 @@ priv fn cache_text(shelf: Shelf) -> str {
     let bytes: u64 = 0
     for t in shelf.texs {
         match t.load {
-            .Wanted => { counts[0] += 1 }
+            // A request from an earlier view waits until that photo is drawn
+            // again. Only count what the current frame will actually load.
+            .Wanted => if t.used == shelf.frame { counts[0] += 1 }
             .Loading => { counts[1] += 1 }
             .Ready => { counts[2] += 1; bytes += (t.w * t.h * 4.0).to_u64() }
             .Failed => { counts[3] += 1 }

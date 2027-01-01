@@ -29,6 +29,7 @@ for cmd in "$app" "$app-blood" "$app-cli" "$app-engine" "$app-mcp" "$app-remote"
 done
 [[ $("$bin/$app" --version) == "${app^} "*" (Blood)" ]]
 "$bin/$app" --help >"$tmp/usage"
+[[ $("$bin/$app-blood" --help) == *"$app-blood --mcp"* ]]
 grep -Fq "$app --mcp" "$tmp/usage"
 "$bin/$app" --cli help >"$tmp/cli"
 "$bin/$app-cli" --help >"$tmp/alias"

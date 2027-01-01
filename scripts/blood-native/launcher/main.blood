@@ -56,16 +56,18 @@ priv fn launch() -> u8 needs { Posix, std.sys.Process, std.sys.Env, std.sys.Fs, 
     let word = std.sys.Env.arg0_bytes() ?? std.bytes.Bytes.new()
     let invocation = word.to_str()?
     let (program, skip) = launch_program(std.path.file_name(invocation) ?? "", std.sys.Env.arg(0) ?? "")
+    // Packages install this launcher next to the older application.
+    let name = if (std.path.file_name(invocation) ?? "") == "shadowroom-blood" { "shadowroom-blood" } else { "shadowroom" }
     if program == .Version {
         std.sys.Stdio.write_out("Shadowroom 0.3.0 (Blood)\n")?
         return 0
     }
     if program == .Help {
-        std.sys.Stdio.write_out("Usage: shadowroom [--] [PATH ...]\n       shadowroom --import [FOLDER]\n       shadowroom --card [MOUNT]\n       shadowroom --cli help\n       shadowroom --mcp [OPTIONS] | --mcp-config\n       shadowroom --remote --help\n       shadowroom --export-controls NEW_FILE.json\n       shadowroom --patch-via BACKUP NEW_FILE [LAYER]\n")?
+        std.sys.Stdio.write_out("Usage: $name [--] [PATH ...]\n       $name --import [FOLDER]\n       $name --card [MOUNT]\n       $name --cli help\n       $name --mcp [OPTIONS] | --mcp-config\n       $name --remote --help\n       $name --export-controls NEW_FILE.json\n       $name --patch-via BACKUP NEW_FILE [LAYER]\n")?
         return 0
     }
     if program == .Config && std.sys.Env.arg(1).is_some() {
-        std.sys.Stdio.eprintln("Usage: shadowroom --mcp-config")
+        std.sys.Stdio.eprintln("Usage: $name --mcp-config")
         return 2
     }
     let exe = std.sys.Process.self_path()?
