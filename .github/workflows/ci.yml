@@ -77,7 +77,7 @@ jobs:
           # read-only state tests depend on. Build as an ordinary user.
           useradd --create-home builder
           chown -R builder: "$GITHUB_WORKSPACE"
-          runuser -u builder -- env HOME=/home/builder PATH="$PATH" UV_PYTHON=3.12 \
+          runuser -u builder -- env -u GITHUB_OUTPUT HOME=/home/builder PATH="$PATH" UV_PYTHON=3.12 \
             UV_PYTHON_INSTALL_DIR=/home/builder/python bash scripts/ci-fedora-build.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
