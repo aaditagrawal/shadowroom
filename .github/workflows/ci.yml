@@ -62,7 +62,7 @@ jobs:
             mesa-vulkan-drivers vulkan-loader libheif libjxl LibRaw libwebp ffmpeg-free \
             dbus-daemon at-spi2-core gobject-introspection python3-gobject-base python3-pillow \
             xorg-x11-server-Xvfb xorg-x11-xauth xkbcomp xdotool xmodmap xkeyboard-config \
-            ImageMagick diffutils dejavu-sans-fonts openssh-clients findutils
+            ImageMagick diffutils dejavu-sans-fonts openssh-clients findutils procps-ng
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
